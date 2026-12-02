@@ -10,7 +10,7 @@ flowchart LR
     Server -->|工具参数| Backend["游戏适配器"]
     CLI["调试 CLI"] --> Backend
     Backend --> Fake["离线示例农场"]
-    Backend <-->|本机回环连接| Game["SMAPI 游戏桥与当前农夫"]
+    Backend <-->|本机回环连接| Game["SMAPI 游戏桥与当前农夫：AgentControl / StarDojo"]
 ```
 
 宿主启动 `stardew-mcp` 子进程，经 `initialize` 协商协议、通过 `tools/list` 发现工具，再用 `tools/call` 调用。标准输出承载协议消息，日志写标准错误。模型服务地址、密钥、提示词和对话历史由宿主管理。参考 stardew-anima，将动作封装成“给指定地块浇水”等玩家可以理解的工具。[MCP 传输规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [MCP 工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) · [stardew-anima](https://github.com/Oldcircle/stardew-anima)
@@ -21,7 +21,8 @@ flowchart LR
 | --- | --- | --- |
 | 离线农场 | 确定性的 `fake` 后端提供位置、背包与地块区分。 | 在客户端读取 `Farm`、起始种子 15 颗，以及干地的 `false` 和未知格的 `null`。 |
 | MCP 工具入口 | `observe`、`doctor` 复用已注册的游戏后端，均带只读标记。工具输出同时提供 `structuredContent` 和 JSON 文本。 | 用 Python MCP SDK 客户端启动已安装的服务进程，执行握手、列举、调用与错误恢复。[协议回归用例](../tests/test_mcp_server.py) |
-| 真实只读适配器 | 提交 `9a0eadc` 已有 StarDojo 协议解析、坐标转换、缺失字段和失败状态的离线测试。已载入存档的实测单独登记。 | 用真实桥运行 CLI 和 MCP 的 `doctor`、`observe`，并在游戏窗口核对同一农夫、地图、日期和背包。[T2 原始验收记录](superpowers/plans/2026-12-02-first-playable.md) |
+| AgentControl 游戏桥（默认） | 已有 SMAPI 模组、Python 适配器、一次更新内的定点读取和回归用例。DSH 实机记录覆盖游戏关闭、标题画面、进入测试农场三个状态。 | 在测试农场经 MCP 核对地块变化与背包消耗，并验证走出观察半径后的同格读数。[实机记录与待验收项](validation/2026-12-02-t2.md) |
+| StarDojo 游戏桥（可选） | 提交 `9a0eadc` 提供协议解析、坐标转换和错误分类。不同请求补读的地块标记为 `same_frame: false`。 | MCP 和 CLI 均可以用 `--bridge stardojo` 选择上游模组，测试可用环境变量 `STARDEW_BRIDGE` 选择。 |
 
 服务可以在游戏关闭时被客户端发现。一次 `doctor` 成功执行可报告 `ok: false` 和游戏侧的缺口。一次 `observe` 取数失败会返回 `isError: true`。成功观测中的未知信息保留为 `null`，地块的 `same_frame` 说明它是否与背包来自同一次采样。离线和真实结果均带后端名称。
 
@@ -29,7 +30,7 @@ flowchart LR
 
 | 顺序 | 交付物 | 通过条件 |
 | --- | --- | --- |
-| 1 · 实机观测 | 在已加载的专用存档中通过 MCP 读取一份真实快照。优先验证已有适配器及其模组。 | `doctor` 报就绪，`observe` 返回的农夫位置和背包与游戏一致。人工给一个已知地块浇水，对照调用前后该格的读数。记录游戏和模组版本。 |
+| 1 · 完成实机观测验收 | 已有测试农场初始快照。接下来由玩家在专用存档锄地、播种、浇水，MCP 每步读取同一格。 | 核对可耕空地变为耕地、作物出现、对应种子减少一颗、土壤变湿。走出采样半径后定点读回同一格，核对同帧标记、会话和背包。 |
 | 2 · 移动与接管 | 增加 `move_to` 和 `stop`，让农夫走到同图目标格，并允许玩家在游戏中随时接回角色。 | 走到指定格、不可达、移动中接管、客户端断开四种情况都在专用存档验证。接管前的排队输入不再移动农夫。 |
 | 3 · 首组耕作工具 | 增加 `farm_till`、`farm_plant`、`farm_water`。每项负责相邻格站位、选物、动作和后态核验。 | 先由 MCP 测试客户端按序种成一格，再由宿主调用工具种好三株防风草。核对三块不同地的作物、水分以及种子恰好减少三颗。空壶或中断时能看到已完成的操作。 |
 | 4 · 按玩法扩展 | 依次增加地图出口与跨图导航、箱子与商店、采集与加工、动物、社交与任务。钓鱼、战斗和小游戏的即时控制留在本地。 | 每个玩法至少有一项可复现的端到端任务，例如“去商店买五颗种子并放入箱子”，核对路线、钱和库存的真实变化。 |

@@ -2,6 +2,8 @@
 
 在支持本地 MCP 的 AI 客户端里问“我在哪里，背包还剩多少防风草种子”，客户端就能调用 `stardew-mcp` 读取游戏。模型选择、对话和任务规划由客户端负责。本仓库交付 Python stdio 服务、游戏适配器和一组能单独验证的工具。
 
+**开发从本仓库的 `main` 开始。** 主线包含 DSH 的离线农场、StarDojo 适配器、AgentControl 只读模组，以及 Codex 的 MCP 入口。上一级的 `stardew-anima-main` 和 `stardew-anima-dev` 是参考项目。当前在验收真实农田的状态变化。[路线图](docs/mcp-roadmap.md) · [DSH 成果与实机记录](docs/validation/2026-12-02-t2.md)
+
 ## 连接客户端
 
 在仓库根目录安装依赖，复制第二条命令输出的绝对路径。
@@ -27,7 +29,9 @@ $serverPath = (Resolve-Path '.venv/Scripts/stardew-mcp.exe').Path
 } | ConvertTo-Json -Depth 5
 ```
 
-连接真实游戏时，将 `fake` 改为 `live`，在客户端的服务环境中设置 `STARDEW_GAME_DIR` 和 `STARDEW_BRIDGE_PORT`，通过 SMAPI 加载游戏桥和单人存档后先调用 `doctor`。省略 `--backend` 默认连接 `live`。游戏关闭时也可以连接 MCP 并查看诊断。
+连接真实游戏时，将 `fake` 改为 `live`，在客户端的服务环境中设置 `STARDEW_GAME_DIR` 和 `STARDEW_BRIDGE_PORT`。通过 SMAPI 加载 AgentControl 和单人存档后先调用 `doctor`。省略 `--backend` 时 MCP 默认连接 `live`，游戏关闭时也能查看诊断。
+
+**真实游戏默认使用 AgentControl。** 它在一次游戏更新中读取农夫、目标格和背包。使用上游 StarDojo 模组时，在 MCP 或调试 CLI 的参数中加 `--bridge stardojo`，也可在宿主中设置 `STARDEW_BRIDGE=stardojo`。命令行参数优先。两种模组各自监听回环端口，同时加载时要给它们分配不同端口，客户端连接所选模组的端口。
 
 ## 当前工具
 
@@ -36,7 +40,7 @@ $serverPath = (Resolve-Path '.venv/Scripts/stardew-mcp.exe').Path
 | `doctor` | `{}` | 所选后端的就绪情况。真实模式分别报告游戏进程、桥连接、存档和可见字段。 |
 | `observe` | `{}` 或 `{"targets":[{"map_id":"Farm","x":64,"y":16}]}` | 农夫、游戏时间、背包、附近地块及按需补读的目标格。目标使用同图绝对坐标，每次最多 16 格。`watered: null` 表示水分未知。 |
 
-这两个工具都是只读的。当前进度是 MCP 客户端已能读取离线农场，真实存档验收、移动和耕作按路线图推进。[开发路线图](docs/mcp-roadmap.md) · [AI 开发手册](AGENTS.md)
+这两个工具都是只读的。DSH 的实机记录证明游戏桥读到了专用测试农场、玩家位置和种子。自动回归另外验证 MCP 能取得 AgentControl 返回的快照与构建标识。下一项是用同一块真实农田核对锄地、播种和浇水前后的变化。[AI 开发手册](AGENTS.md)
 
 ## CLI 诊断与测试
 
@@ -56,4 +60,10 @@ uv run --locked stardew-agent --backend live doctor   # 分别报告进程、桥
 uv run --locked stardew-agent --backend live observe  # 打印带地图 ID 的绝对格快照
 ```
 
-CLI 的 `doctor` 用退出码 0 表示真实观测就绪，退出码 2 的原因写在 `status` 中。运行 `uv run --locked pytest -m "not live"` 验证离线功能，其中包括客户端启动独立 MCP 进程、列出工具、读取农场和检查失败返回的测试。实机观测用 `uv run --locked pytest -m live -rs tests/live/test_observe.py` 验证。
+CLI 的 `doctor` 用退出码 0 表示真实观测就绪，退出码 2 的原因写在 `status` 中。运行 `uv run --locked pytest -m "not live"` 验证离线功能。通过 SMAPI 载入专用测试存档后，运行 `uv run --locked pytest -m live -rs` 验证真实桥、CLI 和 MCP。
+
+从源码编译游戏桥需要 .NET SDK 和已安装 SMAPI 的游戏目录。以下命令在仓库内生成 Release 文件，可将生成的 `AgentControl.dll` 和模组的 `manifest.json` 放入游戏的 `Mods/AgentControl/`。
+
+```powershell
+dotnet build mods/AgentControl/AgentControl.csproj -c Release "-p:GamePath=$env:STARDEW_GAME_DIR" -p:EnableModDeploy=false -p:EnableModZip=false
+```

@@ -5,7 +5,7 @@
 ## 开始一个会话
 
 1. 在仓库根目录查看 Git 状态、当前分支和最近提交，读清已有改动。相邻的 `stardew-anima-dev`、`stardew-anima-main` 是参考材料，本项目的文件、分支和提交均位于 `stardew-agent`。
-2. 阅读现行路线图，确认这次要让哪项工具在什么条件下可用。当前优先级是对单人存档完成只读验收，再增加移动和接管。此前独立 Agent 的文档保留作开发记录。[MCP 开发路线图](docs/mcp-roadmap.md)
+2. 阅读现行路线图和最新的实机记录。当前优先级是补齐真实农田前后对照与视野外定点读取，再增加移动和接管。此前独立 Agent 的文档保留作开发记录。[MCP 开发路线图](docs/mcp-roadmap.md) · [DSH 实机记录](docs/validation/2026-12-02-t2.md)
 3. 用一句话明确本次要交付的玩家行为、涉及的接口和可观察的通过条件。按已有任务推进，遇到文档与实机不一致时保留复现，修正对应适配器或约定，并更新受影响的文档。
 
 ```powershell
@@ -25,7 +25,7 @@ git diff --cached --stat
 | MCP 入口、工具描述与返回格式 | `src/stardew_agent/mcp_server.py` | 通过 stdio 完成握手、工具发现和调用。游戏未就绪时客户端仍能取得诊断。 |
 | 玩法工具与动作执行（按需新建） | `src/stardew_agent/skills/` | 稳定名称、参数 Schema、前置条件、动作后态、失败原因 |
 | 读游戏、坐标转换、发送输入 | `src/stardew_agent/backends/` | 真实和假后端遵守同一接口，上游协议和版本差异在此处理 |
-| 游戏内必须逐帧运行的代码 | `mods/AgentControl/`（按需） | 游戏线程只做短时采样与控制，热键接管在游戏内生效 |
+| 游戏内的只读模组 | `mods/AgentControl/` | 一次游戏更新内采集目标格、背包、农夫和会话标识。控制与接管属于后续任务。 |
 | 游戏资料与中文名称 | `src/stardew_agent/knowledge/` | 记录稳定 ID、来源和版本，当天状态取自当前观测 |
 | 命令行调试 | `src/stardew_agent/cli.py` | 使用同一后端检查游戏侧读数与错误，便于定位协议问题 |
 | 验证样例 | `tests/`、`tests/fixtures/`、`tests/live/` | 合成或脱敏样例可入库，带状态变化的实测从专用存档开始 |
@@ -54,7 +54,7 @@ git diff --cached --stat
 | --- | --- |
 | 本地回归 | 在仓库根运行 `uv sync --locked --group dev`、`uv run --locked pytest -m "not live"`。已有 CLI 的行为也在回归范围内。 |
 | MCP 接入 | 运行 `uv run --locked pytest tests/test_mcp_server.py`。测试使用安装好的命令和独立子进程，检查实际返回给客户端的快照、错误与协议会话。 |
-| 实机只读 | 通过 SMAPI 载入专用存档，配置游戏路径和监听端口。经 MCP 调用 `doctor`、`observe`，同时运行 `uv run --locked pytest -m live -rs tests/live/test_observe.py`。 |
+| 实机只读 | 通过 SMAPI 载入专用存档，配置游戏路径和监听端口。运行 `uv run --locked pytest -m live -rs` 覆盖所选桥、CLI 和 MCP。 |
 | 后续写入 | 从约定存档状态开始，通过 MCP 调用动作，观察游戏窗口并用前后快照核验结果。接管、断开和重复调用分别验证。 |
 
 日常测试使用假后端、受控的传输响应和本地 MCP 客户端。实机测试使用 pytest 的 `live` 标记，默认离线。运行记录应含游戏和模组版本、可得的快照编号、目标坐标、预期与实得差额、通过数和跳过数。只有实际运行并通过的游戏断言才能将能力标记为“实机通过”。缺少前提时记录待补场景和具体条件。
@@ -63,11 +63,12 @@ git diff --cached --stat
 
 ## Git 工作方式
 
-主分支为 `main`。按可独立验证的工作单元开发，可用 `feat/`、`fix/`、`docs/` 加简短任务名。继续任务时保留已有分支。新任务从含有所需后端和 MCP 入口的提交创建分支，先核对依赖是否已合入主线。
+主分支为 `main`，它包含 MCP 和两种游戏桥。新任务从 `main` 创建分支。Codex 与 DSH 同时写代码时，各在自己的 Git 工作树内开始，并在交接时给出实际路径、基线和提交号。合入后统一从 `main` 继续。回收工作树前，先收录独有源码和测试，把忽略目录里的实机证据转存并核对。
 
 ```powershell
 git branch --show-current
 git log -1 --oneline
+git worktree list
 ```
 
 完成一个可验证的行为后，先运行该任务的检查，再按路径暂存和审查差异。下例适用于修改现有 MCP 入口和协议用例。验收记录有变化时一并按路径暂存。

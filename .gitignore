@@ -1,5 +1,6 @@
 # Local configuration, model keys, and private run or save data
 .local/
+/.agents/worktrees/
 .env
 .env.*
 !.env.example
