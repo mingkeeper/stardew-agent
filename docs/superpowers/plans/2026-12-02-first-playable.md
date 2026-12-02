@@ -65,6 +65,8 @@ uv run --locked stardew-agent --backend live observe
 uv run --locked pytest -m live tests/live/test_observe.py
 ```
 
+**T2 验收记录（2026-12-02）**　离线部分已完成并提交：`--backend live doctor` / `observe`、协议解析、字段缺口与退出码均按上方用例通过（`tests/test_stardojo_observe.py` 41 项，`uv run --locked pytest -m "not live"` 共 43 项）。实机部分**未通过**，任务保持未勾选：本机游戏目录为 1.6.15.24356，但未安装 SMAPI、`Mods` 目录不存在、StarDojo 模组未构建、没有 .NET SDK（`dotnet --list-sdks` 为空），且游戏进程未运行；`doctor` 报 `process_not_running`（退出码 2），`observe` 报 `bridge_unavailable`/`connect_timeout`（退出码 2），`tests/live/test_observe.py` 6 项按此跳过。协议来源为上游源码 `StarDojo2025/stardojo@e251401`（`StardojoMod` 1.0.0）。已确认的上游缺口：背包无稳定物品 ID、无作物格无湿润字段、无可耕/可走字段、响应无存档/会话/采样序号、`get_tile_info` 与 `observe_v2` 不同帧、socket 以 ASCII 回写。`Crops` 是整图数组，因此视野外作物可在同一份响应中读到并标为同帧。完成实机验收所需条件：安装 SMAPI 4.5.2、构建并载入 StarDojo 模组、用专用存档载入后重跑上述两条命令与 live 用例。
+
 ## T3 · 一次只动一个农夫，随时能接回
 
 - [ ] **交付 T3。** 已验证的写入后端让角色走向目标并支持游戏内接管，其他进程和过期指令无法继续驱动角色。

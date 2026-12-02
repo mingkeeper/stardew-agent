@@ -63,11 +63,20 @@ class TileRef:
 
 @dataclass(frozen=True, slots=True)
 class Crop:
-    """地块上的作物；只记录稳定 ID 与可见生长信息。"""
+    """地块上的作物；只记录稳定 ID 与可见生长信息。
 
-    crop_id: str
-    name: str
+    ``crop_id`` 为 ``None`` 时表示上游报告了作物、却没有给出稳定种子 ID；
+    ``name`` 为 ``None`` 时表示没有可读名称。调用方应显示稳定 ID 或明确说
+    不知道，而不是按 ID 猜名字。
+    """
+
+    crop_id: str | None = None
+    name: str | None = None
     growth_stage: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.crop_id == "":
+            raise ValueError("Crop.crop_id 为空字符串；未知请用 None")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -83,6 +92,13 @@ class Tile:
 
     ``tillable``、``walkable``、``watered`` 为 ``None`` 时表示该字段未知，
     调用方必须把它与 ``False``（明确的干地或不可走）区分开。
+
+    ``same_frame`` 表示该格是否与快照其余字段来自同一次游戏采样。定点补读
+    （另一个请求）得到的格为 ``False``；只有 ``True`` 的格可与本次玩家、
+    背包读数合并用于验收。
+
+    ``placeable`` 是上游明确给出的“能在这里放置物件”读数；它不等于可走或
+    可耕，所以不能据此推断 ``walkable``/``tillable``。
     """
 
     ref: TileRef
@@ -91,6 +107,8 @@ class Tile:
     walkable: bool | None
     watered: bool | None
     crop: Crop | None = None
+    same_frame: bool = True
+    placeable: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -100,26 +118,38 @@ class Tile:
             "walkable": self.walkable,
             "watered": self.watered,
             "crop": None if self.crop is None else self.crop.to_dict(),
+            "placeable": self.placeable,
+            "same_frame": self.same_frame,
         }
 
 
 @dataclass(frozen=True, slots=True)
 class InventoryItem:
-    """背包中的一类物品；同名不同 ID 的物品仍分开记录。"""
+    """背包中的一个栏位；同名不同 ID 的物品仍分开记录。
 
-    item_id: str
+    ``item_id`` 为 ``None`` 时表示上游没有提供稳定 ID；不能按名称补一个 ID，
+    也不能把同名物品合并成一条。``slot`` 是背包栏位序号，上游未提供时为
+    ``None``；同名物品至少可以靠栏位序号区分。``quantity`` 为 ``None`` 表示
+    上游没有给出数量，不能当成 0。
+    """
+
+    item_id: str | None
     name: str
-    quantity: int
+    quantity: int | None
+    slot: int | None = None
 
     def __post_init__(self) -> None:
-        if self.quantity < 0:
+        if self.quantity is not None and self.quantity < 0:
             raise ValueError("InventoryItem.quantity 不能为负")
+        if self.item_id == "":
+            raise ValueError("InventoryItem.item_id 为空字符串；未知请用 None")
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "item_id": self.item_id,
             "name": self.name,
             "quantity": self.quantity,
+            "slot": self.slot,
         }
 
 
@@ -135,9 +165,12 @@ class Inventory:
                 return item
         return None
 
-    def quantity_of(self, item_id: str) -> int:
+    def quantity_of(self, item_id: str) -> int | None:
+        """按 ID 查数量；没有该 ID 返回 0，条目存在但数量未知返回 ``None``。"""
         item = self.find(item_id)
-        return 0 if item is None else item.quantity
+        if item is None:
+            return 0
+        return item.quantity
 
     def to_dict(self) -> dict[str, Any]:
         return {"items": [item.to_dict() for item in self.items]}
@@ -145,18 +178,25 @@ class Inventory:
 
 @dataclass(frozen=True, slots=True)
 class PlayerState:
-    """当前农夫的身份与位置。"""
+    """当前农夫的身份与位置。
 
-    farmer_id: str
+    ``farmer_id`` 为 ``None`` 表示上游没有给出农夫标识；这样的快照不算就绪。
+    """
+
+    farmer_id: str | None
     ref: TileRef
-    facing: Facing
-    energy: int | None = None
+    facing: Facing | None
+    energy: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.farmer_id == "":
+            raise ValueError("PlayerState.farmer_id 为空字符串；未知请用 None")
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "farmer_id": self.farmer_id,
             **self.ref.to_dict(),
-            "facing": self.facing.value,
+            "facing": None if self.facing is None else self.facing.value,
             "energy": self.energy,
         }
 
@@ -167,17 +207,21 @@ class Observation:
 
     ``session_id`` 与 ``seq`` 共同标识本次加载和采样；同一会话内字段应来自
     同一帧，无法对齐的数据只保留未知。
+
+    ``save_key``、``session_id``、``seq`` 为 ``None`` 表示上游没有提供稳定
+    存档标识、会话标识或采样序号——不能由适配器编造。真实地块是否与背包同帧
+    由 ``Tile.same_frame`` 单独标注。
     """
 
-    save_key: str
+    save_key: str | None
     player: PlayerState
     location_name: str
-    game_date: str
+    game_date: str | None
     game_time: int | None
     inventory: Inventory
     tiles: tuple[Tile, ...]
-    session_id: str
-    seq: int
+    session_id: str | None
+    seq: int | None
     control_epoch: int = 0
     menu: str | None = None
     schema_version: int = SCHEMA_VERSION
@@ -253,6 +297,98 @@ class ObservationEnvelope:
         }
 
 
+class DoctorStatus(str, Enum):
+    """只读诊断的结论；只有 ``READY`` 允许返回退出码 0。"""
+
+    CONFIG_INVALID = "config_invalid"
+    PROCESS_NOT_RUNNING = "process_not_running"
+    BRIDGE_UNAVAILABLE = "bridge_unavailable"
+    BRIDGE_ERROR = "bridge_error"
+    SAVE_NOT_LOADED = "save_not_loaded"
+    OBSERVATION_INCOMPLETE = "observation_incomplete"
+    READY = "ready"
+
+
+class BackendError(Exception):
+    """后端可分类的失败；``status`` 说明是哪一层前提不满足。
+
+    连接失败、断线、超时和协议错误都必须以真实失败上报，不能伪装成
+    “存档未载入”或“就绪”。
+    """
+
+    def __init__(self, status: DoctorStatus, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.reason = reason
+        self.message = message
+
+
+@dataclass(frozen=True, slots=True)
+class DoctorReport:
+    """只读诊断结果：进程、连接、存档、观测能力和字段缺口分开列。"""
+
+    backend: str
+    status: DoctorStatus
+    game_dir: str | None
+    game_version: str | None
+    process_running: bool | None
+    bridge_host: str
+    bridge_port: int
+    bridge_connected: bool
+    save_loaded: bool | None
+    message: str
+    capabilities: CapabilitySet
+    available_fields: tuple[str, ...] = ()
+    missing_fields: tuple[str, ...] = ()
+    gaps: tuple[str, ...] = ()
+    observation: Observation | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.status is DoctorStatus.READY
+
+    @property
+    def observation_ready(self) -> bool:
+        """只有 ``READY`` 才算观测就绪；附带的部分快照不算。"""
+        return self.ok and self.observation is not None
+
+    @property
+    def exit_code(self) -> int:
+        return 0 if self.ok else 2
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.capabilities.schema_version,
+            "backend": self.backend,
+            "ok": self.ok,
+            "exit_code": self.exit_code,
+            "status": self.status.value,
+            "message": self.message,
+            "game": {
+                "dir": self.game_dir,
+                "version": self.game_version,
+                "process_running": self.process_running,
+            },
+            "bridge": {
+                "host": self.bridge_host,
+                "port": self.bridge_port,
+                "connected": self.bridge_connected,
+                "save_loaded": self.save_loaded,
+                "observation_ready": self.observation_ready,
+                "build": self.capabilities.bridge_build,
+            },
+            "capabilities": self.capabilities.to_dict(),
+            "fields": {
+                "available": list(self.available_fields),
+                "missing": list(self.missing_fields),
+                "gaps": list(self.gaps),
+            },
+            "observation": None
+            if self.observation is None
+            else self.observation.to_dict(),
+        }
+
+
 @runtime_checkable
 class GameBackend(Protocol):
     """游戏适配器；读观测与写控制由同一后端提供。"""
@@ -280,9 +416,12 @@ def build_observation_envelope(
 
 
 __all__ = [
+    "BackendError",
     "CapabilitySet",
     "CapabilityStatus",
     "Crop",
+    "DoctorReport",
+    "DoctorStatus",
     "Facing",
     "GameBackend",
     "Inventory",
