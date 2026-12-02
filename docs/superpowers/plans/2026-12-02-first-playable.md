@@ -29,7 +29,7 @@
 
 ## T1 · 看得到的离线农场
 
-- [ ] **交付 T1。** 在空工作区建立包，执行 `observe` 可看到同一份可重复的农场观测。
+- [x] **交付 T1。** 在空工作区建立包，执行 `observe` 可看到同一份可重复的农场观测。
 
 **变更位置**　`pyproject.toml`、`uv.lock`、`src/stardew_agent/{__init__,cli,contracts}.py`、`src/stardew_agent/backends/fake.py`、`tests/test_observe.py`。花括号是文件名简写。命令入口为 `stardew-agent = stardew_agent.cli:main`，pytest 放入 `dev` 依赖组，注册 `live` 标记并默认选择离线用例。
 

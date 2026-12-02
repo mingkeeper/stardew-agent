@@ -1,0 +1,297 @@
+"""跨后端共享的观测、能力与游戏适配器契约。
+
+约定来自总体设计的“稳定契约”一节：
+
+* 地块使用地图 ID 加绝对格坐标 ``map_id, x, y``，x 向右、y 向下。
+* 快照带稳定标识、会话与采样序号，物品使用游戏限定 ID。
+* 地块字段用 ``None`` 表示未知，绝不把未知水分当成干地。
+* 适配器声明能力状态，未实现的命令不进入能力表。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Protocol, runtime_checkable
+
+from . import SCHEMA_VERSION
+
+
+class Facing(str, Enum):
+    """农夫朝向；与游戏内方向一致。"""
+
+    UP = "up"
+    RIGHT = "right"
+    DOWN = "down"
+    LEFT = "left"
+
+
+class TileKind(str, Enum):
+    """地块种类；``UNKNOWN`` 表示观测不足，不能推断可耕或可走。"""
+
+    SOIL = "soil"
+    GRASS = "grass"
+    WATER = "water"
+    OBSTACLE = "obstacle"
+    UNKNOWN = "unknown"
+
+
+class CapabilityStatus(str, Enum):
+    """单项能力的验证状态。"""
+
+    AVAILABLE = "available"
+    MISSING = "missing"
+    UNVERIFIED = "unverified"
+
+
+@dataclass(frozen=True, slots=True)
+class TileRef:
+    """同一地图内的绝对格坐标。"""
+
+    map_id: str
+    x: int
+    y: int
+
+    def __post_init__(self) -> None:
+        if not self.map_id:
+            raise ValueError("TileRef.map_id 不能为空")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"map_id": self.map_id, "x": self.x, "y": self.y}
+
+
+@dataclass(frozen=True, slots=True)
+class Crop:
+    """地块上的作物；只记录稳定 ID 与可见生长信息。"""
+
+    crop_id: str
+    name: str
+    growth_stage: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "crop_id": self.crop_id,
+            "name": self.name,
+            "growth_stage": self.growth_stage,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class Tile:
+    """一块地块的观测。
+
+    ``tillable``、``walkable``、``watered`` 为 ``None`` 时表示该字段未知，
+    调用方必须把它与 ``False``（明确的干地或不可走）区分开。
+    """
+
+    ref: TileRef
+    kind: TileKind
+    tillable: bool | None
+    walkable: bool | None
+    watered: bool | None
+    crop: Crop | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **self.ref.to_dict(),
+            "kind": self.kind.value,
+            "tillable": self.tillable,
+            "walkable": self.walkable,
+            "watered": self.watered,
+            "crop": None if self.crop is None else self.crop.to_dict(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class InventoryItem:
+    """背包中的一类物品；同名不同 ID 的物品仍分开记录。"""
+
+    item_id: str
+    name: str
+    quantity: int
+
+    def __post_init__(self) -> None:
+        if self.quantity < 0:
+            raise ValueError("InventoryItem.quantity 不能为负")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "item_id": self.item_id,
+            "name": self.name,
+            "quantity": self.quantity,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class Inventory:
+    """背包观测，按栏位顺序保存。"""
+
+    items: tuple[InventoryItem, ...] = ()
+
+    def find(self, item_id: str) -> InventoryItem | None:
+        for item in self.items:
+            if item.item_id == item_id:
+                return item
+        return None
+
+    def quantity_of(self, item_id: str) -> int:
+        item = self.find(item_id)
+        return 0 if item is None else item.quantity
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"items": [item.to_dict() for item in self.items]}
+
+
+@dataclass(frozen=True, slots=True)
+class PlayerState:
+    """当前农夫的身份与位置。"""
+
+    farmer_id: str
+    ref: TileRef
+    facing: Facing
+    energy: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "farmer_id": self.farmer_id,
+            **self.ref.to_dict(),
+            "facing": self.facing.value,
+            "energy": self.energy,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class Observation:
+    """一次采样得到的农场快照。
+
+    ``session_id`` 与 ``seq`` 共同标识本次加载和采样；同一会话内字段应来自
+    同一帧，无法对齐的数据只保留未知。
+    """
+
+    save_key: str
+    player: PlayerState
+    location_name: str
+    game_date: str
+    game_time: int | None
+    inventory: Inventory
+    tiles: tuple[Tile, ...]
+    session_id: str
+    seq: int
+    control_epoch: int = 0
+    menu: str | None = None
+    schema_version: int = SCHEMA_VERSION
+
+    @property
+    def map_id(self) -> str:
+        return self.player.ref.map_id
+
+    def tile(self, ref: TileRef) -> Tile | None:
+        for tile in self.tiles:
+            if tile.ref == ref:
+                return tile
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "save_key": self.save_key,
+            "session_id": self.session_id,
+            "seq": self.seq,
+            "control_epoch": self.control_epoch,
+            "map_id": self.map_id,
+            "location_name": self.location_name,
+            "game_date": self.game_date,
+            "game_time": self.game_time,
+            "menu": self.menu,
+            "player": self.player.to_dict(),
+            "inventory": self.inventory.to_dict(),
+            "tiles": [tile.to_dict() for tile in self.tiles],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CapabilitySet:
+    """适配器能力声明；只列出已有实现或明确标记缺口的命令。"""
+
+    backend: str
+    commands: Mapping[str, CapabilityStatus]
+    schema_version: int = SCHEMA_VERSION
+    game_version: str | None = None
+    bridge_build: str | None = None
+
+    def status_of(self, command: str) -> CapabilityStatus:
+        return self.commands.get(command, CapabilityStatus.MISSING)
+
+    def supports(self, command: str) -> bool:
+        return self.status_of(command) is CapabilityStatus.AVAILABLE
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "backend": self.backend,
+            "game_version": self.game_version,
+            "bridge_build": self.bridge_build,
+            "commands": {name: status.value for name, status in self.commands.items()},
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationEnvelope:
+    """CLI 输出的一份完整快照：后端名、能力与观测。"""
+
+    backend: str
+    capabilities: CapabilitySet
+    observation: Observation
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.observation.schema_version,
+            "backend": self.backend,
+            "capabilities": self.capabilities.to_dict(),
+            "observation": self.observation.to_dict(),
+        }
+
+
+@runtime_checkable
+class GameBackend(Protocol):
+    """游戏适配器；读观测与写控制由同一后端提供。"""
+
+    name: str
+
+    def capabilities(self) -> CapabilitySet:
+        """返回规范化能力声明。"""
+        ...
+
+    def observe(self, targets: Iterable[TileRef] = ()) -> Observation:
+        """读取附近地块；传入同图绝对坐标时在同一快照中一并读取。"""
+        ...
+
+
+def build_observation_envelope(
+    backend: GameBackend, targets: Sequence[TileRef] = ()
+) -> ObservationEnvelope:
+    """把后端的观测与能力打包成 CLI 可直接序列化的结构。"""
+    return ObservationEnvelope(
+        backend=backend.name,
+        capabilities=backend.capabilities(),
+        observation=backend.observe(targets),
+    )
+
+
+__all__ = [
+    "CapabilitySet",
+    "CapabilityStatus",
+    "Crop",
+    "Facing",
+    "GameBackend",
+    "Inventory",
+    "InventoryItem",
+    "Observation",
+    "ObservationEnvelope",
+    "PlayerState",
+    "Tile",
+    "TileKind",
+    "TileRef",
+    "build_observation_envelope",
+]

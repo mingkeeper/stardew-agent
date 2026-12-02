@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "stardew-agent"
+version = "0.1.0"
+description = "观察并驱动《星露谷物语》当前农夫的本地 Agent"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+stardew-agent = "stardew_agent.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8.3"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/stardew_agent"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+# 默认离线：实机用例必须显式加 -m live 才会运行。
+addopts = "-m 'not live'"
+markers = [
+    "live: 需要本机游戏、SMAPI 和专用存档的实机用例（默认跳过）",
+]
