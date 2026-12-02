@@ -88,6 +88,7 @@ public sealed class ModEntry : Mod
 
     private void OnUpdateTicked(object? sender, UpdateTickedEventArgs e)
     {
+        Economy.ReleaseClosedChest();
         this.control.ExpireLease();
         for (int i = 0; i < 64 && this.pending.TryDequeue(out var request); i++)
         {

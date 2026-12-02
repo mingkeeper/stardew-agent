@@ -11,7 +11,7 @@ using StardewValley.Tools;
 namespace AgentControl;
 
 /// <summary>Game-thread ownership, movement, and single-tile vanilla farming actions.</summary>
-internal sealed class Control
+internal sealed partial class Control
 {
     private const int MaxReceipts = 4096;
     private static readonly Point[] Directions = Navigation.Directions;
@@ -21,7 +21,7 @@ internal sealed class Control
     public int Epoch { get; private set; }
 
     internal static bool Supports(string? command)
-        => command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water" || Navigation.Commands.Contains(command);
+        => command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water" || Navigation.Commands.Contains(command) || Economy.Commands.Contains(command);
 
     public void Reset()
     {
@@ -53,7 +53,8 @@ internal sealed class Control
 
         string? map = null;
         Point target = default;
-        if (command is not ("stop" or "menu_choose" or "menu_close"))
+        if (!Economy.Commands.Contains(command) && command is not ("stop" or "menu_choose" or "menu_close")
+            || command == "chest_transfer")
         {
             if (raw["target"] is not JObject tile || ReadId(tile["map_id"]) is not { } mapId
                 || !ReadInt(tile["x"], out int x) || !ReadInt(tile["y"], out int y))
@@ -70,7 +71,10 @@ internal sealed class Control
             || command is "menu_choose" or "menu_close" && menuId is null
             || command == "menu_choose" && optionId is null)
             return new SampleFailure("invalid_request", "缺少有效的交互对象、菜单或选项标识");
-        var request = new Request(owner, id, session, epoch, command, map, target, seed, objectId, menuId, optionId);
+        string? actionArgs = raw["action_args"] is JObject args ? args.ToString(Newtonsoft.Json.Formatting.None) : null;
+        if (Economy.Commands.Contains(command) && actionArgs is null)
+            return new SampleFailure("invalid_request", "缺少物品操作参数");
+        var request = new Request(owner, id, session, epoch, command, map, target, seed, objectId, menuId, optionId, actionArgs);
         bool poll = (bool)raw["poll"]!;
         if (requestedSession != session)
             return Result(request, "failed", "stale_session");
@@ -127,6 +131,11 @@ internal sealed class Control
         if (Context.IsMultiplayer)
         {
             Finish(job, "failed", "multiplayer_unsupported");
+            return;
+        }
+        if (Economy.Commands.Contains(request.Command))
+        {
+            TickEconomy(job, location, player);
             return;
         }
         if (Navigation.Commands.Contains(request.Command))
@@ -401,7 +410,8 @@ internal sealed class Control
     {
         var interaction = Navigation.Interactions(location).FirstOrDefault(entry =>
             entry.Id == planned.Id && entry.Tile == planned.Tile && entry.Kind == planned.Kind
-            && entry.NativeAction == planned.NativeAction && ReferenceEquals(entry.Npc, planned.Npc));
+            && entry.NativeAction == planned.NativeAction && ReferenceEquals(entry.Npc, planned.Npc)
+            && ReferenceEquals(entry.Chest, planned.Chest));
         if (interaction is null)
         {
             Finish(job, "failed", "interaction_changed");
@@ -651,7 +661,7 @@ internal sealed class Control
     private static string? ReadId(JToken? token)
         => token?.Type == JTokenType.String && (string?)token is { Length: > 0 and <= 128 } value ? value : null;
 
-    private sealed record Request(string Owner, string Id, string Session, int Epoch, string Command, string? Map, Point Target, string? Seed, string? ObjectId, string? MenuId, string? OptionId)
+    private sealed record Request(string Owner, string Id, string Session, int Epoch, string Command, string? Map, Point Target, string? Seed, string? ObjectId, string? MenuId, string? OptionId, string? ActionArgs)
     {
         public (string, string) Key => (Owner, Id);
     }

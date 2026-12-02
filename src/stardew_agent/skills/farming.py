@@ -4,6 +4,7 @@ import asyncio
 from typing import Any
 
 from ..contracts import ActionBackend, ActionRequest, BackendError, TileRef
+from .inventory import ECONOMY_FIELDS
 
 
 async def run_action(
@@ -20,6 +21,7 @@ async def run_action(
         arguments.get("object_id"),
         arguments.get("menu_id"),
         arguments.get("option_id"),
+        {key: arguments[key] for key in ECONOMY_FIELDS[command]} if command in ECONOMY_FIELDS else None,
     )
     travel = command == "travel_to"
     poll = False

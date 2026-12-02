@@ -84,6 +84,8 @@ internal static class Sampler
                 qualified_item_id = SafeQualifiedId(item),
                 name = SafeDisplayName(item),
                 quantity = item.Stack,
+                quality = item.Quality,
+                max_stack = item.maximumStackSize(),
             });
         }
 
@@ -96,7 +98,7 @@ internal static class Sampler
             session_id = sessionId,
             control_epoch = controlEpoch,
             action_protocol = Context.IsMultiplayer ? 0 : 1,
-            extra_actions = Context.IsMultiplayer ? Array.Empty<string>() : Navigation.Commands,
+            extra_actions = Context.IsMultiplayer ? Array.Empty<string>() : Navigation.Commands.Concat(Economy.Commands).ToArray(),
             seq,
             save_key = Game1.uniqueIDForThisGame.ToString(),
             sampled_utc = DateTime.UtcNow.ToString("O"),
@@ -131,6 +133,9 @@ internal static class Sampler
             exits = Navigation.Exits(location).Select(exit => exit.Snapshot()).ToArray(),
             interactions = Navigation.Interactions(location).Select(interaction => interaction.Snapshot(location)).ToArray(),
             inventory,
+            inventory_capacity = player.maxItems.Value,
+            wallet = player.Money,
+            equipment = Economy.Equipment(player),
             tiles,
         };
     }

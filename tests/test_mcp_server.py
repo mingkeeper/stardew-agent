@@ -39,6 +39,7 @@ async def test_client_can_read_the_fake_farm():
         assert {tool.name for tool in tools} == {
             "observe", "doctor", "move_to", "stop", "farm_till", "farm_plant", "farm_water",
             "travel_to", "interact", "menu_choose", "menu_close",
+            "inventory_move", "inventory_equip", "inventory_use", "chest_transfer", "shop_buy", "shop_sell",
         }
         assert {tool.name for tool in tools if tool.annotations.readOnlyHint} == {"observe", "doctor"}
 
@@ -495,3 +496,70 @@ async def test_dialogue_choices_expire_after_advancing_a_page():
         current = (await observe())["menu_state"]
         closed = await action("menu_close", "cancel", menu_id=current["id"])
         assert closed["reason"] == "menu_closed"
+
+
+async def test_p5_buys_exactly_five_once_and_deposits_them_in_the_selected_chest():
+    async with connect("--backend", "fake") as client:
+        async def read():
+            reply = await client.call_tool("observe", {})
+            assert not reply.isError
+            return reply.structuredContent["observation"]
+
+        start = await read()
+
+        async def act(name, operation_id, **fields):
+            return (await client.call_tool(name, {
+                "session_id": start["session_id"], "control_epoch": start["control_epoch"],
+                "operation_id": operation_id, **fields,
+            })).structuredContent
+
+        assert (await act("travel_to", "shop", target={"map_id": "SeedShop", "x": 5, "y": 17}))["status"] == "succeeded"
+        counter = next(row for row in (await read())["interactions"] if row["kind"] == "counter")
+        assert (await act("interact", "counter", target=counter["target"], object_id=counter["id"]))["status"] == "succeeded"
+        menu = (await read())["menu_state"]
+        offer = next(row for row in menu["shop"]["entries"] if row["item_id"] == "(O)472")
+        purchase = {"menu_id": menu["id"], "offer_id": offer["id"], "quantity": 5, "expected_unit_price": offer["price"]}
+        too_many = await act("shop_buy", "sold-out", **{**purchase, "quantity": 21})
+        assert too_many["reason"] == "sold_out"
+        wrong_quote = await act("shop_buy", "wrong-price", **{**purchase, "expected_unit_price": 19})
+        assert wrong_quote["reason"] == "price_changed"
+        assert (await read())["wallet"] == 500
+        receipt = await act("shop_buy", "buy-five", **purchase)
+        assert receipt["status"] == "succeeded"
+        assert (await act("shop_buy", "buy-five", **purchase)) == receipt
+        assert (await read())["wallet"] == 400
+        assert (await act("menu_close", "close-shop", menu_id=menu["id"]))["status"] == "succeeded"
+
+        assert (await act("travel_to", "home", target={"map_id": "Farm", "x": 64, "y": 15}))["status"] == "succeeded"
+        farm = await read()
+        chest = next(row for row in farm["interactions"] if row["kind"] == "chest")
+        assert (await act("interact", "chest", target=chest["target"], object_id=chest["id"]))["status"] == "succeeded"
+        opened = await read()
+        box = opened["menu_state"]
+        seeds = next(row for row in opened["inventory"]["items"] if row["item_id"] == "472")
+        transfer = await act("chest_transfer", "store-five", target=chest["target"], menu_id=box["id"],
+                             direction="deposit", source_slot=seeds["slot"], quantity=5,
+                             item_id=seeds["item_id"], quality=seeds["quality"])
+        assert transfer["status"] == "succeeded" and transfer["after"]["quantity"] == 5
+        final = await read()
+        assert final["wallet"] == start["wallet"] - 100
+        assert next(row for row in final["inventory"]["items"] if row["item_id"] == "472")["quantity"] == 15
+        assert final["menu_state"]["container"]["items"][0]["quantity"] == 5
+
+
+async def test_farming_selects_hoe_after_inventory_move():
+    async with connect("--backend", "fake") as client:
+        before = (await client.call_tool("observe", {})).structuredContent["observation"]
+        context = {"session_id": before["session_id"], "control_epoch": before["control_epoch"]}
+        hoe = next(row for row in before["inventory"]["items"] if row["item_id"] == "21")
+        moved = await client.call_tool("inventory_move", {
+            **context, "operation_id": "move-hoe", "source_slot": hoe["slot"], "destination_slot": 11,
+            "item_id": hoe["item_id"], "quality": hoe["quality"], "quantity": 1,
+        })
+        assert not moved.isError
+        tilled = await client.call_tool("farm_till", {
+            **context, "operation_id": "use-moved-hoe", "target": {"map_id": "Farm", "x": 64, "y": 16},
+        })
+        assert not tilled.isError
+        after = (await client.call_tool("observe", {})).structuredContent["observation"]
+        assert after["player"]["current_tool_slot"] == 11

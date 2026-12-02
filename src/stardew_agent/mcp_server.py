@@ -21,6 +21,7 @@ from .contracts import (
     build_observation_envelope,
 )
 from .skills.farming import run_action
+from .skills.inventory import ECONOMY_FIELDS
 
 TOOLS = (
     types.Tool(
@@ -64,15 +65,19 @@ def _action_tool(name: str, description: str) -> types.Tool:
         "control_epoch": {"type": "integer", "minimum": 0, "maximum": 2147483647},
         "operation_id": {"type": "string", "minLength": 1, "maxLength": 128},
     }
-    if name not in {"stop", "menu_choose", "menu_close"}:
+    if name in {"move_to", "farm_till", "farm_plant", "farm_water", "travel_to", "interact", "chest_transfer"}:
         properties["target"] = TOOLS[0].inputSchema["properties"]["targets"]["items"]
     for field in {
         "farm_plant": ("seed_id",),
         "interact": ("object_id",),
         "menu_choose": ("menu_id", "option_id"),
         "menu_close": ("menu_id",),
+        "chest_transfer": ("menu_id",),
+        "shop_buy": ("menu_id",),
+        "shop_sell": ("menu_id",),
     }.get(name, ()):
         properties[field] = {"type": "string", "minLength": 1, "maxLength": 128}
+    properties.update(ECONOMY_FIELDS.get(name, {}))
     return types.Tool(
         name=name,
         description=description + "。从 observe 传入 session_id、control_epoch；重试保持 operation_id 和参数一致。",
@@ -94,6 +99,12 @@ ACTION_TOOLS = (
     _action_tool("interact", "走近并交互，使用 observe 中对象的 target 和 id"),
     _action_tool("menu_choose", "用 observe 中当前菜单与选项的 ID 选择对话选项"),
     _action_tool("menu_close", "关闭 observe 中指定的当前菜单"),
+    _action_tool("inventory_move", "移动或拆分背包中的指定物品堆叠"),
+    _action_tool("inventory_equip", "把背包物品穿戴到指定装备槽"),
+    _action_tool("inventory_use", "正常食用一件背包中的可消耗品"),
+    _action_tool("chest_transfer", "在当前打开的指定箱子和背包间转移物品"),
+    _action_tool("shop_buy", "按观察到的单价购买指定商店条目"),
+    _action_tool("shop_sell", "按观察到的单价出售指定背包物品"),
 )
 
 

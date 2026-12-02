@@ -1,6 +1,6 @@
 # MCP 能力表
 
-适用版本为原版 1.6.15.24356。P1–P3 的实机桥为 AgentControl 0.2.0，P4 在 macOS 使用 AgentControl 0.3.0。StarDojo 保留只读入口。
+适用版本为原版 1.6.15.24356。P1–P3 的实机桥为 AgentControl 0.2.0，P4 和 P5 在 macOS 分别使用 AgentControl 0.3.0 与 0.4.0。StarDojo 保留只读入口。
 
 | 工具 | 已验证场景 | 状态 |
 | --- | --- | --- |
@@ -14,7 +14,11 @@
 | `travel_to(target)` | 农场到杂货店往返、关门入口证据、目标受阻、途中停止、过场拒绝移动 | macOS 实机通过 |
 | `interact` | 走近杂货店柜台与背包升级展台，读回对应菜单 | macOS 实机通过 |
 | `menu_choose`、`menu_close` | 无效与过期选项拒绝、原版取消选项、双页对话翻页、退出柜台 | macOS 实机通过 |
+| `observe` 背包与交易 | 品质、容量、装备、钱包、商店报价与库存、当前箱子 | macOS 实机通过 |
+| `inventory_move`、`inventory_equip`、`inventory_use` | 拆分与合并、格位和装备不匹配、正常穿戴与食用 | macOS 实机通过 |
+| `chest_transfer` | 同一坐标箱子存取、满包部分取出、关闭后旧菜单拒绝 | macOS 实机通过 |
+| `shop_buy`、`shop_sell` | 买 5 粒、钱不足、限量与售罄、出售一件、付款回执丢失后补查 | macOS 实机通过 |
 | F8 接管 | 配置默认接管键与会话失效逻辑 | 待实机按键复验 |
 | 空壶 | 已耕格保留原态，返回 `water_empty` | 离线通过 |
 
-[P1–P3 实机记录](validation/p1-p3-mvp.md) · [P4 实机记录与复跑命令](validation/p4-navigation.md)
+[P1–P3 实机记录](validation/p1-p3-mvp.md) · [P4 实机记录与复跑命令](validation/p4-navigation.md) · [P5 实机记录与复跑命令](validation/p5-economy.md)

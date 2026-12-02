@@ -713,3 +713,27 @@ def test_p4_observation_preserves_native_ids_and_does_not_advertise_them_on_old_
     assert backend.observe().exits is None
     assert backend.capabilities().supports("move_to")
     assert not backend.capabilities().supports("travel_to")
+
+
+def test_p5_observes_distinct_quality_stacks_and_wallet_without_guessing():
+    common = _response(inventory=[
+        {"slot": 0, "item_id": "(O)24", "name": "Parsnip", "quantity": 2, "quality": 0, "max_stack": 999},
+        {"slot": 3, "item_id": "(O)24", "name": "Parsnip", "quantity": 4, "quality": 2, "max_stack": 999},
+    ])
+    shop = {"id": "store-1", "kind": "shop", "shop": {"currency": 0, "balance": 500, "entries": [
+        {"id": "offer:0", "item_id": "(O)472", "price": 20, "stock": 5},
+    ]}}
+    backend = AgentControlBackend(transport=RecordingTransport([
+        {**common, "inventory_capacity": 12, "wallet": 500,
+         "equipment": {"hat": None, "boots": {"item_id": "(B)504"}}, "menu_state": shop},
+        common,
+    ]))
+    observed = backend.observe()
+    assert observed.inventory.capacity == 12
+    assert observed.inventory.quantity_of("(O)24", quality=2) == 4
+    assert observed.inventory.quantity_of("(O)24") == 6
+    assert observed.inventory.items[1].max_stack == 999
+    assert observed.inventory.equipment["boots"]["item_id"] == "(B)504"
+    assert observed.wallet == 500
+    assert observed.menu_state == shop
+    assert backend.observe().wallet is None

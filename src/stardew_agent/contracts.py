@@ -141,6 +141,8 @@ class InventoryItem:
     name: str
     quantity: int | None
     slot: int | None = None
+    quality: int | None = None
+    max_stack: int | None = None
 
     def __post_init__(self) -> None:
         if self.quantity is not None and self.quantity < 0:
@@ -154,6 +156,8 @@ class InventoryItem:
             "name": self.name,
             "quantity": self.quantity,
             "slot": self.slot,
+            "quality": self.quality,
+            "max_stack": self.max_stack,
         }
 
 
@@ -162,6 +166,8 @@ class Inventory:
     """背包观测，按栏位顺序保存。"""
 
     items: tuple[InventoryItem, ...] = ()
+    capacity: int | None = None
+    equipment: dict[str, Any] | None = None
 
     def find(self, item_id: str) -> InventoryItem | None:
         for item in self.items:
@@ -169,20 +175,27 @@ class Inventory:
                 return item
         return None
 
-    def quantity_of(self, item_id: str, *, object_item: bool = False) -> int | None:
+    def quantity_of(self, item_id: str, *, object_item: bool = False, quality: int | None = None) -> int | None:
         """合计所有匹配栏位。仅在物品类别明确时兼容未限定的 Object ID。"""
         ids = {item_id}
         if object_item or item_id.startswith("(O)"):
             raw = item_id.removeprefix("(O)")
             if not raw.startswith("("):
                 ids.update((raw, f"(O){raw}"))
-        quantities = [item.quantity for item in self.items if item.item_id in ids]
+        matches = [item for item in self.items if item.item_id in ids]
+        if quality is not None and any(item.quality is None for item in matches):
+            return None
+        quantities = [item.quantity for item in matches if quality is None or item.quality == quality]
         if None in quantities:
             return None
         return sum(quantity for quantity in quantities if quantity is not None)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"items": [item.to_dict() for item in self.items]}
+        return {
+            "items": [item.to_dict() for item in self.items],
+            "capacity": self.capacity,
+            "equipment": self.equipment,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +254,7 @@ class Observation:
     exits: tuple[dict[str, Any], ...] | None = None
     interactions: tuple[dict[str, Any], ...] | None = None
     menu_state: dict[str, Any] | None = None
+    wallet: int | None = None
 
     @property
     def map_id(self) -> str:
@@ -267,6 +281,7 @@ class Observation:
             "exits": self.exits,
             "interactions": self.interactions,
             "menu_state": self.menu_state,
+            "wallet": self.wallet,
             "player": self.player.to_dict(),
             "inventory": self.inventory.to_dict(),
             "tiles": [tile.to_dict() for tile in self.tiles],
@@ -410,7 +425,8 @@ class DoctorReport:
 
 FARM_COMMANDS = ("move_to", "stop", "farm_till", "farm_plant", "farm_water")
 NAVIGATION_COMMANDS = ("travel_to", "interact", "menu_choose", "menu_close")
-WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS)
+ECONOMY_COMMANDS = ("inventory_move", "inventory_equip", "inventory_use", "chest_transfer", "shop_buy", "shop_sell")
+WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS, *ECONOMY_COMMANDS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,6 +440,7 @@ class ActionRequest:
     object_id: str | None = None
     menu_id: str | None = None
     option_id: str | None = None
+    action_args: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -435,6 +452,7 @@ class ActionRequest:
             "seed_id": self.seed_id,
             **{key: value for key, value in (
                 ("object_id", self.object_id), ("menu_id", self.menu_id), ("option_id", self.option_id),
+                ("action_args", self.action_args),
             ) if value is not None},
         }
 
