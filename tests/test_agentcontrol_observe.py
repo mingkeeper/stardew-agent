@@ -690,3 +690,26 @@ def test_p1_target_fields_and_seed_stack_totals():
     assert Inventory(stacks).quantity_of("472", object_item=True) == 15
     assert Inventory(stacks).quantity_of("472") == 3
     assert Inventory((*stacks, InventoryItem("(O)472", "Unknown", None))).quantity_of("(O)472") is None
+
+
+def test_p4_observation_preserves_native_ids_and_does_not_advertise_them_on_old_bridge():
+    common = {**_response(), "action_protocol": 1}
+    destination = {"map_id": "SeedShop", "x": 6, "y": 29}
+    doorway = {"map_id": "Town", "x": 43, "y": 56}
+    native_exit = {"id": "exit:43:56", "target": doorway, "destination": destination, "available": False}
+    menu = {"id": "native-page-2", "kind": "dialogue", "object_id": "npc:Pierre",
+            "options": [{"id": "response:0", "available": False}]}
+    transport = RecordingTransport([
+        {**common, "extra_actions": ["travel_to", "menu_choose"], "exits": [native_exit], "menu_state": menu},
+        common,
+    ])
+    backend = AgentControlBackend(transport=transport)
+    observed = backend.observe()
+    assert observed.exits == (native_exit,)
+    assert observed.menu_state == menu
+    assert backend.capabilities().supports("travel_to")
+    assert not backend.capabilities().supports("menu_close")
+
+    assert backend.observe().exits is None
+    assert backend.capabilities().supports("move_to")
+    assert not backend.capabilities().supports("travel_to")

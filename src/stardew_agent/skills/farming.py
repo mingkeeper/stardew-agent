@@ -17,12 +17,16 @@ async def run_action(
         arguments["operation_id"],
         TileRef(raw["map_id"], int(raw["x"]), int(raw["y"])) if raw else None,
         arguments.get("seed_id"),
+        arguments.get("object_id"),
+        arguments.get("menu_id"),
+        arguments.get("option_id"),
     )
+    travel = command == "travel_to"
     poll = False
     last_reason = "action_timeout"
     try:
-        async with asyncio.timeout(35):
-            for _ in range(150):
+        async with asyncio.timeout(125 if travel else 35):
+            for _ in range(600 if travel else 150):
                 try:
                     receipt = await asyncio.to_thread(backend.action, request, poll=poll)
                 except BackendError as error:

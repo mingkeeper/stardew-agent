@@ -23,6 +23,8 @@ from ..contracts import (
     TileRef,
 )
 
+from ..skills.navigation import exits_from, find_route, interactions_at
+
 # 稳定物品 ID：星露谷原版 ID，中文名只用于展示。
 HOE_ID = "21"
 WATERING_CAN_ID = "24"
@@ -113,6 +115,9 @@ class FakeBackend:
         self.inventory = _default_inventory()
         self.player = PlayerState("fake-farmer", START_TILE, Facing.DOWN, 270, 0, 40)
         self.menu: str | None = None
+        self.menu_state: dict[str, Any] | None = None
+        self.menu_serial = 0
+        self.shop_open = True
         self.epoch = 0
         self.seq = 0
         self.pending: ActionRequest | None = None
@@ -133,12 +138,13 @@ class FakeBackend:
             return self._observe(requested)
 
     def _observe(self, requested: Sequence[TileRef]) -> Observation:
-        tiles = list(self.tiles.values())
+        map_id = self.player.ref.map_id
+        tiles = [tile for tile in self.tiles.values() if tile.ref.map_id == map_id]
         self.seq += 1
 
         for ref in requested:
-            if ref.map_id != FARM_MAP_ID:
-                raise ValueError(f"目标地块不在 {FARM_MAP_ID}：{ref.to_dict()}")
+            if ref.map_id != map_id:
+                raise ValueError(f"目标地块不在 {map_id}：{ref.to_dict()}")
             # 假农场只认识自己的固定格；其余同图格一律报告未知，而不是猜测。
             if ref not in self.tiles:
                 tiles.append(
@@ -157,7 +163,7 @@ class FakeBackend:
         return Observation(
             save_key=START_SAVE_KEY,
             player=self.player,
-            location_name="Farm",
+            location_name=map_id,
             game_date=START_DATE,
             game_time=600,
             inventory=self.inventory,
@@ -166,6 +172,9 @@ class FakeBackend:
             seq=self.seq,
             control_epoch=self.epoch,
             menu=self.menu,
+            exits=exits_from(map_id, shop_open=self.shop_open),
+            interactions=interactions_at(map_id),
+            menu_state=self.menu_state,
         )
 
 
@@ -214,8 +223,16 @@ class FakeBackend:
         target = request.target
         tile = self.tiles.get(target)
         command = request.command
+        if command in ("menu_choose", "menu_close"):
+            return self._menu_action(request)
+        if command != "travel_to" and target is not None and target.map_id != self.player.ref.map_id:
+            return {"status": "failed", "reason": "wrong_map"}
         if self.menu:
             return {"status": "failed", "reason": "player_busy"}
+        if command == "travel_to":
+            return self._travel(target)
+        if command == "interact":
+            return self._interact(request)
         if tile is None or tile.walkable is not True:
             return {"status": "failed", "reason": "unreachable"}
         if command == "move_to":
@@ -272,6 +289,59 @@ class FakeBackend:
             "seeds_before": seeds_before, "seeds_after": self.inventory.quantity_of("(O)472"),
             "water_before": water_before, "water_after": self.player.watering_can_water,
         }
+
+
+    def _travel(self, target: TileRef | None) -> dict[str, Any]:
+        if target is None or not (0 <= target.x < 128 and 0 <= target.y < 128):
+            return {"status": "failed", "reason": "out_of_bounds"}
+        route = find_route(self.player.ref.map_id, target.map_id)
+        if route is None:
+            return {"status": "failed", "reason": "route_unavailable"}
+        traversed = []
+        for source, entry in route:
+            if entry.map_id == "SeedShop" and not self.shop_open:
+                self.player = replace(self.player, ref=source)
+                return {"status": "failed", "reason": "exit_closed", "route": traversed,
+                        "after": {"target": source.to_dict(), "destination": entry.to_dict(), "available": False}}
+            self.player = replace(self.player, ref=entry)
+            traversed.append({"target": source.to_dict(), "destination": entry.to_dict(), "available": True})
+        if (tile := self.tiles.get(target)) is not None and tile.walkable is False:
+            return {"status": "failed", "reason": "unreachable"}
+        self.player = replace(self.player, ref=target)
+        return {"status": "succeeded", "reason": "arrived", "route": traversed}
+
+    def _interact(self, request: ActionRequest) -> dict[str, Any]:
+        entry = next((entry for entry in interactions_at(self.player.ref.map_id)
+                      if entry["id"] == request.object_id), None)
+        if entry is None or request.target is None or entry["target"] != request.target.to_dict():
+            return {"status": "failed", "reason": "interaction_changed"}
+        self.player = replace(self.player, ref=TileRef(**entry["approach"]))
+        self._open_menu("shop" if entry["kind"] == "counter" else "dialogue", entry["id"])
+        return {"status": "succeeded", "reason": "menu_opened", "after": self.menu_state}
+
+    def _open_menu(self, kind: str, object_id: str, *, page: int = 1) -> None:
+        self.menu_serial += 1
+        self.menu = "ShopMenu" if kind == "shop" else "DialogueBox"
+        self.menu_state = {
+            "id": f"fake-menu-{self.menu_serial}", "kind": kind, "object_id": object_id,
+            "options": [{"id": "continue", "label": "继续", "available": True}]
+            if kind == "dialogue" else [],
+            "closable": True, "page": page,
+        }
+
+    def _menu_action(self, request: ActionRequest) -> dict[str, Any]:
+        before = self.menu_state
+        if before is None or before["id"] != request.menu_id:
+            return {"status": "failed", "reason": "stale_menu"}
+        if request.command == "menu_choose":
+            if not any(option["id"] == request.option_id for option in before["options"]):
+                return {"status": "failed", "reason": "invalid_option"}
+            if before["page"] == 1:
+                self._open_menu("dialogue", before["object_id"], page=2)
+                return {"status": "succeeded", "reason": "menu_changed", "before": before, "after": self.menu_state}
+        self.menu = None
+        self.menu_state = None
+        return {"status": "succeeded", "reason": "menu_closed", "before": before}
 
 
 __all__ = [
