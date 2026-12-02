@@ -18,7 +18,12 @@
 | `inventory_move`、`inventory_equip`、`inventory_use` | 拆分与合并、格位和装备不匹配、正常穿戴与食用 | macOS 实机通过 |
 | `chest_transfer` | 同一坐标箱子存取、满包部分取出、关闭后旧菜单拒绝 | macOS 实机通过 |
 | `shop_buy`、`shop_sell` | 买 5 粒、钱不足、限量与售罄、出售一件、付款回执丢失后补查 | macOS 实机通过 |
+| `farm_snapshot`、`crop_info` | 标准农场分页、旧游标失效、原版防风草生长期 | macOS 实机通过 |
+| `farm_clear`、`farm_fertilize`、`farm_harvest` | 树枝、错误类型、肥料扣减、手摘收获 | macOS 实机场景通过 |
+| `farm_craft`、`machine_load`、`machine_collect` | 制作木箱、厨房煎蛋、隔夜加工与取货 | macOS 实机场景通过 |
+| `farm_ship`、`farm_sleep`、`farm_settle` | 原版结算 120 金、出货箱清空、同操作编号回放 | macOS 实机场景通过 |
+| `farm_fill`、`farm_batch`、动物、建造和升级 | 批量部分结果离线通过；铜斧下单实机通过 | 见 P6 剩余验收 |
 | F8 接管 | 配置默认接管键与会话失效逻辑 | 待实机按键复验 |
 | 空壶 | 已耕格保留原态，返回 `water_empty` | 离线通过 |
 
-[P1–P3 实机记录](validation/p1-p3-mvp.md) · [P4 实机记录与复跑命令](validation/p4-navigation.md) · [P5 实机记录与复跑命令](validation/p5-economy.md)
+[P1–P3 实机记录](validation/p1-p3-mvp.md) · [P4 实机记录与复跑命令](validation/p4-navigation.md) · [P5 实机记录与复跑命令](validation/p5-economy.md) · [P6 实机记录与复跑命令](validation/p6-homestead.md)

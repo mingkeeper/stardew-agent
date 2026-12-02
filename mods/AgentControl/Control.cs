@@ -4,6 +4,7 @@ using Newtonsoft.Json.Linq;
 using StardewModdingAPI;
 using StardewValley;
 using StardewValley.Menus;
+using StardewValley.Locations;
 using StardewValley.Pathfinding;
 using StardewValley.TerrainFeatures;
 using StardewValley.Tools;
@@ -21,7 +22,7 @@ internal sealed partial class Control
     public int Epoch { get; private set; }
 
     internal static bool Supports(string? command)
-        => command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water" || Navigation.Commands.Contains(command) || Economy.Commands.Contains(command);
+        => command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water" || Navigation.Commands.Contains(command) || Economy.Commands.Contains(command) || Homestead.Commands.Contains(command);
 
     public void Reset()
     {
@@ -53,7 +54,7 @@ internal sealed partial class Control
 
         string? map = null;
         Point target = default;
-        if (!Economy.Commands.Contains(command) && command is not ("stop" or "menu_choose" or "menu_close")
+        if (!Economy.Commands.Contains(command) && Homestead.NeedsTarget(command) && command is not ("stop" or "menu_choose" or "menu_close")
             || command == "chest_transfer")
         {
             if (raw["target"] is not JObject tile || ReadId(tile["map_id"]) is not { } mapId
@@ -72,7 +73,7 @@ internal sealed partial class Control
             || command == "menu_choose" && optionId is null)
             return new SampleFailure("invalid_request", "缺少有效的交互对象、菜单或选项标识");
         string? actionArgs = raw["action_args"] is JObject args ? args.ToString(Newtonsoft.Json.Formatting.None) : null;
-        if (Economy.Commands.Contains(command) && actionArgs is null)
+        if ((Economy.Commands.Contains(command) || Homestead.Commands.Contains(command)) && actionArgs is null)
             return new SampleFailure("invalid_request", "缺少物品操作参数");
         var request = new Request(owner, id, session, epoch, command, map, target, seed, objectId, menuId, optionId, actionArgs);
         bool poll = (bool)raw["poll"]!;
@@ -104,7 +105,7 @@ internal sealed partial class Control
         }
         if (receipts.Count >= MaxReceipts)
             return Result(request, "failed", "receipt_limit");
-        if (request.Map is not null && command != "travel_to" && request.Map != Game1.currentLocation.NameOrUniqueName)
+        if (request.Map is not null && command != "travel_to" && request.Map != Game1.currentLocation.NameOrUniqueName && command != "farm_build_order")
             return Result(request, "failed", "wrong_map");
         active = new Job(request);
         return Result(request, "running", "in_progress");
@@ -136,6 +137,11 @@ internal sealed partial class Control
         if (Economy.Commands.Contains(request.Command))
         {
             TickEconomy(job, location, player);
+            return;
+        }
+        if (Homestead.Commands.Contains(request.Command))
+        {
+            TickHomestead(job, location, player);
             return;
         }
         if (Navigation.Commands.Contains(request.Command))
@@ -272,7 +278,7 @@ internal sealed partial class Control
 
         if (job.Exit is not null && job.WaitUntil is { } transitionDeadline)
         {
-            if (Game1.activeClickableMenu is DialogueBox && job.Exit.Action is not null)
+            if (Game1.activeClickableMenu is DialogueBox && job.Exit.IsDoor)
                 Finish(job, "failed", "exit_closed", job.Exit.Snapshot());
             else if (Environment.TickCount64 >= transitionDeadline)
                 Finish(job, "failed", "exit_blocked", job.Exit.Snapshot());
@@ -391,10 +397,13 @@ internal sealed partial class Control
         }
 
         job.NavigationInvoked = true;
-        if (exit.Action is not null)
+        if (exit.IsDoor)
         {
             player.faceDirection(direction);
-            Navigation.PerformAction(location, player, exit.Tile, exit.Action);
+            if (exit.Building is { } building)
+                building.doAction(exit.Tile.ToVector2(), player);
+            else
+                Navigation.PerformAction(location, player, exit.Tile, exit.Action!);
         }
         else if (!Navigation.EnterWarp(location, player, exit, direction))
         {
@@ -411,7 +420,7 @@ internal sealed partial class Control
         var interaction = Navigation.Interactions(location).FirstOrDefault(entry =>
             entry.Id == planned.Id && entry.Tile == planned.Tile && entry.Kind == planned.Kind
             && entry.NativeAction == planned.NativeAction && ReferenceEquals(entry.Npc, planned.Npc)
-            && ReferenceEquals(entry.Chest, planned.Chest));
+            && ReferenceEquals(entry.Chest, planned.Chest) && ReferenceEquals(entry.Building, planned.Building));
         if (interaction is null)
         {
             Finish(job, "failed", "interaction_changed");
@@ -533,16 +542,16 @@ internal sealed partial class Control
     {
         slot = -1;
         var request = job.Request;
-        if (location is not Farm)
+        if (location is not (Farm or IslandWest) && !location.IsGreenhouse)
         {
             Finish(job, "failed", "farm_only");
             return false;
         }
         var target = request.Target.ToVector2();
-        var state = FarmingState.Read(location, player, request.Target);
+        var state = FarmingState.Read(location, player, request.Target, request.Seed);
         var terrain = location.terrainFeatures.TryGetValue(target, out var feature) ? feature : null;
         string? reason = null;
-        if (request.Command == "farm_plant" && request.Seed is not ("472" or "(O)472"))
+        if (request.Command == "farm_plant" && !FarmDetails.TryCrop(request.Seed, out _))
             reason = "unsupported_seed";
         else if (request.Command == "farm_till" && state.has_hoe_dirt || request.Command == "farm_water" && state.watered == true)
         {
@@ -561,7 +570,8 @@ internal sealed partial class Control
             reason = "not_tilled";
         else if (request.Command == "farm_plant" && terrain is HoeDirt { crop: not null })
             reason = "occupied";
-        else if (request.Command == "farm_plant" && Game1.currentSeason != "spring")
+        else if (request.Command == "farm_plant" && !location.SeedsIgnoreSeasonsHere()
+            && FarmDetails.TryCrop(request.Seed, out var data) && !data.Seasons.Contains(location.GetSeason()))
             reason = "wrong_season";
         else if (request.Command != "farm_plant" && player.Stamina < Math.Max(0, 2 - player.FarmingLevel * 0.1f))
             reason = "energy_low";
@@ -570,9 +580,9 @@ internal sealed partial class Control
             for (int index = 0; index < player.Items.Count; index++)
             {
                 Item? item = player.Items[index];
-                if (request.Command == "farm_till" && item is Hoe { UpgradeLevel: 0 }
-                    || request.Command == "farm_water" && item is WateringCan { UpgradeLevel: 0 }
-                    || request.Command == "farm_plant" && item?.QualifiedItemId == "(O)472" && item.Stack > 0)
+                if (request.Command == "farm_till" && item is Hoe
+                    || request.Command == "farm_water" && item is WateringCan
+                    || request.Command == "farm_plant" && item is StardewValley.Object && ItemRegistry.HasItemId(item, request.Seed) && item.Stack > 0)
                 {
                     slot = index;
                     if (item is WateringCan { WaterLeft: 0 })
@@ -597,7 +607,7 @@ internal sealed partial class Control
         var target = job.Request.Target;
         player.faceDirection(Array.IndexOf(Directions, target - player.TilePoint));
         player.CurrentToolIndex = slot;
-        job.Before = FarmingState.Read(location, player, target);
+        job.Before = FarmingState.Read(location, player, target, job.Request.Seed);
         job.Invoked = true;
         int x = target.X * 64 + 32;
         int y = target.Y * 64 + 32;
@@ -614,11 +624,11 @@ internal sealed partial class Control
     private void VerifyFarming(Job job, GameLocation location, Farmer player)
     {
         var before = job.Before!;
-        var after = FarmingState.Read(location, player, job.Request.Target);
+        var after = FarmingState.Read(location, player, job.Request.Target, job.Request.Seed);
         bool success = job.Request.Command switch
         {
             "farm_till" => after.has_hoe_dirt,
-            "farm_plant" => after.crop_id is "472" or "(O)472" && before.seeds - after.seeds == 1,
+            "farm_plant" => FarmDetails.SeedKey(after.crop_id) == FarmDetails.SeedKey(job.Request.Seed) && before.seeds - after.seeds == 1,
             _ => after.watered == true && before.water - after.water == 1,
         };
         Finish(job, success ? "succeeded" : job.NativeAccepted ? "unknown" : "failed",
@@ -686,6 +696,9 @@ internal sealed partial class Control
         public object? NavigationBefore { get; set; }
         public bool NavigationInvoked { get; set; }
         public bool NativeAccepted { get; set; }
+        public FarmAnimal? TargetAnimal { get; set; }
+        public string? HarvestOutput { get; set; }
+        public int HarvestBefore { get; set; }
     }
 
     private sealed record Receipt(int schema, string operation_id, string session_id, int control_epoch,
@@ -693,13 +706,13 @@ internal sealed partial class Control
 
     private sealed record FarmingState(bool has_hoe_dirt, bool? watered, string? crop_id, int seeds, int? water, int slot)
     {
-        public static FarmingState Read(GameLocation location, Farmer player, Point point)
+        public static FarmingState Read(GameLocation location, Farmer player, Point point, string? seed = null)
         {
             var dirt = location.terrainFeatures.TryGetValue(point.ToVector2(), out var feature) ? feature as HoeDirt : null;
             return new FarmingState(dirt is not null, dirt?.isWatered(), dirt?.crop?.netSeedIndex.Value,
-                player.Items.Where(item => item?.QualifiedItemId == "(O)472").Sum(item => item.Stack),
+                player.Items.Where(item => item is not null && ItemRegistry.HasItemId(item, seed ?? "(O)472")).Sum(item => item.Stack),
                 (player.CurrentTool as WateringCan)?.WaterLeft
-                    ?? player.Items.OfType<WateringCan>().FirstOrDefault(can => can.UpgradeLevel == 0)?.WaterLeft,
+                    ?? player.Items.OfType<WateringCan>().FirstOrDefault()?.WaterLeft,
                 player.CurrentToolIndex);
         }
     }

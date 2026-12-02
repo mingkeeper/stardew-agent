@@ -98,7 +98,7 @@ internal static class Sampler
             session_id = sessionId,
             control_epoch = controlEpoch,
             action_protocol = Context.IsMultiplayer ? 0 : 1,
-            extra_actions = Context.IsMultiplayer ? Array.Empty<string>() : Navigation.Commands.Concat(Economy.Commands).ToArray(),
+            extra_actions = Context.IsMultiplayer ? Array.Empty<string>() : Navigation.Commands.Concat(Economy.Commands).Concat(Homestead.Commands).ToArray(),
             seq,
             save_key = Game1.uniqueIDForThisGame.ToString(),
             sampled_utc = DateTime.UtcNow.ToString("O"),
@@ -118,7 +118,7 @@ internal static class Sampler
                 max_energy = player.MaxStamina,
                 current_tool_slot = player.CurrentToolIndex,
                 watering_can_water = (player.CurrentTool as WateringCan)?.WaterLeft
-                    ?? player.Items.OfType<WateringCan>().FirstOrDefault(can => can.UpgradeLevel == 0)?.WaterLeft,
+                    ?? player.Items.OfType<WateringCan>().FirstOrDefault()?.WaterLeft,
             },
             game_date = Game1.Date is null ? null : new
             {
@@ -215,7 +215,7 @@ internal static class Sampler
                     growth_stage = crop.currentPhase?.Value,
                     dead = crop.dead?.Value,
                     forage = crop.forageCrop?.Value,
-                    fully_grown = crop.currentPhase?.Value >= crop.phaseDays?.Count - 1,
+                    fully_grown = hoeDirt?.readyForHarvest(),
                 };
             }
         }
@@ -237,6 +237,9 @@ internal static class Sampler
             building = hasBigBuilding,
             large_terrain = hasLargeTerrain,
             terrain_type = terrain?.GetType().Name,
+            obstacle = Homestead.ClearKind(obj, terrain,
+                location.resourceClumps.FirstOrDefault(candidate => candidate.occupiesTile(x, y))),
+            water_source = location.CanRefillWateringCanOnTile(x, y),
         };
     }
 

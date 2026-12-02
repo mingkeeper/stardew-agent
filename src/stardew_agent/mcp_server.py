@@ -20,7 +20,8 @@ from .contracts import (
     ActionBackend, BackendError, DoctorStatus, GameBackend, TileRef, WRITE_COMMANDS,
     build_observation_envelope,
 )
-from .skills.farming import run_action
+from .skills.farming import run_action, run_batch
+from .skills.homestead import BATCH_ACTIONS, HOMESTEAD_FIELDS, MENU_COMMANDS, TARGETLESS_COMMANDS
 from .skills.inventory import ECONOMY_FIELDS
 
 TOOLS = (
@@ -59,13 +60,45 @@ TOOLS = (
 )
 
 
+FARM_SNAPSHOT_TOOL = types.Tool(
+    name="farm_snapshot",
+    description="查询已开放农场区域的待浇、成熟和可耕格，使用 next_cursor 翻页。旧游标失效时从首页重读。",
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "page_size": {"type": "integer", "minimum": 1, "maximum": 256},
+            "cursor": {"type": "string", "minLength": 1, "maxLength": 160},
+        },
+        "additionalProperties": False,
+    },
+    annotations=types.ToolAnnotations(readOnlyHint=True),
+)
+
+
+FARM_DETAILS_TOOLS = (
+    types.Tool(
+        name="farm_details", description="查看当前区域加工机、动物和饲槽，或查询配方、建造订单和出货状态。",
+        inputSchema={"type": "object", "properties": {"section": {"enum": [
+            "production", "animals", "recipes", "orders", "shipping",
+        ]}}, "required": ["section"], "additionalProperties": False},
+        annotations=types.ToolAnnotations(readOnlyHint=True),
+    ),
+    types.Tool(
+        name="crop_info", description="查询当前游戏 Data/Crops 中指定种子的季节、生长期和收获物。",
+        inputSchema={"type": "object", "properties": {"seed_id": {"type": "string", "minLength": 1, "maxLength": 128}},
+                     "required": ["seed_id"], "additionalProperties": False},
+        annotations=types.ToolAnnotations(readOnlyHint=True),
+    ),
+)
+
+
 def _action_tool(name: str, description: str) -> types.Tool:
     properties = {
         "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
         "control_epoch": {"type": "integer", "minimum": 0, "maximum": 2147483647},
         "operation_id": {"type": "string", "minLength": 1, "maxLength": 128},
     }
-    if name in {"move_to", "farm_till", "farm_plant", "farm_water", "travel_to", "interact", "chest_transfer"}:
+    if name in HOMESTEAD_FIELDS and name not in TARGETLESS_COMMANDS or name in {"move_to", "farm_till", "farm_plant", "farm_water", "travel_to", "interact", "chest_transfer"}:
         properties["target"] = TOOLS[0].inputSchema["properties"]["targets"]["items"]
     for field in {
         "farm_plant": ("seed_id",),
@@ -77,7 +110,15 @@ def _action_tool(name: str, description: str) -> types.Tool:
         "shop_sell": ("menu_id",),
     }.get(name, ()):
         properties[field] = {"type": "string", "minLength": 1, "maxLength": 128}
-    properties.update(ECONOMY_FIELDS.get(name, {}))
+    if name in MENU_COMMANDS:
+        properties["menu_id"] = {"type": "string", "minLength": 1, "maxLength": 128}
+    properties.update(ECONOMY_FIELDS.get(name, HOMESTEAD_FIELDS.get(name, {})))
+    if name == "farm_batch":
+        properties["action"] = {"enum": list(BATCH_ACTIONS)}
+        properties["targets"] = {
+            "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": True,
+            "items": TOOLS[0].inputSchema["properties"]["targets"]["items"],
+        }
     return types.Tool(
         name=name,
         description=description + "。从 observe 传入 session_id、control_epoch；重试保持 operation_id 和参数一致。",
@@ -93,7 +134,7 @@ ACTION_TOOLS = (
     _action_tool("move_to", "在当前地图走到指定格"),
     _action_tool("stop", "停止本 MCP 客户端的操作并释放控制权"),
     _action_tool("farm_till", "在农场使用基础锄头锄一格"),
-    _action_tool("farm_plant", "在已耕空地播一颗防风草种子，seed_id 用 (O)472"),
+    _action_tool("farm_plant", "在已耕空地播一粒原版作物种子，seed_id 使用稳定物品 ID"),
     _action_tool("farm_water", "用基础水壶浇一格，已湿润时直接返回"),
     _action_tool("travel_to", "经过游戏出口走到指定地图和格子"),
     _action_tool("interact", "走近并交互，使用 observe 中对象的 target 和 id"),
@@ -105,6 +146,23 @@ ACTION_TOOLS = (
     _action_tool("chest_transfer", "在当前打开的指定箱子和背包间转移物品"),
     _action_tool("shop_buy", "按观察到的单价购买指定商店条目"),
     _action_tool("shop_sell", "按观察到的单价出售指定背包物品"),
+    _action_tool("farm_clear", "按指定障碍种类清理一格并核对掉落"),
+    _action_tool("farm_fill", "从指定水源为水壶装水"),
+    _action_tool("farm_fertilize", "从指定背包格位给目标地块施肥"),
+    _action_tool("farm_harvest", "收获指定成熟作物并核对入包"),
+    _action_tool("farm_batch", "按给出的顺序照料目标地块，遇到失败返回剩余地块"),
+    _action_tool("machine_load", "向指定空闲加工设备投入背包中的材料"),
+    _action_tool("machine_collect", "从指定加工设备取出已完成的产物"),
+    _action_tool("farm_ship", "从指定背包格位向出货箱放入明确数量"),
+    _action_tool("farm_craft", "制作一份已学配方，烹饪仅在自家厨房可用"),
+    _action_tool("animal_pet", "按今日和动物 ID 抚摸指定个体"),
+    _action_tool("animal_feed", "用背包中的一份干草填指定动物饲槽"),
+    _action_tool("animal_collect", "按今日和动物 ID 用对应工具收取产物"),
+    _action_tool("farm_sleep", "确认当前日期后使用指定床铺进入夜间结算"),
+    _action_tool("farm_settle", "确认当前日期和结算菜单后结束出货结算"),
+    _action_tool("farm_build_order", "从当前木匠菜单选择蓝图并提交指定建造位置"),
+    _action_tool("tool_upgrade_order", "从当前铁匠升级菜单按报价下单"),
+    _action_tool("tool_upgrade_collect", "在铁匠铺领取指定的已完成工具"),
 )
 
 
@@ -137,6 +195,11 @@ def _call(backend: GameBackend, name: str, arguments: dict[str, Any]) -> types.C
         for raw in arguments.get("targets", [])
     ]
     try:
+        if name in {"farm_snapshot", "farm_details", "crop_info"}:
+            sample = getattr(backend, name, None)
+            if sample is None:
+                return _result({"ok": False, "reason": "unsupported_op"}, is_error=True)
+            return _result({"backend": backend.name, "ok": True, **sample(**arguments)})
         snapshot = build_observation_envelope(backend, targets)
     except BackendError as error:
         return _result(
@@ -171,11 +234,13 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
         backend = create_backend(backend_name, bridge=bridge)
     except ValueError as error:
         config_error = str(error)
+    batch_plans: dict[tuple[str, str], str] = {}
     offers_actions = backend_name == "fake" or selected_bridge == "agentcontrol"
+    farm_details_tools = FARM_DETAILS_TOOLS if backend_name == "live" and selected_bridge == "agentcontrol" else ()
 
     @server.list_tools()
     async def list_tools() -> list[types.Tool]:
-        return list((*TOOLS, *ACTION_TOOLS) if offers_actions else TOOLS)
+        return list((*TOOLS, FARM_SNAPSHOT_TOOL, *farm_details_tools, *ACTION_TOOLS) if offers_actions else TOOLS)
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
@@ -184,10 +249,11 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                 "backend": backend_name, "ok": False, "status": "config_invalid",
                 "message": config_error,
             }, is_error=name != "doctor")
-        if name in WRITE_COMMANDS:
+        if name in WRITE_COMMANDS or name == "farm_batch":
             if not offers_actions or not isinstance(backend, ActionBackend):
                 return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
-            receipt = await run_action(backend, name, arguments)
+            receipt = (await run_batch(backend, arguments, batch_plans) if name == "farm_batch"
+                       else await run_action(backend, name, arguments))
             return _result({"backend": backend.name, **receipt},
                            is_error=receipt["status"] != "succeeded")
         return await asyncio.to_thread(_call, backend, name, arguments)
