@@ -5,13 +5,14 @@ build-backend = "hatchling.build"
 [project]
 name = "stardew-agent"
 version = "0.1.0"
-description = "观察并驱动《星露谷物语》当前农夫的本地 Agent"
+description = "通过本地 MCP 服务提供《星露谷物语》游戏工具"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["mcp>=1.27,<2"]
 
 [project.scripts]
 stardew-agent = "stardew_agent.cli:main"
+stardew-mcp = "stardew_agent.mcp_server:main"
 
 [dependency-groups]
 dev = ["pytest>=8.3"]
