@@ -24,7 +24,7 @@ internal static class Sampler
 {
     private static readonly string[] FacingNames = ["up", "right", "down", "left"];
 
-    public static object Sample(GameLocation location, Farmer player, JObject request, string bridgeBuild, string sessionId, int seq, int controlEpoch)
+    public static object Sample(GameLocation location, Farmer player, JObject request, string bridgeBuild, string sessionId, int seq, int controlEpoch, MenuState menus)
     {
         int radius = ClampRadius(request.Value<int?>("radius") ?? 2);
         int maxX = location.Map.Layers[0].LayerWidth;
@@ -96,6 +96,7 @@ internal static class Sampler
             session_id = sessionId,
             control_epoch = controlEpoch,
             action_protocol = Context.IsMultiplayer ? 0 : 1,
+            extra_actions = Context.IsMultiplayer ? Array.Empty<string>() : Navigation.Commands,
             seq,
             save_key = Game1.uniqueIDForThisGame.ToString(),
             sampled_utc = DateTime.UtcNow.ToString("O"),
@@ -126,6 +127,9 @@ internal static class Sampler
             },
             game_time = Game1.timeOfDay,
             menu = Game1.activeClickableMenu?.GetType().Name,
+            menu_state = menus.Read(),
+            exits = Navigation.Exits(location).Select(exit => exit.Snapshot()).ToArray(),
+            interactions = Navigation.Interactions(location).Select(interaction => interaction.Snapshot(location)).ToArray(),
             inventory,
             tiles,
         };

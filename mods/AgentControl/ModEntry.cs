@@ -117,7 +117,8 @@ public sealed class ModEntry : Mod
                     this.bridgeBuild,
                     this.sessionId,
                     ++this.seq,
-                    this.control.Epoch
+                    this.control.Epoch,
+                    this.control.Menus
                 );
                 request.Completion.TrySetResult(payload);
             }

@@ -34,6 +34,7 @@ from .. import SCHEMA_VERSION
 from ..contracts import (
     ActionRequest,
     BackendError,
+    FARM_COMMANDS,
     WRITE_COMMANDS,
     CapabilitySet,
     CapabilityStatus,
@@ -382,6 +383,9 @@ def _build_observation(payload: Mapping[str, Any]) -> Observation:
         seq=_as_int(payload.get("seq")),
         control_epoch=_as_int(payload.get("control_epoch")) or 0,
         menu=menu,
+        exits=tuple(payload["exits"]) if isinstance(payload.get("exits"), list) else None,
+        interactions=tuple(payload["interactions"]) if isinstance(payload.get("interactions"), list) else None,
+        menu_state=payload["menu_state"] if isinstance(payload.get("menu_state"), dict) else None,
     )
 
 
@@ -448,6 +452,7 @@ class AgentControlBackend:
             self.transport = SocketTransport(self.config)
 
     control_supported: bool = False
+    extra_actions: frozenset[str] = frozenset()
     owner: str = field(default_factory=lambda: uuid4().hex)
 
     def action(self, request: ActionRequest, *, poll: bool = False) -> dict[str, Any]:
@@ -474,8 +479,8 @@ class AgentControlBackend:
                 "observe": CapabilityStatus.AVAILABLE,
                 "acquire": CapabilityStatus.MISSING,
                 "submit": CapabilityStatus.AVAILABLE if self.control_supported else CapabilityStatus.MISSING,
-                **{name: CapabilityStatus.AVAILABLE if self.control_supported else CapabilityStatus.MISSING
-                   for name in WRITE_COMMANDS},
+                **{name: CapabilityStatus.AVAILABLE if self.control_supported and (name in FARM_COMMANDS or name in self.extra_actions)
+                   else CapabilityStatus.MISSING for name in WRITE_COMMANDS},
             },
             schema_version=SCHEMA_VERSION,
             game_version=detect_game_version(self.config.game_dir_path()),
@@ -513,6 +518,8 @@ class AgentControlBackend:
             # 能力表里显示实际构建，供 doctor/observe 一起核对。
             self.bridge_build = build
         self.control_supported = response.get("action_protocol") == 1
+        extra = response.get("extra_actions")
+        self.extra_actions = frozenset(name for name in extra if isinstance(name, str)) if isinstance(extra, list) else frozenset()
         return response
 
     def observe(self, targets: Iterable[TileRef] = ()) -> Observation:

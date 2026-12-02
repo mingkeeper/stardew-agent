@@ -238,6 +238,9 @@ class Observation:
     control_epoch: int = 0
     menu: str | None = None
     schema_version: int = SCHEMA_VERSION
+    exits: tuple[dict[str, Any], ...] | None = None
+    interactions: tuple[dict[str, Any], ...] | None = None
+    menu_state: dict[str, Any] | None = None
 
     @property
     def map_id(self) -> str:
@@ -261,6 +264,9 @@ class Observation:
             "game_date": self.game_date,
             "game_time": self.game_time,
             "menu": self.menu,
+            "exits": self.exits,
+            "interactions": self.interactions,
+            "menu_state": self.menu_state,
             "player": self.player.to_dict(),
             "inventory": self.inventory.to_dict(),
             "tiles": [tile.to_dict() for tile in self.tiles],
@@ -402,7 +408,9 @@ class DoctorReport:
         }
 
 
-WRITE_COMMANDS = ("move_to", "stop", "farm_till", "farm_plant", "farm_water")
+FARM_COMMANDS = ("move_to", "stop", "farm_till", "farm_plant", "farm_water")
+NAVIGATION_COMMANDS = ("travel_to", "interact", "menu_choose", "menu_close")
+WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,6 +421,9 @@ class ActionRequest:
     operation_id: str
     target: TileRef | None = None
     seed_id: str | None = None
+    object_id: str | None = None
+    menu_id: str | None = None
+    option_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -422,6 +433,9 @@ class ActionRequest:
             "operation_id": self.operation_id,
             "target": self.target.to_dict() if self.target else None,
             "seed_id": self.seed_id,
+            **{key: value for key, value in (
+                ("object_id", self.object_id), ("menu_id", self.menu_id), ("option_id", self.option_id),
+            ) if value is not None},
         }
 
 

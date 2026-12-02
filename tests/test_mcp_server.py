@@ -38,6 +38,7 @@ async def test_client_can_read_the_fake_farm():
         tools = (await client.list_tools()).tools
         assert {tool.name for tool in tools} == {
             "observe", "doctor", "move_to", "stop", "farm_till", "farm_plant", "farm_water",
+            "travel_to", "interact", "menu_choose", "menu_close",
         }
         assert {tool.name for tool in tools if tool.annotations.readOnlyHint} == {"observe", "doctor"}
 
@@ -422,3 +423,75 @@ async def test_live_control_ownership_and_disconnected_writer():
         assert stable.control_epoch > released.control_epoch
         await asyncio.sleep(0.35)
         assert observer.observe().player.ref == stable.player.ref
+
+
+async def test_navigation_opens_the_observed_counter_and_returns_to_farm():
+    async with connect("--backend", "fake") as client:
+        async def observe():
+            return (await client.call_tool("observe", {})).structuredContent["observation"]
+
+        async def action(name, operation_id, **arguments):
+            return await client.call_tool(name, {
+                "session_id": start["session_id"], "control_epoch": start["control_epoch"],
+                "operation_id": operation_id, **arguments,
+            })
+
+        start = await observe()
+        assert any(exit["destination"]["map_id"] == "BusStop" for exit in start["exits"])
+        shop = {"map_id": "SeedShop", "x": 5, "y": 17}
+        trip = await action("travel_to", "outbound", target=shop)
+        assert not trip.isError and trip.structuredContent["position"] == shop
+        farm_tile = {"map_id": "Farm", "x": 64, "y": 16}
+        for command in ("move_to", "farm_till"):
+            wrong_map = await action(command, command, target=farm_tile)
+            assert wrong_map.isError and wrong_map.structuredContent["reason"] == "wrong_map"
+            assert wrong_map.structuredContent["position"] == shop
+        counter = next(obj for obj in (await observe())["interactions"] if obj["kind"] == "counter")
+        opened = await action("interact", "open", target=counter["target"], object_id=counter["id"])
+        assert not opened.isError
+        menu = (await observe())["menu_state"]
+        assert menu["kind"] == "shop"
+        invalid = await action("menu_choose", "invalid", menu_id=menu["id"], option_id="buy")
+        assert invalid.isError and invalid.structuredContent["reason"] == "invalid_option"
+        assert (await observe())["menu_state"]["id"] == menu["id"]
+        assert not (await action("menu_close", "close", menu_id=menu["id"])).isError
+        assert not (await action("interact", "reopen", target=counter["target"], object_id=counter["id"])).isError
+        stale = await action("menu_close", "stale", menu_id=menu["id"])
+        assert stale.isError and stale.structuredContent["reason"] == "stale_menu"
+        current = (await observe())["menu_state"]
+        assert not (await action("menu_close", "close-again", menu_id=current["id"])).isError
+        returned = await action("travel_to", "return", target=start["player"])
+        assert returned.isError  # Coordinates require a TileRef, not a player snapshot.
+        home = {key: start["player"][key] for key in ("map_id", "x", "y")}
+        returned = await action("travel_to", "return", target=home)
+        assert not returned.isError and returned.structuredContent["position"] == home
+
+
+async def test_dialogue_choices_expire_after_advancing_a_page():
+    async with connect("--backend", "fake") as client:
+        async def observe():
+            return (await client.call_tool("observe", {})).structuredContent["observation"]
+
+        start = await observe()
+
+        async def action(name, operation_id, **args):
+            return (await client.call_tool(name, {
+                "session_id": start["session_id"], "control_epoch": start["control_epoch"],
+                "operation_id": operation_id, **args,
+            })).structuredContent
+
+        await action("travel_to", "shop", target={"map_id": "SeedShop", "x": 5, "y": 17})
+        npc = next(entry for entry in (await observe())["interactions"] if entry["kind"] == "npc")
+        old_position = {**npc["target"], "x": npc["target"]["x"] + 1}
+        changed = await action("interact", "moved-npc", target=old_position, object_id=npc["id"])
+        assert changed["reason"] == "interaction_changed"
+        assert (await observe())["menu_state"] is None
+        opened = await action("interact", "talk", target=npc["target"], object_id=npc["id"])
+        page = opened["after"]
+        next_page = await action("menu_choose", "advance", menu_id=page["id"], option_id="continue")
+        assert next_page["reason"] == "menu_changed" and next_page["after"]["id"] != page["id"]
+        stale = await action("menu_choose", "old", menu_id=page["id"], option_id="continue")
+        assert stale["reason"] == "stale_menu"
+        current = (await observe())["menu_state"]
+        closed = await action("menu_close", "cancel", menu_id=current["id"])
+        assert closed["reason"] == "menu_closed"

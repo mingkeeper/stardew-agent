@@ -64,10 +64,15 @@ def _action_tool(name: str, description: str) -> types.Tool:
         "control_epoch": {"type": "integer", "minimum": 0, "maximum": 2147483647},
         "operation_id": {"type": "string", "minLength": 1, "maxLength": 128},
     }
-    if name != "stop":
+    if name not in {"stop", "menu_choose", "menu_close"}:
         properties["target"] = TOOLS[0].inputSchema["properties"]["targets"]["items"]
-    if name == "farm_plant":
-        properties["seed_id"] = {"type": "string", "minLength": 1, "maxLength": 128}
+    for field in {
+        "farm_plant": ("seed_id",),
+        "interact": ("object_id",),
+        "menu_choose": ("menu_id", "option_id"),
+        "menu_close": ("menu_id",),
+    }.get(name, ()):
+        properties[field] = {"type": "string", "minLength": 1, "maxLength": 128}
     return types.Tool(
         name=name,
         description=description + "。从 observe 传入 session_id、control_epoch；重试保持 operation_id 和参数一致。",
@@ -85,6 +90,10 @@ ACTION_TOOLS = (
     _action_tool("farm_till", "在农场使用基础锄头锄一格"),
     _action_tool("farm_plant", "在已耕空地播一颗防风草种子，seed_id 用 (O)472"),
     _action_tool("farm_water", "用基础水壶浇一格，已湿润时直接返回"),
+    _action_tool("travel_to", "经过游戏出口走到指定地图和格子"),
+    _action_tool("interact", "走近并交互，使用 observe 中对象的 target 和 id"),
+    _action_tool("menu_choose", "用 observe 中当前菜单与选项的 ID 选择对话选项"),
+    _action_tool("menu_close", "关闭 observe 中指定的当前菜单"),
 )
 
 

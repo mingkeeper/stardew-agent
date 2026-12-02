@@ -3,6 +3,7 @@ using Microsoft.Xna.Framework;
 using Newtonsoft.Json.Linq;
 using StardewModdingAPI;
 using StardewValley;
+using StardewValley.Menus;
 using StardewValley.Pathfinding;
 using StardewValley.TerrainFeatures;
 using StardewValley.Tools;
@@ -13,18 +14,20 @@ namespace AgentControl;
 internal sealed class Control
 {
     private const int MaxReceipts = 4096;
-    private static readonly Point[] Directions = [new(0, -1), new(1, 0), new(0, 1), new(-1, 0)];
+    private static readonly Point[] Directions = Navigation.Directions;
     private readonly Dictionary<(string Owner, string Id), (Request Request, Receipt Receipt)> receipts = new();
     private Job? active;
+    internal MenuState Menus { get; } = new();
     public int Epoch { get; private set; }
 
     internal static bool Supports(string? command)
-        => command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water";
+        => command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water" || Navigation.Commands.Contains(command);
 
     public void Reset()
     {
         Cancel("save_changed");
         receipts.Clear();
+        Menus.Reset();
         Epoch = 0;
     }
 
@@ -34,7 +37,7 @@ internal sealed class Control
             return;
         Epoch++;
         if (active is not null)
-            Finish(active, active.Invoked ? "unknown" : "cancelled", reason);
+            Finish(active, active.Invoked || active.NavigationInvoked ? "unknown" : "cancelled", reason);
     }
 
     public object Handle(JObject raw, string session)
@@ -50,7 +53,7 @@ internal sealed class Control
 
         string? map = null;
         Point target = default;
-        if (command != "stop")
+        if (command is not ("stop" or "menu_choose" or "menu_close"))
         {
             if (raw["target"] is not JObject tile || ReadId(tile["map_id"]) is not { } mapId
                 || !ReadInt(tile["x"], out int x) || !ReadInt(tile["y"], out int y))
@@ -60,7 +63,14 @@ internal sealed class Control
         }
 
         string? seed = command == "farm_plant" ? ReadId(raw["seed_id"]) : null;
-        var request = new Request(owner, id, session, epoch, command, map, target, seed);
+        var objectId = ReadId(raw["object_id"]);
+        var menuId = ReadId(raw["menu_id"]);
+        var optionId = ReadId(raw["option_id"]);
+        if (command == "interact" && objectId is null
+            || command is "menu_choose" or "menu_close" && menuId is null
+            || command == "menu_choose" && optionId is null)
+            return new SampleFailure("invalid_request", "缺少有效的交互对象、菜单或选项标识");
+        var request = new Request(owner, id, session, epoch, command, map, target, seed, objectId, menuId, optionId);
         bool poll = (bool)raw["poll"]!;
         if (requestedSession != session)
             return Result(request, "failed", "stale_session");
@@ -90,7 +100,7 @@ internal sealed class Control
         }
         if (receipts.Count >= MaxReceipts)
             return Result(request, "failed", "receipt_limit");
-        if (request.Map != Game1.currentLocation.NameOrUniqueName)
+        if (request.Map is not null && command != "travel_to" && request.Map != Game1.currentLocation.NameOrUniqueName)
             return Result(request, "failed", "wrong_map");
         active = new Job(request);
         return Result(request, "running", "in_progress");
@@ -109,7 +119,7 @@ internal sealed class Control
         var player = Game1.player;
         var location = Game1.currentLocation;
         var request = job.Request;
-        if (!Context.IsWorldReady || location is null || location.NameOrUniqueName != request.Map)
+        if (!Context.IsWorldReady || location is null)
         {
             Cancel("map_changed");
             return;
@@ -117,6 +127,16 @@ internal sealed class Control
         if (Context.IsMultiplayer)
         {
             Finish(job, "failed", "multiplayer_unsupported");
+            return;
+        }
+        if (Navigation.Commands.Contains(request.Command))
+        {
+            TickNavigation(job, location, player);
+            return;
+        }
+        if (location.NameOrUniqueName != request.Map)
+        {
+            Cancel("map_changed");
             return;
         }
         if (job.Invoked)
@@ -150,19 +170,8 @@ internal sealed class Control
         if (farming && !CheckFarming(job, location, player, out _))
             return;
 
-        if (job.Route is not null)
-        {
-            if (job.Route.update(Game1.currentGameTime))
-                ReleaseRoute(job);
-            else if (player.Position != job.LastPosition)
-            {
-                job.LastPosition = player.Position;
-                job.LastProgress = Environment.TickCount64;
-            }
-            else if (Environment.TickCount64 - job.LastProgress >= 650)
-                ReleaseRoute(job);
+        if (FollowRoute(job, player))
             return;
-        }
 
         if (!farming && player.TilePoint == request.Target)
         {
@@ -179,9 +188,302 @@ internal sealed class Control
             Finish(job, "failed", "unreachable");
             return;
         }
+        StartRoute(job, location, player, path);
+    }
+
+    private static bool FollowRoute(Job job, Farmer player)
+    {
+        if (job.Route is null)
+            return false;
+        if (job.Route.update(Game1.currentGameTime))
+            ReleaseRoute(job);
+        else if (player.Position != job.LastPosition)
+        {
+            job.LastPosition = player.Position;
+            job.LastProgress = Environment.TickCount64;
+        }
+        else if (Environment.TickCount64 - job.LastProgress >= 650)
+            ReleaseRoute(job);
+        return true;
+    }
+
+    private static void StartRoute(Job job, GameLocation location, Farmer player, Stack<Point> path)
+    {
         job.Route = new PathFindController(path, location, player, path.Last());
         job.LastPosition = player.Position;
         job.LastProgress = Environment.TickCount64;
+    }
+
+    private void TickNavigation(Job job, GameLocation location, Farmer player)
+    {
+        var request = job.Request;
+        if (request.Command is "menu_choose" or "menu_close")
+        {
+            TickMenu(job);
+            return;
+        }
+
+        if (request.Command == "travel_to" && job.Exit is { } previous
+            && location.NameOrUniqueName != previous.Location.NameOrUniqueName)
+        {
+            if (!job.NavigationInvoked || location.NameOrUniqueName != previous.Destination)
+            {
+                Finish(job, "failed", "unexpected_destination");
+                return;
+            }
+            ReleaseRoute(job);
+            job.Traversed.Add(previous.Snapshot());
+            job.Itinerary!.Dequeue();
+            job.Exit = null;
+            job.RejectedExits.Clear();
+            job.WaitUntil = null;
+            job.RouteAttempts = 0;
+            job.NavigationInvoked = false;
+        }
+
+        if (request.Command == "interact")
+        {
+            if (location.NameOrUniqueName != request.Map)
+            {
+                bool expected = job.NavigationInvoked && job.Interaction?.Destination == location.NameOrUniqueName;
+                Finish(job, expected ? "succeeded" : "failed",
+                    expected ? "location_changed" : "unexpected_destination");
+                return;
+            }
+            if (job.NavigationInvoked)
+            {
+                var menu = Menus.Read(request.ObjectId);
+                if (menu is not null)
+                    Finish(job, "succeeded", "menu_opened", menu);
+                else if (Environment.TickCount64 >= job.WaitUntil)
+                    Finish(job, "unknown", "interaction_unverified");
+                return;
+            }
+        }
+
+        if (job.Exit is not null && job.WaitUntil is { } transitionDeadline)
+        {
+            if (Game1.activeClickableMenu is DialogueBox && job.Exit.Action is not null)
+                Finish(job, "failed", "exit_closed", job.Exit.Snapshot());
+            else if (Environment.TickCount64 >= transitionDeadline)
+                Finish(job, "failed", "exit_blocked", job.Exit.Snapshot());
+            return;
+        }
+
+        if (Game1.activeClickableMenu is not null || Game1.eventUp || player.controller is not null)
+        {
+            Finish(job, "failed", "player_busy");
+            return;
+        }
+        if (job.Elapsed.ElapsedMilliseconds >= (request.Command == "travel_to" ? 115000 : 25000))
+        {
+            Finish(job, "failed", "movement_timeout", job.Exit?.Snapshot());
+            return;
+        }
+        if (player.UsingTool || !player.CanMove || !Context.IsPlayerFree || Game1.isWarping)
+            return;
+
+        if (request.Command == "travel_to" && job.Itinerary is null)
+        {
+            var destination = Game1.getLocationFromName(request.Map!);
+            if (destination is null || destination.NameOrUniqueName != request.Map)
+            {
+                Finish(job, "failed", "route_unavailable");
+                return;
+            }
+            if (!InBounds(destination, request.Target))
+            {
+                Finish(job, "failed", "out_of_bounds");
+                return;
+            }
+            var route = Navigation.Route(location, request.Map!, onlyAvailable: true)
+                ?? Navigation.Route(location, request.Map!, onlyAvailable: false);
+            if (route is null)
+            {
+                Finish(job, "failed", "route_unavailable");
+                return;
+            }
+            job.Itinerary = new Queue<Navigation.Exit>(route);
+        }
+        if (job.Exit is null && job.Itinerary?.TryPeek(out var next) == true)
+            job.Exit = next;
+
+        Navigation.Interaction? interaction = null;
+        Point target = job.Exit?.Tile ?? request.Target;
+        bool adjacent = job.Exit is not null || request.Command == "interact";
+        if (request.Command == "interact")
+        {
+            interaction = job.Interaction ??= Navigation.Interactions(location)
+                .FirstOrDefault(entry => entry.Id == request.ObjectId && entry.Tile == target);
+            if (interaction is null)
+            {
+                Finish(job, "failed", "interaction_changed");
+                return;
+            }
+        }
+
+        if (job.Exit is null && !InBounds(location, target))
+        {
+            Finish(job, "failed", "out_of_bounds");
+            return;
+        }
+        if (FollowRoute(job, player))
+            return;
+
+        int direction = Array.IndexOf(Directions, target - player.TilePoint);
+        if (adjacent ? direction >= 0 : player.TilePoint == target)
+        {
+            if (job.Exit is { } exit)
+                InvokeExit(job, location, player, exit, direction);
+            else if (interaction is not null)
+                InvokeInteraction(job, location, player, interaction);
+            else
+                Finish(job, "succeeded", "arrived");
+            return;
+        }
+        if (++job.RouteAttempts <= 3)
+        {
+            if (FindRoute(location, player, target, adjacent) is { } path)
+            {
+                StartRoute(job, location, player, path);
+                return;
+            }
+            if (job.Exit is { } blocked && TryAlternateExit(job, location, player, blocked))
+                return;
+        }
+        Finish(job, "failed", job.Exit is null ? "unreachable" : "exit_blocked", job.Exit?.Snapshot());
+    }
+
+    private bool TryAlternateExit(Job job, GameLocation location, Farmer player, Navigation.Exit blocked)
+    {
+        job.RejectedExits.Add(blocked);
+        foreach (var exit in Navigation.Exits(location))
+        {
+            if (exit.Destination != blocked.Destination || job.RejectedExits.Contains(exit)
+                || !exit.Available || FindRoute(location, player, exit.Tile, adjacent: true) is not { } path)
+                continue;
+
+            job.Exit = exit;
+            if (path.Count > 0)
+                StartRoute(job, location, player, path);
+            return true;
+        }
+        return false;
+    }
+
+    private void InvokeExit(Job job, GameLocation location, Farmer player, Navigation.Exit planned, int direction)
+    {
+        var exit = Navigation.Exits(location).FirstOrDefault(entry => entry == planned);
+        if (exit is null || !exit.Available)
+        {
+            if (!TryAlternateExit(job, location, player, planned))
+                Finish(job, "failed", exit is null ? "exit_changed" : "exit_closed", (exit ?? planned).Snapshot());
+            return;
+        }
+
+        job.NavigationInvoked = true;
+        if (exit.Action is not null)
+        {
+            player.faceDirection(direction);
+            Navigation.PerformAction(location, player, exit.Tile, exit.Action);
+        }
+        else if (!Navigation.EnterWarp(location, player, exit, direction))
+        {
+            job.NavigationInvoked = false;
+            if (!TryAlternateExit(job, location, player, exit))
+                Finish(job, "failed", "exit_blocked", exit.Snapshot());
+            return;
+        }
+        job.WaitUntil = Environment.TickCount64 + 6000;
+    }
+
+    private void InvokeInteraction(Job job, GameLocation location, Farmer player, Navigation.Interaction planned)
+    {
+        var interaction = Navigation.Interactions(location).FirstOrDefault(entry =>
+            entry.Id == planned.Id && entry.Tile == planned.Tile && entry.Kind == planned.Kind
+            && entry.NativeAction == planned.NativeAction && ReferenceEquals(entry.Npc, planned.Npc));
+        if (interaction is null)
+        {
+            Finish(job, "failed", "interaction_changed");
+            return;
+        }
+        if (!interaction.Available)
+        {
+            Finish(job, "failed", "interaction_unavailable");
+            return;
+        }
+
+        job.NavigationInvoked = true;
+        if (!Navigation.Interact(location, player, interaction))
+        {
+            Finish(job, "failed", "interaction_rejected");
+            return;
+        }
+        var menu = Menus.Read(interaction.Id);
+        if (menu is not null)
+            Finish(job, "succeeded", "menu_opened", menu);
+        else
+            job.WaitUntil = Environment.TickCount64 + 1500;
+    }
+
+    private void TickMenu(Job job)
+    {
+        var previous = job.NavigationBefore as MenuState.Snapshot;
+        var current = Menus.Read(job.Request.Command == "menu_choose" ? previous?.object_id : null);
+        var request = job.Request;
+        if (job.NavigationInvoked)
+        {
+            if (current?.id != request.MenuId)
+                Finish(job, "succeeded", current is null ? "menu_closed" : "menu_changed", current);
+            else if (Environment.TickCount64 >= job.WaitUntil)
+                Finish(job, "unknown", "menu_effect_unverified", current);
+            return;
+        }
+        if (Game1.eventUp)
+        {
+            Finish(job, "failed", "player_busy");
+            return;
+        }
+        if (current is null || current.id != request.MenuId)
+        {
+            Finish(job, "failed", "stale_menu");
+            return;
+        }
+        if (request.Command == "menu_choose")
+        {
+            var option = current.options.FirstOrDefault(entry => entry.id == request.OptionId);
+            if (option is null)
+            {
+                Finish(job, "failed", "invalid_option");
+                return;
+            }
+            if (!option.available)
+            {
+                Finish(job, "failed", "menu_not_ready");
+                return;
+            }
+            job.NavigationBefore = current;
+            job.NavigationInvoked = true;
+            if (!Menus.Choose(option.id))
+            {
+                Finish(job, "failed", "menu_not_ready");
+                return;
+            }
+            Menus.Read(current.object_id);
+        }
+        else if (!current.closable)
+        {
+            Finish(job, "failed", "menu_not_ready");
+            return;
+        }
+        else
+        {
+            job.NavigationBefore = current;
+            job.NavigationInvoked = true;
+            Menus.Close();
+        }
+
+        job.WaitUntil = Environment.TickCount64 + 1500;
     }
 
     private static Stack<Point>? FindRoute(GameLocation location, Farmer player, Point target, bool adjacent)
@@ -313,10 +615,10 @@ internal sealed class Control
             success ? "completed" : job.NativeAccepted ? "effect_unverified" : "placement_rejected", after);
     }
 
-    private void Finish(Job job, string status, string reason, FarmingState? after = null)
+    private void Finish(Job job, string status, string reason, object? after = null)
     {
         ReleaseRoute(job);
-        receipts.Add(job.Request.Key, (job.Request, Result(job.Request, status, reason, job.Before, after)));
+        receipts.Add(job.Request.Key, (job.Request, Result(job.Request, status, reason, job.NavigationBefore ?? job.Before, after, job.Traversed.ToArray())));
         active = null;
     }
 
@@ -328,13 +630,13 @@ internal sealed class Control
         job.Route = null;
     }
 
-    private Receipt Result(Request request, string status, string reason, FarmingState? before = null, FarmingState? after = null)
+    private Receipt Result(Request request, string status, string reason, object? before = null, object? after = null, object[]? route = null)
     {
         var point = Game1.player?.TilePoint;
         return new Receipt(Protocol.SchemaVersion, request.Id, request.Session, Epoch,
             status, reason, request.Map is null ? null : new { map_id = request.Map, x = request.Target.X, y = request.Target.Y },
             point is null ? null : new { map_id = Game1.currentLocation?.NameOrUniqueName, x = point.Value.X, y = point.Value.Y },
-            before, after);
+            before, after, route);
     }
 
     private static bool InBounds(GameLocation location, Point point)
@@ -349,7 +651,7 @@ internal sealed class Control
     private static string? ReadId(JToken? token)
         => token?.Type == JTokenType.String && (string?)token is { Length: > 0 and <= 128 } value ? value : null;
 
-    private sealed record Request(string Owner, string Id, string Session, int Epoch, string Command, string? Map, Point Target, string? Seed)
+    private sealed record Request(string Owner, string Id, string Session, int Epoch, string Command, string? Map, Point Target, string? Seed, string? ObjectId, string? MenuId, string? OptionId)
     {
         public (string, string) Key => (Owner, Id);
     }
@@ -365,11 +667,19 @@ internal sealed class Control
         public long LastProgress { get; set; }
         public FarmingState? Before { get; set; }
         public bool Invoked { get; set; }
+        public Queue<Navigation.Exit>? Itinerary { get; set; }
+        public List<object> Traversed { get; } = new();
+        public Navigation.Exit? Exit { get; set; }
+        public HashSet<Navigation.Exit> RejectedExits { get; } = new();
+        public Navigation.Interaction? Interaction { get; set; }
+        public long? WaitUntil { get; set; }
+        public object? NavigationBefore { get; set; }
+        public bool NavigationInvoked { get; set; }
         public bool NativeAccepted { get; set; }
     }
 
     private sealed record Receipt(int schema, string operation_id, string session_id, int control_epoch,
-        string status, string reason, object? target, object? position, FarmingState? before, FarmingState? after);
+        string status, string reason, object? target, object? position, object? before, object? after, object[]? route);
 
     private sealed record FarmingState(bool has_hoe_dirt, bool? watered, string? crop_id, int seeds, int? water, int slot)
     {
