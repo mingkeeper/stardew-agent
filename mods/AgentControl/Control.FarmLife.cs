@@ -104,7 +104,9 @@ internal sealed partial class Control
         }
         int before = hay.Stack;
         job.NavigationBefore = new { hay = before, stocked = false, day = Game1.Date.TotalDays };
-        PlaceSelectedItem(job, location, player, slot, hay);
+        player.CurrentToolIndex = slot;
+        job.Invoked = true;
+        job.NativeAccepted = location.checkAction(new xTile.Dimensions.Location(tile.X, tile.Y), Game1.viewport, player);
         int after = At(player.Items, slot)?.Stack ?? 0;
         bool verified = before - after == 1 && location.Objects.TryGetValue(point, out var placed) && placed.QualifiedItemId == "(O)178";
         Finish(job, verified ? "succeeded" : job.NativeAccepted ? "unknown" : "failed",
@@ -159,7 +161,7 @@ internal sealed partial class Control
             Finish(job, "failed", "inventory_full");
             return;
         }
-        var toolPoint = player.GetToolLocation();
+        var toolPoint = player.GetToolLocation(false);
         var hit = new Rectangle((int)toolPoint.X - 32, (int)toolPoint.Y - 32, 64, 64);
         if (Utility.GetBestHarvestableFarmAnimal(location.Animals.Values, selected, hit) != animal)
         {
@@ -277,15 +279,41 @@ internal sealed partial class Control
             Finish(job, "failed", "unsupported_blueprint");
             return;
         }
-        menu.SetNewActiveBlueprint(blueprint);
+        if (!job.NavigationInvoked && Game1.currentLocation != farm)
+            menu.SetNewActiveBlueprint(blueprint);
+        if (menu.Blueprint != blueprint)
+        {
+            Finish(job, "failed", "blueprint_changed");
+            return;
+        }
+        var materials = (blueprint.BuildMaterials ?? []).GroupBy(item => ItemRegistry.QualifyItemId(item.ItemId))
+            .ToDictionary(group => group.Key, group => group.Sum(item => item.Amount));
+        var counts = materials.Keys.ToDictionary(key => key, key => CountItem(player.Items, key));
         if (!menu.DoesFarmerHaveEnoughResourcesToBuild())
         {
-            Finish(job, "failed", "missing_build_resources");
+            var missing = materials.Where(pair => counts[pair.Key] < pair.Value)
+                .ToDictionary(pair => pair.Key, pair => pair.Value - counts[pair.Key]);
+            Finish(job, "failed", "missing_build_resources", new { missing, gold = Math.Max(0, blueprint.BuildCost - player.Money) });
             return;
         }
         if (!menu.CanBuildCurrentBlueprint())
         {
             Finish(job, "failed", "construction_unavailable");
+            return;
+        }
+        if (Game1.currentLocation != farm)
+        {
+            if (job.Elapsed.ElapsedMilliseconds >= 12000)
+            {
+                Finish(job, "failed", "placement_menu_not_ready");
+                return;
+            }
+            if (!job.NavigationInvoked && menu.okButton is { } ok)
+            {
+                Point center = ok.bounds.Center;
+                menu.receiveLeftClick(center.X, center.Y);
+                job.NavigationInvoked = true;
+            }
             return;
         }
         Point point = job.Request.Target;
@@ -296,7 +324,7 @@ internal sealed partial class Control
         }
         int wallet = player.Money;
         int expected = blueprint.BuildCost;
-        job.NavigationBefore = new { wallet, blueprint_id = id, game_day = Game1.Date.TotalDays };
+        job.NavigationBefore = new { wallet, blueprint_id = id, game_day = Game1.Date.TotalDays, materials = counts };
         job.Invoked = true;
         if (!farm.buildStructure(id!, point.ToVector2(), player, out var building, false, false))
         {
@@ -306,9 +334,12 @@ internal sealed partial class Control
         if (building.isUnderConstruction())
             Game1.netWorldState.Value.MarkUnderConstruction(menu.Builder, building);
         menu.ConsumeResources();
-        bool verified = farm.getBuildingAt(point.ToVector2()) == building && wallet - player.Money == expected;
+        menu.returnToCarpentryMenuAfterSuccessfulBuild();
+        var consumed = counts.ToDictionary(pair => pair.Key, pair => pair.Value - CountItem(player.Items, pair.Key));
+        bool verified = farm.getBuildingAt(point.ToVector2()) == building && wallet - player.Money == expected
+            && materials.All(pair => consumed[pair.Key] == pair.Value);
         Finish(job, verified ? "succeeded" : "unknown", verified ? "ordered" : "effect_unverified",
-            new { blueprint_id = id, wallet = player.Money, cost = wallet - player.Money,
+            new { blueprint_id = id, wallet = player.Money, cost = wallet - player.Money, consumed,
                 remaining_days = building.daysOfConstructionLeft.Value, game_day = Game1.Date.TotalDays });
     }
 
@@ -348,8 +379,16 @@ internal sealed partial class Control
             Finish(job, "failed", "offer_unavailable");
             return;
         }
-        var id = tool.QualifiedItemId;
-        job.NavigationBefore = new { wallet = player.Money, balance = money, item_id = id };
+        string id = tool.QualifiedItemId;
+        string? material = offer.Stock.TradeItem is { } tradeId ? ItemRegistry.QualifyItemId(tradeId) : null;
+        int required = offer.Stock.TradeItemCount ?? 0;
+        int materialBefore = material is null ? 0 : CountItem(player.Items, material);
+        if (materialBefore < required)
+        {
+            Finish(job, "failed", "missing_upgrade_material", new { material, missing = required - materialBefore });
+            return;
+        }
+        job.NavigationBefore = new { wallet = player.Money, balance = money, item_id = id, material, material_quantity = materialBefore };
         job.Invoked = true;
         if (Economy.Purchase(shop, tool, 1))
         {
@@ -358,10 +397,12 @@ internal sealed partial class Control
         }
         int after = ShopMenu.getPlayerCurrencyAmount(player, shop.currency);
         var order = player.toolBeingUpgraded.Value;
-        bool ordered = order?.QualifiedItemId == id && player.daysLeftForToolUpgrade.Value > 0 && money - after == quote;
+        int consumed = material is null ? 0 : materialBefore - CountItem(player.Items, material);
+        bool ordered = order?.QualifiedItemId == id && player.daysLeftForToolUpgrade.Value > 0 && money - after == quote
+            && consumed == required;
         Finish(job, ordered ? "succeeded" : order is null && money == after ? "failed" : "unknown",
             ordered ? "ordered" : order is null && money == after ? "purchase_rejected" : "effect_unverified",
-            new { item_id = order?.QualifiedItemId, wallet = player.Money, balance = after,
+            new { item_id = order?.QualifiedItemId, wallet = player.Money, balance = after, material, consumed,
                 remaining_days = player.daysLeftForToolUpgrade.Value });
     }
 

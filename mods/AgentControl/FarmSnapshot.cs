@@ -43,7 +43,7 @@ internal static class FarmSnapshot
                     Vector2 point = new(x, y);
                     location.terrainFeatures.TryGetValue(point, out var feature);
                     var dirt = feature as HoeDirt;
-                    bool mature = dirt?.readyForHarvest() == true;
+                    bool mature = dirt?.crop is { dead.Value: false } && dirt.readyForHarvest();
                     bool needsWater = dirt?.crop is { dead.Value: false } && !dirt.isWatered();
                     bool tillable = feature is null
                         && location.doesTileHaveProperty(x, y, "Diggable", "Back", false) is not null

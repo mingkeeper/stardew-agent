@@ -54,6 +54,11 @@ internal sealed partial class Control
             Cancel("map_changed");
             return;
         }
+        if (job.Invoked && request.Command == "animal_collect")
+        {
+            VerifyAnimalCollect(job, player);
+            return;
+        }
         if (job.Elapsed.ElapsedMilliseconds > 25000)
         {
             Finish(job, "failed", "movement_timeout");
@@ -62,11 +67,6 @@ internal sealed partial class Control
         if (Game1.activeClickableMenu is not null || Game1.eventUp || !Context.IsPlayerFree && !player.UsingTool)
         {
             Finish(job, "failed", "player_busy");
-            return;
-        }
-        if (job.Invoked && request.Command == "animal_collect")
-        {
-            VerifyAnimalCollect(job, player);
             return;
         }
         if (player.UsingTool || !player.CanMove)
@@ -119,7 +119,7 @@ internal sealed partial class Control
                 Fertilize(job, location, player, terrain as HoeDirt, args);
                 break;
             case "farm_harvest":
-                Harvest(job, player, terrain as HoeDirt);
+                Harvest(job, location, player, terrain as HoeDirt);
                 break;
             case "farm_clear":
                 ClearTile(job, location, player, obj, terrain, (string?)args["obstacle"]);
@@ -217,29 +217,49 @@ internal sealed partial class Control
         job.NativeAccepted = Utility.tryToPlaceItem(location, item, point.X * 64 + 32, point.Y * 64 + 32);
     }
 
-    private void Harvest(Job job, Farmer player, HoeDirt? dirt)
+    private void Harvest(Job job, GameLocation location, Farmer player, HoeDirt? dirt)
     {
         if (dirt?.crop is not { dead.Value: false } crop || !dirt.readyForHarvest())
         {
             Finish(job, "failed", "not_mature");
             return;
         }
-        if (crop.GetHarvestMethod() != StardewValley.GameData.Crops.HarvestMethod.Grab)
+
+        bool scythe = crop.GetHarvestMethod() == StardewValley.GameData.Crops.HarvestMethod.Scythe;
+        if (scythe)
         {
-            Finish(job, "failed", "harvest_tool_required");
-            return;
+            int slot = Enumerable.Range(0, player.Items.Count)
+                .FirstOrDefault(i => At(player.Items, i) is MeleeWeapon weapon && weapon.isScythe(), -1);
+            if (slot < 0)
+            {
+                Finish(job, "failed", "harvest_tool_required");
+                return;
+            }
+            player.CurrentToolIndex = slot;
         }
-        var exemplar = ItemRegistry.Create($"(O){crop.indexOfHarvest.Value}");
-        string id = exemplar.QualifiedItemId;
+
+        string id = ItemRegistry.QualifyItemId(crop.indexOfHarvest.Value);
         int before = CountItem(player.Items, id);
+        int debris = location.debris.Count;
         job.NavigationBefore = new { item_id = id, quantity = before, mature = true };
         job.Invoked = true;
-        dirt.performUseAction(job.Request.Target.ToVector2());
+        Point point = job.Request.Target;
+        if (scythe)
+        {
+            if (crop.harvest(point.X, point.Y, dirt, null, true))
+                dirt.destroyCrop(true);
+        }
+        else
+            dirt.performUseAction(point.ToVector2());
+
         int after = CountItem(player.Items, id);
-        bool whole = after > before && (dirt.crop != crop || !dirt.readyForHarvest());
-        Finish(job, whole ? "succeeded" : after == before && dirt.readyForHarvest() ? "failed" : "unknown",
-            whole ? "completed" : after == before && dirt.readyForHarvest() ? "harvest_not_collected" : "effect_unverified",
-            new { item_id = id, quantity = after, mature = dirt.readyForHarvest() });
+        int dropped = Math.Max(0, location.debris.Count - debris);
+        bool stillMature = dirt.crop == crop && dirt.readyForHarvest();
+        bool verified = !stillMature && (after > before || scythe && dropped > 0);
+        bool unchanged = after == before && dropped == 0 && stillMature;
+        Finish(job, verified ? "succeeded" : unchanged ? "failed" : "unknown",
+            verified ? "completed" : unchanged ? "harvest_not_collected" : "effect_unverified",
+            new { item_id = id, quantity = after, mature = stillMature, new_debris = dropped });
     }
 
     private static int CountItem(IEnumerable<Item> inventory, string id)
@@ -268,7 +288,7 @@ internal sealed partial class Control
                 return;
             }
             job.Invoked = true;
-            obj.checkForAction(player);
+            location.checkAction(new xTile.Dimensions.Location(target.X, target.Y), Game1.viewport, player);
         }
         else
         {

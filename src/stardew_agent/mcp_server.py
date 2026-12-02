@@ -149,7 +149,7 @@ ACTION_TOOLS = (
     _action_tool("farm_clear", "按指定障碍种类清理一格并核对掉落"),
     _action_tool("farm_fill", "从指定水源为水壶装水"),
     _action_tool("farm_fertilize", "从指定背包格位给目标地块施肥"),
-    _action_tool("farm_harvest", "收获指定成熟作物并核对入包"),
+    _action_tool("farm_harvest", "收获指定成熟作物，区分入包与落地"),
     _action_tool("farm_batch", "按给出的顺序照料目标地块，遇到失败返回剩余地块"),
     _action_tool("machine_load", "向指定空闲加工设备投入背包中的材料"),
     _action_tool("machine_collect", "从指定加工设备取出已完成的产物"),
