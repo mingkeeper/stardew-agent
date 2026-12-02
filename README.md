@@ -40,7 +40,7 @@ $serverPath = (Resolve-Path '.venv/Scripts/stardew-mcp.exe').Path
 | `doctor` | `{}` | 所选后端的就绪情况。真实模式分别报告游戏进程、桥连接、存档和可见字段。 |
 | `observe` | `{}` 或 `{"targets":[{"map_id":"Farm","x":64,"y":16}]}` | 农夫、游戏时间、背包、附近地块及按需补读的目标格。目标使用同图绝对坐标，每次最多 16 格。`watered: null` 表示水分未知。 |
 
-这两个工具都是只读的。DSH 的实机记录证明游戏桥读到了专用测试农场、玩家位置和种子。自动回归另外验证 MCP 能取得 AgentControl 返回的快照与构建标识。下一项是用同一块真实农田核对锄地、播种和浇水前后的变化。[AI 开发手册](AGENTS.md)
+这两个工具都是只读的。DSH 的实机记录证明游戏桥读到了专用测试农场、玩家位置和种子。自动回归另外验证 MCP 能取得 AgentControl 返回的快照与构建标识。开发从 P1-01 的真实地块基线开始，P3 交付能种好三株防风草的首个可玩版本。[当前阶段任务](docs/mcp-roadmap.md#p1) · [MVP 验收](docs/mcp-roadmap.md#p3) · [AI 开发手册](AGENTS.md)
 
 ## CLI 诊断与测试
 
