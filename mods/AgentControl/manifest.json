@@ -1,0 +1,10 @@
+{
+    "Name": "AgentControl",
+    "Author": "stardew-agent",
+    "Version": "0.1.0",
+    "Description": "只读观测桥：在游戏线程的一次更新里采集目标地块、背包与玩家状态，经回环 TCP 提供给本地 Agent。",
+    "UniqueId": "stardewagent.AgentControl",
+    "EntryDll": "AgentControl.dll",
+    "MinimumApiVersion": "4.5.2",
+    "UpdateKeys": []
+}
