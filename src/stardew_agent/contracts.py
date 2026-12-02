@@ -408,10 +408,12 @@ def build_observation_envelope(
     backend: GameBackend, targets: Sequence[TileRef] = ()
 ) -> ObservationEnvelope:
     """把后端的观测与能力打包成 CLI 可直接序列化的结构。"""
+    # AgentControl 从本次回复中读取桥的构建标识。
+    observation = backend.observe(targets)
     return ObservationEnvelope(
         backend=backend.name,
         capabilities=backend.capabilities(),
-        observation=backend.observe(targets),
+        observation=observation,
     )
 
 

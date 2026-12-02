@@ -1,4 +1,4 @@
-"""T2 实机用例：需要本机游戏、SMAPI、StarDojo 模组和已载入的专用存档。
+"""用选定的 SMAPI 只读桥核对真实存档。默认使用 AgentControl。
 
 默认不运行（``pytest`` 的 ``addopts`` 排除 ``live``）。显式运行：
 
@@ -19,66 +19,41 @@ import socket
 
 import pytest
 
-from stardew_agent.backends.stardojo import (
-    LiveConfig,
-    SocketTransport,
-    StarDojoBackend,
-    game_process_running,
-)
+from stardew_agent.backends import AgentControlBackend, StarDojoBackend, create_live_backend
+from stardew_agent.backends.stardojo import game_process_running
 from stardew_agent.cli import main
-from stardew_agent.contracts import TileRef
+from stardew_agent.contracts import DoctorStatus, TileRef
 
 pytestmark = pytest.mark.live
 
-
-def _config() -> LiveConfig:
-    return LiveConfig.from_env()
-
-
-def _bridge_open(config: LiveConfig) -> bool:
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    probe.settimeout(config.connect_timeout)
-    try:
-        return probe.connect_ex((config.host, config.port)) == 0
-    finally:
-        probe.close()
+LiveBackend = AgentControlBackend | StarDojoBackend
 
 
 @pytest.fixture(scope="module")
-def live_backend() -> StarDojoBackend:
-    config = _config()
-    running = game_process_running()
-    if running is False:
+def live_backend() -> LiveBackend:
+    backend = create_live_backend()
+    config = backend.config
+    if game_process_running() is False:
         pytest.skip("游戏与 SMAPI 进程都没有运行（实机未启动）")
-    if not _bridge_open(config):
-        pytest.skip(
-            f"没有进程监听 127.0.0.1:{config.port}"
-            "（SMAPI/StarDojo 模组未加载，或端口与 STARDEW_BRIDGE_PORT 不一致）"
-        )
-    return StarDojoBackend(config=config, transport=SocketTransport(config))
+    with socket.socket() as probe:
+        probe.settimeout(config.connect_timeout)
+        if probe.connect_ex((config.host, config.port)) != 0:
+            pytest.skip(f"所选游戏桥尚未监听 {config.host}:{config.port}")
+    return backend
 
 
 @pytest.fixture(scope="module")
-def ready_observation(live_backend: StarDojoBackend):
-    """只有在实机真的就绪时才继续；否则把具体缺口写进跳过原因。"""
+def ready_report(live_backend: LiveBackend):
     report = live_backend.doctor()
-    if not report.ok:
-        pytest.skip(
-            f"桥在监听但不是可验收的观测：{report.status.value} / {report.message}"
-        )
+    if report.status is DoctorStatus.SAVE_NOT_LOADED:
+        pytest.skip(report.message)
+    assert report.ok, f"{report.status.value} / {report.message}"
     assert report.observation is not None
-    return report.observation
+    return report
 
 
-def test_live_doctor_reports_ready_or_explains_gap(
-    live_backend: StarDojoBackend,
-) -> None:
-    report = live_backend.doctor()
-    if not report.ok:
-        assert report.exit_code == 2
-        pytest.skip(
-            f"桥在监听但不是可验收的观测：{report.status.value} / {report.message}"
-        )
+def test_live_doctor_reports_ready_or_explains_gap(ready_report) -> None:
+    report = ready_report
     assert report.save_loaded is True
     assert report.observation is not None
     assert report.observation.player.farmer_id
@@ -88,39 +63,49 @@ def test_live_doctor_reports_ready_or_explains_gap(
 
 
 def test_live_observe_returns_real_tiles(
-    live_backend: StarDojoBackend, ready_observation
+    live_backend: LiveBackend, ready_report
 ) -> None:
     observation = live_backend.observe()
-    assert observation.player.farmer_id == ready_observation.player.farmer_id
+    first = ready_report.observation
+    assert observation.player.farmer_id == first.player.farmer_id
     assert observation.player.ref.map_id
     assert observation.game_date
     assert observation.tiles, "实机观测必须至少读到自己周围的地块"
     # 所有格都带当前地图 ID，坐标是游戏内绝对格而不是相对偏移。
     assert all(tile.ref.map_id == observation.map_id for tile in observation.tiles)
     assert any(tile.same_frame for tile in observation.tiles)
-    # 上游缺口必须如实呈现：没有存档 ID/会话/采样序号。
-    assert observation.save_key is None
-    assert observation.session_id is None
-    assert observation.seq is None
+    if isinstance(live_backend, AgentControlBackend):
+        assert observation.save_key and observation.save_key == first.save_key
+        assert observation.session_id and observation.session_id == first.session_id
+        assert observation.seq > first.seq
+    else:
+        assert observation.save_key is None and observation.session_id is None and observation.seq is None
 
 
 def test_live_observe_targets_reads_specific_tile(
-    live_backend: StarDojoBackend, ready_observation
+    live_backend: LiveBackend, ready_report
 ) -> None:
-    player = ready_observation.player.ref
-    # 观察半径默认 3；取一个明显在半径外的同图格，必须靠定点补读拿到。
-    target = (player.x + 20, player.y + 20)
-    with_target = live_backend.observe_at([target])
-    tile = with_target.tile(TileRef(player.map_id, target[0], target[1]))
+    first = ready_report.observation
+    player = first.player.ref
+    if player.map_id != "Farm":
+        pytest.skip("远处地块验收需要站在专用标准农场的室外")
+    # 标准农场内坐标。选择在观察半径以外且尚未随整图作物列表返回的格子。
+    for x, y in ((45, 25), (65, 25), (15, 45), (45, 55)):
+        target = TileRef("Farm", x, y)
+        distance = max(abs(x - player.x), abs(y - player.y))
+        if distance > live_backend.config.radius and first.tile(target) is None:
+            break
+    else:
+        pytest.skip("当前站位与已知地块未留下可用于定点读取的测试格")
+    with_target = live_backend.observe([target])
+    tile = with_target.tile(target)
     assert tile is not None
-    assert (tile.ref.x, tile.ref.y) == target
-    assert tile.same_frame is False, "定点补读属于另一次请求"
-    # 同一份 observe_v2 里的近格仍是同帧证据。
-    assert any(tile.same_frame for tile in with_target.tiles)
+    assert tile.same_frame is isinstance(live_backend, AgentControlBackend)
+    assert any(t.same_frame for t in with_target.tiles)
 
 
 def test_live_capabilities_do_not_claim_write_actions(
-    live_backend: StarDojoBackend,
+    live_backend: LiveBackend,
 ) -> None:
     capabilities = live_backend.capabilities()
     assert capabilities.supports("observe") is True
@@ -129,17 +114,17 @@ def test_live_capabilities_do_not_claim_write_actions(
         assert capabilities.supports(command) is False
 
 
-def test_live_doctor_lists_field_gaps(live_backend: StarDojoBackend) -> None:
-    report = live_backend.doctor()
-    if not report.ok:
-        pytest.skip(f"观测未就绪：{report.status.value}")
-    assert report.gaps
-    assert any(gap.startswith("session_id:") for gap in report.gaps)
-    assert any(gap.startswith("inventory.item_id:") for gap in report.gaps)
+def test_live_doctor_lists_field_gaps(live_backend: LiveBackend, ready_report) -> None:
+    if isinstance(live_backend, AgentControlBackend):
+        assert {"session_id", "seq", "save_key"} <= set(ready_report.available_fields)
+        assert ready_report.capabilities.bridge_build
+    else:
+        assert any(gap.startswith("session_id:") for gap in ready_report.gaps)
+        assert any(gap.startswith("inventory.item_id:") for gap in ready_report.gaps)
 
 
 def test_live_cli_doctor_exit_code(
-    live_backend: StarDojoBackend, capsys: pytest.CaptureFixture[str]
+    live_backend: LiveBackend, capsys: pytest.CaptureFixture[str]
 ) -> None:
     if os.environ.get("STARDEW_GAME_DIR") is None:
         pytest.skip("未设置 STARDEW_GAME_DIR，CLI 只报告配置缺口")

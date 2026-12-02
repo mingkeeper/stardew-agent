@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import shutil
 import socket
 import sysconfig
@@ -95,3 +96,77 @@ async def test_invalid_arguments_and_wrong_map_leave_the_session_usable():
         assert wrong_map.isError
         assert wrong_map.structuredContent["reason"] == "invalid_target"
         assert not (await client.call_tool("observe", {})).isError
+
+
+async def test_stdio_observe_reads_the_agentcontrol_reply_and_its_build():
+    target = {"map_id": "Farm", "x": 45, "y": 25}
+    requests = []
+
+    async def game_bridge(reader, writer):
+        try:
+            requests.append(json.loads(await asyncio.wait_for(reader.readline(), timeout=4)))
+            payload = {
+                "schema": 1, "ok": True, "bridge": "AgentControl 1.0.0",
+                "save_key": "test-save", "session_id": "test-session", "seq": 11,
+                "player": {"map_id": "Farm", "farmer_id": "Test", "x": 42, "y": 24},
+                "inventory": [{"slot": 1, "name": "防风草种子", "item_id": "(O)472", "quantity": 15}],
+                "tiles": [{**target, "in_bounds": True, "kind": "soil", "watered": False}],
+            }
+            writer.write(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(game_bridge, "127.0.0.1", 0) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        async with connect(env={"STARDEW_BRIDGE_PORT": str(port)}) as client:
+            reply = await client.call_tool("observe", {"targets": [target]})
+
+    assert requests == [{"op": "observe", "radius": 3, "targets": [[45, 25]]}]
+    assert not reply.isError
+    result = reply.structuredContent
+    assert result["capabilities"]["bridge_build"] == "AgentControl 1.0.0"
+    snapshot = result["observation"]
+    assert snapshot["seq"] == 11
+    assert snapshot["inventory"]["items"][0]["item_id"] == "(O)472"
+    assert snapshot["tiles"][0]["same_frame"] is True
+    assert snapshot["tiles"][0]["watered"] is False
+
+
+@pytest.mark.parametrize("args,configured", [
+    ((), "stardojo"),
+    (("--bridge", "stardojo"), "agentcontrol"),
+])
+async def test_mcp_can_select_the_stardojo_protocol(args, configured):
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        env = {"STARDEW_BRIDGE_PORT": str(reserved.getsockname()[1]), "STARDEW_BRIDGE": configured}
+        async with connect(*args, env=env) as client:
+            reply = await client.call_tool("doctor", {})
+            assert not reply.isError
+            assert any("StarDojo2025/" in gap for gap in reply.structuredContent["fields"]["gaps"])
+
+
+@pytest.mark.live
+async def test_mcp_observes_the_loaded_game():
+    keys = ("STARDEW_GAME_DIR", "STARDEW_BRIDGE_PORT", "STARDEW_BRIDGE_RADIUS", "STARDEW_BRIDGE")
+    env = {key: os.environ[key] for key in keys if key in os.environ}
+    async with connect("--backend", "live", env=env) as client:
+        diagnosis = await client.call_tool("doctor", {})
+        assert not diagnosis.isError
+        report = diagnosis.structuredContent
+        if report["ok"]:
+            reply = await client.call_tool("observe", {})
+            assert not reply.isError
+            sampled = reply.structuredContent["observation"]
+            initial = report["observation"]
+            assert sampled["player"]["farmer_id"] == initial["player"]["farmer_id"]
+            assert sampled["map_id"] == initial["map_id"]
+            assert sampled["tiles"]
+            if initial["session_id"] is not None:
+                assert sampled["session_id"] == initial["session_id"]
+                assert sampled["seq"] > initial["seq"]
+    if report["status"] in {"process_not_running", "bridge_unavailable", "save_not_loaded"}:
+        pytest.skip(report["message"])
+    assert report["ok"], report["message"]

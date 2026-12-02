@@ -443,7 +443,7 @@ def test_cli_live_observe_exit_zero_and_marks_backend(
 ) -> None:
     backend, transport = _backend([_response()])
     monkeypatch.setattr(
-        "stardew_agent.cli.create_live_backend", lambda config=None: backend
+        "stardew_agent.cli.create_live_backend", lambda *, bridge=None: backend
     )
 
     code, payload = _run_cli(capsys, ["--backend", "live", "observe"])
@@ -465,7 +465,7 @@ def test_cli_live_observe_targets_uses_single_request(
     far = _tile(90, 40, source="target", watered=True, kind="soil", tillable=False)
     backend, transport = _backend([_response(tiles=[*_response()["tiles"], far])])
     monkeypatch.setattr(
-        "stardew_agent.cli.create_live_backend", lambda config=None: backend
+        "stardew_agent.cli.create_live_backend", lambda *, bridge=None: backend
     )
 
     code, payload = _run_cli(
@@ -486,7 +486,7 @@ def test_cli_live_observe_exit_two_on_save_not_loaded(
         [{"schema": PROTOCOL_SCHEMA, "ok": False, "error": "save_not_loaded", "message": "标题"}]
     )
     monkeypatch.setattr(
-        "stardew_agent.cli.create_live_backend", lambda config=None: backend
+        "stardew_agent.cli.create_live_backend", lambda *, bridge=None: backend
     )
 
     code, payload = _run_cli(capsys, ["--backend", "live", "observe"])

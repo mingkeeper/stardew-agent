@@ -13,7 +13,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
 from . import __version__
-from .backends import create_backend
+from .backends import BRIDGES, create_backend
 from .contracts import BackendError, DoctorStatus, TileRef, build_observation_envelope
 
 TOOLS = (
@@ -60,13 +60,15 @@ def _result(payload: dict[str, Any], *, is_error: bool = False) -> types.CallToo
     )
 
 
-def _call(backend_name: str, name: str, arguments: dict[str, Any]) -> types.CallToolResult:
+def _call(
+    backend_name: str, name: str, arguments: dict[str, Any], bridge: str | None
+) -> types.CallToolResult:
     if name not in ("observe", "doctor"):
         raise ValueError(f"未知工具 {name!r}")
 
     # 在调用时读取配置，游戏未启动或端口配置有误时客户端也能发现工具。
     try:
-        backend = create_backend(backend_name)
+        backend = create_backend(backend_name, bridge=bridge)
     except ValueError as error:
         return _result(
             {
@@ -123,7 +125,7 @@ def _call(backend_name: str, name: str, arguments: dict[str, Any]) -> types.Call
     return _result({"ok": True, **snapshot.to_dict()})
 
 
-async def serve(backend_name: str) -> None:
+async def serve(backend_name: str, bridge: str | None = None) -> None:
     server = Server("stardew-mcp", version=__version__)
 
     @server.list_tools()
@@ -132,7 +134,7 @@ async def serve(backend_name: str) -> None:
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
-        return await asyncio.to_thread(_call, backend_name, name, arguments)
+        return await asyncio.to_thread(_call, backend_name, name, arguments, bridge)
 
     async with stdio_server() as (reader, writer):
         await server.run(reader, writer, server.create_initialization_options())
@@ -148,8 +150,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         default="live",
         help="默认 live，离线演示请选择 fake",
     )
+    parser.add_argument("--bridge", choices=BRIDGES, help="覆盖 STARDEW_BRIDGE，默认使用 agentcontrol。")
     args = parser.parse_args(argv)
-    asyncio.run(serve(args.backend))
+    asyncio.run(serve(args.backend, args.bridge))
 
 
 if __name__ == "__main__":

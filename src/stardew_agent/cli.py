@@ -20,9 +20,7 @@ import sys
 from collections.abc import Sequence
 from typing import Any
 
-from .backends import BRIDGES, DEFAULT_BRIDGE, create_backend, create_live_backend
-from .backends.agentcontrol import AgentControlConfig
-from .backends.stardojo import LiveConfig
+from .backends import BRIDGES, create_backend, create_live_backend
 from .contracts import BackendError, DoctorStatus, build_observation_envelope
 
 PROGRAM = "stardew-agent"
@@ -54,10 +52,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--bridge",
         choices=BRIDGES,
-        default=DEFAULT_BRIDGE,
         help=(
-            "live 后端的只读桥实现；默认 agentcontrol（仓库内 SMAPI 桥），"
-            "stardojo 用于对照上游模组"
+            "覆盖 STARDEW_BRIDGE，默认使用 agentcontrol。上游模组使用 stardojo。"
         ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -103,13 +99,6 @@ def _parse_targets(raw: Sequence[str]) -> list[tuple[int, int]]:
     return parsed
 
 
-def _live_backend(bridge: str = DEFAULT_BRIDGE) -> Any:
-    if bridge == "stardojo":
-        return create_live_backend(LiveConfig.from_env(), bridge="stardojo")
-    # 默认走 AgentControl；沿用单参数调用，便于测试替换真实后端。
-    return create_live_backend(AgentControlConfig.from_env())
-
-
 def _observe_fake() -> int:
     _print_json(build_observation_envelope(create_backend("fake")).to_dict())
     return 0
@@ -130,7 +119,7 @@ def _observe_live(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        backend = _live_backend(args.bridge)
+        backend = create_live_backend(bridge=args.bridge)
     except ValueError as error:
         _print_json(
             {
@@ -177,9 +166,9 @@ def _observe_live(args: argparse.Namespace) -> int:
     return 0
 
 
-def _doctor(bridge: str = DEFAULT_BRIDGE) -> int:
+def _doctor(bridge: str | None) -> int:
     try:
-        backend = _live_backend(bridge)
+        backend = create_live_backend(bridge=bridge)
     except ValueError as error:
         _print_json(
             {

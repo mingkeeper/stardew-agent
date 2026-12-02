@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from stardew_agent.backends import create_backend
+from stardew_agent.backends import create_backend, create_live_backend
 from stardew_agent.backends.stardojo import (
     EMPTY_PAYLOAD,
     LiveConfig,
@@ -51,6 +51,16 @@ class RecordingTransport(StarDojoTransport):
                     raise response
                 return response
         return ""
+
+
+def test_explicit_stardojo_configuration_selects_its_protocol(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("STARDEW_BRIDGE", "agentcontrol")
+    config = LiveConfig(port=10791)
+    selected = create_live_backend(config)
+    assert isinstance(selected, StarDojoBackend)
+    assert selected.config is config
+    with pytest.raises(ValueError):
+        create_live_backend(config, bridge="agentcontrol")
 
 
 def _payload(
@@ -638,7 +648,7 @@ def test_cli_live_observe_exit_zero_when_ready(
     monkeypatch.setenv("STARDEW_GAME_DIR", str(game_dir))
     backend, transport = _backed({"observe_v2": json.dumps(_payload())})
     monkeypatch.setattr(
-        "stardew_agent.cli.create_live_backend", lambda config=None: backend
+        "stardew_agent.cli.create_live_backend", lambda *, bridge=None: backend
     )
 
     code, payload = _run_cli(capsys, ["--backend", "live", "observe"])
@@ -658,7 +668,7 @@ def test_cli_live_observe_exit_two_and_parseable_on_failure(
 ) -> None:
     backend, _ = _backed({"observe_v2": EMPTY_PAYLOAD})
     monkeypatch.setattr(
-        "stardew_agent.cli.create_live_backend", lambda config=None: backend
+        "stardew_agent.cli.create_live_backend", lambda *, bridge=None: backend
     )
 
     code, payload = _run_cli(capsys, ["--backend", "live", "observe"])
@@ -675,7 +685,7 @@ def test_cli_live_doctor_exit_zero_when_ready(
 ) -> None:
     backend, _ = _backed({"observe_v2": json.dumps(_payload())}, game_dir=game_dir)
     monkeypatch.setattr(
-        "stardew_agent.cli.create_live_backend", lambda config=None: backend
+        "stardew_agent.cli.create_live_backend", lambda *, bridge=None: backend
     )
 
     code, payload = _run_cli(capsys, ["--backend", "live", "doctor"])
@@ -700,7 +710,7 @@ def test_cli_live_doctor_exit_two_when_bridge_unavailable(
         }
     )
     monkeypatch.setattr(
-        "stardew_agent.cli.create_live_backend", lambda config=None: backend
+        "stardew_agent.cli.create_live_backend", lambda *, bridge=None: backend
     )
 
     code, payload = _run_cli(capsys, ["--backend", "live", "doctor"])
@@ -731,7 +741,7 @@ def test_cli_live_observe_target_option_reads_far_tile(
         {"observe_v2": json.dumps(_payload()), "get_tile_info": json.dumps(far_tile)}
     )
     monkeypatch.setattr(
-        "stardew_agent.cli.create_live_backend", lambda config=None: backend
+        "stardew_agent.cli.create_live_backend", lambda *, bridge=None: backend
     )
 
     code, payload = _run_cli(
@@ -762,7 +772,7 @@ def test_cli_rejects_bad_target_format(
 ) -> None:
     backend, transport = _backed({"observe_v2": json.dumps(_payload())})
     monkeypatch.setattr(
-        "stardew_agent.cli.create_live_backend", lambda config=None: backend
+        "stardew_agent.cli.create_live_backend", lambda *, bridge=None: backend
     )
 
     code, payload = _run_cli(
