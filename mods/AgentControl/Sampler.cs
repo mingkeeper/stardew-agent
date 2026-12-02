@@ -149,30 +149,41 @@ internal static class Sampler
             objects.Add(new { item_id = SafeQualifiedId(obj), name = SafeDisplayName(obj), quantity = obj.Stack });
         bool hasBigBuilding = location.getBuildingAt(tile) is not null;
         bool hasLargeTerrain = location.largeTerrainFeatures.Any(f => f.Tile == tile);
+        bool hasGrass = terrain is Grass;
+        bool hasObject = objects.Count > 0;
 
         string kind;
         if (hoeDirt is not null)
             kind = "soil";
         else if (water)
             kind = "water";
-        else if (objects.Count > 0 || hasBigBuilding || hasLargeTerrain || terrain is Tree or FruitTree or Grass or Bush)
+        else if (hasObject || hasBigBuilding || hasLargeTerrain || terrain is Tree or FruitTree or Bush)
             kind = "obstacle";
-        else if (string.Equals(location.doesTileHaveProperty(x, y, "Type", "Back"), "Grass", StringComparison.OrdinalIgnoreCase))
+        else if (hasGrass || string.Equals(location.doesTileHaveProperty(x, y, "Type", "Back"), "Grass", StringComparison.OrdinalIgnoreCase))
             kind = "grass";
         else
             kind = "unknown";
 
-        bool? tillable = null;
-        if (kind is "grass" or "unknown" && !water && hoeDirt is null)
+        bool? tillable;
+        switch (kind)
         {
-            bool diggable = location.doesTileHaveProperty(x, y, "Diggable", "Back", false) is not null;
-            bool occupied = objects.Count > 0 || hasLargeTerrain || hasBigBuilding || terrain is not null;
-            tillable = diggable && !occupied;
-        }
-        else if (hoeDirt is not null)
-        {
-            // 已耕格不再“可耕”，但仍是农田，明确为 false 而不是未知。
-            tillable = false;
+            case "soil":
+                // 已耕格不再“可耕”，但仍是农田，明确为 false 而不是未知。
+                tillable = false;
+                break;
+            case "obstacle":
+            case "water":
+                tillable = false;
+                break;
+            case "grass":
+                // 有草的地块要先割草才能锄；这里既不能保证也不否认，保持未知。
+                tillable = null;
+                break;
+            default:
+                bool diggable = location.doesTileHaveProperty(x, y, "Diggable", "Back", false) is not null;
+                bool occupied = hasObject || hasLargeTerrain || hasBigBuilding || terrain is not null;
+                tillable = diggable && !occupied;
+                break;
         }
 
         Crop? crop = hoeDirt?.crop;
