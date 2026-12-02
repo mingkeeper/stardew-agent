@@ -22,9 +22,9 @@ def anyio_backend():
 
 
 @asynccontextmanager
-async def _client():
+async def _client(env=None):
     command = str(Path(sysconfig.get_path("scripts")) / "stardew-mcp")
-    server = StdioServerParameters(command=command, args=["--bridge", "agentcontrol"], env=dict(os.environ))
+    server = StdioServerParameters(command=command, args=["--bridge", "agentcontrol"], env={**os.environ, **(env or {})})
     async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
         await client.initialize()
         yield client

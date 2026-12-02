@@ -9,6 +9,7 @@ from typing import Any
 
 from ..contracts import (
     ActionRequest,
+    ECONOMY_COMMANDS,
     CapabilitySet,
     WRITE_COMMANDS,
     CapabilityStatus,
@@ -36,6 +37,8 @@ START_TILE = TileRef(FARM_MAP_ID, 64, 15)
 START_SAVE_KEY = "fake-farm-spring-1"
 START_SESSION_ID = "fake-session-1"
 START_DATE = "Spring 1, Year 1"
+CHEST = TileRef("Farm", 63, 15)
+SELL_PRICES = {PARSNIP_SEEDS_ID: 10, "(O)24": 35}
 
 
 def _dry_soil(x: int, y: int) -> Tile:
@@ -112,7 +115,18 @@ class FakeBackend:
     def __init__(self) -> None:
         self.lock = RLock()
         self.tiles = {tile.ref: tile for tile in _default_tiles()}
-        self.inventory = _default_inventory()
+        default = _default_inventory()
+        self.inventory = Inventory(tuple(
+            replace(item, slot=slot, quality=0, max_stack=999 if item.item_id == PARSNIP_SEEDS_ID else 1)
+            for slot, item in enumerate(default.items)
+        ) + (
+            InventoryItem("(O)24", "防风草", 2, 3, 0, 999),
+            InventoryItem("(O)24", "防风草", 3, 4, 2, 999),
+            InventoryItem("(B)504", "皮靴", 1, 5, 0, 1),
+        ), capacity=12, equipment={})
+        self.wallet = 500
+        self.seed_stock = 20
+        self.chest_items: tuple[InventoryItem, ...] = ()
         self.player = PlayerState("fake-farmer", START_TILE, Facing.DOWN, 270, 0, 40)
         self.menu: str | None = None
         self.menu_state: dict[str, Any] | None = None
@@ -173,8 +187,9 @@ class FakeBackend:
             control_epoch=self.epoch,
             menu=self.menu,
             exits=exits_from(map_id, shop_open=self.shop_open),
-            interactions=interactions_at(map_id),
-            menu_state=self.menu_state,
+            interactions=self._interactions(map_id),
+            menu_state=self._menu_snapshot(),
+            wallet=self.wallet,
         )
 
 
@@ -223,6 +238,8 @@ class FakeBackend:
         target = request.target
         tile = self.tiles.get(target)
         command = request.command
+        if command in ECONOMY_COMMANDS:
+            return self._economy_action(request)
         if command in ("menu_choose", "menu_close"):
             return self._menu_action(request)
         if command != "travel_to" and target is not None and target.map_id != self.player.ref.map_id:
@@ -242,16 +259,18 @@ class FakeBackend:
         seeds_before = self.inventory.quantity_of("(O)472")
         water_before = self.player.watering_can_water
         reason = "completed"
+        hoe = self.inventory.find(HOE_ID)
+        can = self.inventory.find(WATERING_CAN_ID)
         if command == "farm_till":
             if tile.has_hoe_dirt:
                 reason = "already_satisfied"
             elif tile.tillable:
-                if self.inventory.find(HOE_ID) is None:
+                if hoe is None:
                     return {"status": "failed", "reason": "tool_missing"}
                 if self.player.energy is None or self.player.energy < 2:
                     return {"status": "failed", "reason": "energy_low"}
                 tile = replace(tile, has_hoe_dirt=True, watered=False, tillable=False, kind=TileKind.SOIL)
-                self.player = replace(self.player, current_tool_slot=0)
+                self.player = replace(self.player, current_tool_slot=hoe.slot)
             else:
                 return {"status": "failed", "reason": "not_tillable"}
         elif not tile.has_hoe_dirt:
@@ -270,11 +289,11 @@ class FakeBackend:
                 if item.item_id in ("472", "(O)472") and item.quantity
             )
             items[index] = replace(items[index], quantity=items[index].quantity - 1)
-            self.inventory = Inventory(tuple(items))
-            self.player = replace(self.player, current_tool_slot=2)
+            self.inventory = replace(self.inventory, items=tuple(items))
+            self.player = replace(self.player, current_tool_slot=items[index].slot)
         elif tile.watered:
             reason = "already_satisfied"
-        elif self.inventory.find(WATERING_CAN_ID) is None:
+        elif can is None:
             return {"status": "failed", "reason": "tool_missing"}
         elif self.player.energy is None or self.player.energy < 2:
             return {"status": "failed", "reason": "energy_low"}
@@ -282,7 +301,7 @@ class FakeBackend:
             return {"status": "failed", "reason": "water_empty", "water_before": water_before}
         else:
             tile = replace(tile, watered=True)
-            self.player = replace(self.player, current_tool_slot=1, watering_can_water=water_before - 1)
+            self.player = replace(self.player, current_tool_slot=can.slot, watering_can_water=water_before - 1)
         self.tiles[tile.ref] = tile
         return {
             "status": "succeeded", "reason": reason, "before": before, "after": tile.to_dict(),
@@ -311,17 +330,17 @@ class FakeBackend:
         return {"status": "succeeded", "reason": "arrived", "route": traversed}
 
     def _interact(self, request: ActionRequest) -> dict[str, Any]:
-        entry = next((entry for entry in interactions_at(self.player.ref.map_id)
+        entry = next((entry for entry in self._interactions(self.player.ref.map_id)
                       if entry["id"] == request.object_id), None)
         if entry is None or request.target is None or entry["target"] != request.target.to_dict():
             return {"status": "failed", "reason": "interaction_changed"}
         self.player = replace(self.player, ref=TileRef(**entry["approach"]))
-        self._open_menu("shop" if entry["kind"] == "counter" else "dialogue", entry["id"])
+        self._open_menu({"counter": "shop", "chest": "container", "npc": "dialogue"}[entry["kind"]], entry["id"])
         return {"status": "succeeded", "reason": "menu_opened", "after": self.menu_state}
 
     def _open_menu(self, kind: str, object_id: str, *, page: int = 1) -> None:
         self.menu_serial += 1
-        self.menu = "ShopMenu" if kind == "shop" else "DialogueBox"
+        self.menu = {"shop": "ShopMenu", "dialogue": "DialogueBox", "container": "ItemGrabMenu"}[kind]
         self.menu_state = {
             "id": f"fake-menu-{self.menu_serial}", "kind": kind, "object_id": object_id,
             "options": [{"id": "continue", "label": "继续", "available": True}]
@@ -342,6 +361,142 @@ class FakeBackend:
         self.menu = None
         self.menu_state = None
         return {"status": "succeeded", "reason": "menu_closed", "before": before}
+
+
+    def _interactions(self, map_id: str):
+        if map_id == CHEST.map_id:
+            return ({"id": "chest:63:15", "kind": "chest", "target": CHEST.to_dict(),
+                     "approach": START_TILE.to_dict(), "available": True},)
+        return interactions_at(map_id)
+
+    def _menu_snapshot(self):
+        menu = self.menu_state
+        if menu is None:
+            return None
+        if menu["kind"] == "shop":
+            return {**menu, "shop": {"shop_id": "General", "currency": 0, "balance": self.wallet,
+                     "sell_entries": [{"slot": item.slot, "item_id": item.item_id, "quality": item.quality,
+                                       "price": SELL_PRICES[item.item_id]}
+                                      for item in self.inventory.items if item.item_id in SELL_PRICES],
+                     "entries": [{"id": "offer:parsnip", "item_id": "(O)472", "price": 20,
+                                  "stock": self.seed_stock, "quality": 0, "available": self.seed_stock > 0}]}}
+        if menu["kind"] == "container":
+            return {**menu, "container": {"target": CHEST.to_dict(), "capacity": 36,
+                     "items": [item.to_dict() for item in self.chest_items]}}
+        return menu
+
+    def _economy_action(self, request: ActionRequest) -> dict[str, Any]:
+        args = request.action_args or {}
+        command = request.command
+
+        def failed(reason):
+            return {"status": "failed", "reason": reason}
+
+        def done(quantity, **after):
+            return {"status": "succeeded", "reason": "completed", "after": {"quantity": quantity, **after}}
+
+        if request.menu_id is not None and (self.menu_state is None or request.menu_id != self.menu_state["id"]):
+            return failed("stale_menu")
+        kind = self.menu_state["kind"] if self.menu_state else None
+        amount = args.get("quantity", 1)
+        pack = {item.slot: item for item in self.inventory.items if item.quantity}
+        box = {item.slot: item for item in self.chest_items if item.quantity}
+        if command == "shop_buy":
+            if kind != "shop" or args["offer_id"] != "offer:parsnip":
+                return failed("invalid_offer")
+            if args["expected_unit_price"] != 20:
+                return failed("price_changed")
+            if amount > self.seed_stock:
+                return failed("sold_out")
+            if amount * 20 > self.wallet:
+                return failed("insufficient_funds")
+            seed = InventoryItem(PARSNIP_SEEDS_ID, PARSNIP_SEEDS_NAME, 1, quality=0, max_stack=999)
+            if self._add_stack(pack, self.inventory.capacity, seed, amount) != amount:
+                return failed("inventory_full")
+            self.wallet -= amount * 20
+            self.seed_stock -= amount
+            self._save_inventory(pack)
+            return done(amount, wallet=self.wallet, stock=self.seed_stock)
+
+        source = box if args.get("direction") == "withdraw" else pack
+        slot = args["source_slot"]
+        item = source.get(slot)
+        if item is None or (item.item_id, item.quality) != (args["item_id"], args["quality"]):
+            return failed("slot_changed")
+        if amount > item.quantity:
+            return failed("quantity_unavailable")
+        if command == "chest_transfer":
+            if kind != "container" or request.target != CHEST:
+                return failed("wrong_container")
+            target, capacity = (pack, self.inventory.capacity) if source is box else (box, 36)
+            amount = self._add_stack(target, capacity, item, amount)
+            if not amount:
+                return failed("inventory_full")
+        elif command == "shop_sell":
+            if kind != "shop" or item.item_id not in SELL_PRICES:
+                return failed("item_not_sellable")
+            price = SELL_PRICES[item.item_id]
+            if args["expected_unit_price"] != price:
+                return failed("price_changed")
+            self.wallet += price * amount
+        elif kind is not None:
+            return failed("player_busy")
+        elif command == "inventory_move":
+            target_slot = args["destination_slot"]
+            if target_slot == slot or target_slot >= self.inventory.capacity:
+                return failed("invalid_destination")
+            existing = pack.get(target_slot)
+            if existing is not None and (existing.item_id != item.item_id or existing.quality != item.quality
+                                         or existing.quantity + amount > item.max_stack):
+                return failed("slot_blocked")
+            amount = self._add_stack(pack, self.inventory.capacity, item, amount, target_slot)
+            if not amount:
+                return failed("slot_blocked")
+        elif command == "inventory_use":
+            if item.item_id != "(O)24":
+                return failed("not_consumable")
+            self.player = replace(self.player, energy=min(270, self.player.energy + 25))
+        elif command == "inventory_equip":
+            equipment_slot = args["equipment_slot"]
+            prefix = {"hat": "(H)", "boots": "(B)"}.get(equipment_slot)
+            if prefix is None or not item.item_id.startswith(prefix):
+                return failed("equipment_mismatch")
+            previous = self.inventory.equipment.get(equipment_slot)
+            equipment = {**self.inventory.equipment, equipment_slot: item.to_dict()}
+            self.inventory = replace(self.inventory, equipment=equipment)
+            if previous is not None:
+                pack[slot] = replace(InventoryItem(**previous), slot=slot)
+                self._save_inventory(pack)
+                return done(1, wallet=self.wallet)
+        if (remaining := item.quantity - amount):
+            source[slot] = replace(item, quantity=remaining)
+        else:
+            del source[slot]
+        self._save_inventory(pack)
+        self.chest_items = tuple(box[index] for index in sorted(box))
+        return done(amount, wallet=self.wallet)
+
+    def _save_inventory(self, slots):
+        self.inventory = replace(self.inventory, items=tuple(slots[index] for index in sorted(slots)))
+
+    @staticmethod
+    def _add_stack(slots, capacity, item, amount, target_slot=None):
+        indexes = [target_slot] if target_slot is not None else [*sorted(slots), *(
+            index for index in range(capacity) if index not in slots
+        )]
+        remaining = amount
+        for index in indexes:
+            existing = slots.get(index)
+            if existing and (existing.item_id, existing.quality) != (item.item_id, item.quality):
+                continue
+            old = existing.quantity if existing else 0
+            added = min(remaining, max(0, item.max_stack - old))
+            if added:
+                slots[index] = replace(item, slot=index, quantity=old + added)
+                remaining -= added
+            if not remaining:
+                break
+        return amount - remaining
 
 
 __all__ = [

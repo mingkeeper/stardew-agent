@@ -335,9 +335,16 @@ def _parse_inventory(payload: Mapping[str, Any]) -> Inventory:
                     name=name or "",
                     quantity=_as_int(entry.get("quantity")),
                     slot=_as_int(entry.get("slot")),
+                    quality=_as_int(entry.get("quality")),
+                    max_stack=_as_int(entry.get("max_stack")),
                 )
             )
-    return Inventory(items=tuple(items))
+    equipment = payload.get("equipment")
+    return Inventory(
+        items=tuple(items),
+        capacity=_as_int(payload.get("inventory_capacity")),
+        equipment=equipment if isinstance(equipment, dict) else None,
+    )
 
 
 def _parse_date(payload: Mapping[str, Any]) -> str | None:
@@ -386,6 +393,7 @@ def _build_observation(payload: Mapping[str, Any]) -> Observation:
         exits=tuple(payload["exits"]) if isinstance(payload.get("exits"), list) else None,
         interactions=tuple(payload["interactions"]) if isinstance(payload.get("interactions"), list) else None,
         menu_state=payload["menu_state"] if isinstance(payload.get("menu_state"), dict) else None,
+        wallet=_as_int(payload.get("wallet")),
     )
 
 

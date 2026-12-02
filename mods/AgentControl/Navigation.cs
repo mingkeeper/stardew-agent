@@ -2,6 +2,7 @@ using Microsoft.Xna.Framework;
 using Newtonsoft.Json;
 using StardewValley;
 using StardewValley.Menus;
+using StardewValley.Objects;
 
 namespace AgentControl;
 
@@ -59,7 +60,7 @@ internal static class Navigation
     }
 
     internal sealed record Interaction(string Id, string Kind, Point Tile, NPC? Npc = null,
-        bool Available = true, string? NativeAction = null, string? Destination = null)
+        bool Available = true, string? NativeAction = null, string? Destination = null, Chest? Chest = null)
     {
         public object Snapshot(GameLocation location)
         {
@@ -131,6 +132,11 @@ internal static class Navigation
 
     internal static IEnumerable<Interaction> Interactions(GameLocation location)
     {
+        foreach (var pair in location.Objects.Pairs)
+            if (pair.Value is Chest chest && Economy.IsChest(chest))
+                yield return new Interaction($"chest:{(int)pair.Key.X}:{(int)pair.Key.Y}", "chest",
+                    pair.Key.ToPoint(), Chest: chest);
+
         foreach (var npc in location.characters)
             if (!npc.IsInvisible)
                 yield return new Interaction($"npc:{npc.Name}", "npc", npc.TilePoint, npc);
@@ -179,6 +185,8 @@ internal static class Navigation
         if (direction < 0)
             return false;
         player.faceDirection(direction);
+        if (interaction.Chest is { } chest)
+            return Economy.ShowChest(chest);
         if (interaction.Npc is { } npc)
             return npc.checkAction(player, location);
         return PerformAction(location, player, interaction.Tile, interaction.NativeAction!);
@@ -210,7 +218,7 @@ internal sealed class MenuState
     private string? objectId;
 
     internal sealed record Option(string id, string label, bool available, string? key = null);
-    internal sealed record Snapshot(string id, string kind, string? object_id, Option[] options, bool closable);
+    internal sealed record Snapshot(string id, string kind, string? object_id, Option[] options, bool closable, object? shop = null, object? container = null);
 
     public void Reset() => (menu, signature, id, objectId) = (null, null, null, null);
 
@@ -259,7 +267,9 @@ internal sealed class MenuState
             ShopMenu => "shop",
             ItemGrabMenu => "container",
             _ => current.GetType().Name,
-        }, objectId ?? sourceFromGame, options, CanClose(current));
+        }, objectId ?? sourceFromGame, options, CanClose(current),
+            current is ShopMenu store ? Economy.ShopState(store, Game1.player) : null,
+            Economy.ContainerState(current, Game1.player));
     }
 
     private static bool CanClose(IClickableMenu current)
