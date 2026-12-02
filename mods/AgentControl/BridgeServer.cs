@@ -8,7 +8,7 @@ using StardewModdingAPI;
 namespace AgentControl;
 
 /// <summary>
-/// 只读回环 TCP 服务。
+/// 回环 TCP 服务。
 ///
 /// 线程分工：监听与读写全部在后台任务里；真正的游戏数据采样由 <see cref="ModEntry"/>
 /// 在每次 <c>UpdateTicked</c> 中取一条待处理请求、在同一次更新里采齐，然后只把响应
@@ -17,7 +17,6 @@ namespace AgentControl;
 internal sealed class BridgeServer : IDisposable
 {
     private const int MaxRequestBytes = 8192;
-    private static readonly TimeSpan SampleTimeout = TimeSpan.FromSeconds(5);
 
     private readonly IMonitor monitor;
     private readonly Func<JObject, Task<object>> sampleAsync;
@@ -48,7 +47,7 @@ internal sealed class BridgeServer : IDisposable
         }
 
         this.acceptLoop = Task.Run(this.AcceptLoopAsync);
-        this.monitor.Log($"AgentControl 只读桥监听 127.0.0.1:{port}（{this.Build}）", LogLevel.Info);
+        this.monitor.Log($"AgentControl 桥监听 127.0.0.1:{port}（{this.Build}）", LogLevel.Info);
     }
 
     /// <summary>桥构建标识，随响应一起返回。</summary>
@@ -143,14 +142,11 @@ internal sealed class BridgeServer : IDisposable
             return Error(null, "invalid_request", $"请求不是合法 JSON：{error.Message}");
         }
 
-        var op = request.Value<string>("op");
-        if (op != "observe")
-        {
-            // 唯一允许的操作是观测；observe 以外的任何名称都不进入游戏线程。
-            return Error(op, "unsupported_op", "本桥只接受 observe 观测请求，不接受任何写入或控制操作");
-        }
+        var op = request["op"]?.Type == JTokenType.String ? (string?)request["op"] : null;
+        if (op != "observe" && !Control.Supports(op))
+            return Error(op, "unsupported_op", "未知的桥操作");
 
-        if (!this.HasValidTargets(request, out string targetError))
+        if (op == "observe" && !this.HasValidTargets(request, out string targetError))
             return Error(op, "invalid_request", targetError);
 
         try

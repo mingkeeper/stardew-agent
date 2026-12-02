@@ -7,17 +7,17 @@ using StardewValley;
 namespace AgentControl;
 
 /// <summary>
-/// 只读观测模组的入口。
+/// 游戏线程上的观测与控制入口。
 ///
 /// * 载入存档时生成新的 <c>session_id</c>，返回标题时清空；每个采样序号 <c>seq</c>
 ///   在会话内单调递增。字段、会话与序号都来自同一次 <c>UpdateTicked</c>。
 /// * 网络与 JSON 在后台任务里；游戏线程只在更新回调里取一条待处理请求并采样。
-/// * 不含任何写入通道：没有移动、使用道具、菜单操作或存档写入的代码路径。
 /// </summary>
 public sealed class ModEntry : Mod
 {
     private readonly ConcurrentQueue<PendingSample> pending = new();
-    private readonly Queue<int> recentSeq = new();
+    private readonly Control control = new();
+    private SButton takeoverButton;
 
     private BridgeServer? server;
     private string? sessionId;
@@ -28,6 +28,8 @@ public sealed class ModEntry : Mod
     public override void Entry(IModHelper helper)
     {
         ModConfig config = helper.ReadConfig<ModConfig>();
+        this.takeoverButton = config.TakeoverButton;
+        helper.Events.Input.ButtonPressed += this.OnButtonPressed;
 
         helper.Events.GameLoop.SaveLoaded += this.OnSaveLoaded;
         helper.Events.GameLoop.ReturnedToTitle += this.OnReturnedToTitle;
@@ -41,7 +43,7 @@ public sealed class ModEntry : Mod
         catch (Exception error)
         {
             // 端口被占用等情况：只记录，不阻止游戏启动，也不尝试其它端口。
-            this.Monitor.Log($"AgentControl 只读桥未启动：{error.Message}", LogLevel.Error);
+            this.Monitor.Log($"AgentControl 桥未启动：{error.Message}", LogLevel.Error);
         }
     }
 
@@ -53,6 +55,7 @@ public sealed class ModEntry : Mod
             this.Helper.Events.GameLoop.SaveLoaded -= this.OnSaveLoaded;
             this.Helper.Events.GameLoop.ReturnedToTitle -= this.OnReturnedToTitle;
             this.Helper.Events.GameLoop.UpdateTicked -= this.OnUpdateTicked;
+            this.Helper.Events.Input.ButtonPressed -= this.OnButtonPressed;
             this.server?.Dispose();
         }
 
@@ -64,8 +67,7 @@ public sealed class ModEntry : Mod
         // 每次载入存档都是新会话：旧会话的响应不能被当成当前存档的证据。
         this.sessionId = Guid.NewGuid().ToString("N");
         this.seq = 0;
-        lock (this.recentSeq)
-            this.recentSeq.Clear();
+        this.control.Reset();
         this.Monitor.Log($"AgentControl 会话 {this.sessionId} 开始（存档 {Game1.uniqueIDForThisGame}）", LogLevel.Info);
     }
 
@@ -74,15 +76,23 @@ public sealed class ModEntry : Mod
         this.Monitor.Log($"AgentControl 会话 {this.sessionId ?? "(无)"} 结束（返回标题）", LogLevel.Info);
         this.sessionId = null;
         this.seq = 0;
-        lock (this.recentSeq)
-            this.recentSeq.Clear();
+        this.control.Reset();
         this.FailPending("save_not_loaded", "已返回标题，没有载入中的存档");
+    }
+
+    private void OnButtonPressed(object? sender, ButtonPressedEventArgs e)
+    {
+        if (e.Button == this.takeoverButton && Context.IsWorldReady)
+            this.control.Cancel("player_takeover", invalidateIdle: true);
     }
 
     private void OnUpdateTicked(object? sender, UpdateTickedEventArgs e)
     {
-        while (this.pending.TryDequeue(out var request))
+        this.control.ExpireLease();
+        for (int i = 0; i < 64 && this.pending.TryDequeue(out var request); i++)
         {
+            if (Environment.TickCount64 >= request.ExpiresAt)
+                continue;
             if (!Context.IsWorldReady || Game1.player is null || Game1.currentLocation is null || this.sessionId is null)
             {
                 request.Completion.TrySetResult(new SampleFailure(
@@ -94,12 +104,10 @@ public sealed class ModEntry : Mod
 
             try
             {
-                int sequence = ++this.seq;
-                lock (this.recentSeq)
+                if ((string?)request.Request["op"] != "observe")
                 {
-                    this.recentSeq.Enqueue(sequence);
-                    while (this.recentSeq.Count > 3)
-                        this.recentSeq.Dequeue();
+                    request.Completion.TrySetResult(this.control.Handle(request.Request, this.sessionId));
+                    continue;
                 }
 
                 object payload = Sampler.Sample(
@@ -108,7 +116,8 @@ public sealed class ModEntry : Mod
                     request.Request,
                     this.bridgeBuild,
                     this.sessionId,
-                    sequence
+                    ++this.seq,
+                    this.control.Epoch
                 );
                 request.Completion.TrySetResult(payload);
             }
@@ -117,6 +126,15 @@ public sealed class ModEntry : Mod
                 this.Monitor.Log($"AgentControl 采样失败：{error}", LogLevel.Error);
                 request.Completion.TrySetResult(new SampleFailure("sample_error", $"采样失败：{error.GetType().Name}"));
             }
+        }
+        try
+        {
+            this.control.Tick();
+        }
+        catch (Exception error)
+        {
+            this.control.Cancel("action_error");
+            this.Monitor.Log($"AgentControl 动作异常：{error}", LogLevel.Error);
         }
     }
 
@@ -141,6 +159,8 @@ public sealed class ModEntry : Mod
         public PendingSample(JObject request) => this.Request = request;
 
         public JObject Request { get; }
+
+        public long ExpiresAt { get; } = Environment.TickCount64 + 5000;
 
         public TaskCompletionSource<object> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }

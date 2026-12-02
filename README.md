@@ -2,7 +2,7 @@
 
 在支持本地 MCP 的 AI 客户端里问“我在哪里，背包还剩多少防风草种子”，客户端就能调用 `stardew-mcp` 读取游戏。模型选择、对话和任务规划由客户端负责。本仓库交付 Python stdio 服务、游戏适配器和一组能单独验证的工具。
 
-**开发从本仓库的 `main` 开始。** 主线包含 DSH 的离线农场、StarDojo 适配器、AgentControl 只读模组，以及 Codex 的 MCP 入口。上一级的 `stardew-anima-main` 和 `stardew-anima-dev` 是参考项目。当前在验收真实农田的状态变化。[路线图](docs/mcp-roadmap.md) · [DSH 成果与实机记录](docs/validation/2026-12-02-t2.md)
+**开发从本仓库的 `main` 开始。** 主线包含 DSH 的离线农场、StarDojo 适配器、AgentControl 模组，以及 Codex 的 MCP 入口。上一级的 `stardew-anima-main` 和 `stardew-anima-dev` 是参考项目。P1–P3 的工具和验收记录见下文。[路线图](docs/mcp-roadmap.md) · [DSH 成果与实机记录](docs/validation/2026-12-02-t2.md)
 
 ## 连接客户端
 
@@ -39,8 +39,19 @@ $serverPath = (Resolve-Path '.venv/Scripts/stardew-mcp.exe').Path
 | --- | --- | --- |
 | `doctor` | `{}` | 所选后端的就绪情况。真实模式分别报告游戏进程、桥连接、存档和可见字段。 |
 | `observe` | `{}` 或 `{"targets":[{"map_id":"Farm","x":64,"y":16}]}` | 农夫、游戏时间、背包、附近地块及按需补读的目标格。目标使用同图绝对坐标，每次最多 16 格。`watered: null` 表示水分未知。 |
+| `move_to` | `target` | 当前地图内寻路，返回农夫实际坐标。 |
+| `stop` | 写操作公共参数 | 停止本客户端的在途操作并更新控制代次。 |
+| `farm_till` | `target` | 用基础锄头锄一格并读回耕地标志。 |
+| `farm_plant` | `target`、`seed_id: "(O)472"` | 春季播一颗防风草种子，核对作物与种子总数。 |
+| `farm_water` | `target` | 用基础水壶浇一格，读回湿润状态与水量。 |
 
-这两个工具都是只读的。DSH 的实机记录证明游戏桥读到了专用测试农场、玩家位置和种子。自动回归另外验证 MCP 能取得 AgentControl 返回的快照与构建标识。开发从 P1-01 的真实地块基线开始，P3 交付能种好三株防风草的首个可玩版本。[当前阶段任务](docs/mcp-roadmap.md#p1) · [MVP 验收](docs/mcp-roadmap.md#p3) · [AI 开发手册](AGENTS.md)
+写操作还需传入最近一次 `observe` 返回的 `session_id`、`control_epoch`，以及宿主为这次动作生成的 `operation_id`。结果不明时用同一个编号和原参数重试。下一格或下一种动作使用新编号。游戏中按 **F8** 可接管，接管键可在模组的 `config.json` 中通过 `TakeoverButton` 修改。停止、接管或控制权过期后重新观测。
+
+`fake` 在同一个 MCP 进程内保留农场状态。实机写操作需要 **AgentControl 0.2.0** 和单人存档。StarDojo 提供只读观测。可从以下提示开始。
+
+> 在农场附近选三块可达、可耕、没有作物的地，逐格锄地、种防风草并浇水。保留第四块作对照。最后读取四块地和背包，列出完成格、剩余格和种子消耗。
+
+[可复跑的 MVP 验收](docs/validation/p1-p3-mvp.md)
 
 ## CLI 诊断与测试
 

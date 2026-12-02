@@ -104,14 +104,13 @@ def test_live_observe_targets_reads_specific_tile(
     assert any(t.same_frame for t in with_target.tiles)
 
 
-def test_live_capabilities_do_not_claim_write_actions(
-    live_backend: LiveBackend,
-) -> None:
+def test_live_capabilities_match_bridge_handshake(live_backend: LiveBackend) -> None:
+    live_backend.observe()
     capabilities = live_backend.capabilities()
-    assert capabilities.supports("observe") is True
-    # 动作类通道属于 T3；只读阶段不能声明可用。
-    for command in ("acquire", "submit", "stop"):
-        assert capabilities.supports(command) is False
+    assert capabilities.supports("observe")
+    supported = isinstance(live_backend, AgentControlBackend) and live_backend.control_supported
+    for command in ("submit", "stop", "move_to", "farm_till", "farm_plant", "farm_water"):
+        assert capabilities.supports(command) == supported
 
 
 def test_live_doctor_lists_field_gaps(live_backend: LiveBackend, ready_report) -> None:

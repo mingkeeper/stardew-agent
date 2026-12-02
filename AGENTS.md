@@ -25,7 +25,7 @@ git diff --cached --stat
 | MCP 入口、工具描述与返回格式 | `src/stardew_agent/mcp_server.py` | 通过 stdio 完成握手、工具发现和调用。游戏未就绪时客户端仍能取得诊断。 |
 | 玩法工具与动作执行（按需新建） | `src/stardew_agent/skills/` | 稳定名称、参数 Schema、前置条件、动作后态、失败原因 |
 | 读游戏、坐标转换、发送输入 | `src/stardew_agent/backends/` | 真实和假后端遵守同一接口，上游协议和版本差异在此处理 |
-| 游戏内的只读模组 | `mods/AgentControl/` | 一次游戏更新内采集目标格、背包、农夫和会话标识。控制与接管属于后续任务。 |
+| 游戏内观测与控制模组 | `mods/AgentControl/` | 一次游戏更新内采集目标格、背包、农夫和会话标识。同图移动和单格耕作由游戏线程执行，返回可核对的操作回执。 |
 | 游戏资料与中文名称 | `src/stardew_agent/knowledge/` | 记录稳定 ID、来源和版本，当天状态取自当前观测 |
 | 命令行调试 | `src/stardew_agent/cli.py` | 使用同一后端检查游戏侧读数与错误，便于定位协议问题 |
 | 验证样例 | `tests/`、`tests/fixtures/`、`tests/live/` | 合成或脱敏样例可入库，带状态变化的实测从专用存档开始 |

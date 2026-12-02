@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 from collections.abc import Sequence
 from typing import Any
 
@@ -13,8 +14,13 @@ from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
 from . import __version__
-from .backends import BRIDGES, create_backend
-from .contracts import BackendError, DoctorStatus, TileRef, build_observation_envelope
+from .backends import BRIDGES, DEFAULT_BRIDGE, create_backend
+from .backends.agentcontrol import BRIDGE_ENV
+from .contracts import (
+    ActionBackend, BackendError, DoctorStatus, GameBackend, TileRef, WRITE_COMMANDS,
+    build_observation_envelope,
+)
+from .skills.farming import run_action
 
 TOOLS = (
     types.Tool(
@@ -52,6 +58,36 @@ TOOLS = (
 )
 
 
+def _action_tool(name: str, description: str) -> types.Tool:
+    properties = {
+        "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "control_epoch": {"type": "integer", "minimum": 0, "maximum": 2147483647},
+        "operation_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    }
+    if name != "stop":
+        properties["target"] = TOOLS[0].inputSchema["properties"]["targets"]["items"]
+    if name == "farm_plant":
+        properties["seed_id"] = {"type": "string", "minLength": 1, "maxLength": 128}
+    return types.Tool(
+        name=name,
+        description=description + "。从 observe 传入 session_id、control_epoch；重试保持 operation_id 和参数一致。",
+        inputSchema={
+            "type": "object", "properties": properties, "required": list(properties),
+            "additionalProperties": False,
+        },
+        annotations=types.ToolAnnotations(readOnlyHint=False, idempotentHint=True),
+    )
+
+
+ACTION_TOOLS = (
+    _action_tool("move_to", "在当前地图走到指定格"),
+    _action_tool("stop", "停止本 MCP 客户端的操作并释放控制权"),
+    _action_tool("farm_till", "在农场使用基础锄头锄一格"),
+    _action_tool("farm_plant", "在已耕空地播一颗防风草种子，seed_id 用 (O)472"),
+    _action_tool("farm_water", "用基础水壶浇一格，已湿润时直接返回"),
+)
+
+
 def _result(payload: dict[str, Any], *, is_error: bool = False) -> types.CallToolResult:
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
@@ -60,26 +96,7 @@ def _result(payload: dict[str, Any], *, is_error: bool = False) -> types.CallToo
     )
 
 
-def _call(
-    backend_name: str, name: str, arguments: dict[str, Any], bridge: str | None
-) -> types.CallToolResult:
-    if name not in ("observe", "doctor"):
-        raise ValueError(f"未知工具 {name!r}")
-
-    # 在调用时读取配置，游戏未启动或端口配置有误时客户端也能发现工具。
-    try:
-        backend = create_backend(backend_name, bridge=bridge)
-    except ValueError as error:
-        return _result(
-            {
-                "backend": backend_name,
-                "ok": False,
-                "status": DoctorStatus.CONFIG_INVALID.value,
-                "message": str(error),
-            },
-            is_error=name != "doctor",
-        )
-
+def _call(backend: GameBackend, name: str, arguments: dict[str, Any]) -> types.CallToolResult:
     if name == "doctor":
         if hasattr(backend, "doctor"):
             return _result(backend.doctor().to_dict())
@@ -127,14 +144,33 @@ def _call(
 
 async def serve(backend_name: str, bridge: str | None = None) -> None:
     server = Server("stardew-mcp", version=__version__)
+    selected_bridge = bridge or os.environ.get(BRIDGE_ENV) or DEFAULT_BRIDGE
+    backend = None
+    config_error = None
+    try:
+        backend = create_backend(backend_name, bridge=bridge)
+    except ValueError as error:
+        config_error = str(error)
+    offers_actions = backend_name == "fake" or selected_bridge == "agentcontrol"
 
     @server.list_tools()
     async def list_tools() -> list[types.Tool]:
-        return list(TOOLS)
+        return list((*TOOLS, *ACTION_TOOLS) if offers_actions else TOOLS)
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
-        return await asyncio.to_thread(_call, backend_name, name, arguments, bridge)
+        if backend is None:
+            return _result({
+                "backend": backend_name, "ok": False, "status": "config_invalid",
+                "message": config_error,
+            }, is_error=name != "doctor")
+        if name in WRITE_COMMANDS:
+            if not offers_actions or not isinstance(backend, ActionBackend):
+                return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
+            receipt = await run_action(backend, name, arguments)
+            return _result({"backend": backend.name, **receipt},
+                           is_error=receipt["status"] != "succeeded")
+        return await asyncio.to_thread(_call, backend, name, arguments)
 
     async with stdio_server() as (reader, writer):
         await server.run(reader, writer, server.create_initialization_options())

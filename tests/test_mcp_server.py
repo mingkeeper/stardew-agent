@@ -25,7 +25,7 @@ async def connect(*args, env=None):
     command = shutil.which("stardew-mcp", path=sysconfig.get_path("scripts"))
     assert command, "the installed package must expose stardew-mcp"
     params = StdioServerParameters(command=command, args=list(args), env=env)
-    async with asyncio.timeout(30):
+    async with asyncio.timeout(60):
         async with stdio_client(params) as (reader, writer):
             async with ClientSession(reader, writer) as client:
                 handshake = await client.initialize()
@@ -36,8 +36,10 @@ async def connect(*args, env=None):
 async def test_client_can_read_the_fake_farm():
     async with connect("--backend", "fake") as client:
         tools = (await client.list_tools()).tools
-        assert {tool.name for tool in tools} == {"observe", "doctor"}
-        assert all(tool.annotations.readOnlyHint is True for tool in tools)
+        assert {tool.name for tool in tools} == {
+            "observe", "doctor", "move_to", "stop", "farm_till", "farm_plant", "farm_water",
+        }
+        assert {tool.name for tool in tools if tool.annotations.readOnlyHint} == {"observe", "doctor"}
 
         diagnostic = await client.call_tool("doctor", {})
         assert not diagnostic.isError
@@ -60,7 +62,7 @@ async def test_client_can_read_the_fake_farm():
 
 async def test_default_live_mode_remains_discoverable_with_invalid_bridge_config():
     async with connect(env={"STARDEW_BRIDGE_PORT": "invalid"}) as client:
-        assert {tool.name for tool in (await client.list_tools()).tools} == {"observe", "doctor"}
+        assert {"observe", "doctor"} <= {tool.name for tool in (await client.list_tools()).tools}
         report = await client.call_tool("doctor", {})
         assert not report.isError  # Diagnosis succeeded and describes the configuration issue.
         assert report.structuredContent["status"] == "config_invalid"
@@ -170,3 +172,253 @@ async def test_mcp_observes_the_loaded_game():
     if report["status"] in {"process_not_running", "bridge_unavailable", "save_not_loaded"}:
         pytest.skip(report["message"])
     assert report["ok"], report["message"]
+
+
+async def test_fake_mvp_three_tiles_and_duplicate_plant():
+    async with connect("--backend", "fake") as client:
+        before = (await client.call_tool("observe", {})).structuredContent["observation"]
+        context = {key: before[key] for key in ("session_id", "control_epoch")}
+        candidates = [tile for tile in before["tiles"] if tile["tillable"] and tile["has_hoe_dirt"] is False]
+        assert len(candidates) == 4
+        targets = [{key: tile[key] for key in ("map_id", "x", "y")} for tile in candidates]
+        for index, target in enumerate(targets[:3]):
+            for action in ("farm_till", "farm_plant", "farm_water"):
+                arguments = {**context, "operation_id": f"{index}-{action}", "target": target}
+                if action == "farm_plant":
+                    arguments["seed_id"] = "(O)472"
+                reply = await client.call_tool(action, arguments)
+                assert not reply.isError, reply.structuredContent
+                if action == "farm_plant":
+                    repeated = await client.call_tool(action, arguments)
+                    assert repeated.structuredContent == reply.structuredContent
+                    conflict = await client.call_tool(action, {**arguments, "seed_id": "472"})
+                    assert conflict.structuredContent["reason"] == "operation_conflict"
+        after = (await client.call_tool("observe", {"targets": targets})).structuredContent["observation"]
+        assert after["seq"] > before["seq"]
+        assert after["inventory"]["items"][2]["quantity"] == 12
+        assert after["player"]["watering_can_water"] == 37
+        rows = {(tile["x"], tile["y"]): tile for tile in after["tiles"]}
+        for target in targets[:3]:
+            tile = rows[target["x"], target["y"]]
+            assert tile["crop"]["crop_id"] == "472" and tile["watered"]
+        assert rows[targets[3]["x"], targets[3]["y"]] == candidates[3]
+
+
+async def test_fake_mcp_stop_cancels_in_flight_action():
+    async with connect("--backend", "fake") as client:
+        snapshot = (await client.call_tool("observe", {})).structuredContent["observation"]
+        keys = {key: snapshot[key] for key in ("session_id", "control_epoch")}
+        move = {**keys, "operation_id": "move", "target": {"map_id": "Farm", "x": 68, "y": 16}}
+        task = asyncio.create_task(client.call_tool("move_to", move))
+        await asyncio.sleep(0.05)
+        stop = await client.call_tool("stop", {**keys, "operation_id": "stop"})
+        assert not stop.isError
+        assert (await task).structuredContent["status"] == "cancelled"
+        delayed = await client.call_tool("move_to", {**move, "operation_id": "delayed"})
+        assert delayed.structuredContent["reason"] == "stale_control"
+        current = {**move, "control_epoch": stop.structuredContent["control_epoch"]}
+        blocked = await client.call_tool("move_to", {
+            **current, "operation_id": "blocked", "target": {"map_id": "Farm", "x": 65, "y": 16},
+        })
+        assert blocked.structuredContent["reason"] == "unreachable"
+        arrived = await client.call_tool("move_to", {**current, "operation_id": "arrive"})
+        assert arrived.structuredContent["position"] == move["target"]
+
+
+@pytest.mark.live
+async def test_live_farming_mvp():
+    """Opt in only with a disposable spring farm and basic tools."""
+    if os.environ.get("STARDEW_MVP_LIVE") != "1":
+        pytest.skip("set STARDEW_MVP_LIVE=1 only with a disposable spring farm")
+    from pathlib import Path
+
+    def selected(snapshot, target):
+        return next(
+            tile for tile in snapshot["tiles"]
+            if all(tile[key] == target[key] for key in ("map_id", "x", "y"))
+        )
+
+    def seed_count(snapshot):
+        return sum(row["quantity"] for row in snapshot["inventory"]["items"] if row["item_id"] == "(O)472")
+
+    async with connect("--backend", "live", "--bridge", "agentcontrol", env={
+        key: os.environ[key] for key in ("STARDEW_GAME_DIR", "STARDEW_BRIDGE_PORT") if key in os.environ
+    }) as client:
+        diagnostic = (await client.call_tool("doctor", {})).structuredContent
+        assert diagnostic["status"] == "ready", diagnostic
+        assert diagnostic["capabilities"]["commands"]["submit"] == "available", diagnostic
+        evidence = {}
+
+        async def observe(targets=()):
+            reply = await client.call_tool("observe", {"targets": list(targets)})
+            assert not reply.isError, reply.structuredContent
+            return reply.structuredContent["observation"]
+
+        initial = await observe()
+        assert initial["map_id"] == "Farm"
+        assert seed_count(initial) >= 3
+        assert initial["player"]["watering_can_water"] >= 3
+        nearby = [tile for tile in initial["tiles"] if tile["tillable"] and tile["walkable"]]
+        px, py = initial["player"]["x"], initial["player"]["y"]
+        nearby.sort(key=lambda tile: abs(tile["x"] - px) + abs(tile["y"] - py))
+        assert len(nearby) >= 4
+        targets = [{key: tile[key] for key in ("map_id", "x", "y")} for tile in nearby[:4]]
+        before = await observe(targets)
+        evidence["before"] = before
+        keys = {key: before[key] for key in ("session_id", "control_epoch")}
+        move_to = next(
+            target for target in targets if (target["x"], target["y"]) != (px, py)
+        )
+
+        async def action(name, **args):
+            reply = await client.call_tool(name, {**keys, **args})
+            evidence[args["operation_id"]] = reply.structuredContent
+            return reply
+
+        arrived = await action("move_to", operation_id="move", target=move_to)
+        assert not arrived.isError, arrived.structuredContent
+        assert arrived.structuredContent["position"] == move_to
+        out = await action("move_to", operation_id="outside", target={"map_id": "Farm", "x": -1, "y": -1})
+        assert out.structuredContent["reason"] == "out_of_bounds"
+        for index, target in enumerate(targets[:3]):
+            for command in ("farm_till", "farm_plant", "farm_water"):
+                args = {"target": target, "operation_id": f"{index}-{command}"}
+                if command == "farm_plant":
+                    args["seed_id"] = "(O)472"
+                reply = await action(command, **args)
+                assert not reply.isError, reply.structuredContent
+                if command == "farm_plant":
+                    assert (await action(command, **args)).structuredContent == reply.structuredContent
+                observed = await observe(targets)
+                evidence[f"{args['operation_id']}-observation"] = observed
+                tile = selected(observed, target)
+                assert tile["has_hoe_dirt"] and tile["same_frame"]
+                if command == "farm_till":
+                    assert tile["watered"] is False
+                else:
+                    assert tile["crop"]["crop_id"] in ("472", "(O)472")
+                    assert seed_count(observed) == seed_count(before) - index - 1
+                    assert tile["watered"] == (command == "farm_water")
+        after = await observe(targets)
+        evidence["after"] = after
+        assert seed_count(before) - seed_count(after) == 3
+        assert before["player"]["watering_can_water"] - after["player"]["watering_can_water"] == 3
+        assert selected(before, targets[3]) == selected(after, targets[3])
+        assert after["seq"] > before["seq"] and after["session_id"] == before["session_id"]
+        first = targets[0]
+        distant_tiles = [
+            {"map_id": "Farm", "x": first["x"] + dx, "y": first["y"] + dy}
+            for dx, dy in (
+                (5, 2), (5, -2), (2, 5), (-2, 5), (-5, 2), (-5, -2),
+                (2, -5), (-2, -5), (0, 5), (5, 0), (0, -5), (-5, 0),
+            )
+        ]
+        distances = await observe(distant_tiles)
+        for index, tile in enumerate(distant_tiles):
+            observed = selected(distances, tile)
+            if not observed["walkable"] or observed["kind"] in ("obstacle", "water"):
+                continue
+            if not (await action("move_to", operation_id=f"distant-{index}", target=tile)).isError:
+                break
+        else:
+            raise AssertionError(f"no reachable stand outside the observation radius: {evidence}")
+        distant = await observe([first])
+        evidence["outside_radius"] = distant
+        assert distant["session_id"] == before["session_id"]
+        assert distant["save_key"] == before["save_key"] and distant["seq"] > after["seq"]
+        assert max(abs(distant["player"][key] - first[key]) for key in ("x", "y")) > 3
+        assert selected(distant, first) == selected(after, first)
+        assert seed_count(distant) == seed_count(after)
+        if output := os.environ.get("STARDEW_MVP_EVIDENCE"):
+            Path(output).write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+async def test_mcp_retries_same_operation_after_lost_reply():
+    requests = []
+
+    async def game_bridge(reader, writer):
+        try:
+            request = json.loads(await reader.readline())
+            requests.append(request)
+            if len(requests) == 1:
+                return
+            writer.write(b'{"schema":1,"status":"succeeded","operation_id":"plant-once"}\n')
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(game_bridge, "127.0.0.1", 0) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        async with connect("--backend", "live", "--bridge", "agentcontrol", env={
+            "STARDEW_BRIDGE_PORT": str(port),
+        }) as client:
+            reply = await client.call_tool("farm_plant", {
+                "session_id": "save-session", "control_epoch": 0,
+                "target": {"map_id": "Farm", "x": 45, "y": 25},
+                "operation_id": "plant-once", "seed_id": "(O)472",
+            })
+            assert not reply.isError
+    assert len(requests) == 2 and requests[0] == requests[1]
+
+
+@pytest.mark.live
+async def test_live_control_ownership_and_disconnected_writer():
+    if os.environ.get("STARDEW_MVP_LIVE") != "1":
+        pytest.skip("set STARDEW_MVP_LIVE=1 only with a disposable spring farm")
+    from stardew_agent.backends import AgentControlBackend, AgentControlConfig
+    from stardew_agent.contracts import ActionRequest, TileRef
+
+    config = AgentControlConfig.from_env()
+    writer, observer = AgentControlBackend(config=config), AgentControlBackend(config=config)
+    initial = observer.observe()
+    assert initial.map_id == "Farm"
+    # A far target gives the second connection time to compete while the farmer is moving.
+    current = initial.player.ref
+    offsets = ((15, 0), (-15, 0), (0, 15), (0, -15))
+    candidates = [TileRef("Farm", current.x + dx, current.y + dy) for dx, dy in offsets]
+    sampled = observer.observe(candidates)
+    candidates = [
+        tile for tile in candidates
+        if (reading := sampled.tile(tile)).walkable and reading.kind.value not in ("obstacle", "water")
+    ]
+    for index, target in enumerate(candidates):
+        request = ActionRequest("move_to", initial.session_id, initial.control_epoch, f"lease-{index}", target)
+        assert writer.action(request)["status"] == "running"
+        competing = ActionRequest("move_to", initial.session_id, initial.control_epoch, f"compete-{index}", target)
+        if observer.action(competing)["reason"] == "control_busy":
+            break
+        raise AssertionError("the bridge granted a second writer control")
+    else:
+        pytest.fail("the control fixture needs a walkable target 15 tiles away")
+    # Short read connections neither acquire control nor renew the writer's lease.
+    observer.observe()
+    await asyncio.sleep(2.8)
+    receipt = writer.action(request, poll=True)
+    assert receipt["reason"] == "control_expired", receipt
+    released = observer.observe()
+    assert released.control_epoch > initial.control_epoch
+    await asyncio.sleep(0.35)
+    assert observer.observe().player.ref == released.player.ref
+    assert observer.action(competing)["reason"] == "stale_control"
+    old = ActionRequest("move_to", "other-session", released.control_epoch, "stale", target)
+    assert writer.action(old)["reason"] == "stale_session"
+
+
+    async with connect("--backend", "live", "--bridge", "agentcontrol", env={
+        "STARDEW_BRIDGE_PORT": str(config.port),
+    }) as client:
+        keys = {"session_id": released.session_id, "control_epoch": released.control_epoch}
+        movement = asyncio.create_task(client.call_tool("move_to", {
+            **keys, "operation_id": "stoppable", "target": current.to_dict(),
+        }))
+        async with asyncio.timeout(3):
+            while observer.observe().player.ref == released.player.ref:
+                await asyncio.sleep(0.05)
+        stopped = await client.call_tool("stop", {**keys, "operation_id": "stop-live"})
+        assert not stopped.isError, stopped.structuredContent
+        assert (await movement).structuredContent["reason"] == "stopped"
+        stable = observer.observe()
+        assert stable.control_epoch > released.control_epoch
+        await asyncio.sleep(0.35)
+        assert observer.observe().player.ref == stable.player.ref

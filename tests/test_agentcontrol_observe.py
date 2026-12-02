@@ -664,3 +664,29 @@ def test_field_report_lists_gaps_without_inventing_fields() -> None:
     assert "menu" in missing
     assert "tiles.watered" in missing
     assert any(gap.startswith("tiles.watered:") for gap in gaps)
+
+
+def test_p1_target_fields_and_seed_stack_totals():
+    from stardew_agent.backends.agentcontrol import _parse_tile
+    from stardew_agent.contracts import Inventory, InventoryItem
+
+    target = {"map_id": "Farm", "x": 45, "y": 25}
+    for fields, expected in [
+        ({"in_bounds": True, "has_hoe_dirt": False}, (True, False, None)),
+        ({"in_bounds": True, "has_hoe_dirt": True, "watered": False}, (True, True, False)),
+        ({"in_bounds": True, "has_hoe_dirt": True, "watered": True}, (True, True, True)),
+        ({"in_bounds": False}, (False, None, None)),
+        ({}, (None, None, None)),
+    ]:
+        tile = _parse_tile({**target, **fields}).to_dict()
+        assert (tile["in_bounds"], tile["has_hoe_dirt"], tile["watered"]) == expected
+
+    stacks = (
+        InventoryItem("472", "Parsnip Seeds", 3, 0),
+        InventoryItem("(O)472", "Parsnip Seeds", 12, 1),
+        InventoryItem("(BC)472", "Other Item", 7, 2),
+    )
+    assert Inventory(stacks).quantity_of("(O)472") == 15
+    assert Inventory(stacks).quantity_of("472", object_item=True) == 15
+    assert Inventory(stacks).quantity_of("472") == 3
+    assert Inventory((*stacks, InventoryItem("(O)472", "Unknown", None))).quantity_of("(O)472") is None

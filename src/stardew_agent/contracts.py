@@ -109,6 +109,8 @@ class Tile:
     crop: Crop | None = None
     same_frame: bool = True
     placeable: bool | None = None
+    has_hoe_dirt: bool | None = None
+    in_bounds: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -120,6 +122,8 @@ class Tile:
             "crop": None if self.crop is None else self.crop.to_dict(),
             "placeable": self.placeable,
             "same_frame": self.same_frame,
+            "has_hoe_dirt": self.has_hoe_dirt,
+            "in_bounds": self.in_bounds,
         }
 
 
@@ -165,12 +169,17 @@ class Inventory:
                 return item
         return None
 
-    def quantity_of(self, item_id: str) -> int | None:
-        """按 ID 查数量；没有该 ID 返回 0，条目存在但数量未知返回 ``None``。"""
-        item = self.find(item_id)
-        if item is None:
-            return 0
-        return item.quantity
+    def quantity_of(self, item_id: str, *, object_item: bool = False) -> int | None:
+        """合计所有匹配栏位。仅在物品类别明确时兼容未限定的 Object ID。"""
+        ids = {item_id}
+        if object_item or item_id.startswith("(O)"):
+            raw = item_id.removeprefix("(O)")
+            if not raw.startswith("("):
+                ids.update((raw, f"(O){raw}"))
+        quantities = [item.quantity for item in self.items if item.item_id in ids]
+        if None in quantities:
+            return None
+        return sum(quantity for quantity in quantities if quantity is not None)
 
     def to_dict(self) -> dict[str, Any]:
         return {"items": [item.to_dict() for item in self.items]}
@@ -187,6 +196,8 @@ class PlayerState:
     ref: TileRef
     facing: Facing | None
     energy: float | None = None
+    current_tool_slot: int | None = None
+    watering_can_water: int | None = None
 
     def __post_init__(self) -> None:
         if self.farmer_id == "":
@@ -198,6 +209,8 @@ class PlayerState:
             **self.ref.to_dict(),
             "facing": None if self.facing is None else self.facing.value,
             "energy": self.energy,
+            "current_tool_slot": self.current_tool_slot,
+            "watering_can_water": self.watering_can_water,
         }
 
 
@@ -387,6 +400,36 @@ class DoctorReport:
             if self.observation is None
             else self.observation.to_dict(),
         }
+
+
+WRITE_COMMANDS = ("move_to", "stop", "farm_till", "farm_plant", "farm_water")
+
+
+@dataclass(frozen=True, slots=True)
+class ActionRequest:
+    command: str
+    session_id: str
+    control_epoch: int
+    operation_id: str
+    target: TileRef | None = None
+    seed_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "op": self.command,
+            "session_id": self.session_id,
+            "control_epoch": self.control_epoch,
+            "operation_id": self.operation_id,
+            "target": self.target.to_dict() if self.target else None,
+            "seed_id": self.seed_id,
+        }
+
+
+@runtime_checkable
+class ActionBackend(Protocol):
+    def action(self, request: ActionRequest, *, poll: bool = False) -> dict[str, Any]:
+        """提交一次写操作，或查询并续租在途操作。"""
+        ...
 
 
 @runtime_checkable

@@ -3,6 +3,7 @@ using Newtonsoft.Json.Linq;
 using StardewModdingAPI;
 using StardewValley;
 using StardewValley.TerrainFeatures;
+using StardewValley.Tools;
 
 namespace AgentControl;
 
@@ -23,7 +24,7 @@ internal static class Sampler
 {
     private static readonly string[] FacingNames = ["up", "right", "down", "left"];
 
-    public static object Sample(GameLocation location, Farmer player, JObject request, string bridgeBuild, string sessionId, int seq)
+    public static object Sample(GameLocation location, Farmer player, JObject request, string bridgeBuild, string sessionId, int seq, int controlEpoch)
     {
         int radius = ClampRadius(request.Value<int?>("radius") ?? 2);
         int maxX = location.Map.Layers[0].LayerWidth;
@@ -93,6 +94,8 @@ internal static class Sampler
             ok = true,
             bridge = bridgeBuild,
             session_id = sessionId,
+            control_epoch = controlEpoch,
+            action_protocol = Context.IsMultiplayer ? 0 : 1,
             seq,
             save_key = Game1.uniqueIDForThisGame.ToString(),
             sampled_utc = DateTime.UtcNow.ToString("O"),
@@ -111,6 +114,8 @@ internal static class Sampler
                 energy = (double)player.Stamina,
                 max_energy = player.MaxStamina,
                 current_tool_slot = player.CurrentToolIndex,
+                watering_can_water = (player.CurrentTool as WateringCan)?.WaterLeft
+                    ?? player.Items.OfType<WateringCan>().FirstOrDefault(can => can.UpgradeLevel == 0)?.WaterLeft,
             },
             game_date = Game1.Date is null ? null : new
             {

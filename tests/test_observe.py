@@ -86,3 +86,36 @@ def test_fake_observe_is_reproducible(capsys: pytest.CaptureFixture[str]) -> Non
     direct = FakeBackend().observe().to_dict()
     assert direct["tiles"] == first["observation"]["tiles"]
     assert direct["inventory"] == first["observation"]["inventory"]
+
+
+def test_fake_farm_preconditions_preserve_target_and_seeds():
+    from dataclasses import replace
+
+    from stardew_agent.backends.fake import FakeBackend
+    from stardew_agent.contracts import ActionRequest, Inventory, TileRef
+
+    backend = FakeBackend()
+    target = TileRef("Farm", 64, 16)
+    start = backend.observe()
+    player, inventory = backend.player, backend.inventory
+
+    def act(command, operation_id):
+        request = ActionRequest(command, start.session_id, start.control_epoch, operation_id, target)
+        assert backend.action(request)["status"] == "running"
+        return backend.action(request, poll=True)
+
+    backend.inventory = Inventory()
+    assert act("farm_till", "no-tool")["reason"] == "tool_missing"
+    backend.inventory = inventory
+    backend.menu = "InventoryPage"
+    assert act("farm_till", "menu")["reason"] == "player_busy"
+    backend.menu = None
+    backend.player = replace(player, energy=0)
+    assert act("farm_till", "tired")["reason"] == "energy_low"
+    assert backend.observe().tile(target) == start.tile(target)
+    backend.player = replace(player, watering_can_water=0)
+    assert act("farm_till", "till")["status"] == "succeeded"
+    assert act("farm_water", "empty")["reason"] == "water_empty"
+    after = backend.observe()
+    assert after.tile(target).watered is False
+    assert after.inventory.quantity_of("(O)472") == 15

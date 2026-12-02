@@ -19,6 +19,8 @@
 
 from __future__ import annotations
 
+from uuid import uuid4
+
 import json
 import os
 import re
@@ -30,7 +32,9 @@ from typing import Any
 
 from .. import SCHEMA_VERSION
 from ..contracts import (
+    ActionRequest,
     BackendError,
+    WRITE_COMMANDS,
     CapabilitySet,
     CapabilityStatus,
     Crop,
@@ -288,6 +292,8 @@ def _parse_tile(raw: Mapping[str, Any]) -> Tile | None:
         # 桥在一次更新里采齐所有格：半径内、定点目标与背包共享同一快照。
         same_frame=True,
         placeable=None,
+        has_hoe_dirt=_as_bool(raw.get("has_hoe_dirt")),
+        in_bounds=_as_bool(raw.get("in_bounds")),
     )
 
 
@@ -306,6 +312,8 @@ def _parse_player(payload: Mapping[str, Any]) -> PlayerState | None:
         ref=TileRef(map_id, x, y),
         facing=facing,
         energy=_as_float(raw.get("energy")),
+        current_tool_slot=_as_int(raw.get("current_tool_slot")),
+        watering_can_water=_as_int(raw.get("watering_can_water")),
     )
 
 
@@ -372,7 +380,7 @@ def _build_observation(payload: Mapping[str, Any]) -> Observation:
         tiles=tuple(tiles),
         session_id=_as_str(payload.get("session_id")),
         seq=_as_int(payload.get("seq")),
-        control_epoch=0,
+        control_epoch=_as_int(payload.get("control_epoch")) or 0,
         menu=menu,
     )
 
@@ -427,7 +435,7 @@ def observation_ready(observation: Observation) -> bool:
 
 @dataclass
 class AgentControlBackend:
-    """只读的 AgentControl 后端；能力表只声明 ``observe``。"""
+    """AgentControl 观测及游戏线程动作适配器。"""
 
     name: str = BACKEND_NAME
     config: AgentControlConfig = field(default_factory=AgentControlConfig)
@@ -439,6 +447,24 @@ class AgentControlBackend:
         if self.transport is None:
             self.transport = SocketTransport(self.config)
 
+    control_supported: bool = False
+    owner: str = field(default_factory=lambda: uuid4().hex)
+
+    def action(self, request: ActionRequest, *, poll: bool = False) -> dict[str, Any]:
+        response = self.transport.request({**request.to_dict(), "owner": self.owner, "poll": poll})
+        if response.get("schema") != PROTOCOL_SCHEMA:
+            raise BackendError(DoctorStatus.BRIDGE_ERROR, "protocol_mismatch", "桥协议版本不匹配")
+        if "status" not in response:
+            reason = response.get("error", "bridge_error")
+            if reason in {"sample_timeout", "bridge_error"}:
+                raise BackendError(DoctorStatus.BRIDGE_ERROR, reason, "桥未确认操作结果")
+            return {
+                "status": "failed",
+                "reason": reason,
+                "operation_id": request.operation_id,
+            }
+        return response
+
     # -- 能力 ---------------------------------------------------------
 
     def capabilities(self) -> CapabilitySet:
@@ -446,10 +472,10 @@ class AgentControlBackend:
             backend=self.name,
             commands={
                 "observe": CapabilityStatus.AVAILABLE,
-                # 写入通道属于 T3；本任务不声明可用。
                 "acquire": CapabilityStatus.MISSING,
-                "submit": CapabilityStatus.MISSING,
-                "stop": CapabilityStatus.MISSING,
+                "submit": CapabilityStatus.AVAILABLE if self.control_supported else CapabilityStatus.MISSING,
+                **{name: CapabilityStatus.AVAILABLE if self.control_supported else CapabilityStatus.MISSING
+                   for name in WRITE_COMMANDS},
             },
             schema_version=SCHEMA_VERSION,
             game_version=detect_game_version(self.config.game_dir_path()),
@@ -486,6 +512,7 @@ class AgentControlBackend:
         if build is not None and BUILD_PATTERN.match(build) is not None:
             # 能力表里显示实际构建，供 doctor/observe 一起核对。
             self.bridge_build = build
+        self.control_supported = response.get("action_protocol") == 1
         return response
 
     def observe(self, targets: Iterable[TileRef] = ()) -> Observation:
@@ -553,7 +580,7 @@ class AgentControlBackend:
             if bridge_build is not None:
                 caps = CapabilitySet(
                     backend=caps.backend,
-                    commands=caps.commands,
+                    commands=self.capabilities().commands,
                     schema_version=caps.schema_version,
                     game_version=caps.game_version,
                     bridge_build=bridge_build,
