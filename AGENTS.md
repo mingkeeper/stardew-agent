@@ -82,7 +82,7 @@ git status --short --branch
 git log -1 --oneline
 ```
 
-提交标题用 `feat:`、`fix:`、`test:` 或 `docs:` 概括本次行为。若开发环境缺少作者身份，可在单次提交时设置 `-c user.name="Stardew Agent AI" -c user.email="agent@stardew.invalid"`。一个提交只包含一个有意义的改动。交付本地分支时报告分支名和提交号。需要合入时从目标分支审查差异、运行相关场景，再按仓库实际历史合并。远端与推送目标以用户指定或已配置的仓库为准。
+提交标题用 `feat:`、`fix:`、`test:` 或 `docs:` 概括本次行为。若开发环境缺少作者身份，可在单次提交时设置 `-c user.name="Stardew Agent AI" -c user.email="agent@stardew.invalid"`。一个提交只包含一个有意义的改动。交付本地分支时报告分支名和提交号。需要合入时从目标分支审查差异、运行相关场景，再按仓库实际历史合并。远端与推送目标以用户指定或已配置的仓库为准。远端配置完成后，每次从最新的 `origin/main` 开任务分支，提交并推送任务分支，在 GitHub 建 PR。合入后更新本地 `main`，再开始下一项。
 
 ## 交接给下一个 AI
 
