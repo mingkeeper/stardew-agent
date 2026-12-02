@@ -10,7 +10,7 @@ flowchart LR
     Server -->|工具参数| Backend["游戏适配器"]
     CLI["调试 CLI"] --> Backend
     Backend --> Fake["离线示例农场"]
-    Backend <-->|本机回环连接| Game["SMAPI 游戏桥与当前农夫：AgentControl / StarDojo"]
+    Backend <-->|本机回环连接| Game["SMAPI 游戏桥（AgentControl / StarDojo）"]
 ```
 
 宿主启动 `stardew-mcp` 子进程，经 `initialize` 协商协议、通过 `tools/list` 发现工具，再用 `tools/call` 调用。标准输出承载协议消息，日志写标准错误。模型服务地址、密钥、提示词和对话历史由宿主管理。参考 stardew-anima，将动作封装成“给指定地块浇水”等玩家可以理解的工具。[MCP 传输规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [MCP 工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) · [stardew-anima](https://github.com/Oldcircle/stardew-anima)
