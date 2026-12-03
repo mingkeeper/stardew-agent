@@ -143,7 +143,7 @@ internal sealed class BridgeServer : IDisposable
         }
 
         var op = request["op"]?.Type == JTokenType.String ? (string?)request["op"] : null;
-        if (op != "observe" && !Control.Supports(op))
+        if (op is not ("observe" or "farm_snapshot" or "farm_details" or "crop_info") && !Control.Supports(op))
             return Error(op, "unsupported_op", "未知的桥操作");
 
         if (op == "observe" && !this.HasValidTargets(request, out string targetError))

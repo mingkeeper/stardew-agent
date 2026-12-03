@@ -282,6 +282,8 @@ def _parse_tile(raw: Mapping[str, Any]) -> Tile | None:
             crop_id=_as_str(crop_raw.get("seed_id")),
             name=None,
             growth_stage=_as_int(crop_raw.get("growth_stage")),
+            dead=_as_bool(crop_raw.get("dead")),
+            fully_grown=_as_bool(crop_raw.get("fully_grown")),
         )
     return Tile(
         ref=TileRef(map_id, x, y),
@@ -297,6 +299,8 @@ def _parse_tile(raw: Mapping[str, Any]) -> Tile | None:
         in_bounds=_as_bool(raw.get("in_bounds")),
         fishable=_as_bool(raw.get("fishable")),
         crab_pot=raw["crab_pot"] if isinstance(raw.get("crab_pot"), dict) else None,
+        obstacle=_as_str(raw.get("obstacle")),
+        water_source=_as_bool(raw.get("water_source")),
     )
 
 
@@ -532,6 +536,33 @@ class AgentControlBackend:
         self.control_supported = response.get("action_protocol") == 1
         extra = response.get("extra_actions")
         self.extra_actions = frozenset(name for name in extra if isinstance(name, str)) if isinstance(extra, list) else frozenset()
+        return response
+
+    def farm_snapshot(self, page_size: int = 64, cursor: str | None = None) -> dict[str, Any]:
+        request: dict[str, Any] = {"op": "farm_snapshot", "page_size": page_size}
+        if cursor is not None:
+            request["cursor"] = cursor
+        return self._farm_query(request)
+
+    def farm_details(self, section: str) -> dict[str, Any]:
+        return self._farm_query({"op": "farm_details", "section": section})
+
+    def crop_info(self, seed_id: str) -> dict[str, Any]:
+        return self._farm_query({"op": "crop_info", "seed_id": seed_id})
+
+    def _farm_query(self, request: dict[str, Any]) -> dict[str, Any]:
+        response = self.transport.request(request)
+        if _as_int(response.get("schema")) != PROTOCOL_SCHEMA:
+            raise BackendError(DoctorStatus.BRIDGE_ERROR, "protocol_mismatch", "桥协议版本不匹配")
+        if response.get("ok") is not True:
+            reason = _as_str(response.get("error")) or "bridge_error"
+            status = {
+                "snapshot_changed": DoctorStatus.OBSERVATION_INCOMPLETE,
+                "save_not_loaded": DoctorStatus.SAVE_NOT_LOADED,
+                "unsupported_op": DoctorStatus.CONFIG_INVALID,
+                "invalid_request": DoctorStatus.CONFIG_INVALID,
+            }.get(reason, DoctorStatus.BRIDGE_ERROR)
+            raise BackendError(status, reason, _as_str(response.get("message")) or "农场查询失败")
         return response
 
     def observe(self, targets: Iterable[TileRef] = ()) -> Observation:

@@ -106,7 +106,21 @@ public sealed class ModEntry : Mod
 
             try
             {
-                if ((string?)request.Request["op"] != "observe")
+                string? op = (string?)request.Request["op"];
+                if (op == "farm_snapshot")
+                {
+                    request.Completion.TrySetResult(FarmSnapshot.Sample(request.Request, this.sessionId, ++this.seq));
+                    continue;
+                }
+                if (op is "farm_details" or "crop_info")
+                {
+                    object details = op == "crop_info"
+                        ? FarmDetails.Crop(request.Request)
+                        : FarmDetails.Sample(Game1.currentLocation, Game1.player, request.Request, this.control.Menus);
+                    request.Completion.TrySetResult(details);
+                    continue;
+                }
+                if (op != "observe")
                 {
                     request.Completion.TrySetResult(this.control.Handle(request.Request, this.sessionId));
                     continue;

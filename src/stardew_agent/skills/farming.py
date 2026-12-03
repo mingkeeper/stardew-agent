@@ -1,18 +1,21 @@
 """Bounded MCP write calls. The bridge owns input and caches operation receipts."""
 
 import asyncio
+import json
+from hashlib import sha256
 from typing import Any
 
 from ..contracts import ActionBackend, ActionRequest, BackendError, TileRef
 from .fishing import FISHING_FIELDS
 from .inventory import ECONOMY_FIELDS
+from .homestead import HOMESTEAD_FIELDS
 
 
 async def run_action(
     backend: ActionBackend, command: str, arguments: dict[str, Any]
 ) -> dict[str, Any]:
     raw = arguments.get("target")
-    fields = FISHING_FIELDS.get(command, ECONOMY_FIELDS.get(command))
+    fields = FISHING_FIELDS.get(command, ECONOMY_FIELDS.get(command, HOMESTEAD_FIELDS.get(command)))
     request = ActionRequest(
         command,
         arguments["session_id"],
@@ -44,3 +47,42 @@ async def run_action(
     except TimeoutError:
         pass
     return {"status": "unknown", "reason": last_reason, "operation_id": request.operation_id}
+
+
+async def run_batch(
+    backend: ActionBackend, arguments: dict[str, Any], plans: dict[tuple[str, str], str]
+) -> dict[str, Any]:
+    action = arguments["action"]
+    targets = arguments["targets"]
+    operation_id = arguments["operation_id"]
+    key = (arguments["session_id"], operation_id)
+    signature = json.dumps(arguments, sort_keys=True)
+    if key not in plans:
+        if len(plans) >= 512:
+            return {"status": "failed", "reason": "receipt_limit", "operation_id": operation_id}
+        plans[key] = signature
+    elif plans[key] != signature:
+        return {"status": "failed", "reason": "operation_conflict", "operation_id": operation_id}
+
+    completed = []
+    receipts = []
+    reason = "completed"
+    status = "succeeded"
+    for index, target in enumerate(targets):
+        digest = sha256(f"{operation_id}:{index}".encode()).hexdigest()
+        receipt = await run_action(backend, action, {
+            "session_id": arguments["session_id"],
+            "control_epoch": arguments["control_epoch"],
+            "operation_id": f"batch:{digest}",
+            "target": target,
+        })
+        receipts.append(receipt)
+        if receipt["status"] != "succeeded":
+            reason = receipt["reason"]
+            status = "partial" if completed else receipt["status"]
+            break
+        completed.append(target)
+    return {
+        "status": status, "reason": reason, "operation_id": operation_id,
+        "completed": completed, "remaining": targets[len(completed):], "receipts": receipts,
+    }

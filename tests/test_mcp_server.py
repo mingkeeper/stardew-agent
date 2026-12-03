@@ -37,11 +37,15 @@ async def test_client_can_read_the_fake_farm():
     async with connect("--backend", "fake") as client:
         tools = (await client.list_tools()).tools
         assert {tool.name for tool in tools} == {
-            "observe", "doctor", "move_to", "stop", "farm_till", "farm_plant", "farm_water",
+            "observe", "doctor", "farm_snapshot", "move_to", "stop", "farm_till", "farm_plant", "farm_water",
             "travel_to", "interact", "menu_choose", "menu_close",
             "inventory_move", "inventory_equip", "inventory_use", "chest_transfer", "shop_buy", "shop_sell",
+            "farm_clear", "farm_fill", "farm_fertilize", "farm_harvest", "farm_batch",
+            "machine_load", "machine_collect", "farm_ship", "farm_craft",
+            "animal_pet", "animal_feed", "animal_collect", "farm_sleep", "farm_settle",
+            "farm_build_order", "tool_upgrade_order", "tool_upgrade_collect",
         }
-        assert {tool.name for tool in tools if tool.annotations.readOnlyHint} == {"observe", "doctor"}
+        assert {tool.name for tool in tools if tool.annotations.readOnlyHint} == {"observe", "doctor", "farm_snapshot"}
 
         diagnostic = await client.call_tool("doctor", {})
         assert not diagnostic.isError
@@ -60,6 +64,32 @@ async def test_client_can_read_the_fake_farm():
         tiles = {(tile["x"], tile["y"]): tile for tile in farm["tiles"]}
         assert tiles[(64, 16)]["watered"] is False
         assert tiles[(80, 22)]["watered"] is None
+
+
+async def test_farm_snapshot_paginates_and_rejects_a_changed_sample():
+    async with connect("--backend", "fake") as client:
+        first = await client.call_tool("farm_snapshot", {"page_size": 1})
+        assert not first.isError
+        snapshot = first.structuredContent
+        assert snapshot["regions"] == ["Farm"]
+        assert snapshot["summary"]["tillable"] == 4
+        assert len(snapshot["tiles"]) == 1
+
+        second = await client.call_tool("farm_snapshot", {"page_size": 1, "cursor": snapshot["next_cursor"]})
+        assert not second.isError
+        assert second.structuredContent["snapshot_id"] == snapshot["snapshot_id"]
+        assert second.structuredContent["tiles"] != snapshot["tiles"]
+
+        target = {"map_id": "Farm", "x": 64, "y": 16}
+        observed = (await client.call_tool("observe", {"targets": [target]})).structuredContent["observation"]
+        till = await client.call_tool("farm_till", {
+            "target": target, "session_id": observed["session_id"],
+            "control_epoch": observed["control_epoch"], "operation_id": "snapshot-mutation",
+        })
+        assert not till.isError
+        stale = await client.call_tool("farm_snapshot", {"cursor": snapshot["next_cursor"]})
+        assert stale.isError
+        assert stale.structuredContent["reason"] == "snapshot_changed"
 
 
 async def test_default_live_mode_remains_discoverable_with_invalid_bridge_config():
@@ -608,3 +638,38 @@ async def test_fish_once_keeps_one_cast_id_across_polls():
     assert first["action_args"] == {name: arguments[name] for name in (
         "stand_x", "stand_y", "rod_slot", "rod_id", "cast_power", "bite_timeout_seconds",
     )}
+
+
+async def test_farm_batch_preserves_completed_and_remaining_tiles():
+    async with connect("--backend", "fake") as client:
+        first = {"map_id": "Farm", "x": 64, "y": 16}
+        blocked = {"map_id": "Farm", "x": 65, "y": 16}
+        last = {"map_id": "Farm", "x": 67, "y": 16}
+        observation = (await client.call_tool("observe", {})).structuredContent["observation"]
+        args = {
+            "session_id": observation["session_id"], "control_epoch": observation["control_epoch"],
+            "operation_id": "batch-till", "action": "farm_till", "targets": [first, blocked, last],
+        }
+        result = (await client.call_tool("farm_batch", args)).structuredContent
+        assert result["status"] == "partial"
+        assert result["completed"] == [first]
+        assert result["remaining"] == [blocked, last]
+        assert (await client.call_tool("farm_batch", args)).structuredContent == result
+
+
+async def test_farm_snapshot_shows_dry_planted_tiles():
+    async with connect("--backend", "fake") as client:
+        target = {"map_id": "Farm", "x": 64, "y": 16}
+        observation = (await client.call_tool("observe", {})).structuredContent["observation"]
+        args = {
+            "session_id": observation["session_id"], "control_epoch": observation["control_epoch"],
+            "target": target,
+        }
+        for command, extra in [("farm_till", {}), ("farm_plant", {"seed_id": "(O)472"})]:
+            reply = await client.call_tool(command, {**args, **extra, "operation_id": command})
+            assert not reply.isError
+        snapshot = (await client.call_tool("farm_snapshot", {})).structuredContent
+        assert snapshot["summary"]["needs_water"] == 1
+        assert next(tile for tile in snapshot["tiles"] if tile["needs_water"]) == {
+            **target, "needs_water": True, "mature": False, "tillable": False,
+        }

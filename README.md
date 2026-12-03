@@ -52,14 +52,21 @@ $serverPath = (Resolve-Path '.venv/Scripts/stardew-mcp.exe').Path
 | `inventory_equip`、`inventory_use` | 源格、物品 ID、品质，穿戴时另传装备槽 | 穿戴装备或食用一件可消耗品。 |
 | `chest_transfer` | 当前菜单 ID、箱子坐标、方向、源格、物品 ID、品质、数量 | 在背包与打开的箱子间存取，回执包含实际数量及两端差额。 |
 | `shop_buy`、`shop_sell` | 当前菜单 ID、交易数量、观测单价，另传报价 ID 或背包物品信息 | 在原版菜单按报价交易，核对金额、背包与有限库存。 |
+| `farm_snapshot`、`crop_info` | 分页游标或种子 ID | 查询农场区域和作物资料。修改农场后从首页重读。 |
+| `farm_details` | `production`、`animals`、`recipes`、`orders` 或 `shipping` | 读取加工机、动物、配方、订单、床铺和出货。 |
+| `farm_clear`、`farm_fill`、`farm_fertilize`、`farm_harvest`、`farm_batch` | 同图目标格或明确地块清单 | 清理、装水、施肥、收获或有界批量照料。 |
+| `farm_craft`、`machine_load`、`machine_collect` | 已学配方或设备与物品标识 | 按原版规则制作、烹饪、加工与取货。 |
+| `animal_pet`、`animal_feed`、`animal_collect` | 当前日序、个体或饲槽 | 核对抚摸、饲槽和所得产物。 |
+| `farm_build_order`、`tool_upgrade_order`、`tool_upgrade_collect` | 当前菜单、报价与目标项目 | 核对建造和工具升级订单。 |
+| `farm_ship`、`farm_sleep`、`farm_settle` | 当前日序、物品与预期出货量，或床铺和结算菜单 | 出货、进入夜间和确认次日结算。 |
 
 写操作还需传入最近一次 `observe` 返回的 `session_id`、`control_epoch`，以及宿主为这次动作生成的 `operation_id`。结果不明时用同一个编号和原参数重试。下一格或下一种动作使用新编号。游戏中按 **F8** 可接管，接管键可在模组的 `config.json` 中通过 `TakeoverButton` 修改。停止、接管或控制权过期后重新观测。
 
-`fake` 在同一个 MCP 进程内保留农场状态。实机写操作需要 AgentControl 和单人存档。跨图与菜单工具需要 AgentControl 0.3.0，物品和交易工具需要 **AgentControl 0.4.0**，连接旧版时可通过 `observe` 返回的能力表确认缺口。StarDojo 提供只读观测。可从以下提示开始。
+`fake` 在同一个 MCP 进程内保留农场状态。实机写操作需要 AgentControl 和单人存档。跨图与菜单工具需要 AgentControl 0.3.0，物品和交易工具需要 **AgentControl 0.4.0**，跨日农场工具需要 **AgentControl 0.5.0**。连接旧版时可通过 `observe` 返回的能力表确认缺口。StarDojo 提供只读观测。可从以下提示开始。
 
 > 在农场附近选三块可达、可耕、没有作物的地，逐格锄地、种防风草并浇水。保留第四块作对照。最后读取四块地和背包，列出完成格、剩余格和种子消耗。
 
-[可复跑的 MVP 验收](docs/validation/p1-p3-mvp.md) · [P4 跨图与菜单验收](docs/validation/p4-navigation.md) · [P5 物品与交易验收](docs/validation/p5-economy.md)
+[可复跑的 MVP 验收](docs/validation/p1-p3-mvp.md) · [P4 跨图与菜单验收](docs/validation/p4-navigation.md) · [P5 物品与交易验收](docs/validation/p5-economy.md) · [P6 跨日农场验收](docs/validation/p6-homestead.md)
 
 ## CLI 诊断与测试
 
