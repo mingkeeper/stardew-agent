@@ -19,9 +19,10 @@ internal sealed partial class Control
     private Job? active;
     internal MenuState Menus { get; } = new();
     public int Epoch { get; private set; }
+    internal object? FishingActivity => active?.Fishing?.Evidence();
 
     internal static bool Supports(string? command)
-        => command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water" || Navigation.Commands.Contains(command) || Economy.Commands.Contains(command);
+        => command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water" || Navigation.Commands.Contains(command) || Economy.Commands.Contains(command) || FishingController.Commands.Contains(command);
 
     public void Reset()
     {
@@ -37,7 +38,7 @@ internal sealed partial class Control
             return;
         Epoch++;
         if (active is not null)
-            Finish(active, active.Invoked || active.NavigationInvoked ? "unknown" : "cancelled", reason);
+            Finish(active, active.Invoked || active.NavigationInvoked || active.Fishing?.HasSubmittedCatch == true ? "unknown" : "cancelled", reason);
     }
 
     public object Handle(JObject raw, string session)
@@ -53,7 +54,7 @@ internal sealed partial class Control
 
         string? map = null;
         Point target = default;
-        if (!Economy.Commands.Contains(command) && command is not ("stop" or "menu_choose" or "menu_close")
+        if (!Economy.Commands.Contains(command) && command is not ("stop" or "menu_choose" or "menu_close" or "fishing_attach" or "fishing_detach")
             || command == "chest_transfer")
         {
             if (raw["target"] is not JObject tile || ReadId(tile["map_id"]) is not { } mapId
@@ -72,7 +73,7 @@ internal sealed partial class Control
             || command == "menu_choose" && optionId is null)
             return new SampleFailure("invalid_request", "缺少有效的交互对象、菜单或选项标识");
         string? actionArgs = raw["action_args"] is JObject args ? args.ToString(Newtonsoft.Json.Formatting.None) : null;
-        if (Economy.Commands.Contains(command) && actionArgs is null)
+        if ((Economy.Commands.Contains(command) || FishingController.Commands.Contains(command)) && actionArgs is null)
             return new SampleFailure("invalid_request", "缺少物品操作参数");
         var request = new Request(owner, id, session, epoch, command, map, target, seed, objectId, menuId, optionId, actionArgs);
         bool poll = (bool)raw["poll"]!;
@@ -85,7 +86,7 @@ internal sealed partial class Control
             if (active.Request != request)
                 return Result(request, "failed", "operation_conflict");
             active.Lease = Environment.TickCount64 + 2500;
-            return Result(request, "running", "in_progress");
+            return Result(request, "running", "in_progress", after: active.Fishing?.Evidence());
         }
         if (request.Epoch != Epoch)
             return Result(request, "failed", "stale_control");
@@ -131,6 +132,11 @@ internal sealed partial class Control
         if (Context.IsMultiplayer)
         {
             Finish(job, "failed", "multiplayer_unsupported");
+            return;
+        }
+        if (FishingController.Commands.Contains(request.Command))
+        {
+            TickFishing(job, location, player);
             return;
         }
         if (Economy.Commands.Contains(request.Command))
@@ -628,6 +634,11 @@ internal sealed partial class Control
     private void Finish(Job job, string status, string reason, object? after = null)
     {
         ReleaseRoute(job);
+        if (job.Fishing is { } cast)
+        {
+            cast.Release(abort: status != "succeeded");
+            after = cast.Evidence();
+        }
         receipts.Add(job.Request.Key, (job.Request, Result(job.Request, status, reason, job.NavigationBefore ?? job.Before, after, job.Traversed.ToArray())));
         active = null;
     }
@@ -685,6 +696,7 @@ internal sealed partial class Control
         public long? WaitUntil { get; set; }
         public object? NavigationBefore { get; set; }
         public bool NavigationInvoked { get; set; }
+        public FishingController? Fishing { get; set; }
         public bool NativeAccepted { get; set; }
     }
 

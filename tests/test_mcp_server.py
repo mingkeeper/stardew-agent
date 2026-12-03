@@ -563,3 +563,48 @@ async def test_farming_selects_hoe_after_inventory_move():
         assert not tilled.isError
         after = (await client.call_tool("observe", {})).structuredContent["observation"]
         assert after["player"]["current_tool_slot"] == 11
+
+
+async def test_fish_once_keeps_one_cast_id_across_polls():
+    requests = []
+
+    async def game_bridge(reader, writer):
+        try:
+            request = json.loads(await reader.readline())
+            requests.append(request)
+            result = {
+                "schema": 1, "operation_id": "one-cast",
+                "status": "succeeded" if request["poll"] else "running",
+                "reason": "fish_caught" if request["poll"] else "in_progress",
+                "after": {"items": [{"item_id": "(O)145", "quantity": 1}]} if request["poll"] else {"phase": "waiting_for_bite"},
+            }
+            writer.write(json.dumps(result).encode() + b"\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(game_bridge, "127.0.0.1", 0) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        async with connect("--backend", "live", "--bridge", "agentcontrol", env={
+            "STARDEW_BRIDGE_PORT": str(port),
+        }) as client:
+            assert "fish_once" in {tool.name for tool in (await client.list_tools()).tools}
+            arguments = {
+                "session_id": "save-session", "control_epoch": 0, "operation_id": "one-cast",
+                "target": {"map_id": "Beach", "x": 30, "y": 40},
+                "stand_x": 30, "stand_y": 37, "rod_slot": 1, "rod_id": "(T)FiberglassRod",
+                "cast_power": 75, "bite_timeout_seconds": 20,
+            }
+            assert (await client.call_tool("fish_once", {**arguments, "cast_power": 101})).isError
+            assert not requests
+            reply = await client.call_tool("fish_once", arguments)
+            assert not reply.isError
+            assert reply.structuredContent["after"]["items"] == [{"item_id": "(O)145", "quantity": 1}]
+    assert [request["poll"] for request in requests] == [False, True]
+    first, second = requests
+    assert {**first, "poll": True} == second
+    assert first["op"] == "fish_once" and first["target"] == arguments["target"]
+    assert first["action_args"] == {name: arguments[name] for name in (
+        "stand_x", "stand_y", "rod_slot", "rod_id", "cast_power", "bite_timeout_seconds",
+    )}

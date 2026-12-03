@@ -111,6 +111,8 @@ class Tile:
     placeable: bool | None = None
     has_hoe_dirt: bool | None = None
     in_bounds: bool | None = None
+    fishable: bool | None = None
+    crab_pot: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,6 +126,7 @@ class Tile:
             "same_frame": self.same_frame,
             "has_hoe_dirt": self.has_hoe_dirt,
             "in_bounds": self.in_bounds,
+            **({"fishable": self.fishable, "crab_pot": self.crab_pot} if self.fishable is not None else {}),
         }
 
 
@@ -143,6 +146,7 @@ class InventoryItem:
     slot: int | None = None
     quality: int | None = None
     max_stack: int | None = None
+    fishing_rod: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.quantity is not None and self.quantity < 0:
@@ -158,6 +162,7 @@ class InventoryItem:
             "slot": self.slot,
             "quality": self.quality,
             "max_stack": self.max_stack,
+            **({"fishing_rod": self.fishing_rod} if self.fishing_rod is not None else {}),
         }
 
 
@@ -255,6 +260,7 @@ class Observation:
     interactions: tuple[dict[str, Any], ...] | None = None
     menu_state: dict[str, Any] | None = None
     wallet: int | None = None
+    fishing: dict[str, Any] | None = None
 
     @property
     def map_id(self) -> str:
@@ -282,6 +288,7 @@ class Observation:
             "interactions": self.interactions,
             "menu_state": self.menu_state,
             "wallet": self.wallet,
+            **({"fishing": self.fishing} if self.fishing is not None else {}),
             "player": self.player.to_dict(),
             "inventory": self.inventory.to_dict(),
             "tiles": [tile.to_dict() for tile in self.tiles],
@@ -426,7 +433,8 @@ class DoctorReport:
 FARM_COMMANDS = ("move_to", "stop", "farm_till", "farm_plant", "farm_water")
 NAVIGATION_COMMANDS = ("travel_to", "interact", "menu_choose", "menu_close")
 ECONOMY_COMMANDS = ("inventory_move", "inventory_equip", "inventory_use", "chest_transfer", "shop_buy", "shop_sell")
-WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS, *ECONOMY_COMMANDS)
+FISHING_COMMANDS = ("fish_once", "fishing_attach", "fishing_detach", "crab_pot_place", "crab_pot_bait", "crab_pot_collect")
+WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS, *ECONOMY_COMMANDS, *FISHING_COMMANDS)
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,0 +1,11 @@
+{
+    "Name": "P8 acceptance fixture",
+    "Author": "stardew-agent",
+    "Version": "0.1.0",
+    "Description": "Prepares disposable native fishing test scenarios.",
+    "UniqueId": "stardewagent.P8Fixture",
+    "EntryDll": "P8Fixture.dll",
+    "MinimumApiVersion": "4.5.2",
+    "Dependencies": [{"UniqueID": "stardewagent.AgentControl"}],
+    "UpdateKeys": []
+}
