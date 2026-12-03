@@ -17,10 +17,11 @@ from . import __version__
 from .backends import BRIDGES, DEFAULT_BRIDGE, create_backend
 from .backends.agentcontrol import BRIDGE_ENV
 from .contracts import (
-    ActionBackend, BackendError, DoctorStatus, GameBackend, TileRef, WRITE_COMMANDS,
+    ActionBackend, BackendError, DoctorStatus, FISHING_COMMANDS, GameBackend, TileRef, WRITE_COMMANDS,
     build_observation_envelope,
 )
 from .skills.farming import run_action, run_batch
+from .skills.fishing import FISHING_FIELDS, FISHING_TARGETS
 from .skills.homestead import BATCH_ACTIONS, HOMESTEAD_FIELDS, MENU_COMMANDS, TARGETLESS_COMMANDS
 from .skills.inventory import ECONOMY_FIELDS
 
@@ -98,7 +99,10 @@ def _action_tool(name: str, description: str) -> types.Tool:
         "control_epoch": {"type": "integer", "minimum": 0, "maximum": 2147483647},
         "operation_id": {"type": "string", "minLength": 1, "maxLength": 128},
     }
-    if name in HOMESTEAD_FIELDS and name not in TARGETLESS_COMMANDS or name in {"move_to", "farm_till", "farm_plant", "farm_water", "travel_to", "interact", "chest_transfer"}:
+    if (
+        name in HOMESTEAD_FIELDS and name not in TARGETLESS_COMMANDS
+        or name in {"move_to", "farm_till", "farm_plant", "farm_water", "travel_to", "interact", "chest_transfer"} | FISHING_TARGETS
+    ):
         properties["target"] = TOOLS[0].inputSchema["properties"]["targets"]["items"]
     for field in {
         "farm_plant": ("seed_id",),
@@ -113,6 +117,7 @@ def _action_tool(name: str, description: str) -> types.Tool:
     if name in MENU_COMMANDS:
         properties["menu_id"] = {"type": "string", "minLength": 1, "maxLength": 128}
     properties.update(ECONOMY_FIELDS.get(name, HOMESTEAD_FIELDS.get(name, {})))
+    properties.update(FISHING_FIELDS.get(name, {}))
     if name == "farm_batch":
         properties["action"] = {"enum": list(BATCH_ACTIONS)}
         properties["targets"] = {
@@ -163,6 +168,15 @@ ACTION_TOOLS = (
     _action_tool("farm_build_order", "从当前木匠菜单选择蓝图并提交指定建造位置"),
     _action_tool("tool_upgrade_order", "从当前铁匠升级菜单按报价下单"),
     _action_tool("tool_upgrade_collect", "在铁匠铺领取指定的已完成工具"),
+)
+
+FISHING_TOOLS = (
+    _action_tool("fish_once", "从指定站位向目标水格抛一竿。抛竿力度用百分数指定，落到其他格时收竿"),
+    _action_tool("fishing_attach", "将指定背包鱼饵堆或一个浮标装入鱼竿空槽"),
+    _action_tool("fishing_detach", "将指定槽的鱼饵或浮标卸回背包"),
+    _action_tool("crab_pot_place", "在相邻目标水格放一个指定栏位的蟹笼"),
+    _action_tool("crab_pot_bait", "使用指定栏位的鱼饵为相邻蟹笼装饵"),
+    _action_tool("crab_pot_collect", "收取相邻蟹笼的已成熟产物"),
 )
 
 
@@ -238,9 +252,14 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
     offers_actions = backend_name == "fake" or selected_bridge == "agentcontrol"
     farm_details_tools = FARM_DETAILS_TOOLS if backend_name == "live" and selected_bridge == "agentcontrol" else ()
 
+    offers_fishing = backend_name == "live" and selected_bridge == "agentcontrol"
+
     @server.list_tools()
     async def list_tools() -> list[types.Tool]:
-        return list((*TOOLS, FARM_SNAPSHOT_TOOL, *farm_details_tools, *ACTION_TOOLS) if offers_actions else TOOLS)
+        if not offers_actions:
+            return list(TOOLS)
+        return [*TOOLS, FARM_SNAPSHOT_TOOL, *farm_details_tools, *ACTION_TOOLS,
+                *(FISHING_TOOLS if offers_fishing else ())]
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
@@ -250,7 +269,8 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                 "message": config_error,
             }, is_error=name != "doctor")
         if name in WRITE_COMMANDS or name == "farm_batch":
-            if not offers_actions or not isinstance(backend, ActionBackend):
+            if (not offers_actions or name in FISHING_COMMANDS and not offers_fishing
+                    or not isinstance(backend, ActionBackend)):
                 return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
             receipt = (await run_batch(backend, arguments, batch_plans) if name == "farm_batch"
                        else await run_action(backend, name, arguments))

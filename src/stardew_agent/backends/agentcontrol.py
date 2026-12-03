@@ -297,6 +297,8 @@ def _parse_tile(raw: Mapping[str, Any]) -> Tile | None:
         placeable=None,
         has_hoe_dirt=_as_bool(raw.get("has_hoe_dirt")),
         in_bounds=_as_bool(raw.get("in_bounds")),
+        fishable=_as_bool(raw.get("fishable")),
+        crab_pot=raw["crab_pot"] if isinstance(raw.get("crab_pot"), dict) else None,
         obstacle=_as_str(raw.get("obstacle")),
         water_source=_as_bool(raw.get("water_source")),
     )
@@ -341,6 +343,7 @@ def _parse_inventory(payload: Mapping[str, Any]) -> Inventory:
                     slot=_as_int(entry.get("slot")),
                     quality=_as_int(entry.get("quality")),
                     max_stack=_as_int(entry.get("max_stack")),
+                    fishing_rod=entry["fishing_rod"] if isinstance(entry.get("fishing_rod"), dict) else None,
                 )
             )
     equipment = payload.get("equipment")
@@ -397,6 +400,7 @@ def _build_observation(payload: Mapping[str, Any]) -> Observation:
         exits=tuple(payload["exits"]) if isinstance(payload.get("exits"), list) else None,
         interactions=tuple(payload["interactions"]) if isinstance(payload.get("interactions"), list) else None,
         menu_state=payload["menu_state"] if isinstance(payload.get("menu_state"), dict) else None,
+        fishing=payload["fishing"] if isinstance(payload.get("fishing"), dict) else None,
         wallet=_as_int(payload.get("wallet")),
     )
 

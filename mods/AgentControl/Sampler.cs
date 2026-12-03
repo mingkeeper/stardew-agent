@@ -3,6 +3,7 @@ using Newtonsoft.Json.Linq;
 using StardewModdingAPI;
 using StardewValley;
 using StardewValley.TerrainFeatures;
+using StardewValley.Objects;
 using StardewValley.Tools;
 
 namespace AgentControl;
@@ -24,7 +25,7 @@ internal static class Sampler
 {
     private static readonly string[] FacingNames = ["up", "right", "down", "left"];
 
-    public static object Sample(GameLocation location, Farmer player, JObject request, string bridgeBuild, string sessionId, int seq, int controlEpoch, MenuState menus)
+    public static object Sample(GameLocation location, Farmer player, JObject request, string bridgeBuild, string sessionId, int seq, int controlEpoch, MenuState menus, object? fishing)
     {
         int radius = ClampRadius(request.Value<int?>("radius") ?? 2);
         int maxX = location.Map.Layers[0].LayerWidth;
@@ -86,6 +87,7 @@ internal static class Sampler
                 quantity = item.Stack,
                 quality = item.Quality,
                 max_stack = item.maximumStackSize(),
+                fishing_rod = item is FishingRod rod ? FishingController.DescribeRod(rod) : null,
             });
         }
 
@@ -98,7 +100,7 @@ internal static class Sampler
             session_id = sessionId,
             control_epoch = controlEpoch,
             action_protocol = Context.IsMultiplayer ? 0 : 1,
-            extra_actions = Context.IsMultiplayer ? Array.Empty<string>() : Navigation.Commands.Concat(Economy.Commands).Concat(Homestead.Commands).ToArray(),
+            extra_actions = Context.IsMultiplayer ? Array.Empty<string>() : Navigation.Commands.Concat(Economy.Commands).Concat(Homestead.Commands).Concat(FishingController.Commands).ToArray(),
             seq,
             save_key = Game1.uniqueIDForThisGame.ToString(),
             sampled_utc = DateTime.UtcNow.ToString("O"),
@@ -130,6 +132,7 @@ internal static class Sampler
             game_time = Game1.timeOfDay,
             menu = Game1.activeClickableMenu?.GetType().Name,
             menu_state = menus.Read(),
+            fishing,
             exits = Navigation.Exits(location).Select(exit => exit.Snapshot()).ToArray(),
             interactions = Navigation.Interactions(location).Select(interaction => interaction.Snapshot(location)).ToArray(),
             inventory,
@@ -230,6 +233,8 @@ internal static class Sampler
             kind,
             tillable,
             walkable,
+            fishable = location.isTileFishable(x, y),
+            crab_pot = obj is CrabPot pot ? FishingController.DescribePot(pot) : null,
             watered,
             has_hoe_dirt = hoeDirt is not null,
             crop = cropInfo,

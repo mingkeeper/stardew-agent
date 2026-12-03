@@ -1,6 +1,6 @@
 # MCP 能力表
 
-适用版本为原版 1.6.15.24356。P1–P3 的实机桥为 AgentControl 0.2.0，P4、P5 和 P6 在 macOS 分别使用 AgentControl 0.3.0、0.4.0 与 0.5.0。StarDojo 保留只读入口。
+适用版本为原版 1.6.15.24356。P1–P3 的实机桥为 AgentControl 0.2.0，P4、P5 和 P6 在 macOS 分别使用 AgentControl 0.3.0、0.4.0 与 0.5.0。P8 在 macOS 使用 AgentControl 0.6.0。StarDojo 保留只读入口。
 
 | 工具 | 已验证场景 | 状态 |
 | --- | --- | --- |
@@ -25,7 +25,11 @@
 | `farm_fill`、`farm_batch` | 水壶补水，体力不足时保留批量已完成与剩余地块 | macOS 实机通过 |
 | `animal_pet`、`animal_feed`、`animal_collect` | 指定奶牛同日抚摸、添干草、挤奶与重复照料判定 | macOS 实机通过 |
 | `farm_build_order`、`tool_upgrade_order`、`tool_upgrade_collect` | 木匠下单与完工，铜斧下单、到期及领取 | macOS 实机通过 |
-| F8 接管 | 配置默认接管键与会话失效逻辑 | 待实机按键复验 |
+| `observe` 钓点与鱼竿 | 站位和可钓水格、鱼竿配件、蟹笼与当前捕鱼阶段 | macOS 实机通过 |
+| `fishing_attach`、`fishing_detach` | 鱼饵与浮标往返，拒绝不兼容配件，核对背包数量和回执重放 | macOS 实机通过 |
+| `fish_once` | 错误落点、咬钩超时、真实鱼入包、满包待处理菜单 | macOS 实机通过 |
+| `crab_pot_place`、`crab_pot_bait`、`crab_pot_collect` | 相邻放置与装饵、拒绝提早收取、原版日更后收取 | macOS 实机通过 |
+| F8 接管 | 等咬钩和小游戏时触发 SMAPI F8 事件，取消后恢复移动 | macOS 实机事件通过 |
 | 空壶 | 已耕格保留原态，返回 `water_empty` | 离线通过 |
 
-[P1–P3 实机记录](validation/p1-p3-mvp.md) · [P4 实机记录与复跑命令](validation/p4-navigation.md) · [P5 实机记录与复跑命令](validation/p5-economy.md) · [P6 实机记录与复跑命令](validation/p6-homestead.md)
+[P1–P3 实机记录](validation/p1-p3-mvp.md) · [P4 实机记录与复跑命令](validation/p4-navigation.md) · [P5 实机记录与复跑命令](validation/p5-economy.md) · [P6 实机记录与复跑命令](validation/p6-homestead.md) · [P8 实机记录与复跑命令](validation/p8-fishing.md)

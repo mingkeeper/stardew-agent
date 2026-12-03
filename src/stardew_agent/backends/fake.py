@@ -14,6 +14,7 @@ from ..contracts import (
     BackendError,
     DoctorStatus,
     ECONOMY_COMMANDS,
+    FISHING_COMMANDS,
     HOMESTEAD_COMMANDS,
     CapabilitySet,
     WRITE_COMMANDS,
@@ -147,7 +148,7 @@ class FakeBackend:
             backend=self.name,
             commands={
                 **dict.fromkeys(("observe", "farm_snapshot", *WRITE_COMMANDS), CapabilityStatus.AVAILABLE),
-                **dict.fromkeys(HOMESTEAD_COMMANDS, CapabilityStatus.MISSING),
+                **dict.fromkeys((*HOMESTEAD_COMMANDS, *FISHING_COMMANDS), CapabilityStatus.MISSING),
             },
             game_version="1.6.15-fake",
             bridge_build="fake-1",
@@ -244,6 +245,8 @@ class FakeBackend:
             }
 
         with self.lock:
+            if request.command in FISHING_COMMANDS:
+                return result("failed", "unsupported_op")
             if request.session_id != START_SESSION_ID:
                 return result("failed", "stale_session")
             cached = self.receipts.get(request.operation_id)

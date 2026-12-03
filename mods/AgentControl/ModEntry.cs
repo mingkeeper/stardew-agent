@@ -27,6 +27,7 @@ public sealed class ModEntry : Mod
     /// <inheritdoc />
     public override void Entry(IModHelper helper)
     {
+        FishingController.Install(this.ModManifest.UniqueID);
         ModConfig config = helper.ReadConfig<ModConfig>();
         this.takeoverButton = config.TakeoverButton;
         helper.Events.Input.ButtonPressed += this.OnButtonPressed;
@@ -133,7 +134,8 @@ public sealed class ModEntry : Mod
                     this.sessionId,
                     ++this.seq,
                     this.control.Epoch,
-                    this.control.Menus
+                    this.control.Menus,
+                    this.control.FishingActivity
                 );
                 request.Completion.TrySetResult(payload);
             }
