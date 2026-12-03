@@ -2,6 +2,7 @@ using Microsoft.Xna.Framework;
 using Newtonsoft.Json;
 using StardewValley;
 using StardewValley.Menus;
+using StardewValley.Buildings;
 using StardewValley.Objects;
 
 namespace AgentControl;
@@ -13,13 +14,17 @@ internal static class Navigation
     internal static readonly Point[] Directions = [new(0, -1), new(1, 0), new(0, 1), new(-1, 0)];
 
     internal sealed record Exit(GameLocation Location, Point Tile, string Destination, Point Entry, string? Action,
-        int? Opens = null, int? Closes = null, string? Resident = null, int MinimumFriendship = 0)
+        int? Opens = null, int? Closes = null, string? Resident = null, int MinimumFriendship = 0, Building? Building = null)
     {
+        public bool IsDoor => Action is not null || Building is not null;
         public string Id => $"exit:{Tile.X}:{Tile.Y}";
         public bool Available
         {
             get
             {
+                if (Building is { } building)
+                    return !building.isUnderConstruction() && (building.buildingType.Value != "Greenhouse"
+                        || Location is Farm { greenhouseUnlocked.Value: true });
                 if (Action is null)
                 {
                     var area = new Rectangle(Tile.X * Game1.tileSize + 16, Tile.Y * Game1.tileSize + 16, 32, 32);
@@ -54,13 +59,13 @@ internal static class Navigation
         public object Snapshot() => new
         {
             id = Id, target = Reference(Location.NameOrUniqueName, Tile), destination = Reference(Destination, Entry),
-            available = Available, kind = Action is null ? "warp" : "door",
+            available = Available, kind = IsDoor ? "door" : "warp",
             approach = Approach(Location, Tile),
         };
     }
 
     internal sealed record Interaction(string Id, string Kind, Point Tile, NPC? Npc = null,
-        bool Available = true, string? NativeAction = null, string? Destination = null, Chest? Chest = null)
+        bool Available = true, string? NativeAction = null, string? Destination = null, Chest? Chest = null, Building? Building = null)
     {
         public object Snapshot(GameLocation location)
         {
@@ -116,6 +121,16 @@ internal static class Navigation
                 new Point(warp.TargetX, warp.TargetY), null);
         }
 
+        foreach (var building in location.buildings)
+        {
+            if (building.humanDoor.X < 0 || building.humanDoor.Y < 0
+                || building.GetIndoors() is not { } indoors || indoors.warps.Count == 0)
+                continue;
+            var entry = indoors.warps[0];
+            yield return new Exit(location, building.getPointForHumanDoor(), indoors.NameOrUniqueName,
+                new Point(entry.X, entry.Y - 1), null, Building: building);
+        }
+
         foreach (var (point, action) in Actions(location))
         {
             if (action.Length < 4 || action[0] is not ("Warp" or "LockedDoorWarp")
@@ -142,9 +157,9 @@ internal static class Navigation
                 yield return new Interaction($"npc:{npc.Name}", "npc", npc.TilePoint, npc);
 
         foreach (var exit in Exits(location))
-            if (exit.Action is not null)
+            if (exit.IsDoor)
                 yield return new Interaction(exit.Id, "door", exit.Tile, Available: exit.Available,
-                    NativeAction: exit.Action, Destination: exit.Destination);
+                    NativeAction: exit.Action, Destination: exit.Destination, Building: exit.Building);
 
         foreach (var (point, action) in Actions(location))
         {
@@ -185,6 +200,8 @@ internal static class Navigation
         if (direction < 0)
             return false;
         player.faceDirection(direction);
+        if (interaction.Building is { } building)
+            return building.doAction(interaction.Tile.ToVector2(), player);
         if (interaction.Chest is { } chest)
             return Economy.ShowChest(chest);
         if (interaction.Npc is { } npc)

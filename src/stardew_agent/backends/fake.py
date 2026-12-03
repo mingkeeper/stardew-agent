@@ -4,12 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
+from hashlib import sha256
+import json
 from threading import RLock
 from typing import Any
 
 from ..contracts import (
     ActionRequest,
+    BackendError,
+    DoctorStatus,
     ECONOMY_COMMANDS,
+    HOMESTEAD_COMMANDS,
     CapabilitySet,
     WRITE_COMMANDS,
     CapabilityStatus,
@@ -140,10 +145,47 @@ class FakeBackend:
     def capabilities(self) -> CapabilitySet:
         return CapabilitySet(
             backend=self.name,
-            commands=dict.fromkeys(("observe", *WRITE_COMMANDS), CapabilityStatus.AVAILABLE),
+            commands={
+                **dict.fromkeys(("observe", "farm_snapshot", *WRITE_COMMANDS), CapabilityStatus.AVAILABLE),
+                **dict.fromkeys(HOMESTEAD_COMMANDS, CapabilityStatus.MISSING),
+            },
             game_version="1.6.15-fake",
             bridge_build="fake-1",
         )
+
+    def farm_snapshot(self, page_size: int = 64, cursor: str | None = None) -> dict[str, Any]:
+        with self.lock:
+            rows = []
+            for tile in sorted(self.tiles.values(), key=lambda tile: (tile.ref.y, tile.ref.x)):
+                if tile.ref.map_id != FARM_MAP_ID:
+                    continue
+                row = {
+                    **tile.ref.to_dict(),
+                    "needs_water": tile.crop is not None and tile.crop.dead is not True and tile.watered is False,
+                    "mature": tile.crop is not None and tile.crop.dead is not True and tile.crop.fully_grown is True,
+                    "tillable": tile.tillable is True,
+                }
+                if any(row[key] for key in ("needs_water", "mature", "tillable")):
+                    rows.append(row)
+
+            digest = sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+            snapshot_id = f"{START_SESSION_ID}:{digest}"
+            offset = 0
+            if cursor is not None:
+                sample, _, raw_offset = cursor.rpartition(":")
+                if sample != snapshot_id:
+                    raise BackendError(DoctorStatus.OBSERVATION_INCOMPLETE, "snapshot_changed", "农场已变化，请从首页重新读取")
+                if not raw_offset.isascii() or not raw_offset.isdecimal() or int(raw_offset) >= len(rows):
+                    raise ValueError("无效的农场分页位置")
+                offset = int(raw_offset)
+            self.seq += 1
+            end = offset + page_size
+            summary = {key: sum(row[key] for row in rows) for key in ("needs_water", "mature", "tillable")}
+            return {
+                "snapshot_id": snapshot_id, "seq": self.seq, "regions": [FARM_MAP_ID],
+                "summary": summary, "region_summaries": {FARM_MAP_ID: summary},
+                "tiles": rows[offset:end], "next_cursor": f"{snapshot_id}:{end}" if end < len(rows) else None,
+            }
 
     def observe(self, targets: Iterable[TileRef] = ()) -> Observation:
         """读取本实例的当前快照和同图定点。"""
@@ -238,6 +280,8 @@ class FakeBackend:
         target = request.target
         tile = self.tiles.get(target)
         command = request.command
+        if command in HOMESTEAD_COMMANDS:
+            return {"status": "failed", "reason": "unsupported_op"}
         if command in ECONOMY_COMMANDS:
             return self._economy_action(request)
         if command in ("menu_choose", "menu_close"):

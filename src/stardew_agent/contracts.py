@@ -73,6 +73,8 @@ class Crop:
     crop_id: str | None = None
     name: str | None = None
     growth_stage: int | None = None
+    dead: bool | None = None
+    fully_grown: bool | None = None
 
     def __post_init__(self) -> None:
         if self.crop_id == "":
@@ -83,6 +85,8 @@ class Crop:
             "crop_id": self.crop_id,
             "name": self.name,
             "growth_stage": self.growth_stage,
+            **({"dead": self.dead} if self.dead is not None else {}),
+            **({"fully_grown": self.fully_grown} if self.fully_grown is not None else {}),
         }
 
 
@@ -112,6 +116,9 @@ class Tile:
     has_hoe_dirt: bool | None = None
     in_bounds: bool | None = None
 
+    obstacle: str | None = None
+    water_source: bool | None = None
+
     def to_dict(self) -> dict[str, Any]:
         return {
             **self.ref.to_dict(),
@@ -119,6 +126,8 @@ class Tile:
             "tillable": self.tillable,
             "walkable": self.walkable,
             "watered": self.watered,
+            **({"obstacle": self.obstacle} if self.obstacle is not None else {}),
+            **({"water_source": self.water_source} if self.water_source is not None else {}),
             "crop": None if self.crop is None else self.crop.to_dict(),
             "placeable": self.placeable,
             "same_frame": self.same_frame,
@@ -426,7 +435,11 @@ class DoctorReport:
 FARM_COMMANDS = ("move_to", "stop", "farm_till", "farm_plant", "farm_water")
 NAVIGATION_COMMANDS = ("travel_to", "interact", "menu_choose", "menu_close")
 ECONOMY_COMMANDS = ("inventory_move", "inventory_equip", "inventory_use", "chest_transfer", "shop_buy", "shop_sell")
-WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS, *ECONOMY_COMMANDS)
+HOMESTEAD_COMMANDS = ("farm_clear", "farm_fill", "farm_fertilize", "farm_harvest",
+                      "machine_load", "machine_collect", "farm_ship", "farm_craft",
+                      "animal_pet", "animal_feed", "animal_collect", "farm_sleep", "farm_settle",
+                      "farm_build_order", "tool_upgrade_order", "tool_upgrade_collect")
+WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS, *ECONOMY_COMMANDS, *HOMESTEAD_COMMANDS)
 
 
 @dataclass(frozen=True, slots=True)
