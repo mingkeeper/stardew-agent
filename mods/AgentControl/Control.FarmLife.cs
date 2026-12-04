@@ -14,7 +14,7 @@ internal sealed partial class Control
     private static IList<Item>? KitchenInventory(GameLocation location)
         => location is FarmHouse { upgradeLevel: >= 1 } house ? house.fridge.Value?.Items : null;
 
-    private void Craft(Job job, GameLocation location, Farmer player, JObject args)
+    private void Craft(Job job, GameLocation location, Farmer player, JObject args, Action<object>? onCompleted = null)
     {
         string? name = ReadId(args["recipe"]);
         bool cooking = (bool?)args["cooking"] == true;
@@ -34,6 +34,9 @@ internal sealed partial class Control
         var recipe = new CraftingRecipe(name, cooking);
         var fridge = cooking ? KitchenInventory(location) : null;
         var available = fridge is null ? player.Items.AsEnumerable() : player.Items.Concat(fridge);
+        Dictionary<(string, int), int> ReadStacks() => available.Where(item => item is not null)
+            .GroupBy(item => (item.QualifiedItemId, item.Quality)).ToDictionary(group => group.Key, group => group.Sum(item => item.Stack));
+        var stacksBefore = onCompleted is null ? null : ReadStacks();
         Dictionary<string, int> ReadIngredients() => recipe.recipeList.ToDictionary(pair => pair.Key,
             pair => available.Where(item => item is not null && CraftingRecipe.ItemMatchesForCrafting(item, pair.Key)).Sum(item => item.Stack));
         var before = ReadIngredients();
@@ -67,8 +70,16 @@ internal sealed partial class Control
         int gained = Total(player.Items, id, result.Quality) - countBefore;
         var consumed = before.ToDictionary(pair => pair.Key, pair => pair.Value - remaining[pair.Key]);
         bool verified = accepted && gained == amount && recipe.recipeList.All(pair => consumed[pair.Key] == pair.Value);
-        Finish(job, verified ? "succeeded" : "unknown", verified ? "completed" : "effect_unverified",
-            new { recipe = name, cooking, consumed, item_id = id, gained });
+        var evidence = new { recipe = name, cooking, consumed, item_id = id, gained };
+        if (verified && onCompleted is not null && stacksBefore is not null)
+        {
+            var stacksAfter = ReadStacks();
+            var consumedItems = stacksBefore.Select(pair => new { item_id = pair.Key.Item1, quality = pair.Key.Item2,
+                quantity = pair.Value - stacksAfter.GetValueOrDefault(pair.Key) }).Where(item => item.quantity > 0).ToArray();
+            onCompleted(new { recipe = name, cooking, consumed, item_id = id, quality = result.Quality, gained, consumed_items = consumedItems });
+        }
+        else
+            Finish(job, verified ? "succeeded" : "unknown", verified ? "completed" : "effect_unverified", evidence);
     }
 
     private bool RequireDay(Job job, JObject args)

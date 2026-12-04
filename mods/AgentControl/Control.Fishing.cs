@@ -82,7 +82,7 @@ internal sealed partial class Control
 
         job.NavigationBefore = new { rod_slot = rodSlot, rod = FishingController.DescribeRod(rod), energy = player.Stamina };
         player.CurrentToolIndex = rodSlot;
-        job.Fishing = new FishingController(player, rod, power, timeout);
+        job.Fishing = new FishingController(player, rod, power, timeout, job.Pickup);
         job.Fishing.Start(location, delta.X > 0 ? 1 : delta.X < 0 ? 3 : delta.Y > 0 ? 2 : 0);
     }
 

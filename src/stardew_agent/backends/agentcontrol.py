@@ -343,6 +343,7 @@ def _parse_inventory(payload: Mapping[str, Any]) -> Inventory:
                     slot=_as_int(entry.get("slot")),
                     quality=_as_int(entry.get("quality")),
                     max_stack=_as_int(entry.get("max_stack")),
+                    storage_category=_as_str(entry.get("category")),
                     fishing_rod=entry["fishing_rod"] if isinstance(entry.get("fishing_rod"), dict) else None,
                 )
             )
@@ -401,6 +402,8 @@ def _build_observation(payload: Mapping[str, Any]) -> Observation:
         interactions=tuple(payload["interactions"]) if isinstance(payload.get("interactions"), list) else None,
         menu_state=payload["menu_state"] if isinstance(payload.get("menu_state"), dict) else None,
         fishing=payload["fishing"] if isinstance(payload.get("fishing"), dict) else None,
+        storage=payload["storage"] if isinstance(payload.get("storage"), dict) else None,
+        pickups=tuple(payload["pickups"]) if isinstance(payload.get("pickups"), list) else None,
         wallet=_as_int(payload.get("wallet")),
     )
 

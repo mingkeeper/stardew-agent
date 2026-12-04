@@ -11,7 +11,7 @@ using StardewValley.Tools;
 namespace AgentControl;
 
 /// <summary>Owns one rod until the native cast has settled or control is revoked.</summary>
-internal sealed class FishingController(Farmer player, FishingRod rod, int power, int biteTimeout)
+internal sealed class FishingController(Farmer player, FishingRod rod, int power, int biteTimeout, BackpackPickup? pickup)
 {
     internal static readonly string[] Commands =
         ["fish_once", "fishing_attach", "fishing_detach", "crab_pot_place", "crab_pot_bait", "crab_pot_collect"];
@@ -112,10 +112,18 @@ internal sealed class FishingController(Farmer player, FishingRod rod, int power
             catchMenu = items;
             if (treasure && items.source == ItemGrabMenu.source_fishingChest && ReferenceEquals(items.context, tool))
                 return CollectTreasure(items);
+            if (!treasure && TryReplacePending(items, treasureMenu: false))
+                return pickup?.Unknown == true ? ("unknown", "pickup_unverified") : null;
             int pending = PendingItems().Where(item => item.QualifiedItemId == catchId && item.Quality == catchQuality)
                 .Sum(item => item.Stack);
+            if (!treasure && pending == 0 && AddedQuantity() == catchCount && !PendingItems().Any() && items.readyToClose())
+            {
+                items.exitThisMenu();
+                return ReferenceEquals(Game1.activeClickableMenu, items) ? ("unknown", "items_pending") : CatchResult();
+            }
             return (pending + AddedQuantity() == catchCount || treasure ? "succeeded" : "unknown", "items_pending");
         }
+
         if (Game1.activeClickableMenu is not null)
             return ("cancelled", "menu_changed");
 
@@ -181,6 +189,9 @@ internal sealed class FishingController(Farmer player, FishingRod rod, int power
             }
         }
 
+        if (TryReplacePending(menu, treasureMenu: true))
+            return pickup?.Unknown == true ? ("unknown", "pickup_unverified") : null;
+
         if (PendingItems().Any() || !menu.readyToClose())
             return ("succeeded", "items_pending");
         menu.exitThisMenu();
@@ -191,6 +202,44 @@ internal sealed class FishingController(Farmer player, FishingRod rod, int power
         => catchId is not null && AddedQuantity() == catchCount
             ? ("succeeded", treasure ? "treasure_caught" : junk ? "junk_caught" : "fish_caught")
             : ("unknown", "catch_not_verified");
+
+    private bool TryReplacePending(ItemGrabMenu menu, bool treasureMenu)
+    {
+        if (pickup is null || menu.heldItem is not null || menu.ItemsToGrabMenu is not { } inventory)
+            return false;
+        var pending = inventory.inventory.Select((slot, index) => (Point: slot.bounds.Center, Index: index))
+            .Select(slot => (slot.Point, slot.Index, Item: inventory.getItemAt(slot.Point.X, slot.Point.Y)))
+            .Where(slot => slot.Item is not null).OrderByDescending(slot => pickup.Wants(slot.Item!));
+        foreach (var (point, index, source) in pending)
+        {
+            var item = source!;
+            if (!treasureMenu && (item.QualifiedItemId != catchId || item.Quality != catchQuality))
+                continue;
+            var key = (item.QualifiedItemId, item.Quality);
+            int expected = item.Stack;
+            int before = InventoryCount(key.QualifiedItemId, key.Quality);
+            if (pickup.Replace(item, () =>
+            {
+                if (!ReferenceEquals(Game1.activeClickableMenu, menu) || !ReferenceEquals(inventory.getItemAt(point.X, point.Y), item))
+                    return BackpackPickup.Acquisition.Rejected;
+                menu.receiveLeftClick(point.X, point.Y);
+                var sourceAfter = inventory.getItemAt(point.X, point.Y);
+                if (menu.heldItem is not null)
+                    return BackpackPickup.Acquisition.Unverified;
+                if (!ReferenceEquals(sourceAfter, item))
+                    return BackpackPickup.Acquisition.Acquired;
+                return item.Stack == expected ? BackpackPickup.Acquisition.Rejected : BackpackPickup.Acquisition.Unverified;
+            }, treasureMenu ? "fishing_treasure" : "fishing_catch", $"{index}:{key.QualifiedItemId}:{key.Quality}"))
+            {
+                if (treasureMenu)
+                    treasureItems[key] = treasureItems.GetValueOrDefault(key) + InventoryCount(key.QualifiedItemId, key.Quality) - before;
+                return true;
+            }
+            if (pickup.Unknown)
+                return true;
+        }
+        return false;
+    }
 
     public bool HasSubmittedCatch => submittedCatch;
 
@@ -204,6 +253,7 @@ internal sealed class FishingController(Farmer player, FishingRod rod, int power
         treasure_items = treasureItems.Select(pair => new
             { item_id = pair.Key.Id, quality = pair.Key.Quality, quantity = pair.Value }).ToArray(),
         pending_items = catchMenu is null ? null : PendingItems().Select(DescribeItem).ToArray(),
+        pickup = pickup?.Evidence,
         catch_kind = submittedCatch ? junk ? "junk" : "fish" : null,
         treasure,
         menu = Game1.activeClickableMenu?.GetType().Name,

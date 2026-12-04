@@ -87,6 +87,7 @@ internal static class Sampler
                 quantity = item.Stack,
                 quality = item.Quality,
                 max_stack = item.maximumStackSize(),
+                category = Storage.Category(item),
                 fishing_rod = item is FishingRod rod ? FishingController.DescribeRod(rod) : null,
             });
         }
@@ -101,7 +102,7 @@ internal static class Sampler
             control_epoch = controlEpoch,
             action_protocol = 1,
             allowed_actions = Context.IsMultiplayer ? Control.MultiplayerActions : null,
-            extra_actions = Context.IsMultiplayer ? Array.Empty<string>() : Navigation.Commands.Concat(Economy.Commands).Concat(Homestead.Commands).Concat(FishingController.Commands).ToArray(),
+            extra_actions = Context.IsMultiplayer ? Array.Empty<string>() : Navigation.Commands.Concat(Economy.Commands).Concat(Homestead.Commands).Concat(FishingController.Commands).Concat(Control.StorageActions).ToArray(),
             seq,
             save_key = Game1.uniqueIDForThisGame.ToString(),
             sampled_utc = DateTime.UtcNow.ToString("O"),
@@ -134,6 +135,8 @@ internal static class Sampler
             menu = Game1.activeClickableMenu?.GetType().Name,
             menu_state = menus.Read(),
             fishing,
+            storage = Storage.Observe(location, player),
+            pickups = BackpackPickup.Observe(location, player).ToArray(),
             exits = Navigation.Exits(location).Select(exit => exit.Snapshot()).ToArray(),
             interactions = Navigation.Interactions(location).Select(interaction => interaction.Snapshot(location)).ToArray(),
             inventory,

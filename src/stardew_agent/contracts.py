@@ -156,6 +156,7 @@ class InventoryItem:
     quality: int | None = None
     max_stack: int | None = None
     fishing_rod: dict[str, Any] | None = None
+    storage_category: str | None = None
 
     def __post_init__(self) -> None:
         if self.quantity is not None and self.quantity < 0:
@@ -172,6 +173,7 @@ class InventoryItem:
             "quality": self.quality,
             "max_stack": self.max_stack,
             **({"fishing_rod": self.fishing_rod} if self.fishing_rod is not None else {}),
+            **({"category": self.storage_category} if self.storage_category is not None else {}),
         }
 
 
@@ -270,6 +272,8 @@ class Observation:
     menu_state: dict[str, Any] | None = None
     wallet: int | None = None
     fishing: dict[str, Any] | None = None
+    storage: dict[str, Any] | None = None
+    pickups: tuple[dict[str, Any], ...] | None = None
 
     @property
     def map_id(self) -> str:
@@ -298,6 +302,8 @@ class Observation:
             "menu_state": self.menu_state,
             "wallet": self.wallet,
             **({"fishing": self.fishing} if self.fishing is not None else {}),
+            **({"storage": self.storage} if self.storage is not None else {}),
+            **({"pickups": self.pickups} if self.pickups is not None else {}),
             "player": self.player.to_dict(),
             "inventory": self.inventory.to_dict(),
             "tiles": [tile.to_dict() for tile in self.tiles],
@@ -447,7 +453,8 @@ HOMESTEAD_COMMANDS = ("farm_clear", "farm_fill", "farm_fertilize", "farm_harvest
                       "machine_load", "machine_collect", "farm_ship", "farm_craft",
                       "animal_pet", "animal_feed", "animal_collect", "farm_sleep", "farm_settle",
                       "farm_build_order", "tool_upgrade_order", "tool_upgrade_collect")
-WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS, *ECONOMY_COMMANDS, *HOMESTEAD_COMMANDS, *FISHING_COMMANDS)
+STORAGE_COMMANDS = ("storage_configure", "storage_label", "storage_expand")
+WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS, *ECONOMY_COMMANDS, *HOMESTEAD_COMMANDS, *FISHING_COMMANDS, *STORAGE_COMMANDS)
 
 
 @dataclass(frozen=True, slots=True)

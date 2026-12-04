@@ -28,6 +28,8 @@ public sealed class ModEntry : Mod
     public override void Entry(IModHelper helper)
     {
         FishingController.Install(this.ModManifest.UniqueID);
+        PickupCoordination.SetUp(helper.Multiplayer, this.Monitor, this.ModManifest.UniqueID);
+        ExpansionCoordination.SetUp(helper.Multiplayer, this.ModManifest.UniqueID);
         ModConfig config = helper.ReadConfig<ModConfig>();
         this.takeoverButton = config.TakeoverButton;
         helper.Events.Input.ButtonPressed += this.OnButtonPressed;
@@ -35,6 +37,8 @@ public sealed class ModEntry : Mod
         helper.Events.GameLoop.SaveLoaded += this.OnSaveLoaded;
         helper.Events.GameLoop.ReturnedToTitle += this.OnReturnedToTitle;
         helper.Events.GameLoop.UpdateTicked += this.OnUpdateTicked;
+        helper.Events.Display.RenderedWorld += this.OnRenderedWorld;
+        helper.Events.Multiplayer.ModMessageReceived += this.OnModMessageReceived;
 
         try
         {
@@ -56,6 +60,8 @@ public sealed class ModEntry : Mod
             this.Helper.Events.GameLoop.SaveLoaded -= this.OnSaveLoaded;
             this.Helper.Events.GameLoop.ReturnedToTitle -= this.OnReturnedToTitle;
             this.Helper.Events.GameLoop.UpdateTicked -= this.OnUpdateTicked;
+            this.Helper.Events.Display.RenderedWorld -= this.OnRenderedWorld;
+            this.Helper.Events.Multiplayer.ModMessageReceived -= this.OnModMessageReceived;
             this.Helper.Events.Input.ButtonPressed -= this.OnButtonPressed;
             this.server?.Dispose();
         }
@@ -71,6 +77,8 @@ public sealed class ModEntry : Mod
         this.sessionId = Guid.NewGuid().ToString("N");
         this.seq = 0;
         this.control.Reset();
+        PickupCoordination.Reset();
+        ExpansionCoordination.Reset();
         this.Monitor.Log($"AgentControl 会话 {this.sessionId} 开始（存档 {Game1.uniqueIDForThisGame}）", LogLevel.Info);
     }
 
@@ -82,6 +90,8 @@ public sealed class ModEntry : Mod
         this.sessionId = null;
         this.seq = 0;
         this.control.Reset();
+        PickupCoordination.Reset();
+        ExpansionCoordination.Reset();
         this.FailPending("save_not_loaded", "已返回标题，没有载入中的存档");
     }
 
@@ -91,6 +101,17 @@ public sealed class ModEntry : Mod
             this.control.Cancel("player_takeover", invalidateIdle: true);
     }
 
+    private void OnRenderedWorld(object? sender, RenderedWorldEventArgs e) => Storage.Draw(e.SpriteBatch);
+
+    private void OnModMessageReceived(object? sender, ModMessageReceivedEventArgs e)
+    {
+        if (Context.ScreenId == 0)
+        {
+            PickupCoordination.Receive(e);
+            ExpansionCoordination.Receive(e);
+        }
+    }
+
     private void OnUpdateTicked(object? sender, UpdateTickedEventArgs e)
     {
         // SMAPI raises the same events for each local split-screen viewport.
@@ -98,6 +119,8 @@ public sealed class ModEntry : Mod
             return;
 
         Economy.ReleaseClosedChest();
+        PickupCoordination.Expire();
+        ExpansionCoordination.Tick();
         this.control.ExpireLease();
         for (int i = 0; i < 64 && this.pending.TryDequeue(out var request); i++)
         {
