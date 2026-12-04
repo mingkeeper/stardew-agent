@@ -14,6 +14,7 @@ public sealed class Fixture : Mod
     private volatile string? command;
     private readonly string? requestPath = Environment.GetEnvironmentVariable("STARDEW_P8_FIXTURE_REQUEST");
     private Point shore;
+    private bool treasureNext;
     private Point potSite;
 
     public override void Entry(IModHelper helper)
@@ -36,6 +37,12 @@ public sealed class Fixture : Mod
         }
         if (!Context.IsWorldReady || Game1.player.Name != "P8Test" || Game1.isWarping)
             return;
+        if (treasureNext && Game1.activeClickableMenu is BobberBar bar)
+        {
+            // The game still generates the chest contents and opens its own receiving menu.
+            Helper.Reflection.GetField<bool>(bar, "treasureCaught").SetValue(true);
+            treasureNext = false;
+        }
         if (command is null && requestPath is not null && File.Exists(requestPath))
         {
             command = File.ReadAllText(requestPath).Trim();
@@ -63,17 +70,28 @@ public sealed class Fixture : Mod
                 Game1.warpFarmer("FarmHouse", 3, 8, false);
                 break;
             case "shore":
+                if (Game1.activeClickableMenu is ItemGrabMenu)
+                    Game1.exitActiveMenu();
                 var beach = Game1.getLocationFromName("Beach");
                 shore = FindShore(beach);
                 Game1.timeOfDay = 830;
                 player.Stamina = player.MaxStamina;
                 player.fishingLevel.Value = 8;
+                player.experiencePoints[Farmer.fishingSkill] = 7500;
                 player.Items[0] = ItemRegistry.Create("(T)TrainingRod");
                 player.Items[1] = ItemRegistry.Create("(T)IridiumRod");
                 player.Items[2] = ItemRegistry.Create("(O)685", 30);
                 player.Items[3] = ItemRegistry.Create("(O)694", 2);
                 player.Items[4] = ItemRegistry.Create("(O)710", 2);
+                for (int slot = 5; slot < player.maxItems.Value; slot++)
+                    player.Items[slot] = null!;
                 Game1.warpFarmer("Beach", shore.X, shore.Y, false);
+                break;
+            case "treasure_next":
+                treasureNext = true;
+                break;
+            case "dismiss_test_menu":
+                Game1.exitActiveMenu();
                 break;
             case "fill_bag":
                 for (int slot = 5; slot < player.maxItems.Value; slot++)
