@@ -61,3 +61,12 @@ STARDEW_MULTIPLAYER_LIVE=1 STARDEW_P8_LIVE=1 STARDEW_BRIDGE_PORT=29787 \
   STARDEW_P8_FIXTURE_REQUEST="$STARDEW_P8_FIXTURE_REQUEST" \
   uv run --locked pytest -m live tests/live/test_fishing.py -k 'multiplayer_host or fish_once_puts or takeover or bait_and_tackle'
 ```
+
+
+## 自动领取钓鱼宝箱
+
+AgentControl 0.7.1 通过当前鱼竿打开的原版宝箱菜单领取物品。回执的 `after.treasure_items` 记录实际领取进背包的物品、品质和数量。宝箱领空后关闭菜单并返回 `treasure_caught`，宿主可以用新的操作编号发起下一竿。若有物品放不下，原版菜单仍打开，`items_pending` 回执的 `pending_items` 列出余下物品。
+
+macOS 实测通过单人 P8 回归 9 项、合作主机回归 3 项和离线回归 99 项。回归也核对了重复请求只读取原有回执。
+
+复跑时使用同一隔离存档和 P8 夹具，执行 `uv run --locked pytest -m live tests/live/test_fishing.py -k treasure_is_collected`。夹具让下一次正常钓鱼小游戏带出宝箱，物品生成、领取和关菜单由原版游戏执行。

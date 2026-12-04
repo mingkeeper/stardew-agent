@@ -104,9 +104,14 @@ async def test_fishing_rejects_stale_stand_missing_rod_and_wrong_landing(fixture
         assert miss["reason"] == "wrong_landing", miss
         assert miss["after"]["landed"] != {k: args["target"][k] for k in ("x", "y")}
         assert miss["after"]["player_can_move"] and not miss["after"]["using_tool"], miss
-        timeout = await action(client, before, "fish_once", **cast_args(before, wait=1))
-        assert timeout["reason"] == "bite_timeout", timeout
-        assert timeout["after"]["player_can_move"] and not timeout["after"]["using_tool"], timeout
+        for _ in range(4):
+            timeout = await action(client, before, "fish_once", **cast_args(before, wait=1))
+            assert timeout["after"]["player_can_move"] and not timeout["after"]["using_tool"], timeout
+            if timeout["reason"] == "bite_timeout":
+                break
+            assert timeout["reason"] in {"fish_caught", "junk_caught", "fish_escaped", "treasure_caught"}, timeout
+        else:
+            pytest.fail(f"Every native cast bit before the timeout: {timeout}")
 
 
 async def test_fishing_bait_and_tackle_round_trip(fixture_request):
@@ -258,3 +263,45 @@ async def test_multiplayer_host_can_leave_farmhouse(fixture_request):
         after = await observe(client, target)
         assert tile_at(after) == target
         assert before["player"]["farmer_id"] == after["player"]["farmer_id"]
+
+
+@pytest.mark.parametrize("full_bag", [False, True], ids=["room-in-bag", "bag-full"])
+async def test_fishing_treasure_is_collected_when_it_fits(fixture_request, full_bag):
+    async with _client() as client:
+        await prepare(client, fixture_request)
+        if full_bag:
+            await fixture_request("fill_bag")
+        capacity = (await observe(client))["inventory"]
+        assert (len(capacity["items"]) == capacity["capacity"]) == full_bag
+        for _ in range(4):
+            await fixture_request("treasure_next")
+            before = await observe(client)
+            operation_id = uuid4().hex
+            args = cast_args(before)
+            caught = await action(client, before, "fish_once", operation_id, **args)
+            if caught["after"]["treasure"]:
+                break
+            assert caught["reason"] in {"junk_caught", "fish_escaped", "items_pending"}, caught
+            if caught["after"]["menu"] == "ItemGrabMenu":
+                await fixture_request("dismiss_test_menu")
+        else:
+            pytest.fail(f"The vanilla treasure chest did not appear: {caught}")
+
+        assert await action(client, before, "fish_once", operation_id, **args) == caught
+        after = await observe(client)
+        assert caught["status"] == "succeeded", caught
+        if full_bag:
+            assert caught["reason"] == "items_pending" and caught["after"]["pending_items"], caught
+            assert after["menu"] == "ItemGrabMenu"
+            for item in caught["after"]["pending_items"]:
+                assert count(after, item["item_id"], item["quality"]) == count(before, item["item_id"], item["quality"])
+        else:
+            assert caught["reason"] == "treasure_caught", caught
+            assert not caught["after"]["pending_items"] and caught["after"]["player_can_move"], caught
+            assert after["menu"] is None
+            assert caught["after"]["treasure_items"], caught
+            for item in (*caught["after"]["items"], *caught["after"]["treasure_items"]):
+                assert count(after, item["item_id"], item["quality"]) - count(before, item["item_id"], item["quality"]) == item["quantity"]
+            recast = await action(client, after, "fish_once", **cast_args(after, wait=1))
+            assert "waiting_for_bite" in (recast.get("after") or {}).get("phases", []), json.dumps(recast)
+            assert recast["after"]["menu"] is None and recast["after"]["player_can_move"], recast

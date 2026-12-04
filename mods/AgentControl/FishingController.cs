@@ -61,6 +61,7 @@ internal sealed class FishingController(Farmer player, FishingRod rod, int power
     private int catchQuality;
     private int catchCount;
     private ItemGrabMenu? catchMenu;
+    private readonly Dictionary<(string Id, int Quality), int> treasureItems = new();
 
     private readonly List<string> phases = ["charging"];
     public string Phase => phases[^1];
@@ -109,6 +110,8 @@ internal sealed class FishingController(Farmer player, FishingRod rod, int power
         if (Game1.activeClickableMenu is ItemGrabMenu items && submittedCatch)
         {
             catchMenu = items;
+            if (treasure && items.source == ItemGrabMenu.source_fishingChest && ReferenceEquals(items.context, tool))
+                return CollectTreasure(items);
             int pending = PendingItems().Where(item => item.QualifiedItemId == catchId && item.Quality == catchQuality)
                 .Sum(item => item.Stack);
             return (pending + AddedQuantity() == catchCount || treasure ? "succeeded" : "unknown", "items_pending");
@@ -128,9 +131,7 @@ internal sealed class FishingController(Farmer player, FishingRod rod, int power
             submittedCatch = true;
         }
         if (submittedCatch && !tool.fishCaught && !tool.showingTreasure && !farmer.UsingTool)
-            return catchId is not null && AddedQuantity() == catchCount
-                ? ("succeeded", treasure ? "treasure_caught" : junk ? "junk_caught" : "fish_caught")
-                : ("unknown", "catch_not_verified");
+            return CatchResult();
 
         switch (Phase)
         {
@@ -156,6 +157,41 @@ internal sealed class FishingController(Farmer player, FishingRod rod, int power
         return null;
     }
 
+    private (string Status, string Reason)? CollectTreasure(ItemGrabMenu menu)
+    {
+        SetPhase("looting_treasure");
+        if (menu.heldItem is null && menu.ItemsToGrabMenu is { } inventory)
+        {
+            foreach (var slot in inventory.inventory)
+            {
+                var point = slot.bounds.Center;
+                if (inventory.getItemAt(point.X, point.Y) is not { } item || !farmer.couldInventoryAcceptThisItem(item))
+                    continue;
+
+                var key = (item.QualifiedItemId, item.Quality);
+                int countBefore = InventoryCount(key.QualifiedItemId, key.Quality);
+                // Use the native transfer to keep game-specific handling for books and other rewards.
+                menu.receiveLeftClick(point.X, point.Y);
+                int received = InventoryCount(key.QualifiedItemId, key.Quality) - countBefore;
+                if (received > 0)
+                    treasureItems[key] = treasureItems.GetValueOrDefault(key) + received;
+                if (menu.heldItem is not null || ReferenceEquals(inventory.getItemAt(point.X, point.Y), item))
+                    return ("unknown", "items_pending");
+                return null;
+            }
+        }
+
+        if (PendingItems().Any() || !menu.readyToClose())
+            return ("succeeded", "items_pending");
+        menu.exitThisMenu();
+        return ReferenceEquals(Game1.activeClickableMenu, menu) ? ("unknown", "items_pending") : CatchResult();
+    }
+
+    private (string Status, string Reason) CatchResult()
+        => catchId is not null && AddedQuantity() == catchCount
+            ? ("succeeded", treasure ? "treasure_caught" : junk ? "junk_caught" : "fish_caught")
+            : ("unknown", "catch_not_verified");
+
     public bool HasSubmittedCatch => submittedCatch;
 
     public object Evidence() => new
@@ -165,6 +201,8 @@ internal sealed class FishingController(Farmer player, FishingRod rod, int power
         landed = landed is { } point ? new { x = point.X, y = point.Y } : null,
         items = AddedQuantity() is > 0 and var quantity
             ? new[] { new { item_id = catchId, quality = catchQuality, quantity } } : [],
+        treasure_items = treasureItems.Select(pair => new
+            { item_id = pair.Key.Id, quality = pair.Key.Quality, quantity = pair.Value }).ToArray(),
         pending_items = catchMenu is null ? null : PendingItems().Select(DescribeItem).ToArray(),
         catch_kind = submittedCatch ? junk ? "junk" : "fish" : null,
         treasure,
@@ -222,16 +260,15 @@ internal sealed class FishingController(Farmer player, FishingRod rod, int power
             .ToDictionary(group => group.Key, group => group.Sum(item => item.Stack));
 
     private IEnumerable<Item> PendingItems()
-        => catchMenu?.ItemsToGrabMenu?.actualInventory.OfType<Item>() ?? Enumerable.Empty<Item>();
+        => (catchMenu?.ItemsToGrabMenu?.actualInventory.AsEnumerable() ?? Enumerable.Empty<Item>())
+            .Append(catchMenu?.heldItem).OfType<Item>();
+
+    private int InventoryCount(string id, int quality)
+        => farmer.Items.Where(item => item is not null && item.QualifiedItemId == id && item.Quality == quality)
+            .Sum(item => item.Stack);
 
     private int AddedQuantity()
-    {
-        if (catchId is null)
-            return 0;
-        int total = farmer.Items.Where(item => item is not null && item.QualifiedItemId == catchId && item.Quality == catchQuality)
-            .Sum(item => item.Stack);
-        return total - before.GetValueOrDefault((catchId, catchQuality));
-    }
+        => catchId is null ? 0 : InventoryCount(catchId, catchQuality) - before.GetValueOrDefault((catchId, catchQuality));
 
     private static void BeforeRodTick(FishingRod __instance, Farmer who, out bool __state)
     {
