@@ -28,7 +28,7 @@ internal sealed partial class Control
     internal object? FishingActivity => active?.Fishing?.Evidence();
 
     internal static bool Supports(string? command)
-        => command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water" || Navigation.Commands.Contains(command) || Economy.Commands.Contains(command) || Homestead.Commands.Contains(command) || FishingController.Commands.Contains(command) || StorageActions.Contains(command);
+        => command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water" || Navigation.Commands.Contains(command) || Economy.Commands.Contains(command) || Homestead.Commands.Contains(command) || FishingController.Commands.Contains(command) || StorageActions.Contains(command) || MineWorld.Commands.Contains(command);
 
     public void Reset()
     {
@@ -83,7 +83,7 @@ internal sealed partial class Control
         string? actionArgs = raw["action_args"] is JObject args ? args.ToString(Newtonsoft.Json.Formatting.None) : null;
         if (command is "move_to" or "fish_once" && !BackpackPickup.Valid((raw["action_args"] as JObject)?["pickup"]))
             return new SampleFailure("invalid_request", "无效的拾取清单");
-        if ((Economy.Commands.Contains(command) || Homestead.Commands.Contains(command) || FishingController.Commands.Contains(command) || StorageActions.Contains(command)) && actionArgs is null)
+        if ((Economy.Commands.Contains(command) || Homestead.Commands.Contains(command) || FishingController.Commands.Contains(command) || StorageActions.Contains(command) || MineWorld.Commands.Contains(command)) && actionArgs is null)
             return new SampleFailure("invalid_request", "缺少物品操作参数");
         var request = new Request(owner, id, session, epoch, command, map, target, seed, objectId, menuId, optionId, actionArgs);
         bool poll = (bool)raw["poll"]!;
@@ -120,7 +120,8 @@ internal sealed partial class Control
         }
         if (receipts.Count >= MaxReceipts)
             return Result(request, "failed", "receipt_limit");
-        if (request.Map is not null && command != "travel_to" && request.Map != Game1.currentLocation.NameOrUniqueName && command != "farm_build_order")
+        if (request.Map is not null && command != "travel_to" && request.Map != Game1.currentLocation.NameOrUniqueName && command != "farm_build_order"
+            && !MineWorld.Commands.Contains(command))
             return Result(request, "failed", "wrong_map");
         active = new Job(request);
         if (!pickupUncertain && (command is "move_to" or "fish_once"))
@@ -154,6 +155,11 @@ internal sealed partial class Control
         if (StorageActions.Contains(request.Command))
         {
             TickStorage(job, location, player);
+            return;
+        }
+        if (MineWorld.Commands.Contains(request.Command))
+        {
+            TickMining(job, location, player);
             return;
         }
         if (FishingController.Commands.Contains(request.Command))
@@ -704,6 +710,11 @@ internal sealed partial class Control
         }
         else if (job.Pickup is { } pickup)
             after = pickup.Evidence;
+        else if (job.Mining is { } mining && Game1.currentLocation is { } current && Game1.player is { } farmer)
+        {
+            mining.ReleaseWeapon(current, farmer);
+            after = mining.Evidence(current, farmer);
+        }
         receipts.Add(job.Request.Key, (job.Request, Result(job.Request, status, reason, job.NavigationBefore ?? job.Before, after, job.Traversed.ToArray())));
         active = null;
     }
@@ -745,6 +756,7 @@ internal sealed partial class Control
     private sealed class Job(Request request)
     {
         public BackpackPickup? Pickup { get; set; }
+        public MiningJob? Mining { get; set; }
         public string? ExpansionTicket { get; set; }
         public ExpansionCoordination.LayoutChest? ExpansionPlaced { get; set; }
         public Request Request { get; } = request;

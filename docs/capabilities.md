@@ -34,6 +34,8 @@
 | `storage_sort`、`backpack_prepare` | 混装箱分类、按品质核对守恒、按差额补给、房主与帮手共享最后五个鱼饵 | macOS 实机通过，见 [仓储验收](validation/storage-backpack.md) |
 | `storage_configure`、`storage_inspect`、`storage_expand` | 仓储区和农夫保留项、带图标的大箱制作及后续入库、保存重载 | macOS 实机通过，见 [仓储验收](validation/storage-backpack.md) |
 | `move_to`、`fish_once` 满包换物 | 农场及矿井掉落、钓鱼宝箱、原版返金、常驻保留、同号回执和 F8 | macOS 实机通过，见 [仓储验收](validation/storage-backpack.md) |
+| `observe` 矿层、`mine_node`、`mine_pickup` | 保存访问和节点标识、铜矿节点与体力变化、原版掉落 GUID、满包和同号重试 | macOS 单人普通矿井实机通过，见 [P9 验收](validation/p9-mining.md) |
+| `mine_engage`、`mine_transition` | 原版挥剑、生命值下限、超时、F8、入口与梯子、电梯解锁及旧层请求 | macOS 单人普通矿井实机通过，见 [P9 验收](validation/p9-mining.md) |
 | F8 接管 | 等咬钩和小游戏时触发 SMAPI F8 事件，取消后恢复移动 | macOS 实机事件通过 |
 | 空壶 | 已耕格保留原态，返回 `water_empty` | 离线通过 |
 
