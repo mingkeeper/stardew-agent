@@ -14,3 +14,5 @@ ECONOMY_FIELDS = {
     "shop_buy": {"offer_id": _ID, "quantity": _QUANTITY, "expected_unit_price": _PRICE},
     "shop_sell": {**_ITEM, "quantity": _QUANTITY, "expected_unit_price": _PRICE},
 }
+
+ECONOMY_OPTIONAL_FIELDS = {"chest_transfer": {"reserve_empty": {"type": "integer", "minimum": 0, "maximum": 48}}}

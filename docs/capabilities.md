@@ -31,6 +31,9 @@
 | AgentControl 0.7.1 钓鱼宝箱 | 自动领取、背包数量核对、关菜单后可重抛、满包保留余物 | macOS 单人与合作主机实机通过，见 [实测与范围](validation/p8-fishing.md#自动领取钓鱼宝箱) |
 | `crab_pot_place`、`crab_pot_bait`、`crab_pot_collect` | 相邻放置与装饵、拒绝提早收取、原版日更后收取 | macOS 实机通过 |
 | AgentControl 0.7.0 合作会话 | 房主与独立 LAN 帮手各自出门、钓鱼入包。房主另测配件装卸及两阶段接管 | macOS 实机通过，见 [实测与范围](validation/p8-fishing.md#合作会话) |
+| `storage_sort`、`backpack_prepare` | 混装箱分类、按品质核对守恒、按差额补给、房主与帮手共享最后五个鱼饵 | macOS 实机通过，见 [仓储验收](validation/storage-backpack.md) |
+| `storage_configure`、`storage_inspect`、`storage_expand` | 仓储区和农夫保留项、带图标的大箱制作及后续入库、保存重载 | macOS 实机通过，见 [仓储验收](validation/storage-backpack.md) |
+| `move_to`、`fish_once` 满包换物 | 农场及矿井掉落、钓鱼宝箱、原版返金、常驻保留、同号回执和 F8 | macOS 实机通过，见 [仓储验收](validation/storage-backpack.md) |
 | F8 接管 | 等咬钩和小游戏时触发 SMAPI F8 事件，取消后恢复移动 | macOS 实机事件通过 |
 | 空壶 | 已耕格保留原态，返回 `water_empty` | 离线通过 |
 

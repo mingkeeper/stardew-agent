@@ -229,7 +229,7 @@ async def test_fishing_reports_a_native_item_menu_when_the_bag_is_full(fixture_r
         await fixture_request("fill_bag")
         for _ in range(3):
             before = await observe(client)
-            caught = await action(client, before, "fish_once", **cast_args(before))
+            caught = await action(client, before, "fish_once", **cast_args(before), pickup={"keep": ["(O)388"], "carry": []})
             if caught["reason"] != "fish_escaped":
                 break
         assert caught["status"] == "succeeded" and caught["reason"] == "items_pending", caught
@@ -278,6 +278,8 @@ async def test_fishing_treasure_is_collected_when_it_fits(fixture_request, full_
             before = await observe(client)
             operation_id = uuid4().hex
             args = cast_args(before)
+            if full_bag:
+                args["pickup"] = {"keep": ["(O)388"], "carry": []}
             caught = await action(client, before, "fish_once", operation_id, **args)
             if caught["after"]["treasure"]:
                 break

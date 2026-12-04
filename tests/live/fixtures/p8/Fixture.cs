@@ -97,6 +97,13 @@ public sealed class Fixture : Mod
                 for (int slot = 5; slot < player.maxItems.Value; slot++)
                     player.Items[slot] = ItemRegistry.Create("(O)388");
                 break;
+            case "fill_bag_with_sap":
+                for (int slot = 5; slot < player.maxItems.Value; slot++)
+                    player.Items[slot] = ItemRegistry.Create("(O)96");
+                player.Items[5] = ItemRegistry.Create("(O)92");
+                player.Items[6] = ItemRegistry.Create("(O)388", 999);
+                player.trashCanLevel = 4;
+                break;
             case "pot_site":
                 potSite = FindShore(Game1.getLocationFromName("Beach"), forPot: true);
                 Game1.warpFarmer("Beach", potSite.X, potSite.Y, false);
@@ -108,6 +115,9 @@ public sealed class Fixture : Mod
             case "takeover":
                 // Dispatch the same SMAPI button event on the game thread without depending on OS focus.
                 RaiseTakeover();
+                break;
+            case "ground_manual_step":
+                player.setTileLocation(new Vector2(65, 17));
                 break;
         }
         Monitor.Log($"fixture {action} completed shore={shore.X},{shore.Y}", LogLevel.Info);

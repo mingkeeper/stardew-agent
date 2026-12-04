@@ -7,15 +7,17 @@ from typing import Any
 
 from ..contracts import ActionBackend, ActionRequest, BackendError, TileRef
 from .fishing import FISHING_FIELDS
-from .inventory import ECONOMY_FIELDS
+from .inventory import ECONOMY_FIELDS, ECONOMY_OPTIONAL_FIELDS
 from .homestead import HOMESTEAD_FIELDS
+from .storage import PICKUP_OPTIONAL_FIELDS, STORAGE_FIELDS
 
 
 async def run_action(
     backend: ActionBackend, command: str, arguments: dict[str, Any]
 ) -> dict[str, Any]:
     raw = arguments.get("target")
-    fields = FISHING_FIELDS.get(command, ECONOMY_FIELDS.get(command, HOMESTEAD_FIELDS.get(command)))
+    fields = FISHING_FIELDS.get(command, ECONOMY_FIELDS.get(command, HOMESTEAD_FIELDS.get(command, STORAGE_FIELDS.get(command))))
+    optional = ECONOMY_OPTIONAL_FIELDS.get(command, PICKUP_OPTIONAL_FIELDS.get(command, {}))
     request = ActionRequest(
         command,
         arguments["session_id"],
@@ -26,7 +28,8 @@ async def run_action(
         arguments.get("object_id"),
         arguments.get("menu_id"),
         arguments.get("option_id"),
-        {key: arguments[key] for key in fields} if fields is not None else None,
+        ({**{key: arguments[key] for key in fields or ()}, **{key: arguments[key] for key in optional if key in arguments}}
+         if fields is not None or any(key in arguments for key in optional) else None),
     )
     long_action = command in {"travel_to", "fish_once"}
     poll = False

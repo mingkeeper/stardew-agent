@@ -23,7 +23,9 @@ from .contracts import (
 from .skills.farming import run_action, run_batch
 from .skills.fishing import FISHING_FIELDS, FISHING_TARGETS
 from .skills.homestead import BATCH_ACTIONS, HOMESTEAD_FIELDS, MENU_COMMANDS, TARGETLESS_COMMANDS
-from .skills.inventory import ECONOMY_FIELDS
+from .skills.inventory import ECONOMY_FIELDS, ECONOMY_OPTIONAL_FIELDS
+from .skills.storage import PICKUP_OPTIONAL_FIELDS, STORAGE_FIELDS, STORAGE_WORKFLOWS
+from .skills.storage_workflow import run_storage
 
 TOOLS = (
     types.Tool(
@@ -101,7 +103,7 @@ def _action_tool(name: str, description: str) -> types.Tool:
     }
     if (
         name in HOMESTEAD_FIELDS and name not in TARGETLESS_COMMANDS
-        or name in {"move_to", "farm_till", "farm_plant", "farm_water", "travel_to", "interact", "chest_transfer"} | FISHING_TARGETS
+        or name in {"move_to", "farm_till", "farm_plant", "farm_water", "travel_to", "interact", "chest_transfer", "storage_label"} | FISHING_TARGETS
     ):
         properties["target"] = TOOLS[0].inputSchema["properties"]["targets"]["items"]
     for field in {
@@ -110,6 +112,7 @@ def _action_tool(name: str, description: str) -> types.Tool:
         "menu_choose": ("menu_id", "option_id"),
         "menu_close": ("menu_id",),
         "chest_transfer": ("menu_id",),
+        "storage_label": ("menu_id",),
         "shop_buy": ("menu_id",),
         "shop_sell": ("menu_id",),
     }.get(name, ()):
@@ -118,6 +121,8 @@ def _action_tool(name: str, description: str) -> types.Tool:
         properties["menu_id"] = {"type": "string", "minLength": 1, "maxLength": 128}
     properties.update(ECONOMY_FIELDS.get(name, HOMESTEAD_FIELDS.get(name, {})))
     properties.update(FISHING_FIELDS.get(name, {}))
+    properties.update(STORAGE_FIELDS.get(name, STORAGE_WORKFLOWS.get(name, {})))
+    optional = ECONOMY_OPTIONAL_FIELDS.get(name, PICKUP_OPTIONAL_FIELDS.get(name, {}))
     if name == "farm_batch":
         properties["action"] = {"enum": list(BATCH_ACTIONS)}
         properties["targets"] = {
@@ -128,7 +133,7 @@ def _action_tool(name: str, description: str) -> types.Tool:
         name=name,
         description=description + "。从 observe 传入 session_id、control_epoch；重试保持 operation_id 和参数一致。",
         inputSchema={
-            "type": "object", "properties": properties, "required": list(properties),
+            "type": "object", "properties": {**properties, **optional}, "required": list(properties),
             "additionalProperties": False,
         },
         annotations=types.ToolAnnotations(readOnlyHint=False, idempotentHint=True),
@@ -149,6 +154,9 @@ ACTION_TOOLS = (
     _action_tool("inventory_equip", "把背包物品穿戴到指定装备槽"),
     _action_tool("inventory_use", "正常食用一件背包中的可消耗品"),
     _action_tool("chest_transfer", "在当前打开的指定箱子和背包间转移物品"),
+    _action_tool("storage_configure", "房主设置仓储区；每位农夫可设置自己的常驻保留清单，area 为 null 时仅更新清单"),
+    _action_tool("storage_label", "为仓储区内当前持锁的箱子设置类别"),
+    _action_tool("storage_expand", "为待存物品扩仓，背包里须有对应待存物"),
     _action_tool("shop_buy", "按观察到的单价购买指定商店条目"),
     _action_tool("shop_sell", "按观察到的单价出售指定背包物品"),
     _action_tool("farm_clear", "按指定障碍种类清理一格并核对掉落"),
@@ -177,6 +185,14 @@ FISHING_TOOLS = (
     _action_tool("crab_pot_place", "在相邻目标水格放一个指定栏位的蟹笼"),
     _action_tool("crab_pot_bait", "使用指定栏位的鱼饵为相邻蟹笼装饵"),
     _action_tool("crab_pot_collect", "收取相邻蟹笼的已成熟产物"),
+)
+
+STORAGE_TOOLS = (
+    _action_tool("storage_sort", "盘点仓储区，按分类整理箱子并核对物品总量"),
+    _action_tool("backpack_prepare", "按目的清单存取物品并保留空格，返回实际数量与缺口"),
+    types.Tool(name="storage_inspect", description="读取仓储区、箱子标签和当前农夫的常驻保留清单",
+               inputSchema={"type": "object", "additionalProperties": False},
+               annotations=types.ToolAnnotations(readOnlyHint=True)),
 )
 
 
@@ -215,6 +231,12 @@ def _call(backend: GameBackend, name: str, arguments: dict[str, Any]) -> types.C
                 return _result({"ok": False, "reason": "unsupported_op"}, is_error=True)
             return _result({"backend": backend.name, "ok": True, **sample(**arguments)})
         snapshot = build_observation_envelope(backend, targets)
+        if name == "storage_inspect":
+            observation = snapshot.observation
+            if observation.storage is None:
+                return _result({"ok": False, "reason": "storage_unsupported"}, is_error=True)
+            return _result({"ok": True, "session_id": observation.session_id,
+                            "control_epoch": observation.control_epoch, **observation.storage})
     except BackendError as error:
         return _result(
             {
@@ -249,6 +271,7 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
     except ValueError as error:
         config_error = str(error)
     batch_plans: dict[tuple[str, str], str] = {}
+    storage_plans = {}
     offers_actions = backend_name == "fake" or selected_bridge == "agentcontrol"
     farm_details_tools = FARM_DETAILS_TOOLS if backend_name == "live" and selected_bridge == "agentcontrol" else ()
 
@@ -258,8 +281,9 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
     async def list_tools() -> list[types.Tool]:
         if not offers_actions:
             return list(TOOLS)
-        return [*TOOLS, FARM_SNAPSHOT_TOOL, *farm_details_tools, *ACTION_TOOLS,
-                *(FISHING_TOOLS if offers_fishing else ())]
+        return [*TOOLS, FARM_SNAPSHOT_TOOL, *farm_details_tools,
+                *(tool for tool in ACTION_TOOLS if offers_fishing or tool.name not in STORAGE_FIELDS),
+                *((*FISHING_TOOLS, *STORAGE_TOOLS) if offers_fishing else ())]
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
@@ -268,6 +292,11 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                 "backend": backend_name, "ok": False, "status": "config_invalid",
                 "message": config_error,
             }, is_error=name != "doctor")
+        if name in STORAGE_WORKFLOWS:
+            if not offers_fishing or not isinstance(backend, ActionBackend):
+                return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
+            receipt = await run_storage(backend, name, arguments, storage_plans)
+            return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
         if name in WRITE_COMMANDS or name == "farm_batch":
             if (not offers_actions or name in FISHING_COMMANDS and not offers_fishing
                     or not isinstance(backend, ActionBackend)):

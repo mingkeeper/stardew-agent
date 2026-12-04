@@ -180,7 +180,21 @@ internal sealed partial class Control
             Finish(job, "failed", "quantity_unavailable");
             return;
         }
-        int amount = Math.Min(requested, AvailableSpace(destination, capacity, item));
+        int available = AvailableSpace(destination, capacity, item);
+        int allowedEmpty = capacity;
+        if (!deposit && args["reserve_empty"] is { } reserveToken)
+        {
+            if (!ReadInt(reserveToken, out int reserve) || reserve is < 0 or > 48)
+            {
+                Finish(job, "failed", "invalid_empty_slots");
+                return;
+            }
+            int empty = Enumerable.Range(0, capacity).Count(index => At(destination, index) is null);
+            allowedEmpty = Math.Max(0, empty - reserve);
+            available = Enumerable.Range(0, capacity).Where(index => At(destination, index) is not null)
+                .Sum(index => Space(At(destination, index), item)) + allowedEmpty * item.maximumStackSize();
+        }
+        int amount = Math.Min(requested, available);
         if (amount == 0)
         {
             Finish(job, "failed", "inventory_full");
@@ -197,11 +211,13 @@ internal sealed partial class Control
             for (int index = 0; index < capacity && remaining > 0; index++)
             {
                 var existing = At(destination, index);
-                if ((existing is null) != (pass == 1))
+                if ((existing is null) != (pass == 1) || existing is null && allowedEmpty <= 0)
                     continue;
                 int added = Math.Min(remaining, Space(existing, item));
                 if (added > 0)
                 {
+                    if (existing is null)
+                        allowedEmpty--;
                     if (existing is null && remaining == amount && added == item.Stack)
                         SetSlot(destination, index, item);
                     else

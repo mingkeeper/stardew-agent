@@ -17,7 +17,7 @@ internal static class Economy
     internal static bool IsChest(Chest chest) => chest.playerChest.Value && !chest.giftbox.Value
         && chest.SpecialChestType is Chest.SpecialChestTypes.None or Chest.SpecialChestTypes.BigChest;
 
-    internal static bool ShowChest(Chest chest)
+    internal static bool ShowChest(Chest chest, Func<bool>? canOpen = null, Action? onDenied = null)
     {
         var mutex = chest.GetMutex();
         if (mutex.IsLocked())
@@ -25,6 +25,11 @@ internal static class Economy
         // The standard checkForAction gate expects a physical right-click. Use the native menu under its own lock.
         mutex.RequestLock(() =>
         {
+            if (canOpen?.Invoke() == false)
+            {
+                mutex.ReleaseLock();
+                return;
+            }
             try
             {
                 chest.ShowMenu();
@@ -38,7 +43,7 @@ internal static class Economy
                 mutex.ReleaseLock();
                 throw;
             }
-        });
+        }, onDenied);
         return true;
     }
 
@@ -74,11 +79,13 @@ internal static class Economy
         {
             target = Navigation.Reference(Game1.currentLocation.NameOrUniqueName, opened.Tile),
             capacity = opened.Chest.GetActualCapacity(),
+            category = Storage.Label(opened.Chest),
             items = opened.Chest.GetItemsForPlayer(player.UniqueMultiplayerID)
                 .Select((item, slot) => item is null ? null : new
                 {
                     slot, item_id = item.QualifiedItemId, name = item.DisplayName,
                     quantity = item.Stack, quality = item.Quality, max_stack = item.maximumStackSize(),
+                    category = Storage.Category(item),
                 }).Where(item => item is not null).ToArray(),
         };
     }

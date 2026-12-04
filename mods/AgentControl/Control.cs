@@ -17,15 +17,18 @@ internal sealed partial class Control
     private const int MaxReceipts = 4096;
     private static readonly Point[] Directions = Navigation.Directions;
     internal static readonly string[] MultiplayerActions =
-        ["move_to", "stop", "travel_to", "fish_once", "fishing_attach", "fishing_detach"];
+        ["move_to", "stop", "travel_to", "fish_once", "fishing_attach", "fishing_detach", "interact", "menu_close",
+         "chest_transfer", "storage_configure", "storage_label", "storage_expand"];
+    internal static readonly string[] StorageActions = ["storage_configure", "storage_label", "storage_expand"];
     private readonly Dictionary<(string Owner, string Id), (Request Request, Receipt Receipt)> receipts = new();
     private Job? active;
+    private bool pickupUncertain;
     internal MenuState Menus { get; } = new();
     public int Epoch { get; private set; }
     internal object? FishingActivity => active?.Fishing?.Evidence();
 
     internal static bool Supports(string? command)
-        => command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water" || Navigation.Commands.Contains(command) || Economy.Commands.Contains(command) || Homestead.Commands.Contains(command) || FishingController.Commands.Contains(command);
+        => command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water" || Navigation.Commands.Contains(command) || Economy.Commands.Contains(command) || Homestead.Commands.Contains(command) || FishingController.Commands.Contains(command) || StorageActions.Contains(command);
 
     public void Reset()
     {
@@ -33,6 +36,7 @@ internal sealed partial class Control
         receipts.Clear();
         Menus.Reset();
         Epoch = 0;
+        pickupUncertain = false;
     }
 
     public void Cancel(string reason, bool invalidateIdle = false)
@@ -41,7 +45,8 @@ internal sealed partial class Control
             return;
         Epoch++;
         if (active is not null)
-            Finish(active, active.Invoked || active.NavigationInvoked || active.Fishing?.HasSubmittedCatch == true ? "unknown" : "cancelled", reason);
+            Finish(active, active.Invoked || active.NavigationInvoked || active.Fishing?.HasSubmittedCatch == true
+                || active.Pickup?.Unknown == true ? "unknown" : "cancelled", reason);
     }
 
     public object Handle(JObject raw, string session)
@@ -57,8 +62,8 @@ internal sealed partial class Control
 
         string? map = null;
         Point target = default;
-        if (!Economy.Commands.Contains(command) && Homestead.NeedsTarget(command) && command is not ("stop" or "menu_choose" or "menu_close" or "fishing_attach" or "fishing_detach")
-            || command == "chest_transfer")
+        if (!Economy.Commands.Contains(command) && !StorageActions.Contains(command) && Homestead.NeedsTarget(command) && command is not ("stop" or "menu_choose" or "menu_close" or "fishing_attach" or "fishing_detach")
+            || command is "chest_transfer" or "storage_label")
         {
             if (raw["target"] is not JObject tile || ReadId(tile["map_id"]) is not { } mapId
                 || !ReadInt(tile["x"], out int x) || !ReadInt(tile["y"], out int y))
@@ -76,7 +81,9 @@ internal sealed partial class Control
             || command == "menu_choose" && optionId is null)
             return new SampleFailure("invalid_request", "缺少有效的交互对象、菜单或选项标识");
         string? actionArgs = raw["action_args"] is JObject args ? args.ToString(Newtonsoft.Json.Formatting.None) : null;
-        if ((Economy.Commands.Contains(command) || Homestead.Commands.Contains(command) || FishingController.Commands.Contains(command)) && actionArgs is null)
+        if (command is "move_to" or "fish_once" && !BackpackPickup.Valid((raw["action_args"] as JObject)?["pickup"]))
+            return new SampleFailure("invalid_request", "无效的拾取清单");
+        if ((Economy.Commands.Contains(command) || Homestead.Commands.Contains(command) || FishingController.Commands.Contains(command) || StorageActions.Contains(command)) && actionArgs is null)
             return new SampleFailure("invalid_request", "缺少物品操作参数");
         var request = new Request(owner, id, session, epoch, command, map, target, seed, objectId, menuId, optionId, actionArgs);
         bool poll = (bool)raw["poll"]!;
@@ -98,6 +105,9 @@ internal sealed partial class Control
 
         if (Context.IsMultiplayer && !MultiplayerActions.Contains(command))
             return Result(request, "failed", "multiplayer_unsupported");
+        if (Context.IsMultiplayer && command is "interact" or "chest_transfer" or "menu_close"
+            && !StorageInteractionAllowed(request, Game1.currentLocation))
+            return Result(request, "failed", "multiplayer_unsupported");
         if (active is not null && (command != "stop" || active.Request.Owner != owner))
             return Result(request, "failed", "control_busy");
         if (command == "stop")
@@ -113,6 +123,8 @@ internal sealed partial class Control
         if (request.Map is not null && command != "travel_to" && request.Map != Game1.currentLocation.NameOrUniqueName && command != "farm_build_order")
             return Result(request, "failed", "wrong_map");
         active = new Job(request);
+        if (!pickupUncertain && (command is "move_to" or "fish_once"))
+            active.Pickup = new BackpackPickup(Game1.player, Game1.currentLocation, (raw["action_args"] as JObject)?["pickup"] as JObject);
         return Result(request, "running", "in_progress");
     }
 
@@ -137,6 +149,11 @@ internal sealed partial class Control
         if (Context.IsMultiplayer && !MultiplayerActions.Contains(request.Command))
         {
             Cancel("multiplayer_unsupported");
+            return;
+        }
+        if (StorageActions.Contains(request.Command))
+        {
+            TickStorage(job, location, player);
             return;
         }
         if (FishingController.Commands.Contains(request.Command))
@@ -194,13 +211,24 @@ internal sealed partial class Control
         bool farming = request.Command != "move_to";
         if (farming && !CheckFarming(job, location, player, out _))
             return;
+        bool waitingForPickup = false;
+        if (job.Pickup is { } pickup)
+        {
+            waitingForPickup = pickup.Ground();
+            if (pickup.Unknown)
+            {
+                Finish(job, "unknown", "pickup_unverified");
+                return;
+            }
+        }
 
         if (FollowRoute(job, player))
             return;
 
         if (!farming && player.TilePoint == request.Target)
         {
-            Finish(job, "succeeded", "arrived");
+            if (!waitingForPickup)
+                Finish(job, "succeeded", "arrived");
             return;
         }
         if (farming && Array.IndexOf(Directions, request.Target - player.TilePoint) >= 0)
@@ -278,7 +306,9 @@ internal sealed partial class Control
             if (job.NavigationInvoked)
             {
                 var menu = Menus.Read(request.ObjectId);
-                if (menu is not null)
+                bool expectedMenu = job.Interaction?.Chest is not { } chest
+                    || Economy.OpenChest(Game1.activeClickableMenu, location) is { } opened && ReferenceEquals(opened.Chest, chest);
+                if (menu is not null && expectedMenu)
                     Finish(job, "succeeded", "menu_opened", menu);
                 else if (Environment.TickCount64 >= job.WaitUntil)
                     Finish(job, "unknown", "interaction_unverified");
@@ -443,6 +473,21 @@ internal sealed partial class Control
         }
 
         job.NavigationInvoked = true;
+        if (interaction.Chest is { } chest)
+        {
+            job.WaitUntil = Environment.TickCount64 + 1500;
+            bool queued = Economy.ShowChest(chest, () => ReferenceEquals(active, job)
+                && ReferenceEquals(Game1.currentLocation, location) && Game1.activeClickableMenu is null
+                && Environment.TickCount64 < job.Lease && Environment.TickCount64 < job.WaitUntil
+                && location.Objects.TryGetValue(interaction.Tile.ToVector2(), out var item) && ReferenceEquals(item, chest), () =>
+                {
+                    if (ReferenceEquals(active, job))
+                        Finish(job, "failed", "container_locked");
+                });
+            if (!queued)
+                Finish(job, "failed", "container_locked");
+            return;
+        }
         if (!Navigation.Interact(location, player, interaction))
         {
             Finish(job, "failed", "interaction_rejected");
@@ -515,7 +560,7 @@ internal sealed partial class Control
         job.WaitUntil = Environment.TickCount64 + 1500;
     }
 
-    private static Stack<Point>? FindRoute(GameLocation location, Farmer player, Point target, bool adjacent)
+    private static Stack<Point>? FindRoute(GameLocation location, Farmer player, Point target, bool adjacent, Point? blocked = null)
     {
         var start = player.TilePoint;
         var visited = new Dictionary<Point, Point> { [start] = start };
@@ -533,7 +578,7 @@ internal sealed partial class Control
             foreach (Point offset in Directions)
             {
                 Point next = point + offset;
-                if (visited.ContainsKey(next) || adjacent && next == target || !InBounds(location, next))
+                if (visited.ContainsKey(next) || next == blocked || adjacent && next == target || !InBounds(location, next))
                     continue;
                 var bounds = player.GetBoundingBox();
                 bounds.Offset(next.X * 64 + 32 - bounds.Center.X, next.Y * 64 + 40 - bounds.Center.Y);
@@ -648,11 +693,17 @@ internal sealed partial class Control
     private void Finish(Job job, string status, string reason, object? after = null)
     {
         ReleaseRoute(job);
+        if (job.ExpansionTicket is { } ticket)
+            ExpansionCoordination.Finish(ticket, job.ExpansionPlaced, status == "unknown");
+        if (job.Pickup?.Unknown == true)
+            pickupUncertain = true;
         if (job.Fishing is { } cast)
         {
             cast.Release(abort: status != "succeeded");
             after = cast.Evidence();
         }
+        else if (job.Pickup is { } pickup)
+            after = pickup.Evidence;
         receipts.Add(job.Request.Key, (job.Request, Result(job.Request, status, reason, job.NavigationBefore ?? job.Before, after, job.Traversed.ToArray())));
         active = null;
     }
@@ -693,6 +744,9 @@ internal sealed partial class Control
 
     private sealed class Job(Request request)
     {
+        public BackpackPickup? Pickup { get; set; }
+        public string? ExpansionTicket { get; set; }
+        public ExpansionCoordination.LayoutChest? ExpansionPlaced { get; set; }
         public Request Request { get; } = request;
         public long Lease { get; set; } = Environment.TickCount64 + 2500;
         public Stopwatch Elapsed { get; } = Stopwatch.StartNew();
