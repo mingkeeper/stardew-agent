@@ -16,6 +16,8 @@ internal sealed partial class Control
 {
     private const int MaxReceipts = 4096;
     private static readonly Point[] Directions = Navigation.Directions;
+    internal static readonly string[] MultiplayerActions =
+        ["move_to", "stop", "travel_to", "fish_once", "fishing_attach", "fishing_detach"];
     private readonly Dictionary<(string Owner, string Id), (Request Request, Receipt Receipt)> receipts = new();
     private Job? active;
     internal MenuState Menus { get; } = new();
@@ -94,6 +96,8 @@ internal sealed partial class Control
         if (poll)
             return Result(request, "unknown", "operation_missing");
 
+        if (Context.IsMultiplayer && !MultiplayerActions.Contains(command))
+            return Result(request, "failed", "multiplayer_unsupported");
         if (active is not null && (command != "stop" || active.Request.Owner != owner))
             return Result(request, "failed", "control_busy");
         if (command == "stop")
@@ -130,9 +134,9 @@ internal sealed partial class Control
             Cancel("map_changed");
             return;
         }
-        if (Context.IsMultiplayer)
+        if (Context.IsMultiplayer && !MultiplayerActions.Contains(request.Command))
         {
-            Finish(job, "failed", "multiplayer_unsupported");
+            Cancel("multiplayer_unsupported");
             return;
         }
         if (FishingController.Commands.Contains(request.Command))

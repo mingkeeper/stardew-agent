@@ -42,3 +42,18 @@ STARDEW_P8_LIVE=1 STARDEW_BRIDGE_PORT=29784 \
 ```
 
 可设置 `STARDEW_P8_EVIDENCE` 指向临时 JSON 文件，保存一次真实鱼入包的操作回执。
+
+
+## 合作会话
+
+AgentControl 0.7.0 的同一回环端口服务当前游戏进程主画面的本地农夫。该端口可以执行 `move_to`、`travel_to`、`stop`、`fish_once`、`fishing_attach` 和 `fishing_detach`。同进程分屏时，控制权、回执和接管键归主画面。多人模式下，共享农场写入、结算、交易和蟹笼写入仍返回 `multiplayer_unsupported`。用同一分支的 MCP 客户端调用 `doctor` 可读取当前会话的能力。
+
+macOS 原版合作主机的 5 项实机用例通过，覆盖从农舍抵达农场、鱼饵与浮标装卸、真实鱼入包、等待咬钩接管和小游戏接管。离线回归 99 项通过。远端农场帮手和分屏副画面留待实机验证。
+
+在上述隔离环境里，创建专用存档后执行 `p8_fixture host` 启动原版合作主机，再执行 `p8_fixture shore`。用同一个回环端口复跑出门、钓鱼和接管用例。
+
+```bash
+STARDEW_MULTIPLAYER_LIVE=1 STARDEW_P8_LIVE=1 STARDEW_BRIDGE_PORT=29787 \
+  STARDEW_P8_FIXTURE_REQUEST="$STARDEW_P8_FIXTURE_REQUEST" \
+  uv run --locked pytest -m live tests/live/test_fishing.py -k 'multiplayer_host or fish_once_puts or takeover or bait_and_tackle'
+```

@@ -234,3 +234,27 @@ async def test_fishing_reports_a_native_item_menu_when_the_bag_is_full(fixture_r
         assert after["menu"] == "ItemGrabMenu" and not after.get("fishing")
         for item in caught["after"]["pending_items"]:
             assert count(after, item["item_id"], item["quality"]) == count(before, item["item_id"], item["quality"])
+
+
+async def test_multiplayer_host_can_leave_farmhouse(fixture_request):
+    if os.environ.get("STARDEW_MULTIPLAYER_LIVE") != "1":
+        pytest.skip("requires the disposable P8Test save running as a co-op host")
+    async with _client() as client:
+        await fixture_request("host")
+        await fixture_request("farmhouse")
+        await asyncio.sleep(1.5)
+        before = await observe(client)
+        assert before["map_id"] == "FarmHouse", before["player"]
+        doctor = await client.call_tool("doctor", {})
+        commands = doctor.structuredContent["capabilities"]["commands"]
+        assert commands["move_to"] == commands["travel_to"] == commands["fish_once"] == "available", commands
+        assert commands["farm_sleep"] == commands["crab_pot_place"] == "missing", commands
+        guarded = await action(client, before, "farm_till", target=tile_at(before))
+        assert guarded["reason"] == "multiplayer_unsupported", guarded
+        target = {"map_id": "Farm", "x": 64, "y": 15}
+        assert any(exit["destination"] == target for exit in before["exits"]), before["exits"]
+        exited = await action(client, before, "travel_to", target=target)
+        assert exited["reason"] == "arrived", exited
+        after = await observe(client, target)
+        assert tile_at(after) == target
+        assert before["player"]["farmer_id"] == after["player"]["farmer_id"]

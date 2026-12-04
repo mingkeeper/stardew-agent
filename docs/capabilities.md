@@ -29,6 +29,7 @@
 | `fishing_attach`、`fishing_detach` | 鱼饵与浮标往返，拒绝不兼容配件，核对背包数量和回执重放 | macOS 实机通过 |
 | `fish_once` | 错误落点、咬钩超时、真实鱼入包、满包待处理菜单 | macOS 实机通过 |
 | `crab_pot_place`、`crab_pot_bait`、`crab_pot_collect` | 相邻放置与装饵、拒绝提早收取、原版日更后收取 | macOS 实机通过 |
+| AgentControl 0.7.0 合作会话 | 主画面本地农夫出门、移动、装卸鱼竿配件、钓鱼入包、两阶段接管 | macOS 合作主机实机通过，见 [实测与范围](validation/p8-fishing.md#合作会话) |
 | F8 接管 | 等咬钩和小游戏时触发 SMAPI F8 事件，取消后恢复移动 | macOS 实机事件通过 |
 | 空壶 | 已耕格保留原态，返回 `water_empty` | 离线通过 |
 
