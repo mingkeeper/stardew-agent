@@ -737,3 +737,21 @@ def test_p5_observes_distinct_quality_stacks_and_wallet_without_guessing():
     assert observed.wallet == 500
     assert observed.menu_state == shop
     assert backend.observe().wallet is None
+
+
+def test_multiplayer_capabilities_follow_the_bridge_action_list():
+    common = {**_response(), "action_protocol": 1}
+    transport = RecordingTransport([
+        {**common, "allowed_actions": ["move_to", "stop", "travel_to", "fish_once"]},
+        common,
+    ])
+    backend = AgentControlBackend(transport=transport)
+    backend.observe()
+    for action in ("submit", "move_to", "stop", "travel_to", "fish_once"):
+        assert backend.capabilities().supports(action)
+    for action in ("farm_till", "farm_sleep", "crab_pot_place"):
+        assert not backend.capabilities().supports(action)
+
+    backend.observe()
+    assert backend.capabilities().supports("farm_till")
+    assert not backend.capabilities().supports("fish_once")

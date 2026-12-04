@@ -4,6 +4,7 @@ using StardewModdingAPI;
 using StardewModdingAPI.Events;
 using StardewValley;
 using StardewValley.Menus;
+using StardewValley.Network;
 using StardewValley.Objects;
 
 namespace P8Fixture;
@@ -47,6 +48,20 @@ public sealed class Fixture : Mod
         Game1.options.pauseWhenOutOfFocus = false;
         switch (action)
         {
+            case "host":
+                if (!Context.IsMultiplayer)
+                {
+                    Game1.multiplayerMode = Game1.multiplayerServer;
+                    Game1.server = new GameServer(false);
+                    Game1.server.startServer();
+                    Game1.server.initializeHost();
+                }
+                if (!Context.IsMultiplayer || !Context.IsMainPlayer)
+                    throw new InvalidOperationException("The test save did not start a co-op host session");
+                break;
+            case "farmhouse":
+                Game1.warpFarmer("FarmHouse", 3, 8, false);
+                break;
             case "shore":
                 var beach = Game1.getLocationFromName("Beach");
                 shore = FindShore(beach);

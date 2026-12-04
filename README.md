@@ -29,9 +29,11 @@ $serverPath = (Resolve-Path '.venv/Scripts/stardew-mcp.exe').Path
 } | ConvertTo-Json -Depth 5
 ```
 
-连接真实游戏时，将 `fake` 改为 `live`，在客户端的服务环境中设置 `STARDEW_GAME_DIR` 和 `STARDEW_BRIDGE_PORT`。通过 SMAPI 加载 AgentControl 和单人存档后先调用 `doctor`。省略 `--backend` 时 MCP 默认连接 `live`，游戏关闭时也能查看诊断。
+连接真实游戏时，将 `fake` 改为 `live`，在客户端的服务环境中设置 `STARDEW_GAME_DIR` 和 `STARDEW_BRIDGE_PORT`。通过 SMAPI 加载 AgentControl 和存档后先调用 `doctor`。省略 `--backend` 时 MCP 默认连接 `live`，游戏关闭时也能查看诊断。
 
 **真实游戏默认使用 AgentControl。** 它在一次游戏更新中读取农夫、目标格和背包。使用上游 StarDojo 模组时，在 MCP 或调试 CLI 的参数中加 `--bridge stardojo`，也可在宿主中设置 `STARDEW_BRIDGE=stardojo`。命令行参数优先。两种模组各自监听回环端口，同时加载时要给它们分配不同端口，客户端连接所选模组的端口。
+
+**合作会话使用 AgentControl 0.7.0 或以上。** 升级游戏端 DLL 和 manifest 后重启 SMAPI，保持从「合作」载入存档。房主和远端农场帮手各自在本机安装模组，使用对应版本的 MCP 连接本机 AgentControl 端口。不同电脑可使用相同的默认端口 `10783`，同一台电脑上的多个独立游戏进程需要为各进程分配不同端口，并分别设置对应 MCP 的 `STARDEW_BRIDGE_PORT`。用 `doctor` 确认模组版本和 `travel_to`、`fish_once` 的可用状态。[合作会话范围与复跑](docs/validation/p8-fishing.md#合作会话)
 
 ## 当前工具
 
@@ -62,7 +64,7 @@ $serverPath = (Resolve-Path '.venv/Scripts/stardew-mcp.exe').Path
 
 写操作还需传入最近一次 `observe` 返回的 `session_id`、`control_epoch`，以及宿主为这次动作生成的 `operation_id`。结果不明时用同一个编号和原参数重试。下一格或下一种动作使用新编号。游戏中按 **F8** 可接管，接管键可在模组的 `config.json` 中通过 `TakeoverButton` 修改。停止、接管或控制权过期后重新观测。
 
-`fake` 在同一个 MCP 进程内保留农场状态。实机写操作需要 AgentControl 和单人存档。跨图与菜单工具需要 AgentControl 0.3.0，物品和交易工具需要 **AgentControl 0.4.0**，跨日农场工具需要 **AgentControl 0.5.0**。连接旧版时可通过 `observe` 返回的能力表确认缺口。StarDojo 提供只读观测。可从以下提示开始。
+`fake` 在同一个 MCP 进程内保留农场状态。实机写操作需要 AgentControl。跨图与菜单工具需要 AgentControl 0.3.0，物品和交易工具需要 **AgentControl 0.4.0**，跨日农场工具需要 **AgentControl 0.5.0**。连接旧版时可通过 `observe` 返回的能力表确认缺口。StarDojo 提供只读观测。可从以下提示开始。
 
 > 在农场附近选三块可达、可耕、没有作物的地，逐格锄地、种防风草并浇水。保留第四块作对照。最后读取四块地和背包，列出完成格、剩余格和种子消耗。
 

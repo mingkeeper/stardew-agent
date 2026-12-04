@@ -65,6 +65,8 @@ public sealed class ModEntry : Mod
 
     private void OnSaveLoaded(object? sender, SaveLoadedEventArgs e)
     {
+        if (Context.ScreenId != 0)
+            return;
         // 每次载入存档都是新会话：旧会话的响应不能被当成当前存档的证据。
         this.sessionId = Guid.NewGuid().ToString("N");
         this.seq = 0;
@@ -74,6 +76,8 @@ public sealed class ModEntry : Mod
 
     private void OnReturnedToTitle(object? sender, ReturnedToTitleEventArgs e)
     {
+        if (Context.ScreenId != 0)
+            return;
         this.Monitor.Log($"AgentControl 会话 {this.sessionId ?? "(无)"} 结束（返回标题）", LogLevel.Info);
         this.sessionId = null;
         this.seq = 0;
@@ -83,12 +87,16 @@ public sealed class ModEntry : Mod
 
     private void OnButtonPressed(object? sender, ButtonPressedEventArgs e)
     {
-        if (e.Button == this.takeoverButton && Context.IsWorldReady)
+        if (Context.ScreenId == 0 && e.Button == this.takeoverButton && Context.IsWorldReady)
             this.control.Cancel("player_takeover", invalidateIdle: true);
     }
 
     private void OnUpdateTicked(object? sender, UpdateTickedEventArgs e)
     {
+        // SMAPI raises the same events for each local split-screen viewport.
+        if (Context.ScreenId != 0)
+            return;
+
         Economy.ReleaseClosedChest();
         this.control.ExpireLease();
         for (int i = 0; i < 64 && this.pending.TryDequeue(out var request); i++)

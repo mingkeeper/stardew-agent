@@ -469,6 +469,7 @@ class AgentControlBackend:
 
     control_supported: bool = False
     extra_actions: frozenset[str] = frozenset()
+    allowed_actions: frozenset[str] | None = None
     owner: str = field(default_factory=lambda: uuid4().hex)
 
     def action(self, request: ActionRequest, *, poll: bool = False) -> dict[str, Any]:
@@ -489,13 +490,16 @@ class AgentControlBackend:
     # -- 能力 ---------------------------------------------------------
 
     def capabilities(self) -> CapabilitySet:
+        available_actions = self.allowed_actions
+        if available_actions is None:
+            available_actions = self.extra_actions.union(FARM_COMMANDS)
         return CapabilitySet(
             backend=self.name,
             commands={
                 "observe": CapabilityStatus.AVAILABLE,
                 "acquire": CapabilityStatus.MISSING,
                 "submit": CapabilityStatus.AVAILABLE if self.control_supported else CapabilityStatus.MISSING,
-                **{name: CapabilityStatus.AVAILABLE if self.control_supported and (name in FARM_COMMANDS or name in self.extra_actions)
+                **{name: CapabilityStatus.AVAILABLE if self.control_supported and (name in available_actions)
                    else CapabilityStatus.MISSING for name in WRITE_COMMANDS},
             },
             schema_version=SCHEMA_VERSION,
@@ -534,6 +538,10 @@ class AgentControlBackend:
             # 能力表里显示实际构建，供 doctor/observe 一起核对。
             self.bridge_build = build
         self.control_supported = response.get("action_protocol") == 1
+        allowed = response.get("allowed_actions")
+        self.allowed_actions = (
+            frozenset(name for name in allowed if isinstance(name, str)) if isinstance(allowed, list) else None
+        )
         extra = response.get("extra_actions")
         self.extra_actions = frozenset(name for name in extra if isinstance(name, str)) if isinstance(extra, list) else frozenset()
         return response

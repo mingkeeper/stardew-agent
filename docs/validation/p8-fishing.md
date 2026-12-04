@@ -42,3 +42,22 @@ STARDEW_P8_LIVE=1 STARDEW_BRIDGE_PORT=29784 \
 ```
 
 可设置 `STARDEW_P8_EVIDENCE` 指向临时 JSON 文件，保存一次真实鱼入包的操作回执。
+
+
+## 合作会话
+
+AgentControl 0.7.0 的同一回环端口服务当前游戏进程主画面的本地农夫。该端口可以执行 `move_to`、`travel_to`、`stop`、`fish_once`、`fishing_attach` 和 `fishing_detach`。同进程分屏时，控制权、回执和接管键归主画面。多人模式下，共享农场写入、结算、交易和蟹笼写入仍返回 `multiplayer_unsupported`。用同一分支的 MCP 客户端调用 `doctor` 可读取当前会话的能力。
+
+macOS 原版合作主机的 5 项实机用例通过，覆盖从农舍抵达农场、鱼饵与浮标装卸、真实鱼入包、等待咬钩接管和小游戏接管。离线回归 99 项通过。
+
+另用两个独立游戏进程通过原版 LAN 加入同一隔离存档。两个 MCP 分别连接回环端口 `29788` 和 `29789`，观测到相同的存档标识、各自独立的会话和本地农夫。帮手从小屋抵达农场时，房主仍在农舍，随后房主也通过自己的 MCP 出门。两人各自在海滩用铱金鱼竿钓到 1 件品质 4 的 `(O)147`，每次收鱼时另一方的背包保持原值。
+
+复跑双端场景时，在隔离合作存档创建一间原版小屋，让另一游戏进程通过 LAN 加入并完成角色建档。给两名角色准备铱金鱼竿，再分别调用 `observe`、`travel_to` 和 `fish_once`。验收夹具手动预置帮手时，需要同时设置有效的原版出生位置。分屏副画面留待单独验证。
+
+在上述隔离环境里，创建专用存档后执行 `p8_fixture host` 启动原版合作主机，再执行 `p8_fixture shore`。用同一个回环端口复跑出门、钓鱼和接管用例。
+
+```bash
+STARDEW_MULTIPLAYER_LIVE=1 STARDEW_P8_LIVE=1 STARDEW_BRIDGE_PORT=29787 \
+  STARDEW_P8_FIXTURE_REQUEST="$STARDEW_P8_FIXTURE_REQUEST" \
+  uv run --locked pytest -m live tests/live/test_fishing.py -k 'multiplayer_host or fish_once_puts or takeover or bait_and_tackle'
+```
