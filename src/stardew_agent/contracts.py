@@ -227,6 +227,8 @@ class PlayerState:
     energy: float | None = None
     current_tool_slot: int | None = None
     watering_can_water: int | None = None
+    health: int | None = None
+    max_health: int | None = None
 
     def __post_init__(self) -> None:
         if self.farmer_id == "":
@@ -240,6 +242,7 @@ class PlayerState:
             "energy": self.energy,
             "current_tool_slot": self.current_tool_slot,
             "watering_can_water": self.watering_can_water,
+            **({"health": self.health, "max_health": self.max_health} if self.health is not None else {}),
         }
 
 
@@ -274,6 +277,7 @@ class Observation:
     fishing: dict[str, Any] | None = None
     storage: dict[str, Any] | None = None
     pickups: tuple[dict[str, Any], ...] | None = None
+    mining: dict[str, Any] | None = None
 
     @property
     def map_id(self) -> str:
@@ -304,6 +308,7 @@ class Observation:
             **({"fishing": self.fishing} if self.fishing is not None else {}),
             **({"storage": self.storage} if self.storage is not None else {}),
             **({"pickups": self.pickups} if self.pickups is not None else {}),
+            **({"mining": self.mining} if self.mining is not None else {}),
             "player": self.player.to_dict(),
             "inventory": self.inventory.to_dict(),
             "tiles": [tile.to_dict() for tile in self.tiles],
@@ -454,7 +459,8 @@ HOMESTEAD_COMMANDS = ("farm_clear", "farm_fill", "farm_fertilize", "farm_harvest
                       "animal_pet", "animal_feed", "animal_collect", "farm_sleep", "farm_settle",
                       "farm_build_order", "tool_upgrade_order", "tool_upgrade_collect")
 STORAGE_COMMANDS = ("storage_configure", "storage_label", "storage_expand")
-WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS, *ECONOMY_COMMANDS, *HOMESTEAD_COMMANDS, *FISHING_COMMANDS, *STORAGE_COMMANDS)
+MINING_COMMANDS = ("mine_node", "mine_pickup", "mine_engage", "mine_transition")
+WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS, *ECONOMY_COMMANDS, *HOMESTEAD_COMMANDS, *FISHING_COMMANDS, *STORAGE_COMMANDS, *MINING_COMMANDS)
 
 
 @dataclass(frozen=True, slots=True)

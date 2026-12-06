@@ -228,7 +228,19 @@ internal sealed class BackpackPickup(Farmer farmer, GameLocation location, JObje
         return Ordinary(result) ? result : null;
     }
 
+    internal sealed record DropObservation(Guid DropId, Point Tile, string ItemId, int Quality, int Quantity)
+    {
+        internal object Snapshot(GameLocation location) => new
+        {
+            id = DropId.ToString("N"), target = Navigation.Reference(location.NameOrUniqueName, Tile),
+            mine_level = (location as MineShaft)?.mineLevel, item_id = ItemId, quality = Quality, quantity = Quantity,
+        };
+    }
+
     internal static IEnumerable<object> Observe(GameLocation location, Farmer player)
+        => ObserveDrops(location, player).Select(drop => drop.Snapshot(location));
+
+    internal static IEnumerable<DropObservation> ObserveDrops(GameLocation location, Farmer player)
     {
         foreach (var drop in location.debris)
         {
@@ -237,13 +249,7 @@ internal sealed class BackpackPickup(Farmer farmer, GameLocation location, JObje
                 || Identify(drop) is not { } item)
                 continue;
             var tile = (GroundPosition(drop) / 64).ToPoint();
-            yield return new
-            {
-                id = location.debris.GuidOf(drop).ToString("N"),
-                target = Navigation.Reference(location.NameOrUniqueName, tile),
-                mine_level = (location as MineShaft)?.mineLevel,
-                item_id = item.QualifiedItemId, quality = item.Quality, quantity = item.Stack,
-            };
+            yield return new DropObservation(location.debris.GuidOf(drop), tile, item.QualifiedItemId, item.Quality, item.Stack);
         }
     }
 }

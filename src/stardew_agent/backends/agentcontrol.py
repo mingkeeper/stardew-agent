@@ -321,6 +321,8 @@ def _parse_player(payload: Mapping[str, Any]) -> PlayerState | None:
         energy=_as_float(raw.get("energy")),
         current_tool_slot=_as_int(raw.get("current_tool_slot")),
         watering_can_water=_as_int(raw.get("watering_can_water")),
+        health=_as_int(raw.get("health")),
+        max_health=_as_int(raw.get("max_health")),
     )
 
 
@@ -404,6 +406,7 @@ def _build_observation(payload: Mapping[str, Any]) -> Observation:
         fishing=payload["fishing"] if isinstance(payload.get("fishing"), dict) else None,
         storage=payload["storage"] if isinstance(payload.get("storage"), dict) else None,
         pickups=tuple(payload["pickups"]) if isinstance(payload.get("pickups"), list) else None,
+        mining=payload["mining"] if isinstance(payload.get("mining"), dict) else None,
         wallet=_as_int(payload.get("wallet")),
     )
 

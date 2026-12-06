@@ -28,11 +28,13 @@ public sealed class ModEntry : Mod
     public override void Entry(IModHelper helper)
     {
         FishingController.Install(this.ModManifest.UniqueID);
+        MineWorld.Install(this.ModManifest.UniqueID);
         PickupCoordination.SetUp(helper.Multiplayer, this.Monitor, this.ModManifest.UniqueID);
         ExpansionCoordination.SetUp(helper.Multiplayer, this.ModManifest.UniqueID);
         ModConfig config = helper.ReadConfig<ModConfig>();
         this.takeoverButton = config.TakeoverButton;
         helper.Events.Input.ButtonPressed += this.OnButtonPressed;
+        helper.Events.Player.Warped += this.OnWarped;
 
         helper.Events.GameLoop.SaveLoaded += this.OnSaveLoaded;
         helper.Events.GameLoop.ReturnedToTitle += this.OnReturnedToTitle;
@@ -63,6 +65,7 @@ public sealed class ModEntry : Mod
             this.Helper.Events.Display.RenderedWorld -= this.OnRenderedWorld;
             this.Helper.Events.Multiplayer.ModMessageReceived -= this.OnModMessageReceived;
             this.Helper.Events.Input.ButtonPressed -= this.OnButtonPressed;
+            this.Helper.Events.Player.Warped -= this.OnWarped;
             this.server?.Dispose();
         }
 
@@ -77,6 +80,7 @@ public sealed class ModEntry : Mod
         this.sessionId = Guid.NewGuid().ToString("N");
         this.seq = 0;
         this.control.Reset();
+        MineWorld.Reset();
         PickupCoordination.Reset();
         ExpansionCoordination.Reset();
         this.Monitor.Log($"AgentControl 会话 {this.sessionId} 开始（存档 {Game1.uniqueIDForThisGame}）", LogLevel.Info);
@@ -90,9 +94,16 @@ public sealed class ModEntry : Mod
         this.sessionId = null;
         this.seq = 0;
         this.control.Reset();
+        MineWorld.Reset();
         PickupCoordination.Reset();
         ExpansionCoordination.Reset();
         this.FailPending("save_not_loaded", "已返回标题，没有载入中的存档");
+    }
+
+    private void OnWarped(object? sender, WarpedEventArgs e)
+    {
+        if (Context.ScreenId == 0 && e.IsLocalPlayer)
+            MineWorld.Visit(e.NewLocation);
     }
 
     private void OnButtonPressed(object? sender, ButtonPressedEventArgs e)
