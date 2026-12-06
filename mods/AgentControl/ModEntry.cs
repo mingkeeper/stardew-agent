@@ -29,6 +29,7 @@ public sealed class ModEntry : Mod
     {
         FishingController.Install(this.ModManifest.UniqueID);
         MineWorld.Install(this.ModManifest.UniqueID);
+        Control.InstallScythe(this.ModManifest.UniqueID);
         PickupCoordination.SetUp(helper.Multiplayer, this.Monitor, this.ModManifest.UniqueID);
         ExpansionCoordination.SetUp(helper.Multiplayer, this.ModManifest.UniqueID);
         ModConfig config = helper.ReadConfig<ModConfig>();

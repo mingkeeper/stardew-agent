@@ -13,7 +13,7 @@ namespace AgentControl;
 internal static class Homestead
 {
     public static readonly string[] Commands =
-        ["farm_clear", "farm_fill", "farm_fertilize", "farm_harvest", "machine_load", "machine_collect", "farm_ship",
+        ["farm_clear", "farm_scythe", "farm_fill", "farm_fertilize", "farm_harvest", "machine_load", "machine_collect", "farm_ship",
          "farm_craft", "animal_pet", "animal_feed", "animal_collect", "farm_sleep", "farm_settle",
          "farm_build_order", "tool_upgrade_order", "tool_upgrade_collect"];
 
@@ -54,9 +54,20 @@ internal sealed partial class Control
             Cancel("map_changed");
             return;
         }
+        if (request.Command == "farm_scythe" && location is not Farm)
+        {
+            Finish(job, "failed", "wrong_map");
+            return;
+        }
         if (job.Invoked && request.Command == "animal_collect")
         {
             VerifyAnimalCollect(job, player);
+            return;
+        }
+        if (job.Scythe is { } swing && !player.UsingTool)
+        {
+            Finish(job, swing.HasCoverage ? "succeeded" : "failed",
+                swing.HasCoverage ? "completed" : "swing_not_started");
             return;
         }
         if (job.Elapsed.ElapsedMilliseconds > 25000)
@@ -123,6 +134,9 @@ internal sealed partial class Control
                 break;
             case "farm_clear":
                 ClearTile(job, location, player, obj, terrain, (string?)args["obstacle"]);
+                break;
+            case "farm_scythe":
+                BeginScythe(job, location, player);
                 break;
             case "machine_load":
             case "machine_collect":

@@ -208,6 +208,33 @@ async def test_p6_clear_only_the_requested_weed_tile():
         assert after[63, 16] == "weed"
 
 
+async def test_p6_scythe_swings_across_tiles_in_one_operation():
+    if os.environ.get("STARDEW_P6_LIVE") != "scythe_sweep":
+        pytest.skip("需要在隔离存档中执行 p6_fixture scythe_sweep")
+
+    async with _client() as client:
+        farm = FarmClient(client)
+        target = {"map_id": "Farm", "x": 64, "y": 16}
+        nearby = [{**target, "x": x} for x in (63, 64, 65)]
+        far = {**target, "x": 70, "y": 20}
+        operation_id = uuid4().hex
+        before = (await farm.read("observe", targets=[*nearby, far]))["observation"]
+        weeds = {(tile["x"], tile["y"]) for tile in before["tiles"] if tile.get("obstacle") == "weed"}
+        assert {(tile["x"], tile["y"]) for tile in [*nearby, far]} <= weeds
+
+        result = await farm.action("farm_scythe", operation_id, target=target)
+        after = result["after"]
+        assert after["swings"] == 1
+        assert target in after["cleared"]
+        assert any(tile in nearby and tile != target for tile in after["outside_target"])
+        assert all(tile in after["swept_tiles"] for tile in after["cleared"])
+        assert await farm.action("farm_scythe", operation_id, target=target) == result
+        final = (await farm.read("observe", targets=[*nearby, far]))["observation"]
+        obstacles = {(tile["x"], tile["y"]): tile.get("obstacle") for tile in final["tiles"]}
+        assert all(obstacles[tile["x"], tile["y"]] is None for tile in after["cleared"])
+        assert obstacles[70, 20] == "weed"
+
+
 async def test_p6_animal_daily_actions():
     if os.environ.get("STARDEW_P6_LIVE") != "animals":
         pytest.skip("需要准备有成年奶牛、空饲槽、干草和挤奶桶的隔离畜棚")
