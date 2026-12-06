@@ -20,6 +20,7 @@
 | `shop_buy`、`shop_sell` | 买 5 粒、钱不足、限量与售罄、出售一件、付款回执丢失后补查 | macOS 实机通过 |
 | `farm_snapshot`、`crop_info` | 标准农场分页、旧游标失效、原版防风草生长期 | macOS 实机通过 |
 | `farm_clear`、`farm_fertilize`、`farm_harvest` | 树枝、错误类型、肥料扣减、手摘收获 | macOS 实机场景通过 |
+| `farm_scythe` | 指定一格作瞄准点，使用镰刀完成一次原版多格挥砍，报告目标格外的变化 | [P6 复跑场景](validation/p6-homestead.md) |
 | `farm_craft`、`machine_load`、`machine_collect` | 制作木箱、厨房煎蛋、隔夜加工与取货 | macOS 实机场景通过 |
 | `farm_ship`、`farm_sleep`、`farm_settle` | 原版结算 120 金、出货箱清空、同操作编号回放 | macOS 实机场景通过 |
 | `farm_fill`、`farm_batch` | 水壶补水，体力不足时保留批量已完成与剩余地块 | macOS 实机通过 |

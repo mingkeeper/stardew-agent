@@ -9,6 +9,7 @@ _STACK = {"source_slot": _SLOT, "item_id": _ITEM, "quality": _QUALITY}
 
 HOMESTEAD_FIELDS = {
     "farm_clear": {"obstacle": {"enum": ["forage", "weed", "twig", "tree", "stone"]}},
+    "farm_scythe": {},
     "farm_fill": {},
     "farm_fertilize": _STACK,
     "farm_harvest": {},

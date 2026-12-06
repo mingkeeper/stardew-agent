@@ -13,7 +13,7 @@ namespace AgentControl;
 internal static class Homestead
 {
     public static readonly string[] Commands =
-        ["farm_clear", "farm_fill", "farm_fertilize", "farm_harvest", "machine_load", "machine_collect", "farm_ship",
+        ["farm_clear", "farm_scythe", "farm_fill", "farm_fertilize", "farm_harvest", "machine_load", "machine_collect", "farm_ship",
          "farm_craft", "animal_pet", "animal_feed", "animal_collect", "farm_sleep", "farm_settle",
          "farm_build_order", "tool_upgrade_order", "tool_upgrade_collect"];
 
@@ -54,9 +54,20 @@ internal sealed partial class Control
             Cancel("map_changed");
             return;
         }
+        if (request.Command == "farm_scythe" && location is not Farm)
+        {
+            Finish(job, "failed", "wrong_map");
+            return;
+        }
         if (job.Invoked && request.Command == "animal_collect")
         {
             VerifyAnimalCollect(job, player);
+            return;
+        }
+        if (job.Scythe is { } swing && !player.UsingTool)
+        {
+            Finish(job, swing.HasCoverage ? "succeeded" : "failed",
+                swing.HasCoverage ? "completed" : "swing_not_started");
             return;
         }
         if (job.Elapsed.ElapsedMilliseconds > 25000)
@@ -123,6 +134,9 @@ internal sealed partial class Control
                 break;
             case "farm_clear":
                 ClearTile(job, location, player, obj, terrain, (string?)args["obstacle"]);
+                break;
+            case "farm_scythe":
+                BeginScythe(job, location, player);
                 break;
             case "machine_load":
             case "machine_collect":
@@ -277,6 +291,7 @@ internal sealed partial class Control
             return;
         }
 
+        var grass = actual == "weed" && obj?.IsWeeds() != true ? terrain as Grass : null;
         var before = InventoryAmounts(player);
         int debris = location.debris.Count;
         job.NavigationBefore = new { obstacle = actual, debris };
@@ -317,9 +332,27 @@ internal sealed partial class Control
             player.CurrentToolIndex = slot;
             player.toolPower.Value = 0;
             job.Invoked = true;
-            tool.DoFunction(location, target.X * 64 + 32, target.Y * 64 + 32, 1, player);
+            if (tool is MeleeWeapon weapon)
+            {
+                // The native swing visits multiple tiles. Apply its weed hit only to the requested tile.
+                weapon.lastUser = player;
+                if (grass is not null)
+                {
+                    if (grass.performToolAction(weapon, 0, point))
+                        location.terrainFeatures.Remove(point);
+                }
+                else if (obj?.performToolAction(weapon) == true)
+                {
+                    location.Objects.Remove(point);
+                }
+            }
+            else
+            {
+                tool.DoFunction(location, target.X * 64 + 32, target.Y * 64 + 32, 1, player);
+            }
         }
-        bool removed = obj is not null ? !location.Objects.ContainsKey(point)
+        bool removed = grass is not null ? !location.terrainFeatures.ContainsKey(point)
+            : obj is not null ? !location.Objects.ContainsKey(point)
             : clump is not null ? !location.resourceClumps.Contains(clump) : !location.terrainFeatures.ContainsKey(point);
         var after = InventoryAmounts(player);
         var picked = after.Where(pair => pair.Value > before.GetValueOrDefault(pair.Key))

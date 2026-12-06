@@ -163,6 +163,7 @@ ACTION_TOOLS = (
     _action_tool("shop_buy", "按观察到的单价购买指定商店条目"),
     _action_tool("shop_sell", "按观察到的单价出售指定背包物品"),
     _action_tool("farm_clear", "按指定障碍种类清理一格并核对掉落"),
+    _action_tool("farm_scythe", "走近并朝指定格挥一次原版镰刀。原版多格扫掠可影响目标格外，回执列出覆盖范围和变化"),
     _action_tool("farm_fill", "从指定水源为水壶装水"),
     _action_tool("farm_fertilize", "从指定背包格位给目标地块施肥"),
     _action_tool("farm_harvest", "收获指定成熟作物，区分入包与落地"),
@@ -292,7 +293,7 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
         if not offers_actions:
             return list(TOOLS)
         return [*TOOLS, FARM_SNAPSHOT_TOOL, *farm_details_tools,
-                *(tool for tool in ACTION_TOOLS if offers_fishing or tool.name not in STORAGE_FIELDS),
+                *(tool for tool in ACTION_TOOLS if offers_fishing or tool.name not in STORAGE_FIELDS and tool.name != "farm_scythe"),
                 *((*FISHING_TOOLS, *STORAGE_TOOLS, *MINING_TOOLS) if offers_fishing else ())]
 
     @server.call_tool()

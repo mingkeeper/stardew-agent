@@ -248,6 +248,30 @@ public sealed class Fixture : Mod
                 farm.Objects[twig] = (StardewValley.Object)ItemRegistry.Create("(O)294");
                 farm.Objects[twig].TileLocation = twig;
                 break;
+            case "weeds":
+                Game1.exitActiveMenu();
+                Game1.warpFarmer("Farm", 64, 15, false);
+                player.Items[4] = ItemRegistry.Create("(W)47");
+                foreach (var tile in new[] { new Vector2(63, 15), new Vector2(63, 16), new Vector2(64, 16) })
+                {
+                    farm.Objects.Remove(tile);
+                    farm.terrainFeatures.Remove(tile);
+                }
+                foreach (var tile in new[] { new Vector2(63, 15), new Vector2(63, 16) })
+                    farm.Objects[tile] = new StardewValley.Object("674", 1) { TileLocation = tile };
+                farm.terrainFeatures[new Vector2(64, 16)] = new Grass(1, 1);
+                break;
+            case "scythe_sweep":
+                Game1.exitActiveMenu();
+                Game1.warpFarmer("Farm", 64, 15, false);
+                player.Items[4] = ItemRegistry.Create("(W)47");
+                foreach (var tile in new[] { new Vector2(63, 16), new Vector2(64, 16),
+                             new Vector2(65, 16), new Vector2(70, 20) })
+                {
+                    farm.terrainFeatures.Remove(tile);
+                    farm.Objects[tile] = new StardewValley.Object("674", 1) { TileLocation = tile };
+                }
+                break;
         }
         Monitor.Log($"P6 fixture {action} completed", LogLevel.Info);
     }

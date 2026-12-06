@@ -715,6 +715,8 @@ internal sealed partial class Control
             mining.ReleaseWeapon(current, farmer);
             after = mining.Evidence(current, farmer);
         }
+        else if (job.Scythe is { } scythe)
+            after = scythe.Complete();
         receipts.Add(job.Request.Key, (job.Request, Result(job.Request, status, reason, job.NavigationBefore ?? job.Before, after, job.Traversed.ToArray())));
         active = null;
     }
@@ -757,6 +759,7 @@ internal sealed partial class Control
     {
         public BackpackPickup? Pickup { get; set; }
         public MiningJob? Mining { get; set; }
+        public ScytheSwing? Scythe { get; set; }
         public string? ExpansionTicket { get; set; }
         public ExpansionCoordination.LayoutChest? ExpansionPlaced { get; set; }
         public Request Request { get; } = request;
