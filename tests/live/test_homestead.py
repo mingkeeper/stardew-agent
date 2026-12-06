@@ -182,6 +182,32 @@ async def test_p6_clear_and_fertilize():
         print("P6 field", json.dumps({"clear": cleared["after"], "fertilize": fertilized["after"]}, ensure_ascii=False))
 
 
+async def test_p6_clear_only_the_requested_weed_tile():
+    if os.environ.get("STARDEW_P6_LIVE") != "weeds":
+        pytest.skip("需要在隔离存档中执行 p6_fixture weeds")
+
+    async with _client() as client:
+        farm = FarmClient(client)
+        weed = {"map_id": "Farm", "x": 63, "y": 15}
+        neighbor = {"map_id": "Farm", "x": 63, "y": 16}
+        grass = {"map_id": "Farm", "x": 64, "y": 16}
+
+        async def obstacles():
+            state = (await farm.read("observe", targets=[weed, neighbor, grass]))["observation"]
+            return {(tile["x"], tile["y"]): tile.get("obstacle") for tile in state["tiles"]}
+
+        before = await obstacles()
+        assert all(before[target["x"], target["y"]] == "weed" for target in [weed, neighbor, grass])
+        operation_id = uuid4().hex
+        receipt = await farm.action("farm_clear", operation_id, target=weed, obstacle="weed")
+        assert receipt["after"]["cleared"]
+        assert await farm.action("farm_clear", operation_id, target=weed, obstacle="weed") == receipt
+        assert (await farm.action("farm_clear", target=grass, obstacle="weed"))["after"]["cleared"]
+        after = await obstacles()
+        assert after[63, 15] is None and after[64, 16] is None
+        assert after[63, 16] == "weed"
+
+
 async def test_p6_animal_daily_actions():
     if os.environ.get("STARDEW_P6_LIVE") != "animals":
         pytest.skip("需要准备有成年奶牛、空饲槽、干草和挤奶桶的隔离畜棚")

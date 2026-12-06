@@ -277,6 +277,7 @@ internal sealed partial class Control
             return;
         }
 
+        var grass = actual == "weed" && obj?.IsWeeds() != true ? terrain as Grass : null;
         var before = InventoryAmounts(player);
         int debris = location.debris.Count;
         job.NavigationBefore = new { obstacle = actual, debris };
@@ -317,9 +318,27 @@ internal sealed partial class Control
             player.CurrentToolIndex = slot;
             player.toolPower.Value = 0;
             job.Invoked = true;
-            tool.DoFunction(location, target.X * 64 + 32, target.Y * 64 + 32, 1, player);
+            if (tool is MeleeWeapon weapon)
+            {
+                // The native swing visits multiple tiles. Apply its weed hit only to the requested tile.
+                weapon.lastUser = player;
+                if (grass is not null)
+                {
+                    if (grass.performToolAction(weapon, 0, point))
+                        location.terrainFeatures.Remove(point);
+                }
+                else if (obj?.performToolAction(weapon) == true)
+                {
+                    location.Objects.Remove(point);
+                }
+            }
+            else
+            {
+                tool.DoFunction(location, target.X * 64 + 32, target.Y * 64 + 32, 1, player);
+            }
         }
-        bool removed = obj is not null ? !location.Objects.ContainsKey(point)
+        bool removed = grass is not null ? !location.terrainFeatures.ContainsKey(point)
+            : obj is not null ? !location.Objects.ContainsKey(point)
             : clump is not null ? !location.resourceClumps.Contains(clump) : !location.terrainFeatures.ContainsKey(point);
         var after = InventoryAmounts(player);
         var picked = after.Where(pair => pair.Value > before.GetValueOrDefault(pair.Key))

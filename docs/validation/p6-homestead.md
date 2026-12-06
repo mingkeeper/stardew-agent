@@ -26,6 +26,7 @@ AgentControl 与 P6Fixture 的 Release 构建均为 0 警告、0 错误。回归
 | 木箱 | `p6_fixture setup` | `STARDEW_P6_LIVE=craft` |
 | 煎蛋 | `p6_fixture kitchen`，加载升级后的地图后再次执行 | `STARDEW_P6_LIVE=cooking` |
 | 清枝和施肥 | `p6_fixture setup`、`p6_fixture clear` | `STARDEW_P6_LIVE=field` |
+| 单格除草 | `p6_fixture create`、`p6_fixture weeds` | `STARDEW_P6_LIVE=weeds` |
 | 全农区分页 | `p6_fixture regions` | `STARDEW_P6_LIVE=regions` |
 | 体力不足批量浇水 | `p6_fixture batch` | `STARDEW_P6_LIVE=batch` |
 | 重连和隔日防重发 | `p6_fixture ship_reconnect` | `STARDEW_P6_LIVE=ship_reconnect` |
@@ -40,6 +41,8 @@ AgentControl 与 P6Fixture 的 Release 构建均为 0 警告、0 错误。回归
 | 铜斧升级 | `p6_fixture blacksmith`、`p6_fixture blacksmith_menu` | `STARDEW_P6_LIVE=upgrade` |
 | 铜斧到期 | 铜斧下单后执行 `p6_fixture farm` | `STARDEW_P6_LIVE=upgrade_days` |
 | 铜斧领取 | 到期后执行 `p6_fixture blacksmith_collect` | `STARDEW_P6_LIVE=upgrade_collect` |
+
+在 macOS 的 Stardew Valley 1.6.15 build 24356、SMAPI 4.5.2 隔离农场中，旧版对普通杂草返回 `obstacle_remains`。修复后 `farm_clear` 用普通镰刀清掉指定的普通杂草和单株草丛，相邻杂草保留，重复提交同号请求返回原回执。树枝清理和施肥用例也通过。
 
 ```sh
 uv run --locked pytest -m 'not live'
