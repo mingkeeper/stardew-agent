@@ -44,8 +44,10 @@ async def test_client_can_read_the_fake_farm():
             "machine_load", "machine_collect", "farm_ship", "farm_craft",
             "animal_pet", "animal_feed", "animal_collect", "farm_sleep", "farm_settle",
             "farm_build_order", "tool_upgrade_order", "tool_upgrade_collect",
+            "npc_info", "talk_to", "give_gift", "quest_accept", "quest_deliver", "quest_claim",
+            "event_choose", "bundle_donate", "joja_purchase", "island_depart",
         }
-        assert {tool.name for tool in tools if tool.annotations.readOnlyHint} == {"observe", "doctor", "farm_snapshot"}
+        assert {tool.name for tool in tools if tool.annotations.readOnlyHint} == {"observe", "doctor", "farm_snapshot", "npc_info"}
 
         diagnostic = await client.call_tool("doctor", {})
         assert not diagnostic.isError
@@ -673,3 +675,23 @@ async def test_farm_snapshot_shows_dry_planted_tiles():
         assert next(tile for tile in snapshot["tiles"] if tile["needs_water"]) == {
             **target, "needs_water": True, "mature": False, "tillable": False,
         }
+
+
+async def test_p7_discovery_knowledge_and_gift_replay_over_stdio():
+    async with connect("--backend", "fake") as client:
+        info = await client.call_tool("npc_info", {"npc_id": "Abigail"})
+        assert not info.isError and info.structuredContent["game_version"] == "1.6.15"
+        assert info.structuredContent["gift_examples"][0]["item_id"] == "(O)66"
+        state = (await client.call_tool("observe", {})).structuredContent["observation"]
+        assert state["social"]["source"] == "fake"
+        npc = state["social"]["npcs"][0]
+        args = {
+            "session_id": state["session_id"], "control_epoch": state["control_epoch"],
+            "operation_id": "gift", "npc_id": npc["npc_id"], "target": npc["target"],
+            "slot": 4, "item_id": "(O)24", "quality": 2,
+        }
+        given = await client.call_tool("give_gift", args)
+        assert not given.isError and given.structuredContent["reason"] == "gift_given"
+        assert (await client.call_tool("give_gift", args)).structuredContent == given.structuredContent
+        conflict = await client.call_tool("give_gift", {**args, "slot": 3})
+        assert conflict.isError and conflict.structuredContent["reason"] == "operation_conflict"
