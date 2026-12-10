@@ -17,7 +17,7 @@ from . import __version__
 from .backends import BRIDGES, DEFAULT_BRIDGE, create_backend
 from .backends.agentcontrol import BRIDGE_ENV
 from .contracts import (
-    ActionBackend, BackendError, DoctorStatus, FISHING_COMMANDS, GameBackend, MINING_COMMANDS, TileRef, WRITE_COMMANDS,
+    ActionBackend, BackendError, DoctorStatus, FISHING_COMMANDS, GameBackend, MINING_COMMANDS, SPECIAL_COMMANDS, TileRef, WRITE_COMMANDS,
     build_observation_envelope,
 )
 from .skills.farming import run_action, run_batch
@@ -25,6 +25,7 @@ from .skills.fishing import FISHING_FIELDS, FISHING_TARGETS
 from .skills.homestead import BATCH_ACTIONS, HOMESTEAD_FIELDS, MENU_COMMANDS, TARGETLESS_COMMANDS
 from .skills.inventory import ECONOMY_FIELDS, ECONOMY_OPTIONAL_FIELDS
 from .skills.mining import MINING_FIELDS
+from .skills.special import SPECIAL_FIELDS, SPECIAL_TARGETS, SPECIAL_DESCRIPTIONS
 from .skills.storage import PICKUP_OPTIONAL_FIELDS, STORAGE_FIELDS, STORAGE_WORKFLOWS
 from .skills.storage_workflow import run_storage
 
@@ -104,7 +105,7 @@ def _action_tool(name: str, description: str) -> types.Tool:
     }
     if (
         name in HOMESTEAD_FIELDS and name not in TARGETLESS_COMMANDS
-        or name in MINING_FIELDS
+        or name in MINING_FIELDS or name in SPECIAL_TARGETS
         or name in {"move_to", "farm_till", "farm_plant", "farm_water", "travel_to", "interact", "chest_transfer", "storage_label"} | FISHING_TARGETS
     ):
         properties["target"] = TOOLS[0].inputSchema["properties"]["targets"]["items"]
@@ -125,6 +126,7 @@ def _action_tool(name: str, description: str) -> types.Tool:
     properties.update(FISHING_FIELDS.get(name, {}))
     properties.update(STORAGE_FIELDS.get(name, STORAGE_WORKFLOWS.get(name, {})))
     properties.update(MINING_FIELDS.get(name, {}))
+    properties.update(SPECIAL_FIELDS.get(name, {}))
     optional = ECONOMY_OPTIONAL_FIELDS.get(name, PICKUP_OPTIONAL_FIELDS.get(name, {}))
     if name == "farm_batch":
         properties["action"] = {"enum": list(BATCH_ACTIONS)}
@@ -190,6 +192,8 @@ FISHING_TOOLS = (
     _action_tool("crab_pot_bait", "使用指定栏位的鱼饵为相邻蟹笼装饵"),
     _action_tool("crab_pot_collect", "收取相邻蟹笼的已成熟产物"),
 )
+
+SPECIAL_TOOLS = tuple(_action_tool(name, SPECIAL_DESCRIPTIONS[name]) for name in SPECIAL_COMMANDS)
 
 MINING_TOOLS = (
     _action_tool("mine_node", "走到当前矿层的指定节点旁，用镐有限次敲击并核对资源"),
@@ -294,7 +298,7 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
             return list(TOOLS)
         return [*TOOLS, FARM_SNAPSHOT_TOOL, *farm_details_tools,
                 *(tool for tool in ACTION_TOOLS if offers_fishing or tool.name not in STORAGE_FIELDS and tool.name != "farm_scythe"),
-                *((*FISHING_TOOLS, *STORAGE_TOOLS, *MINING_TOOLS) if offers_fishing else ())]
+                *((*FISHING_TOOLS, *STORAGE_TOOLS, *MINING_TOOLS, *SPECIAL_TOOLS) if offers_fishing else ())]
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
@@ -309,7 +313,7 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
             receipt = await run_storage(backend, name, arguments, storage_plans)
             return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
         if name in WRITE_COMMANDS or name == "farm_batch":
-            if (not offers_actions or name in (*FISHING_COMMANDS, *MINING_COMMANDS) and not offers_fishing
+            if (not offers_actions or name in (*FISHING_COMMANDS, *MINING_COMMANDS, *SPECIAL_COMMANDS) and not offers_fishing
                     or not isinstance(backend, ActionBackend)):
                 return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
             receipt = (await run_batch(backend, arguments, batch_plans) if name == "farm_batch"

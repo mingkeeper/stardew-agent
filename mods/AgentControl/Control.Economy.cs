@@ -21,7 +21,9 @@ internal sealed partial class Control
                 Finish(job, "unknown", "effect_unverified");
             return;
         }
-        if (Game1.eventUp || player.UsingTool || player.isEating)
+        bool festivalTrade = request.Command is "shop_buy" or "shop_sell"
+            && SpecialWorld.Festival(location) is not null && Game1.activeClickableMenu is ShopMenu;
+        if (Game1.eventUp && !festivalTrade || player.UsingTool || player.isEating)
         {
             Finish(job, "failed", "player_busy");
             return;

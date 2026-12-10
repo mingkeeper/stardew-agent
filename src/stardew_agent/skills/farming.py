@@ -11,13 +11,14 @@ from .inventory import ECONOMY_FIELDS, ECONOMY_OPTIONAL_FIELDS
 from .homestead import HOMESTEAD_FIELDS
 from .storage import PICKUP_OPTIONAL_FIELDS, STORAGE_FIELDS
 from .mining import MINING_FIELDS
+from .special import SPECIAL_FIELDS
 
 
 async def run_action(
     backend: ActionBackend, command: str, arguments: dict[str, Any]
 ) -> dict[str, Any]:
     raw = arguments.get("target")
-    fields = (FISHING_FIELDS | ECONOMY_FIELDS | HOMESTEAD_FIELDS | STORAGE_FIELDS | MINING_FIELDS).get(command)
+    fields = (FISHING_FIELDS | ECONOMY_FIELDS | HOMESTEAD_FIELDS | STORAGE_FIELDS | MINING_FIELDS | SPECIAL_FIELDS).get(command)
     optional = ECONOMY_OPTIONAL_FIELDS.get(command, PICKUP_OPTIONAL_FIELDS.get(command, {}))
     request = ActionRequest(
         command,
@@ -32,7 +33,7 @@ async def run_action(
         ({**{key: arguments[key] for key in fields or ()}, **{key: arguments[key] for key in optional if key in arguments}}
          if fields is not None or any(key in arguments for key in optional) else None),
     )
-    long_action = command in {"travel_to", "fish_once"}
+    long_action = command in {"travel_to", "fish_once", "special_choose"}
     poll = False
     last_reason = "action_timeout"
     try:

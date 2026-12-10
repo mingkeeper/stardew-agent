@@ -30,6 +30,7 @@ public sealed class ModEntry : Mod
         FishingController.Install(this.ModManifest.UniqueID);
         MineWorld.Install(this.ModManifest.UniqueID);
         Control.InstallScythe(this.ModManifest.UniqueID);
+        ArcadeInput.Install(this.ModManifest.UniqueID);
         PickupCoordination.SetUp(helper.Multiplayer, this.Monitor, this.ModManifest.UniqueID);
         ExpansionCoordination.SetUp(helper.Multiplayer, this.ModManifest.UniqueID);
         ModConfig config = helper.ReadConfig<ModConfig>();
@@ -178,7 +179,8 @@ public sealed class ModEntry : Mod
                     ++this.seq,
                     this.control.Epoch,
                     this.control.Menus,
-                    this.control.FishingActivity
+                    this.control.FishingActivity,
+                    this.control.Special
                 );
                 request.Completion.TrySetResult(payload);
             }

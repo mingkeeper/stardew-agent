@@ -239,7 +239,7 @@ internal sealed class MenuState
 
     public void Reset() => (menu, signature, id, objectId) = (null, null, null, null);
 
-    public Snapshot? Read(string? source = null)
+    public Snapshot? Read(string? source = null, bool allowFestival = false)
     {
         var current = Game1.activeClickableMenu;
         if (current is null)
@@ -257,7 +257,7 @@ internal sealed class MenuState
         else
             objectId ??= source;
 
-        var options = current is DialogueBox dialogue ? ReadOptions(dialogue) : [];
+        var options = current is DialogueBox dialogue ? ReadOptions(dialogue, allowFestival) : [];
         string content = current is DialogueBox box
             ? JsonConvert.SerializeObject(new
             {
@@ -265,7 +265,7 @@ internal sealed class MenuState
                 remaining = box.characterDialoguesBrokenUp?.Count, standalone = box.dialogues?.Count,
                 responses = box.responses?.Select(response => new { response.responseKey, response.responseText }),
             })
-            : "";
+            : current is LetterViewerMenu letter ? letter.page.ToString() : "";
         if (signature != content)
         {
             signature = content;
@@ -298,10 +298,10 @@ internal sealed class MenuState
             _ => false,
         };
 
-    private static Option[] ReadOptions(DialogueBox dialogue)
+    private static Option[] ReadOptions(DialogueBox dialogue, bool allowFestival)
     {
         var responses = dialogue.responses;
-        bool ready = !Game1.eventUp && !dialogue.transitioning && dialogue.safetyTimer <= 0;
+        bool ready = (!Game1.eventUp || allowFestival) && !dialogue.transitioning && dialogue.safetyTimer <= 0;
         if (dialogue.isQuestion)
             return responses?.Select((response, index) =>
                 new Option($"response:{index}", response.responseText, ready, response.responseKey)).ToArray() ?? [];
@@ -318,13 +318,14 @@ internal sealed class MenuState
             dialogue.receiveLeftClick(dialogue.x + 16, dialogue.y + 16);
             return true;
         }
-        if (!int.TryParse(optionId.AsSpan("response:".Length), out int index)
-            || dialogue.responseCC is not { } components || index < 0 || index >= components.Count)
+        if (!optionId.StartsWith("response:", StringComparison.Ordinal)
+            || !int.TryParse(optionId.AsSpan("response:".Length), out int index)
+            || dialogue.responses is not { } responses || index < 0 || index >= responses.Length)
             return false;
-        var point = components[index].bounds.Center;
         dialogue.finishTyping();
         dialogue.selectedResponse = index;
-        dialogue.receiveLeftClick(point.X, point.Y);
+        // Vanilla consumes selectedResponse; the clickable layout is populated on a later update.
+        dialogue.receiveLeftClick(dialogue.x + 16, dialogue.y + 16);
         return true;
     }
 

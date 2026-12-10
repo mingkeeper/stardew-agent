@@ -2,6 +2,8 @@
 
 适用版本为原版 1.6.15.24356。P1–P3 的实机桥为 AgentControl 0.2.0，P4、P5 和 P6 在 macOS 分别使用 AgentControl 0.3.0、0.4.0 与 0.5.0。P8 在 macOS 使用 AgentControl 0.6.0。StarDojo 保留只读入口。
 
+逐动作的盘点口径、覆盖率、Windows/macOS 验收范围与 P7 并表情况见 [原版动作覆盖审计](action-coverage.md)。AgentControl 0.10.0 的特殊玩法按各场景记录验证状态。 [P10 验收与复跑](validation/p10-special-audit.md)
+
 | 工具 | 已验证场景 | 状态 |
 | --- | --- | --- |
 | `doctor`、`observe` | 同帧背包与农田，三格半径外定点读取 | 实机通过 |
@@ -39,5 +41,11 @@
 | `mine_engage`、`mine_transition` | 原版挥剑、生命值下限、超时、F8、入口与梯子、电梯解锁及旧层请求 | macOS 单人普通矿井实机通过，见 [P9 验收](validation/p9-mining.md) |
 | F8 接管 | 等咬钩和小游戏时触发 SMAPI F8 事件，取消后恢复移动 | macOS 实机事件通过 |
 | 空壶 | 已耕格保留原态，返回 `water_empty` | 离线通过 |
+| `furniture_place`、`furniture_rotate`、`furniture_pickup` | 核对坐标、朝向、占用保留、回包及室内装饰 | [P10 家具与布置](validation/p10-special-audit.md#家具与布置) |
+| `museum_donate`、`museum_move`、`collection_check` | 捐赠扣一、占用不扣、展格移位与登记查询 | macOS 实机通过，见 [P10 博物馆](validation/p10-special-audit.md#博物馆) |
+| `special_open`、`special_choose`、`special_close`、`festival_game_end` | 特殊对象、节日摊位和小游戏进入与退出 | [P10 节日](validation/p10-special-audit.md#节日) |
+| `arcade_input` | 草原之王及祝尼魔赛车的按住、暂停、释放和退出，草原之王 F8 | macOS 实机通过，见 [P10 街机](validation/p10-special-audit.md#街机) |
+| `special_open`、`special_choose`、`horse_dismount` | 上马、下马、巴士拒载与取消、巴士／矿车／船抵达和费用 | macOS 实机通过，见 [P10 骑乘和交通](validation/p10-special-audit.md#骑乘和交通) |
+| `forge_apply`、`letter_page`、`special_open`、`special_choose` | 锻造扣料和武器属性变化、读信与翻页、电视天气选项 | macOS 实机通过，见 [锻造](validation/p10-special-audit.md#锻造)与 [电视和信件](validation/p10-special-audit.md#电视与信件) |
 
 [P1–P3 实机记录](validation/p1-p3-mvp.md) · [P4 实机记录与复跑命令](validation/p4-navigation.md) · [P5 实机记录与复跑命令](validation/p5-economy.md) · [P6 实机记录与复跑命令](validation/p6-homestead.md) · [P8 实机记录与复跑命令](validation/p8-fishing.md)

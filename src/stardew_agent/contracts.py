@@ -278,6 +278,7 @@ class Observation:
     storage: dict[str, Any] | None = None
     pickups: tuple[dict[str, Any], ...] | None = None
     mining: dict[str, Any] | None = None
+    special: dict[str, Any] | None = None
 
     @property
     def map_id(self) -> str:
@@ -309,6 +310,7 @@ class Observation:
             **({"storage": self.storage} if self.storage is not None else {}),
             **({"pickups": self.pickups} if self.pickups is not None else {}),
             **({"mining": self.mining} if self.mining is not None else {}),
+            **({"special": self.special} if self.special is not None else {}),
             "player": self.player.to_dict(),
             "inventory": self.inventory.to_dict(),
             "tiles": [tile.to_dict() for tile in self.tiles],
@@ -460,7 +462,12 @@ HOMESTEAD_COMMANDS = ("farm_clear", "farm_scythe", "farm_fill", "farm_fertilize"
                       "farm_build_order", "tool_upgrade_order", "tool_upgrade_collect")
 STORAGE_COMMANDS = ("storage_configure", "storage_label", "storage_expand")
 MINING_COMMANDS = ("mine_node", "mine_pickup", "mine_engage", "mine_transition")
-WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS, *ECONOMY_COMMANDS, *HOMESTEAD_COMMANDS, *FISHING_COMMANDS, *STORAGE_COMMANDS, *MINING_COMMANDS)
+SPECIAL_COMMANDS = (
+    "furniture_place", "furniture_rotate", "furniture_pickup", "special_open",
+    "special_choose", "special_close", "museum_donate", "museum_move", "arcade_input",
+    "horse_dismount", "forge_apply", "letter_page", "collection_check", "festival_game_end",
+)
+WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS, *ECONOMY_COMMANDS, *HOMESTEAD_COMMANDS, *FISHING_COMMANDS, *STORAGE_COMMANDS, *MINING_COMMANDS, *SPECIAL_COMMANDS)
 
 
 @dataclass(frozen=True, slots=True)
