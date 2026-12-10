@@ -278,6 +278,8 @@ class Observation:
     storage: dict[str, Any] | None = None
     pickups: tuple[dict[str, Any], ...] | None = None
     mining: dict[str, Any] | None = None
+    # Same-frame NPC, quest, event and progression state; absent on older bridges.
+    social: dict[str, Any] | None = None
 
     @property
     def map_id(self) -> str:
@@ -309,6 +311,7 @@ class Observation:
             **({"storage": self.storage} if self.storage is not None else {}),
             **({"pickups": self.pickups} if self.pickups is not None else {}),
             **({"mining": self.mining} if self.mining is not None else {}),
+            **({"social": self.social} if self.social is not None else {}),
             "player": self.player.to_dict(),
             "inventory": self.inventory.to_dict(),
             "tiles": [tile.to_dict() for tile in self.tiles],
@@ -460,7 +463,9 @@ HOMESTEAD_COMMANDS = ("farm_clear", "farm_scythe", "farm_fill", "farm_fertilize"
                       "farm_build_order", "tool_upgrade_order", "tool_upgrade_collect")
 STORAGE_COMMANDS = ("storage_configure", "storage_label", "storage_expand")
 MINING_COMMANDS = ("mine_node", "mine_pickup", "mine_engage", "mine_transition")
-WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS, *ECONOMY_COMMANDS, *HOMESTEAD_COMMANDS, *FISHING_COMMANDS, *STORAGE_COMMANDS, *MINING_COMMANDS)
+SOCIAL_COMMANDS = ("talk_to", "give_gift", "quest_accept", "quest_deliver", "quest_claim",
+                   "event_choose", "bundle_donate", "joja_purchase", "island_depart")
+WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS, *ECONOMY_COMMANDS, *HOMESTEAD_COMMANDS, *FISHING_COMMANDS, *STORAGE_COMMANDS, *MINING_COMMANDS, *SOCIAL_COMMANDS)
 
 
 @dataclass(frozen=True, slots=True)

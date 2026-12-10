@@ -407,6 +407,7 @@ def _build_observation(payload: Mapping[str, Any]) -> Observation:
         storage=payload["storage"] if isinstance(payload.get("storage"), dict) else None,
         pickups=tuple(payload["pickups"]) if isinstance(payload.get("pickups"), list) else None,
         mining=payload["mining"] if isinstance(payload.get("mining"), dict) else None,
+        social=payload["social"] if isinstance(payload.get("social"), dict) else None,
         wallet=_as_int(payload.get("wallet")),
     )
 
@@ -564,6 +565,9 @@ class AgentControlBackend:
     def crop_info(self, seed_id: str) -> dict[str, Any]:
         return self._farm_query({"op": "crop_info", "seed_id": seed_id})
 
+    def npc_info(self, npc_id: str) -> dict[str, Any]:
+        return self._farm_query({"op": "npc_info", "npc_id": npc_id})
+
     def _farm_query(self, request: dict[str, Any]) -> dict[str, Any]:
         response = self.transport.request(request)
         if _as_int(response.get("schema")) != PROTOCOL_SCHEMA:
@@ -576,7 +580,7 @@ class AgentControlBackend:
                 "unsupported_op": DoctorStatus.CONFIG_INVALID,
                 "invalid_request": DoctorStatus.CONFIG_INVALID,
             }.get(reason, DoctorStatus.BRIDGE_ERROR)
-            raise BackendError(status, reason, _as_str(response.get("message")) or "农场查询失败")
+            raise BackendError(status, reason, _as_str(response.get("message")) or "游戏资料查询失败")
         return response
 
     def observe(self, targets: Iterable[TileRef] = ()) -> Observation:

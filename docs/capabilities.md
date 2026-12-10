@@ -37,6 +37,11 @@
 | `move_to`、`fish_once` 满包换物 | 农场及矿井掉落、钓鱼宝箱、原版返金、常驻保留、同号回执和 F8 | macOS 实机通过，见 [仓储验收](validation/storage-backpack.md) |
 | `observe` 矿层、`mine_node`、`mine_pickup` | 保存访问和节点标识、铜矿节点与体力变化、原版掉落 GUID、满包和同号重试 | macOS 单人普通矿井实机通过，见 [P9 验收](validation/p9-mining.md) |
 | `mine_engage`、`mine_transition` | 原版挥剑、生命值下限、超时、F8、入口与梯子、电梯解锁及旧层请求 | macOS 单人普通矿井实机通过，见 [P9 验收](validation/p9-mining.md) |
+| `observe.social`、`npc_info` | 同帧 NPC 位置和关系记录、1.6.15 资料、到达前切图拒绝 | macOS 单人实机通过，见 [P7 验收](validation/p7-social.md) |
+| `talk_to`、`give_gift` | 对话、限额、睡眠与骑马拒绝、同名品质堆叠、特殊订单精确拦截、回执重放 | macOS 单人实机通过，见 [P7 验收](validation/p7-social.md) |
+| `quest_accept`、`quest_deliver`、`quest_claim` | 公告和信件接受、交付两件、金币仅领取一次 | macOS 单人实机通过，见 [P7 验收](validation/p7-social.md) |
+| `event_choose`、`bundle_donate`、`joja_purchase` | 剧情分支、原版前门和卷轴、连续捐献及退出、独立存档的 Joja 项目 | macOS 单人实机通过，见 [P7 验收](validation/p7-social.md) |
+| `island_depart` | 锁定、付费前后接管、已看过首航演出时实际到达姜岛并恢复控制 | macOS 单人实机通过，见 [P7 验收](validation/p7-social.md) |
 | F8 接管 | 等咬钩和小游戏时触发 SMAPI F8 事件，取消后恢复移动 | macOS 实机事件通过 |
 | 空壶 | 已耕格保留原态，返回 `water_empty` | 离线通过 |
 

@@ -17,7 +17,8 @@ from . import __version__
 from .backends import BRIDGES, DEFAULT_BRIDGE, create_backend
 from .backends.agentcontrol import BRIDGE_ENV
 from .contracts import (
-    ActionBackend, BackendError, DoctorStatus, FISHING_COMMANDS, GameBackend, MINING_COMMANDS, TileRef, WRITE_COMMANDS,
+    ActionBackend, BackendError, CapabilityStatus, DoctorStatus, FISHING_COMMANDS, GameBackend,
+    MINING_COMMANDS, SOCIAL_COMMANDS, TileRef, WRITE_COMMANDS,
     build_observation_envelope,
 )
 from .skills.farming import run_action, run_batch
@@ -25,6 +26,9 @@ from .skills.fishing import FISHING_FIELDS, FISHING_TARGETS
 from .skills.homestead import BATCH_ACTIONS, HOMESTEAD_FIELDS, MENU_COMMANDS, TARGETLESS_COMMANDS
 from .skills.inventory import ECONOMY_FIELDS, ECONOMY_OPTIONAL_FIELDS
 from .skills.mining import MINING_FIELDS
+from .knowledge.npcs import npc_info
+from .skills.quests import QUEST_FIELDS
+from .skills.social import NPC_ID, SOCIAL_FIELDS, SOCIAL_TARGETS
 from .skills.storage import PICKUP_OPTIONAL_FIELDS, STORAGE_FIELDS, STORAGE_WORKFLOWS
 from .skills.storage_workflow import run_storage
 
@@ -104,7 +108,7 @@ def _action_tool(name: str, description: str) -> types.Tool:
     }
     if (
         name in HOMESTEAD_FIELDS and name not in TARGETLESS_COMMANDS
-        or name in MINING_FIELDS
+        or name in MINING_FIELDS or name in SOCIAL_TARGETS
         or name in {"move_to", "farm_till", "farm_plant", "farm_water", "travel_to", "interact", "chest_transfer", "storage_label"} | FISHING_TARGETS
     ):
         properties["target"] = TOOLS[0].inputSchema["properties"]["targets"]["items"]
@@ -125,6 +129,7 @@ def _action_tool(name: str, description: str) -> types.Tool:
     properties.update(FISHING_FIELDS.get(name, {}))
     properties.update(STORAGE_FIELDS.get(name, STORAGE_WORKFLOWS.get(name, {})))
     properties.update(MINING_FIELDS.get(name, {}))
+    properties.update(SOCIAL_FIELDS.get(name, QUEST_FIELDS.get(name, {})))
     optional = ECONOMY_OPTIONAL_FIELDS.get(name, PICKUP_OPTIONAL_FIELDS.get(name, {}))
     if name == "farm_batch":
         properties["action"] = {"enum": list(BATCH_ACTIONS)}
@@ -198,6 +203,25 @@ MINING_TOOLS = (
     _action_tool("mine_transition", "通过当前观察到的原版矿井入口、梯子或电梯到达指定楼层，入口层为 0"),
 )
 
+NPC_INFO_TOOL = types.Tool(
+    name="npc_info", description="查询 NPC 生日、日程和礼物资料。AgentControl 可查询当前安装的游戏数据，离线提供部分原版 1.6.15 示例。",
+    inputSchema={"type": "object", "properties": {"npc_id": NPC_ID}, "required": ["npc_id"],
+                 "additionalProperties": False},
+    annotations=types.ToolAnnotations(readOnlyHint=True),
+)
+
+SOCIAL_TOOLS = (
+    _action_tool("talk_to", "走近观察到的 NPC，复查位置后发起对话"),
+    _action_tool("give_gift", "向观察到的 NPC 送出指定栏位、物品 ID 和品质的一件普通礼物"),
+    _action_tool("quest_accept", "在当前公告板或信件上接受观察到的委托"),
+    _action_tool("quest_deliver", "向观察到的委托人交付指定栏位的任务物品"),
+    _action_tool("quest_claim", "领取已完成任务的金币奖励"),
+    _action_tool("event_choose", "提交当前剧情对话页选项，或在提供继续选项时翻页"),
+    _action_tool("bundle_donate", "在社区中心当前菜单为指定收集包捐献一项完整材料"),
+    _action_tool("joja_purchase", "按当前 Joja 菜单报价购买指定项目"),
+    _action_tool("island_depart", "在威利船舱使用售票机，核对船票扣款与姜岛码头到达"),
+)
+
 STORAGE_TOOLS = (
     _action_tool("storage_sort", "盘点仓储区，按分类整理箱子并核对物品总量"),
     _action_tool("backpack_prepare", "按目的清单存取物品并保留空格，返回实际数量与缺口"),
@@ -216,6 +240,17 @@ def _result(payload: dict[str, Any], *, is_error: bool = False) -> types.CallToo
 
 
 def _call(backend: GameBackend, name: str, arguments: dict[str, Any]) -> types.CallToolResult:
+    if name == "npc_info":
+        entry = npc_info(arguments["npc_id"])
+        query = getattr(backend, "npc_info", None)
+        if query is not None:
+            try:
+                return _result({"backend": backend.name, **query(**arguments)})
+            except BackendError as error:
+                if entry is None:
+                    return _result({"ok": False, "reason": error.reason, "message": error.message}, is_error=True)
+        return _result({"ok": True, **entry} if entry else {"ok": False, "reason": "npc_info_missing"},
+                       is_error=entry is None)
     if name == "doctor":
         if hasattr(backend, "doctor"):
             return _result(backend.doctor().to_dict())
@@ -288,11 +323,17 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
 
     offers_fishing = backend_name == "live" and selected_bridge == "agentcontrol"
 
+    def social_tools():
+        if backend is None or not offers_actions:
+            return ()
+        available = backend.capabilities().commands
+        return tuple(tool for tool in SOCIAL_TOOLS if available.get(tool.name) == CapabilityStatus.AVAILABLE)
+
     @server.list_tools()
     async def list_tools() -> list[types.Tool]:
         if not offers_actions:
-            return list(TOOLS)
-        return [*TOOLS, FARM_SNAPSHOT_TOOL, *farm_details_tools,
+            return [*TOOLS, NPC_INFO_TOOL]
+        return [*TOOLS, NPC_INFO_TOOL, FARM_SNAPSHOT_TOOL, *farm_details_tools, *social_tools(),
                 *(tool for tool in ACTION_TOOLS if offers_fishing or tool.name not in STORAGE_FIELDS and tool.name != "farm_scythe"),
                 *((*FISHING_TOOLS, *STORAGE_TOOLS, *MINING_TOOLS) if offers_fishing else ())]
 
@@ -308,12 +349,21 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                 return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
             receipt = await run_storage(backend, name, arguments, storage_plans)
             return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
+        if name in SOCIAL_COMMANDS:
+            unavailable = ("read_only_bridge" if not offers_actions else
+                           "fake_scenario_unavailable" if backend_name == "fake"
+                           and backend.capabilities().commands.get(name) != CapabilityStatus.AVAILABLE else None)
+            if unavailable:
+                return _result({"backend": backend.name, "status": "failed", "reason": "unavailable",
+                                "detail": unavailable}, is_error=True)
         if name in WRITE_COMMANDS or name == "farm_batch":
             if (not offers_actions or name in (*FISHING_COMMANDS, *MINING_COMMANDS) and not offers_fishing
                     or not isinstance(backend, ActionBackend)):
                 return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
             receipt = (await run_batch(backend, arguments, batch_plans) if name == "farm_batch"
                        else await run_action(backend, name, arguments))
+            if name in SOCIAL_COMMANDS and receipt.get("reason") in {"unsupported_op", "multiplayer_unsupported"}:
+                receipt = {**receipt, "reason": "unavailable", "detail": receipt["reason"]}
             return _result({"backend": backend.name, **receipt},
                            is_error=receipt["status"] != "succeeded")
         return await asyncio.to_thread(_call, backend, name, arguments)
