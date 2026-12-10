@@ -147,7 +147,7 @@ P1–P3 的复选框按用例证据更新。实机自动验收与待补的手动
 
 ### P7　社交、委托与世界进度
 
-**开发入口**　在 `skills/social.py`、`skills/quests.py` 定义社交与任务请求，AgentControl 0.10.0 在游戏线程执行。使用 `observe.social` 读取现场状态。已通过的单人场景见 [P7 实机验收](validation/p7-social.md)。
+**开发入口**　在 `skills/social.py`、`skills/quests.py` 定义社交与任务请求，AgentControl 0.10.0 在游戏线程执行。使用 `observe.social` 读取现场状态。已通过的单人场景包含原版社区中心前门与卷轴交互。生成委托、接管和首航演出的覆盖范围见 [P7 实机验收](validation/p7-social.md)。
 
 - [x] **P7-01　定位人物与查询资料。** 用游戏 ID 区分人物，记录可接近位置和当前可交互状态。宿主可按需查询版本化的日程、季节或偏好资料，并看到来源。到达后用现场观测确认人物仍在场。[中文 Wiki](https://zh.stardewvalleywiki.com/Stardew_Valley_Wiki)
 - [x] **P7-02　对话与送礼。** 正常发起对话，向指定 NPC 赠送指定栏位的一件物品，核对接收人、背包及当天对话或赠礼记录。测试对方移动、达到赠礼限制，以及有同名不同品质物品时只扣指定一件。

@@ -3,7 +3,7 @@
 NPC_ID = {"type": "string", "minLength": 1, "maxLength": 128}
 INDEX = {"type": "integer", "minimum": 0, "maximum": 2147483647}
 PRICE = {**INDEX, "minimum": 1}
-SLOT = {"slot": INDEX, "item_id": NPC_ID, "quality": {"enum": [0, 1, 2, 4]}}
+SLOT = {"slot": INDEX, "item_id": NPC_ID, "quality": {"type": "integer", "enum": [0, 1, 2, 4]}}
 SOCIAL_TARGETS = {"talk_to", "give_gift", "quest_deliver", "island_depart"}
 
 SOCIAL_FIELDS = {

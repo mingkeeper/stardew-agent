@@ -17,7 +17,8 @@ from . import __version__
 from .backends import BRIDGES, DEFAULT_BRIDGE, create_backend
 from .backends.agentcontrol import BRIDGE_ENV
 from .contracts import (
-    ActionBackend, BackendError, DoctorStatus, FISHING_COMMANDS, GameBackend, MINING_COMMANDS, TileRef, WRITE_COMMANDS,
+    ActionBackend, BackendError, CapabilityStatus, DoctorStatus, FISHING_COMMANDS, GameBackend,
+    MINING_COMMANDS, SOCIAL_COMMANDS, TileRef, WRITE_COMMANDS,
     build_observation_envelope,
 )
 from .skills.farming import run_action, run_batch
@@ -322,11 +323,17 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
 
     offers_fishing = backend_name == "live" and selected_bridge == "agentcontrol"
 
+    def social_tools():
+        if backend is None or not offers_actions:
+            return ()
+        available = backend.capabilities().commands
+        return tuple(tool for tool in SOCIAL_TOOLS if available.get(tool.name) == CapabilityStatus.AVAILABLE)
+
     @server.list_tools()
     async def list_tools() -> list[types.Tool]:
         if not offers_actions:
             return [*TOOLS, NPC_INFO_TOOL]
-        return [*TOOLS, NPC_INFO_TOOL, FARM_SNAPSHOT_TOOL, *farm_details_tools, *SOCIAL_TOOLS,
+        return [*TOOLS, NPC_INFO_TOOL, FARM_SNAPSHOT_TOOL, *farm_details_tools, *social_tools(),
                 *(tool for tool in ACTION_TOOLS if offers_fishing or tool.name not in STORAGE_FIELDS and tool.name != "farm_scythe"),
                 *((*FISHING_TOOLS, *STORAGE_TOOLS, *MINING_TOOLS) if offers_fishing else ())]
 
@@ -342,12 +349,21 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                 return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
             receipt = await run_storage(backend, name, arguments, storage_plans)
             return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
+        if name in SOCIAL_COMMANDS:
+            unavailable = ("read_only_bridge" if not offers_actions else
+                           "fake_scenario_unavailable" if backend_name == "fake"
+                           and backend.capabilities().commands.get(name) != CapabilityStatus.AVAILABLE else None)
+            if unavailable:
+                return _result({"backend": backend.name, "status": "failed", "reason": "unavailable",
+                                "detail": unavailable}, is_error=True)
         if name in WRITE_COMMANDS or name == "farm_batch":
             if (not offers_actions or name in (*FISHING_COMMANDS, *MINING_COMMANDS) and not offers_fishing
                     or not isinstance(backend, ActionBackend)):
                 return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
             receipt = (await run_batch(backend, arguments, batch_plans) if name == "farm_batch"
                        else await run_action(backend, name, arguments))
+            if name in SOCIAL_COMMANDS and receipt.get("reason") in {"unsupported_op", "multiplayer_unsupported"}:
+                receipt = {**receipt, "reason": "unavailable", "detail": receipt["reason"]}
             return _result({"backend": backend.name, **receipt},
                            is_error=receipt["status"] != "succeeded")
         return await asyncio.to_thread(_call, backend, name, arguments)

@@ -33,6 +33,7 @@ def test_talk_and_gift_bind_person_and_slot_with_retry():
     game.npc["target"] = here.to_dict()
     assert submit(game, replace(talk, operation_id="again"))["reason"] == "talked"
     assert game.observe().social["npcs"][0]["talked_today"]
+    assert submit(game, replace(request(game, "menu_close"), menu_id=game.menu_state["id"]))["reason"] == "menu_closed"
 
     gift = request(game, "give_gift", here, npc_id="Abigail", slot=4, item_id="(O)24", quality=2)
     assert submit(game, replace(gift, operation_id="wrong-quality", action_args={**gift.action_args, "quality": 0}))[
@@ -80,12 +81,12 @@ def test_event_bundle_joja_and_unlock_state():
     assert submit(game, replace(event, operation_id="unknown", action_args={
         **event.action_args, "choice_id": "response:9",
     }))["reason"] == "invalid_event_choice"
-    assert submit(game, event)["after"]["social"]["event_state"]["controllable"]
+    assert submit(game, event)["after"]["controllable"]
 
     game.social_page = "bundle"
     bundle = request(game, "bundle_donate", page_id="bundle", bundle_id=0, ingredient_index=0,
                      slot=3, item_id="(O)24", quality=0)
-    assert submit(game, bundle)["after"]["social"]["progression"]["bundle_progress"] == {"0": [True]}
+    assert submit(game, bundle)["after"]["complete"] is True
     game.joja_member = True
     assert submit(game, replace(bundle, operation_id="joja-route"))["reason"] == "bundle_unavailable"
     game.social_page = "joja"
@@ -113,3 +114,37 @@ def test_response_lost_after_social_mutation_resolves_by_receipt():
     receipt = submit(game, sent)
     args = sent.to_dict()
     assert asyncio.run(run_action(game, sent.command, {**args, **args["action_args"]})) == receipt
+
+
+def test_social_integral_json_numbers_are_sent_as_integers():
+    class Wire:
+        def action(self, request, *, poll=False):
+            assert all(type(request.action_args[key]) is int for key in ("slot", "quality"))
+            return {"status": "succeeded", "reason": "gift_given"}
+
+    receipt = asyncio.run(run_action(Wire(), "give_gift", {
+        "session_id": "session", "control_epoch": 0, "operation_id": "gift",
+        "target": {"map_id": "Town", "x": 1, "y": 2}, "npc_id": "Abigail",
+        "slot": 4.0, "quality": 2.0, "item_id": "(O)24",
+    }))
+    assert receipt["reason"] == "gift_given"
+
+
+def test_unavailable_npc_preserves_inventory_friendship_and_quest():
+    game = FakeBackend()
+    game.quest["status"] = "active"
+    for mounted in (False, True):
+        game.npc["sleeping"] = not mounted
+        game.mounted = mounted
+        baseline = game.observe()
+        assert not baseline.social["npcs"][0]["interactable"]
+        for command in ("give_gift", "quest_deliver"):
+            fields = {"npc_id": "Abigail", "slot": 4, "quality": 2, "item_id": "(O)24"}
+            if command == "quest_deliver":
+                fields["quest_id"] = game.quest["quest_id"]
+            denied = submit(game, request(game, command, TileRef(**game.npc["target"]), **fields))
+            assert denied["reason"] == ("player_mounted" if mounted else "npc_unavailable")
+        after = game.observe()
+        assert after.inventory == baseline.inventory
+        assert after.social["npcs"] == baseline.social["npcs"]
+        assert after.social["quests"] == baseline.social["quests"]

@@ -30,6 +30,8 @@ internal static class Navigation
                     var area = new Rectangle(Tile.X * Game1.tileSize + 16, Tile.Y * Game1.tileSize + 16, 32, 32);
                     return Location.isCollidingWithWarp(area, Game1.player) is { } warp && warp.TargetName == Destination;
                 }
+                if (Action == "WarpCommunityCenter")
+                    return SocialWorld.CenterDoorOpen;
                 if (Opens is null)
                     return true;
 
@@ -133,6 +135,11 @@ internal static class Navigation
 
         foreach (var (point, action) in Actions(location))
         {
+            if (action[0] == "WarpCommunityCenter")
+            {
+                yield return new Exit(location, point, "CommunityCenter", new Point(32, 23), "WarpCommunityCenter");
+                continue;
+            }
             if (action.Length < 4 || action[0] is not ("Warp" or "LockedDoorWarp")
                 || !int.TryParse(action[1], out int x) || !int.TryParse(action[2], out int y))
                 continue;
@@ -221,7 +228,7 @@ internal static class Navigation
             return npc.checkAction(player, location);
         if (interaction.Kind is "bundle_note" or "JoinJoja")
             return location.checkAction(new xTile.Dimensions.Location(interaction.Tile.X, interaction.Tile.Y), Game1.viewport, player);
-        if (interaction.Kind is "Billboard" or "Mailbox" or "WarpBoatTunnel")
+        if (interaction.Kind is "Billboard" or "Mailbox" or "WarpBoatTunnel" || interaction.NativeAction == "WarpCommunityCenter")
         {
             PerformAction(location, player, interaction.Tile, interaction.NativeAction!);
             return true;
@@ -368,7 +375,7 @@ internal sealed class MenuState
         if (menu is DialogueBox dialogue)
             dialogue.closeDialogue();
         else if (menu is JunimoNoteMenu note && note.specificBundlePage)
-            note.receiveRightClick(note.xPositionOnScreen, note.yPositionOnScreen);
+            note.takeDownBundleSpecificPage();
         else
             menu?.exitThisMenu();
     }

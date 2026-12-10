@@ -20,6 +20,7 @@ async def run_action(
 ) -> dict[str, Any]:
     raw = arguments.get("target")
     fields = (FISHING_FIELDS | ECONOMY_FIELDS | HOMESTEAD_FIELDS | STORAGE_FIELDS | MINING_FIELDS | SOCIAL_FIELDS | QUEST_FIELDS).get(command)
+    social_fields = SOCIAL_FIELDS.get(command, QUEST_FIELDS.get(command, {}))
     optional = ECONOMY_OPTIONAL_FIELDS.get(command, PICKUP_OPTIONAL_FIELDS.get(command, {}))
     request = ActionRequest(
         command,
@@ -31,7 +32,8 @@ async def run_action(
         arguments.get("object_id"),
         arguments.get("menu_id"),
         arguments.get("option_id"),
-        ({**{key: arguments[key] for key in fields or ()}, **{key: arguments[key] for key in optional if key in arguments}}
+        ({**{key: int(arguments[key]) if social_fields.get(key, {}).get("type") == "integer" else arguments[key]
+             for key in fields or ()}, **{key: arguments[key] for key in optional if key in arguments}}
          if fields is not None or any(key in arguments for key in optional) else None),
     )
     long_action = command in {"travel_to", "fish_once", "island_depart"}

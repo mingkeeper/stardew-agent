@@ -124,6 +124,8 @@ internal sealed partial class Control
             && !MineWorld.Commands.Contains(command))
             return Result(request, "failed", "wrong_map");
         active = new Job(request);
+        if (SocialWorld.NeedsTarget(command))
+            active.SocialOrigin = Game1.currentLocation;
         if (!pickupUncertain && (command is "move_to" or "fish_once"))
             active.Pickup = new BackpackPickup(Game1.player, Game1.currentLocation, (raw["action_args"] as JObject)?["pickup"] as JObject);
         return Result(request, "running", "in_progress");
@@ -722,6 +724,9 @@ internal sealed partial class Control
         }
         else if (job.Scythe is { } scythe)
             after = scythe.Complete();
+        if (after is null && job.Request.Command == "island_depart" && job.Social is { } trip
+            && Game1.currentLocation is { } islandLocation && Game1.player is { } islandPlayer)
+            after = TicketEvidence(job, trip, islandLocation, islandPlayer);
         receipts.Add(job.Request.Key, (job.Request, Result(job.Request, status, reason, job.NavigationBefore ?? job.Before, after, job.Traversed.ToArray())));
         active = null;
     }
@@ -764,8 +769,7 @@ internal sealed partial class Control
     {
         public BackpackPickup? Pickup { get; set; }
         public SocialJob? Social { get; set; }
-        public string? RequestTicketPage { get; set; }
-        public string? RequestTicketChoice { get; set; }
+        public GameLocation? SocialOrigin { get; set; }
         public MiningJob? Mining { get; set; }
         public ScytheSwing? Scythe { get; set; }
         public string? ExpansionTicket { get; set; }

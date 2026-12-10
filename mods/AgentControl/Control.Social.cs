@@ -16,12 +16,23 @@ internal sealed partial class Control
         public Event? Event { get; set; }
         public int Price { get; set; }
         public int Money { get; set; }
+        public string? TicketPage { get; set; }
+        public string? TicketChoice { get; set; }
+        public bool TicketPaid { get; set; }
     }
 
     private void TickSocial(Job job, GameLocation location, Farmer player)
     {
         var command = job.Request.Command;
         var args = JObject.Parse(job.Request.ActionArgs!);
+        if (job.Request.Map is { } map
+            && (!ReferenceEquals(location, job.SocialOrigin) || map != location.NameOrUniqueName || Game1.isWarping)
+            && !(command == "island_depart" && job.Social?.TicketPaid == true
+                && (ReferenceEquals(location, job.SocialOrigin) || location.NameOrUniqueName == "IslandSouth")))
+        {
+            Finish(job, job.Invoked ? "unknown" : "failed", "map_changed");
+            return;
+        }
         if (command == "event_choose")
         {
             ChooseEvent(job, player, args);
@@ -51,6 +62,11 @@ internal sealed partial class Control
                     PurchaseJoja(job, location, player, args);
                 return;
         }
+        if (command != "quest_claim" && player.isRidingHorse())
+        {
+            Finish(job, "failed", "player_mounted");
+            return;
+        }
         if (!SocialWorld.PlayerFree(player) || player.controller is not null)
         {
             Finish(job, "failed", "player_busy");
@@ -63,10 +79,16 @@ internal sealed partial class Control
         }
 
         string? npcId = ReadId(args["npc_id"]);
-        var npc = location.characters.FirstOrDefault(person => person.Name == npcId && SocialWorld.IsPerson(person));
+        var npc = location.characters.FirstOrDefault(person => person.Name == npcId && ReferenceEquals(person.currentLocation, location) && SocialWorld.IsPerson(person));
         if (npc is null || npc.TilePoint != job.Request.Target || job.Social?.Person is { } observed && !ReferenceEquals(npc, observed))
         {
             Finish(job, "failed", "npc_moved");
+            return;
+        }
+        if (!SocialWorld.CanInteract(npc, player))
+        {
+            Finish(job, "failed", player.isRidingHorse() ? "player_mounted" : "npc_unavailable",
+                SocialWorld.Person(location, npc, player));
             return;
         }
         job.Social ??= new SocialJob { Person = npc };
@@ -134,7 +156,9 @@ internal sealed partial class Control
                 Finish(job, "failed", "gift_unavailable");
                 return;
             }
-            if (player.team.specialOrders.Any(order => order.onItemDelivered is not null)
+            if (player.team.specialOrders.Any(order => order.onItemDelivered?.GetInvocationList()
+                    .Cast<Func<Farmer, NPC, Item, bool, int>>()
+                    .Any(probe => probe(player, npc, item, true) > 0) == true)
                 || player.questLog.Any(quest => !quest.completed.Value && !quest.destroy.Value
                     && (quest is ItemDeliveryQuest deliveryQuest && deliveryQuest.target.Value == npc.Name
                         && deliveryQuest.ItemId.Value == item.QualifiedItemId
@@ -228,7 +252,7 @@ internal sealed partial class Control
     }
 
     private static Quest? FindQuest(Farmer player, JObject args)
-        => player.questLog.FirstOrDefault(quest => SocialWorld.QuestId(quest) == ReadId(args["quest_id"]));
+        => player.questLog.FirstOrDefault(quest => !quest.destroy.Value && SocialWorld.QuestId(quest) == ReadId(args["quest_id"]));
 
     private void AcceptQuest(Job job, Farmer player, JObject args)
     {
@@ -416,32 +440,46 @@ internal sealed partial class Control
             new { project_id = id, purchased, wallet = player.Money, gold_spent = before - player.Money });
     }
 
+    private object TicketEvidence(Job job, SocialJob trip, GameLocation location, Farmer player, bool arrived = false)
+    {
+        var page = location is BoatTunnel { lastQuestionKey: "Boat" } ? Menus.Read() : null;
+        return SocialWorld.IslandState(location, player,
+            arrived ? "arrived" : trip.TicketPaid ? "voyage_in_progress" : job.Invoked ? "submitted" : "awaiting_confirmation",
+            page?.id == trip.TicketPage ? page : null, trip.Money - player.Money);
+    }
+
     private void DepartIsland(Job job, GameLocation location, Farmer player, JObject args)
     {
-        if (job.Invoked)
+        if (job.Social is { } trip)
         {
-            var trip = job.Social!;
-            if (job.RequestTicketPage is { } expected)
+            if (!job.Invoked)
             {
                 var ticket = Menus.Read();
-                if (ticket?.id != expected || location is not BoatTunnel { lastQuestionKey: "Boat" } currentBoat
+                if (ticket is null || ticket.id != trip.TicketPage
+                    || location is not BoatTunnel { lastQuestionKey: "Boat" } currentBoat
                     || currentBoat.TicketPrice != trip.Price || player.Money != trip.Money || !SocialWorld.BoatReady)
                     Finish(job, "failed", "ticket_prompt_changed");
-                else if (ticket.options.Any(option => option.id == job.RequestTicketChoice && option.available)
-                    && Menus.Choose(job.RequestTicketChoice!))
-                    job.RequestTicketPage = null;
                 else if (job.Elapsed.Elapsed.TotalSeconds >= 25)
                     Finish(job, "failed", "ticket_prompt_timeout");
+                else if (ticket.options.Any(option => option.id == trip.TicketChoice && option.available)
+                    && Menus.Choose(trip.TicketChoice!))
+                {
+                    job.Invoked = true;
+                    trip.TicketPaid = trip.Money - player.Money == trip.Price;
+                    if (!trip.TicketPaid)
+                        Finish(job, "unknown", "ticket_unverified");
+                }
                 return;
             }
-            if (location.NameOrUniqueName == "IslandSouth" && InBounds(location, player.TilePoint) && SocialWorld.PlayerFree(player))
+            if (location.NameOrUniqueName == "IslandSouth" && !Game1.isWarping
+                && InBounds(location, player.TilePoint) && SocialWorld.PlayerFree(player))
             {
                 bool paid = trip.Money - player.Money == trip.Price;
                 Finish(job, paid ? "succeeded" : "unknown", paid ? "island_arrived" : "ticket_unverified",
-                    SocialWorld.IslandState(location, player));
+                    TicketEvidence(job, trip, location, player, arrived: true));
             }
             else if (job.Elapsed.Elapsed.TotalSeconds >= 115)
-                Finish(job, "unknown", "island_arrival_unverified", SocialWorld.IslandState(location, player));
+                Finish(job, "unknown", "island_arrival_unverified");
             return;
         }
 
@@ -468,17 +506,16 @@ internal sealed partial class Control
         player.faceDirection(Array.IndexOf(Directions, job.Request.Target - player.TilePoint));
         var target = new xTile.Dimensions.Location(job.Request.Target.X, job.Request.Target.Y);
         job.Social = new SocialJob { Money = player.Money, Price = price };
-        job.Invoked = true;
         boat.checkAction(target, Game1.viewport, player);
         var page = Menus.Read();
         if (boat.lastQuestionKey != "Boat" || page?.kind != "dialogue"
             || page.options.FirstOrDefault(option => option.key == "Yes") is not { } yes)
         {
-            Finish(job, "unknown", "ticket_prompt_unverified");
+            Finish(job, "failed", "ticket_prompt_unverified");
             return;
         }
         // The native menu needs time to become interactive. Submit only this verified prompt.
-        job.RequestTicketPage = page.id;
-        job.RequestTicketChoice = yes.id;
+        job.Social.TicketPage = page.id;
+        job.Social.TicketChoice = yes.id;
     }
 }

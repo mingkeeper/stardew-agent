@@ -17,6 +17,8 @@ internal static class SocialWorld
 
     internal static readonly string[] Projects = ["Vault", "BoilerRoom", "CraftsRoom", "Pantry", "FishTank"];
     internal static bool Joja => Game1.MasterPlayer.hasOrWillReceiveMail("JojaMember");
+    internal static bool CenterDoorOpen => Game1.MasterPlayer.mailReceived.Contains("ccDoorUnlock")
+        || Game1.MasterPlayer.mailReceived.Contains("JojaMember");
     internal static bool CenterComplete => Game1.MasterPlayer.hasOrWillReceiveMail("ccIsComplete");
     internal static bool BoatReady => Game1.MasterPlayer.hasOrWillReceiveMail("willyBoatFixed")
         && Game1.MasterPlayer.hasOrWillReceiveMail("willyBoatTicketMachine");
@@ -25,6 +27,9 @@ internal static class SocialWorld
             && !Game1.eventUp && Game1.currentMinigame is null && Game1.activeClickableMenu is null;
 
     internal static bool IsPerson(NPC npc) => npc.IsVillager && !npc.IsInvisible && !npc.SimpleNonVillagerNPC;
+
+    internal static bool CanInteract(NPC npc, Farmer player)
+        => npc.canTalk() && !npc.isSleeping.Value && !player.isRidingHorse();
 
     internal static object NpcInfo(JObject request)
     {
@@ -70,7 +75,8 @@ internal static class SocialWorld
             npc_id = npc.Name, name = npc.displayName,
             target = Navigation.Reference(location.NameOrUniqueName, npc.TilePoint),
             approach, in_current_map = ReferenceEquals(location, Game1.currentLocation),
-            interactable = ReferenceEquals(location, Game1.currentLocation) && PlayerFree(player) && approach is not null && npc.canTalk(),
+            interactable = ReferenceEquals(location, Game1.currentLocation) && PlayerFree(player) && approach is not null && CanInteract(npc, player),
+            sleeping = npc.isSleeping.Value, friendship_points = friendship?.Points ?? 0,
             talked_today = friendship?.TalkedToToday ?? false,
             gifts_today = friendship?.GiftsToday ?? 0, gifts_this_week = friendship?.GiftsThisWeek ?? 0,
             accepts_gifts = npc.CanReceiveGifts(), birthday_today = npc.isBirthday(),
@@ -167,7 +173,7 @@ internal static class SocialWorld
             progression = new
             {
                 route = Joja ? "joja" : CenterComplete ? "community_center" : "undecided",
-                community_center_available = Game1.isLocationAccessible("CommunityCenter") && !Joja,
+                community_center_available = CenterDoorOpen && !Joja,
                 community_center_complete = CenterComplete, joja_member = Joja,
                 projects = Projects.Select((id, index) => new
                 {
@@ -200,7 +206,8 @@ internal static class SocialWorld
         };
     }
 
-    internal static object IslandState(GameLocation location, Farmer player) => new
+    internal static object IslandState(GameLocation location, Farmer player, string? ticketPhase = null,
+        MenuState.Snapshot? ticketPrompt = null, int? goldSpent = null) => new
     {
         back_room_open = player.mailReceived.Contains("willyBackRoomInvitation"), boat_repaired = BoatReady,
         ticket_price = (Game1.getLocationFromName("BoatTunnel") as BoatTunnel)?.TicketPrice,
@@ -208,5 +215,6 @@ internal static class SocialWorld
         ticket_approach = TicketTile(location) is { } target ? Navigation.Approach(location, target) : null,
         destination = "IslandSouth", map_id = location.NameOrUniqueName,
         controllable = PlayerFree(player), wallet = player.Money,
+        ticket_phase = ticketPhase, ticket_prompt = ticketPrompt, gold_spent = goldSpent,
     };
 }

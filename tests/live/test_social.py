@@ -95,7 +95,7 @@ async def test_locate_talk_gift_limits_and_exact_slot():
         assert talk["reason"] == "talked", json.dumps(talk)
         assert abigail(await observe(client))["talked_today"]
         now = await close_menu(client)
-        gift_args = {"npc_id": "Abigail", "target": abigail(now)["target"], "slot": 4, "item_id": "(O)24", "quality": 2}
+        gift_args = {"npc_id": "Abigail", "target": abigail(now)["target"], "slot": 4.0, "item_id": "(O)24", "quality": 2.0}
         op = uuid4().hex
         gift = await action(client, now, "give_gift", op, **gift_args)
         assert gift["reason"] == "gift_given", json.dumps(gift)
@@ -104,9 +104,15 @@ async def test_locate_talk_gift_limits_and_exact_slot():
         after = await close_menu(client)
         assert quantity(after, 3) == quantity(now, 3) and quantity(after, 4) == quantity(now, 4) - 1
         assert abigail(after)["gifts_today"] == 1
-        assert (await action(client, after, "give_gift", **gift_args))["reason"] == "daily_gift_limit"
-        await prepare("weekly_limit")
-        assert (await action(client, after, "give_gift", **gift_args))["reason"] == "weekly_gift_limit"
+        for reason in ("daily_gift_limit", "weekly_gift_limit"):
+            if reason == "weekly_gift_limit":
+                await prepare("weekly_limit")
+            before_limit = await observe(client)
+            assert (await action(client, before_limit, "give_gift", **gift_args))["reason"] == reason
+            after_limit = await observe(client)
+            assert after_limit["inventory"] == before_limit["inventory"]
+            for key in ("gifts_today", "gifts_this_week", "friendship_points"):
+                assert abigail(after_limit)[key] == abigail(before_limit)[key]
         evidence("talk_and_gift", before_seq=now["seq"], after_seq=after["seq"], gift=gift, talk=talk)
 
 
@@ -119,6 +125,8 @@ async def test_board_delivery_and_claim_once():
         accepted = await action(client, board, "quest_accept", page_id=offer["page_id"], quest_id=offer["quest_id"])
         assert accepted["reason"] == "quest_accepted", accepted
         before = await close_menu(client)
+        quest = next(row for row in before["social"]["quests"] if row["quest_id"] == offer["quest_id"])
+        assert quest["status"] == "active" and quest["days_left"] == 2
         delivered = await action(client, before, "quest_deliver", quest_id=offer["quest_id"], npc_id="Abigail",
                                  target=abigail(before)["target"], slot=4, quality=2, item_id="(O)24")
         assert delivered["reason"] == "quest_delivered", delivered
@@ -126,10 +134,10 @@ async def test_board_delivery_and_claim_once():
         assert quantity(before, 4) - quantity(complete, 4) == 2
         op = uuid4().hex
         claimed = await action(client, complete, "quest_claim", op, quest_id=offer["quest_id"])
-        assert claimed["reason"] == "reward_claimed" and claimed["after"]["gold_gained"] > 0, claimed
+        assert claimed["reason"] == "reward_claimed" and claimed["after"]["gold_gained"] == 105, claimed
         assert await action(client, complete, "quest_claim", op, quest_id=offer["quest_id"]) == claimed
         assert (await action(client, complete, "quest_claim", quest_id=offer["quest_id"]))["reason"] == "already_claimed"
-        assert wallet(await observe(client)) - wallet(complete) == claimed["after"]["gold_gained"]
+        assert wallet(await observe(client)) - wallet(complete) == 105
         evidence("quest", accepted=accepted, delivered=delivered, claimed=claimed)
 
 
@@ -186,18 +194,44 @@ async def test_event_choice_restores_control():
 async def test_community_center_bundle():
     async with _client() as client:
         await prepare("bundle")
-        start = await observe(client, lambda state: state["social"]["progression"]["bundle_page"] is not None)
-        page = start["social"]["progression"]["bundle_page"]
-        bundle, ingredient = next(
-            (bundle, ingredient) for bundle in page["bundles"] for ingredient in bundle["ingredients"]
-            if ingredient["item_id"] in {"24", "(O)24"} and not ingredient["complete"]
-        )
-        donation = await action(client, start, "bundle_donate", page_id=page["page_id"], bundle_id=bundle["bundle_id"],
-                                ingredient_index=ingredient["ingredient_index"], slot=4, item_id="(O)24", quality=0)
-        assert donation["reason"] == "bundle_donated", json.dumps(donation)
-        funded = await observe(client)
-        assert quantity(start, 4) - quantity(funded, 4) == ingredient["quantity"]
-        evidence("community_center", donation=donation)
+        town = await observe(client, lambda state: state["map_id"] == "Town")
+        entrance = next(row for row in town["exits"] if row["destination"]["map_id"] == "CommunityCenter")
+        assert not entrance["available"]
+        denied = await action(client, town, "travel_to", target=entrance["destination"])
+        assert denied["reason"] == "exit_closed" and denied["position"]["map_id"] == "Town", denied
+        await prepare("bundle_unlock")
+        town = await observe(client, lambda state: state["social"]["event_state"]["controllable"])
+        entrance = next(row for row in town["exits"] if row["destination"]["map_id"] == "CommunityCenter")
+        assert entrance["available"]
+        arrival = await action(client, town, "interact", target=entrance["target"], object_id=entrance["id"])
+        assert arrival["reason"] == "location_changed" and arrival["position"]["map_id"] == "CommunityCenter", arrival
+        inside = await observe(client, lambda state: state["social"]["event_state"]["controllable"])
+        note = next(row for row in inside["interactions"] if row["kind"] == "bundle_note"
+                    and row["target"]["x"] < 22 and row["target"]["y"] < 11)
+        opened = await action(client, inside, "interact", target=note["target"], object_id=note["id"])
+        assert opened["reason"] == "menu_opened", opened
+
+        donations = []
+        for slot, item_id in ((4, "(O)24"), (5, "(O)188")):
+            state = await observe(client, lambda current: current["social"]["progression"]["bundle_page"] is not None)
+            page = state["social"]["progression"]["bundle_page"]
+            bundle = next(bundle for bundle in page["bundles"] if bundle["bundle_id"] == 0)
+            ingredient = next(ingredient for ingredient in bundle["ingredients"] if ingredient["item_id"] == item_id)
+            donation = await action(client, state, "bundle_donate", page_id=page["page_id"], bundle_id=bundle["bundle_id"],
+                                    ingredient_index=ingredient["ingredient_index"], slot=slot, item_id=item_id, quality=0)
+            assert donation["reason"] == "bundle_donated", json.dumps(donation)
+            donations.append(donation)
+            detail = await observe(client)
+            assert quantity(state, slot) - quantity(detail, slot) == ingredient["quantity"]
+            page = detail["social"]["progression"]["bundle_page"]
+            assert page["bundle_id"] == 0
+            assert not next(bundle for bundle in page["bundles"] if bundle["bundle_id"] == 0)["complete"]
+        back = await action(client, detail, "menu_close", menu_id=detail["menu_state"]["id"])
+        assert back["reason"] == "menu_changed", back
+        overview = await observe(client)
+        assert overview["social"]["progression"]["bundle_page"]["bundle_id"] is None
+        assert (await close_menu(client))["social"]["event_state"]["controllable"]
+        evidence("community_center_native", entrance=arrival, note=opened, donations=donations, back=back)
 
 
 async def test_joja_project():
@@ -233,3 +267,102 @@ async def test_boat_locked_and_island_arrival():
         after = await observe(client)
         assert after["map_id"] == "IslandSouth" and wallet(dock) - wallet(after) == boat["ticket_price"]
         evidence("island", locked=locked, arrived=arrived)
+
+
+@pytest.mark.parametrize("warp,reason", [("npc_warp", "npc_moved"), ("player_warp", "map_changed")])
+async def test_social_approach_stops_after_map_change(warp, reason):
+    async with _client() as client:
+        await prepare("social")
+        await prepare("distant_npc")
+        baseline = await observe(client, lambda state: abigail(state)["interactable"])
+        npc = abigail(baseline)
+        pending = asyncio.create_task(action(client, baseline, "give_gift", npc_id=npc["npc_id"],
+                                             target=npc["target"], slot=4, quality=2, item_id="(O)24"))
+        await observe(client, lambda state: state["player"]["x"] != baseline["player"]["x"])
+        await prepare(warp)
+        refused = await pending
+        assert refused["reason"] == reason, refused
+        after = await observe(client, lambda state: state["map_id"] == ("Farm" if warp == "player_warp" else "Town"))
+        assert quantity(after, 4) == quantity(baseline, 4) and abigail(after)["gifts_today"] == 0
+        evidence(warp, stopped=refused)
+
+
+async def test_sleeping_and_mounted_block_gifts_and_deliveries():
+    async with _client() as client:
+        await prepare("social")
+        await prepare("board")
+        board = await observe(client, lambda state: state["social"]["quest_offer"] is not None)
+        offer = board["social"]["quest_offer"]
+        assert (await action(client, board, "quest_accept", page_id=offer["page_id"], quest_id=offer["quest_id"]))[
+            "reason"] == "quest_accepted"
+        await close_menu(client)
+        for fixture, reason in (("sleeping", "npc_unavailable"), ("mounted", "player_mounted")):
+            await prepare(fixture)
+            before = await observe(client)
+            npc = abigail(before)
+            assert not npc["interactable"]
+            args = {"npc_id": npc["npc_id"], "target": npc["target"], "slot": 4, "quality": 2, "item_id": "(O)24"}
+            gift = await action(client, before, "give_gift", **args)
+            delivery = await action(client, before, "quest_deliver", quest_id=offer["quest_id"], **args)
+            assert gift["reason"] == delivery["reason"] == reason, (gift, delivery)
+            after = await observe(client)
+            assert after["inventory"] == before["inventory"]
+            assert after["social"]["quests"] == before["social"]["quests"]
+            for key in ("gifts_today", "gifts_this_week", "friendship_points"):
+                assert abigail(after)[key] == npc[key]
+            evidence(fixture, gift=gift, delivery=delivery)
+        await prepare("dismount")
+
+
+async def test_only_matching_special_order_intercepts_gift():
+    async with _client() as client:
+        for scene, slot, item_id, expected in (
+            ("special_other", 5, "(O)388", "gift_given"),
+            ("special_abigail", 5, "(O)388", "quest_intercepts_gift"),
+            ("special_abigail", 3, "(O)24", "gift_given"),
+        ):
+            await prepare("social")
+            await prepare(scene)
+            before = await observe(client, lambda state: abigail(state)["interactable"])
+            receipt = await action(client, before, "give_gift", npc_id="Abigail", target=abigail(before)["target"],
+                                   slot=slot, quality=0, item_id=item_id)
+            assert receipt["reason"] == expected, json.dumps(receipt)
+            after = await close_menu(client)
+            assert quantity(before, slot) - quantity(after, slot) == (expected == "gift_given")
+            evidence(scene, gift=receipt)
+        await prepare("special_clear")
+
+
+async def test_ticket_takeover_before_and_after_payment():
+    async with _client() as client:
+        await prepare("boat")
+        dock = await observe(client, lambda state: state["social"]["progression"]["island"]["controllable"])
+        boat = dock["social"]["progression"]["island"]
+        args = {"target": boat["ticket_target"], "price": boat["ticket_price"]}
+        poll = asyncio.create_task(action(client, dock, "island_depart", **args))
+        await prepare("ticket_takeover_before")
+        early = await poll
+        assert (early["status"], early["reason"]) == ("cancelled", "player_takeover"), early
+        assert early["after"]["ticket_phase"] == "awaiting_confirmation" and early["after"]["gold_spent"] == 0
+        prompt_id = early["after"]["ticket_prompt"]["id"]
+        prompt = await observe(client, lambda state: state["menu_state"] and any(
+            option["available"] for option in state["menu_state"]["options"]))
+        assert prompt["menu_state"]["id"] == prompt_id and wallet(prompt) == wallet(dock)
+        no = next(option for option in prompt["menu_state"]["options"] if option["key"] == "No")
+        assert (await action(client, prompt, "menu_choose", menu_id=prompt_id, option_id=no["id"]))[
+            "reason"] == "menu_closed"
+        ready = await observe(client, lambda state: state["social"]["progression"]["island"]["controllable"])
+        poll = asyncio.create_task(action(client, ready, "island_depart", **args))
+        await prepare("ticket_takeover_after")
+        late = await poll
+        assert (late["status"], late["reason"]) == ("unknown", "player_takeover"), late
+        assert late["after"]["ticket_phase"] == "voyage_in_progress" and late["after"]["gold_spent"] == 1000
+        async with asyncio.timeout(60):
+            while True:
+                arrived = await observe(client)
+                if arrived["map_id"] == "IslandSouth" and arrived["social"]["event_state"]["controllable"]:
+                    break
+                await asyncio.sleep(.25)
+        assert wallet(dock) - wallet(arrived) == 1000
+        evidence("ticket_takeover", before_payment=early, after_payment=late,
+                 landed=arrived["social"]["progression"]["island"])
