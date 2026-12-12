@@ -27,6 +27,12 @@ dotnet run --project tests/bridge/WizardLetter -c Release -- mods/AgentControl/b
 
 MCP 邮箱工具按执行时的首封打开，策略核对当前观测的首封。现有工具参数没有可原子核对的邮件 ID，宿主需保持邮箱操作串行。
 
+## 首次入矿
+
+`observe.social.progression.mine_entrance_open` 读取原版 Mountain 落石状态的反值。地图上的 warp 可以在落石尚未移除时就显示可用，因此使用落石状态确认开放。读取不到时为未知。`mine_intro_seen` 读取当前农夫的原版事件 `100162` 记录。旧桥缺字段时两项均保留未知。
+
+宿主可将 `season_first_mine.decide_first_mine_entry(state, records, read, goal_id=...)` 接到首次入矿阶段。策略沿当前观测出口到山区，从普通入口进入大厅并推进实际触发的事件页。确认事件结束、农夫可操控且背包有生锈的剑 `(W)0` 后，使用大厅的当前访问标识和观测入口调用 `mine_transition`。完成依据为 `UndergroundMine1`、当前农夫位置和楼层 1 的访问后态。入层最终回执丢失时，现有执行器仍可保留待核并暂停。铜煤另需开采和实际入包的证据。
+
 ## 玩家路径与证据
 
 | 阶段 | MCP 路径与通过条件 |
