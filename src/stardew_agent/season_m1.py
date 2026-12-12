@@ -1,11 +1,13 @@
 """Observation-driven opening for the supported M1 goal metrics."""
 
+from asyncio import sleep
 from typing import Any
 
 from .contracts import TileRef
 from .season.contracts import M1_METRICS, SeasonPlan
 from .season_loop import (
-    COMPLETED_ACTION_STATUSES, Data, PlannedAction, ReadTool, SeasonPaused, crop_targets, day_index, quantity, ref,
+    COMPLETED_ACTION_STATUSES, Data, PlannedAction, ReadTool, SeasonLoop, SeasonPaused,
+    crop_targets, day_index, quantity, ref,
 )
 
 
@@ -20,6 +22,7 @@ CRAFT = "wood_chests_crafted"
 PLACE = "wood_chests_placed"
 TRANSFER = "chest_round_trips"
 NEXT_DAY = "spring_2_reached"
+NATIVE_WOOD_DROP = "native_wood_drop"
 
 
 def _distance(left: Data, right: Data) -> int:
@@ -167,6 +170,9 @@ async def decide_m1(state: Data, plan: SeasonPlan, records: list[Data],
         )
         if not already_done:
             return _travel(state, "Farm", goal_id(PLANT) or goal_id(WATER) or goal_id(CRAFT))
+    if need_chest and CRAFT not in evidence and state["map_id"] == "Farm":
+        state = await _wait_for_native_wood(state, records, read)
+        items, menu, player = state["inventory"]["items"], state.get("menu_state") or {}, state["player"]
     tiles = sorted((tile for tile in state["tiles"] if tile.get("in_bounds") is True and tile.get("same_frame") is True),
                    key=lambda tile: (_distance(tile, player), tile["y"], tile["x"]))
     crops = [tile for tile in tiles if _parsnip(tile)]
@@ -231,6 +237,31 @@ async def decide_m1(state: Data, plan: SeasonPlan, records: list[Data],
     return PlannedAction(goal_id(NEXT_DAY), "farm_sleep", {"target": bed, "day": shipping["day"]}, NEXT_DAY)
 
 
+async def _wait_for_native_wood(state: Data, records: list[Data], read: ReadTool) -> Data:
+    arrival = next((row for row in reversed(records) if row["status"] in COMPLETED_ACTION_STATUSES), None)
+    if (not arrival or arrival["game_date"] != state["game_date"]
+            or not arrival.get("metadata", {}).get(NATIVE_WOOD_DROP)):
+        return state
+    intent = next(row for row in reversed(records)
+                  if row["status"] == "intent" and row["operation_id"] == arrival["operation_id"])
+    before = quantity(intent["evidence"]["before"]["inventory"]["items"], WOOD)
+    for attempt in range(13):
+        current = quantity(state["inventory"]["items"], WOOD)
+        if before is None or current is None:
+            raise SeasonPaused("wood_inventory_unknown")
+        if current > before:
+            return state
+        if attempt == 12:
+            break
+        await sleep(0.25)
+        observed = (await read("observe", {}))["observation"]
+        SeasonLoop._guard(state, observed)
+        if observed["map_id"] != state["map_id"]:
+            raise SeasonPaused("map_changed")
+        state = observed
+    raise SeasonPaused("wood_pickup_not_observed")
+
+
 def _chest_action(state: Data, records: list[Data], tiles: list[Data], blocked: set,
                   evidence: Data, goals: Data) -> PlannedAction | None:
     items = state["inventory"]["items"]
@@ -249,11 +280,16 @@ def _chest_action(state: Data, records: list[Data], tiles: list[Data], blocked: 
         usable = any(row.get("item_id") in {"(O)92", "(O)390", "(O)771"} for row in items)
         if wood >= (51 if transfer_goal and not usable else 50):
             return action(craft_goal, "farm_craft", {"recipe": "Chest", "cooking": False}, CRAFT)
+        native_drops = {row.get("metadata", {}).get(NATIVE_WOOD_DROP)
+                        for row in records if row["status"] == "intent" and row["game_date"] == state["game_date"]}
         for drop in state.get("pickups") or ():
             if drop.get("item_id") != WOOD:
                 continue
             goal = drop.get("target")
             if goal and ("move_to", ref(goal)) not in blocked:
+                if drop.get("chunk_count", 1) > 1 or drop["id"] in native_drops:
+                    return PlannedAction(craft_goal, "move_to", {"target": goal},
+                                         metadata={NATIVE_WOOD_DROP: drop["id"]})
                 return action(craft_goal, "move_to", {"target": goal, "pickup": {"keep": [WOOD], "carry": [
                     {"item_id": WOOD, "quality": drop["quality"], "quantity": drop["quantity"]},
                 ]}})
