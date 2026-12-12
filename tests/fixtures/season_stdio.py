@@ -53,7 +53,7 @@ async def serve(path: Path) -> None:
             interactions.append({"id": GIFT_ID, "kind": "starter_gift", "target": GIFT, "available": True})
         if location == "SeedShop":
             interactions.append({"id": "counter", "kind": "counter", "target": COUNTER, "available": True})
-        exits = {"FarmHouse": [FARM], "Farm": [GIFT, BUS], "BusStop": [TOWN], "Town": [SHOP, BEACH],
+        exits = {"FarmHouse": [FARM], "Farm": [GIFT, BUS], "BusStop": [TOWN, FARM], "Town": [SHOP, BEACH, BUS],
                  "SeedShop": [TOWN], "Beach": [TOWN]}
         active = world["willy_page"] == 1
         menu_states = {
@@ -88,7 +88,7 @@ async def serve(path: Path) -> None:
     async def list_tools():
         names = ("observe", "interact", "menu_choose", "menu_close", "travel_to", "farm_till", "farm_plant",
                  "farm_water", "farm_clear", "farm_craft", "chest_place", "chest_transfer", "farm_details",
-                 "farm_sleep", "farm_settle", "shop_buy", "shop_buy_receipt", "event_choose")
+                 "farm_sleep", "farm_settle", "farm_harvest", "shop_buy", "shop_buy_receipt", "event_choose")
         return [Tool(name=name, inputSchema={"type": "object"}) for name in names]
 
     @server.call_tool()
@@ -98,7 +98,7 @@ async def serve(path: Path) -> None:
             path.write_text(json.dumps(world))
             return {"ok": True, "backend": "fake", "observation": observe()}
         if name == "farm_details":
-            return {"ok": True, "day": int(world["date"] == DAY_TWO), "menu_id": "shipping",
+            return {"ok": True, "day": int(world["date"].split()[1].rstrip(",")) - 1, "menu_id": "shipping",
                     "data": {"bed": GIFT, "settlement_ready": True}}
         if name == "shop_buy_receipt":
             assert arguments == world["purchases"][-1]
@@ -162,11 +162,21 @@ async def serve(path: Path) -> None:
             source[item] -= count
             destination[item] = destination.get(item, 0) + count
         elif name == "farm_sleep":
-            assert world["date"] == DAY_ONE and all(tile["watered"] for tile in world["fields"] if tile["crop"])
-            world.update(date=DAY_TWO, menu="ShippingMenu")
+            day = int(world["date"].split()[1].rstrip(","))
+            assert day < 5 and all(tile["watered"] for tile in world["fields"] if tile["crop"])
+            world.update(date=f"Spring {day + 1}, Year 1", menu="ShippingMenu")
             for tile in world["fields"]:
                 if tile["crop"]:
                     tile["watered"] = False
+                    tile["crop"]["fully_grown"] = day == 4
+            if day == 2:
+                path.write_text(json.dumps(world))
+                os._exit(0)  # The Spring 3 transition lands before its reply.
+        elif name == "farm_harvest":
+            tile = next(tile for tile in world["fields"] if tile["x"] == target["x"] and tile["y"] == target["y"])
+            assert world["date"] == "Spring 5, Year 1" and tile["crop"]["fully_grown"]
+            tile["crop"] = None
+            pack["(O)24"] = pack.get("(O)24", 0) + 1
         elif name == "shop_buy":
             assert world["menu"] == "ShopMenu" and arguments["offer_id"] == "potato"
             assert arguments["expected_unit_price"] == PRICE and world["date"] == DAY_TWO

@@ -1,7 +1,8 @@
-"""One observed Mountain Lake cast with the original Bamboo Pole."""
+"""Observed Mountain Lake fishing and return to the farm with the original Bamboo Pole."""
 
 from collections import deque
 from collections.abc import AsyncIterator, Iterator, Sequence
+from dataclasses import replace
 from math import isfinite
 
 from .contracts import TileRef
@@ -22,17 +23,26 @@ _MAX_SURVEY_MOVES = 24
 _Point = tuple[int, int]
 
 
-def _observed_route(state: Data) -> PlannedAction:
+def _observed_route(
+    state: Data, routes: dict[str, tuple[str, ...]] = _ROUTE, *, reason: str = "fishing_route_unavailable",
+) -> PlannedAction:
     location = state.get("map_id")
     exits = _rows(state.get("exits")) or ()
-    for destination in _ROUTE.get(location, ()):
+    for destination in routes.get(location, ()):
         for row in exits:
             target = _mapping(row.get("destination"))
             if (row.get("available") is True and _mapping(row.get("target")).get("map_id") == location
                     and target.get("map_id") == destination
                     and all(_number(target.get(axis)) is not None for axis in ("x", "y"))):
                 return PlannedAction(None, "travel_to", {"target": dict(target)})
-    raise SeasonPaused("fishing_route_unavailable")
+    raise SeasonPaused(reason)
+
+
+def _require_fishing_control(state: Data) -> None:
+    event = _mapping(_mapping(state.get("social")).get("event_state"))
+    if (state.get("menu") is not None or state.get("menu_state") or state.get("fishing")
+            or event.get("active") is True or event.get("controllable") is False):
+        raise SeasonPaused("fishing_player_busy")
 
 
 def _require_rod_and_capacity(state: Data) -> int:
@@ -144,6 +154,17 @@ def _verified_fish(intent: Data, after: Data, receipt: Data) -> bool:
     return old is not None and new is not None and new - old == quantity
 
 
+def _require_verified_catch(intent: Data, records: Sequence[Data]) -> None:
+    op = intent["operation_id"]
+    relevant = [row for row in records if row["operation_id"] == op]
+    receipt = next((row["evidence"]["receipt"] for row in reversed(relevant) if row["status"] == "receipt"), {})
+    done = next((row for row in reversed(relevant) if row["status"] in COMPLETED_ACTION_STATUSES), None)
+    if done is None:
+        raise SeasonPaused("fishing_cast_pending")
+    if not _verified_fish(intent, done["evidence"]["after"], receipt):
+        raise SeasonPaused("fishing_catch_unverified")
+
+
 def decide_mountain_fishing(
     state: Data, records: Sequence[Data], *, operation_id: str,
     stand: TileRef | None = None, target: TileRef | None = None, cast_power: int | None = None,
@@ -172,21 +193,11 @@ def decide_mountain_fishing(
         if explicit and (args.get("target") != target.to_dict() or args.get("cast_power") != cast_power
                          or (args.get("stand_x"), args.get("stand_y")) != (stand.x, stand.y)):
             raise SeasonPaused("fishing_cast_changed")
-        op = intent["operation_id"]
-        relevant = [row for row in records if row["operation_id"] == op]
-        receipt = next((row["evidence"]["receipt"] for row in reversed(relevant) if row["status"] == "receipt"), {})
-        done = next((row for row in reversed(relevant) if row["status"] in COMPLETED_ACTION_STATUSES), None)
-        if done is None:
-            raise SeasonPaused("fishing_cast_pending")
-        if not _verified_fish(intent, done["evidence"]["after"], receipt):
-            raise SeasonPaused("fishing_catch_unverified")
+        _require_verified_catch(intent, records)
         return None
 
     rod_slot = _require_rod_and_capacity(state)
-    event = _mapping(_mapping(state.get("social")).get("event_state"))
-    if (state.get("menu") is not None or state.get("menu_state") or state.get("fishing")
-            or event.get("active") is True or event.get("controllable") is False):
-        raise SeasonPaused("fishing_player_busy")
+    _require_fishing_control(state)
     if state.get("map_id") != "Mountain":
         return _observed_route(state)
     if not explicit:
@@ -307,3 +318,104 @@ async def decide_mountain_fishing_with_search(
     if target is None:
         raise SeasonPaused("fishing_search_exhausted")
     return movement(target, hint)
+
+
+_HOMEWARD = {
+    "Mountain": ("Backwoods", "Town"), "Backwoods": ("Farm",),
+    "Town": ("BusStop",), "BusStop": ("Farm",), "Beach": ("Town",), "SeedShop": ("Town",),
+}
+# The bridge's 115s travel/cast and 25s movement limits, rounded up on the base game clock.
+_OUTING_ACTION_MINUTES = {"fish_once": 180, "travel_to": 180, "move_to": 40}
+_OUTING_STOP_REASONS = {
+    "fishing_inventory_full", "fishing_energy_low", "fishing_search_exhausted", "fishing_water_unobserved",
+    "fishing_return_time_reserved",
+}
+
+
+def _clock_minutes(value: object) -> int | None:
+    time = _number(value)
+    if time is None or not 600 <= time <= 2600 or time % 100 >= 60:
+        return None
+    return time // 100 * 60 + time % 100
+
+
+async def decide_mountain_fishing_outing(
+    state: Data, records: Sequence[Data], read: ReadTool, *, operation_id: str, target_catches: int,
+    return_by: int, return_reserve_minutes: int, goal_id: str | None = None,
+) -> PlannedAction | None:
+    """Use as a SeasonLoop policy with the same journal and arguments across resumes.
+
+    target_catches counts verified additions to the bag. return_by is an HHMM
+    arrival deadline. Supply a return budget in game minutes covering the way
+    home, including any alternate route. Reaching the target and returning on
+    time completes the outing. An early return pauses at the farm with the
+    reason in the journal. Selling fish belongs to the caller.
+    """
+    deadline = _clock_minutes(return_by)
+    if (not operation_id or not _number(target_catches) or deadline is None
+            or not _number(return_reserve_minutes)):
+        raise ValueError("钓鱼行程需要操作编号、正数鱼获目标、返场时刻和正数回程分钟")
+
+    def remaining_minutes(frame: Data) -> int:
+        clock = _clock_minutes(frame.get("game_time"))
+        if clock is None:
+            raise SeasonPaused("fishing_outing_time_unknown")
+        return deadline - clock
+
+    intents = [row for row in records if row["status"] == "intent"
+               and _mapping(row.get("metadata")).get("mountain_outing") == operation_id]
+    catches = [row for row in intents if row["evidence"]["tool"] == "fish_once"]
+    for intent in catches:
+        _require_verified_catch(intent, records)
+    returning = next((_mapping(row.get("metadata"))["return_reason"] for row in intents
+                      if "return_reason" in _mapping(row.get("metadata"))), None)
+
+    if len(catches) >= target_catches:
+        returning = "target_met"
+    elif returning is None and remaining_minutes(state) <= return_reserve_minutes:
+        returning = "fishing_return_time_reserved"
+
+    if returning is None:
+        async def read_latest(tool: str, args: Data) -> Data:
+            nonlocal state
+            reply = await read(tool, args)
+            sample = _mapping(reply.get("observation"))
+            current, observed = _mapping(state.get("player")), _mapping(sample.get("player"))
+            if (_newer(state, sample) and sample.get("map_id") == state.get("map_id")
+                    and all(current.get(axis) == observed.get(axis) for axis in ("x", "y"))):
+                previous, remaining = remaining_minutes(state), remaining_minutes(sample)
+                if remaining > previous:
+                    raise SeasonPaused("game_time_rollback")
+                state = sample
+                if remaining <= return_reserve_minutes:
+                    raise SeasonPaused("fishing_return_time_reserved")
+            return reply
+
+        try:
+            action = await decide_mountain_fishing_with_search(
+                state, records, read_latest, operation_id=f"{operation_id}:cast:{len(catches) + 1}", goal_id=goal_id,
+            )
+        except SeasonPaused as error:
+            returning = str(error)
+            if returning not in _OUTING_STOP_REASONS:
+                raise
+        else:
+            if action is None:
+                raise SeasonPaused("fishing_outing_journal_mismatch")
+            time_needed = _OUTING_ACTION_MINUTES[action.tool]
+            if action.tool == "travel_to":
+                time_needed += _OUTING_ACTION_MINUTES["fish_once"]
+            if remaining_minutes(state) >= return_reserve_minutes + time_needed:
+                return replace(action, metadata={**action.metadata, "mountain_outing": operation_id})
+            returning = "fishing_return_time_reserved"
+
+    if state.get("map_id") in {"Farm", "FarmHouse"}:
+        if remaining_minutes(state) < 0:
+            raise SeasonPaused("fishing_return_late")
+        if returning == "target_met":
+            return None
+        raise SeasonPaused(returning)
+
+    _require_fishing_control(state)
+    homeward = _observed_route(state, _HOMEWARD, reason="fishing_return_route_unavailable")
+    return replace(homeward, metadata={"mountain_outing": operation_id, "return_reason": returning})

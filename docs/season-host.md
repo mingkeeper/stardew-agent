@@ -68,9 +68,17 @@ uv run --locked stardew-season run --journal spring.sqlite --run-id spring-01
 
 `run` 和 `progress` 共用 `shopping` 核验结果。它从同一运行的结账快照与去重后的已核实交易核对目标背包量、预算、保留金与期限。结账之后的独立动作不会改变已经核实的采购结果。旧日志可用完成快照，已有库存达标时需要起点与完成快照支持零支出。`shopping_targets_met` 只表达这些采购条件，目标的额外条件继续独立核验。
 
+## 从春 2 续到春 5
+
+原攻略明确要求春 5 收齐春 1 原格的首批防风草时，`plan` 可生成独立的 `spring_5_original_parsnips_harvested eq true` 目标，期限为 `Spring 5, Year 1`。原格来自同一日志内春 1 的播种后态。首次运行继续使用同一条 `run` 命令，报告范围为 `m2_farm`。春 2 的浇水、可选领竿和采购处理结束后，宿主经观测到的出口回农场，再照料原格。春 5 按农务收获后态完成当前执行范围。
+
+连续过夜依赖 `observe` 及 `farm_details(section=shipping)` 提供的床、结算菜单和当日信息，由 `farm_sleep` 核对次日后态、`farm_settle` 处理结算。断线时用原日志及运行 ID 继续，现有执行器先核对未结操作。手动跨日会触发日期保护。已完成的旧 M1 日志保留原记录和原计划。若旧日志内已经有新指标但运行在春 2 结束，会报告 `legacy_m1_completed`。
+
+这一范围支持原格防风草，社区中心、卷轴、巫师、钓鱼及新购春种的播浇目标仍会保留为未支持。整季状态仍为 `not_evaluated`。
+
 ## 执行证据与进度
 
-游戏动作、日调度与恢复由执行器负责，通过 MCP 获取后态。M1 的执行指标如下。
+游戏动作、日调度与恢复由执行器负责，通过 MCP 获取后态。当前开局和春 5 农务的执行指标如下。
 
 | 指标 | 核实依据 |
 | --- | --- |
@@ -80,8 +88,9 @@ uv run --locked stardew-season run --journal spring.sqlite --run-id spring-01
 | `chest_round_trips` | 同一个新箱与背包之间同品质同数量物品存取守恒 |
 | `spring_2_reached` | 原版床铺过夜后的春 2 可操作状态，值为布尔型 |
 | `spring_2_parsnip_tiles_watered` | 春 1 所种的地块在春 2 的干湿变化 |
+| `spring_5_original_parsnips_harvested` | 春 1 原格逐格核对春 5 成熟作物消失且防风草入包，汇总全部不同原格的操作证据 |
 
-进度读取 JSONL 时，用 `run_id`、`save_id` 和 `farmer_id` 选择这次运行。`save_id` 使用实际观测的 `save_key`，`farmer_id` 使用 `player.farmer_id`。`observed` 行保存采样后的 `evidence.after`。只有 `verified` 行的 `evidence.metrics` 可以用于判断目标。执行器从后态核实指标后，可以追加类似下面的记录。请使用计划文件中的实际目标 ID。
+进度读取 JSONL 时，用 `run_id`、`save_id` 和 `farmer_id` 选择这次运行。`save_id` 使用实际观测的 `save_key`，`farmer_id` 使用 `player.farmer_id`。`observed` 行保存采样后的 `evidence.after`。普通指标读取 `verified` 的 `evidence.metrics`，春 5 收获从对应的原格操作与观测后态推导。执行器从后态核实指标后，可以追加类似下面的记录。请使用计划文件中的实际目标 ID。
 
 ```json
 {"run_id":"season-01","save_id":"save-01","farmer_id":"farmer-01","game_date":"Spring 1, Year 1","goal_id":"plant_parsnips","operation_id":"plant-window-01","status":"verified","mode":"synthetic","evidence":{"metrics":{"parsnip_tiles_planted":15}}}
