@@ -1,4 +1,6 @@
+using System.Reflection;
 using Microsoft.Xna.Framework;
+using Netcode;
 using Newtonsoft.Json.Linq;
 using StardewModdingAPI;
 using StardewValley;
@@ -20,6 +22,9 @@ internal static class SocialWorld
     private const string JunimoScrollSeen = "seenJunimoNote";
     private const string WizardLetter = "wizardJunimoNote";
     private const string WizardIntroEvent = "112";
+    private const string MineIntroEvent = "100162";
+    private static readonly FieldInfo? MountainLandslide =
+        typeof(Mountain).GetField("landslide", BindingFlags.Instance | BindingFlags.NonPublic);
     private const string WillyIntroMail = "spring_2_1";
     private const string WillyIntroEvent = "739330";
     internal static bool Joja => Game1.MasterPlayer.hasOrWillReceiveMail("JojaMember");
@@ -151,6 +156,11 @@ internal static class SocialWorld
         return pending.Contains(WizardLetter + "%&NL&%") ? null : "none";
     }
 
+    private static bool? MineEntranceOpen()
+        => Game1.getLocationFromName("Mountain") is Mountain mountain
+            && MountainLandslide?.GetValue(mountain) is NetBool landslide
+            ? !landslide.Value : null;
+
     internal static object Snapshot(GameLocation location, Farmer player, MenuState.Snapshot? menu)
     {
         // Read the same weather state as the native sunny precondition, without initializing a missing context.
@@ -205,6 +215,8 @@ internal static class SocialWorld
                 community_center_wizard_letter = WizardLetterStatus(player.mailReceived, player.mailbox, player.mailForTomorrow),
                 community_center_wizard_intro_seen = player.eventsSeen.Contains(WizardIntroEvent),
                 community_center_scroll_deciphered = player.hasOrWillReceiveMail("canReadJunimoText"),
+                mine_entrance_open = MineEntranceOpen(),
+                mine_intro_seen = player.eventsSeen.Contains(MineIntroEvent),
                 willy_intro_mail_received = Game1.MasterPlayer.mailReceived.Contains(WillyIntroMail)
                     || player.mailReceived.Contains(WillyIntroMail),
                 willy_intro_seen = player.eventsSeen.Contains(WillyIntroEvent)
