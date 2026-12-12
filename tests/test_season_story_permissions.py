@@ -22,6 +22,52 @@ DAY6 = "Spring 6, Year 1"
 DAY7 = "Spring 7, Year 1"
 
 
+def seed_wood_replan(journal, world, plan, case):
+    state = {**World().state, "save_key": "permits-save", "session_id": "fixture-session",
+             "game_date": DAY, "game_time": 1100, "seq": 9, "storage": {"is_host": True}, "social": {
+                 "event_state": {"active": False, "controllable": True},
+                 "progression": {"community_center_town_raining": True, "community_center_available": False,
+                                 "community_center_intro_seen": False, "route": "undecided"},
+             }}
+    state["player"]["farmer_id"] = "permits-farmer"
+    world.write_text(json.dumps({"state": state, "writes": [], "morning_reads": 0}), encoding="utf-8")
+    loop = SeasonLoop(None, journal, run_id="story", mode="synthetic")
+    rows = []
+    before = {**state, "game_date": "Spring 1, Year 1", "seq": 1}
+    after = {**before, "seq": 2}
+    target = {"map_id": "Farm", "x": 70, "y": 22}
+    relocated = {**target, "x": 69, "y": 24}
+    loop._append(rows, before, "started", after=before, goals=plan.model_dump(mode="json"))
+
+    def record_move(operation, start, destination):
+        identity = {"operation_id": operation, "session_id": state["session_id"], "control_epoch": 0}
+        intent = loop._append(rows, start, "intent", intent={"operation_id": operation, "goal_id": "chest",
+                              "metadata": {"wood_drop_id": "selected"}}, tool="move_to",
+                              before=start, arguments={**identity, "target": destination, "pickup": True})
+        proof = {**identity, "status": "succeeded", "reason": "arrived", "position": destination,
+                 "target": destination}
+        loop._append(rows, start, "receipt", intent=intent, receipt=proof)
+        return intent, proof
+
+    move, proof = record_move("original-move", before, target)
+    if case != "wood_pending":
+        frames = {"before": before, "after": after}
+        incidental = {**frames, "drop_id": "other-a", "target": {**target, "y": 23},
+                      "source_operation_id": "clear", "source_target": {**target, "y": 23},
+                      "origin": "tree", "event_ids": [14, 15], "incidental_move_operation_id": "original-move"}
+        loop._append(rows, after, "wood_pickup_missed", intent=move, companion=("wood_pickup_observed", incidental),
+                     tool="move_to", drop_id="selected", next_target=relocated, receipt=proof, **frames)
+    retry, _ = record_move("retry-move", after, relocated)
+    gathered = {**after, "seq": 3}
+    loop._append(rows, gathered, "verified", intent=retry, tool="move_to", verified_by="observation", after=gathered)
+    if case != "wood_unverified":
+        craft = loop._append(rows, gathered, "intent", intent={"operation_id": "craft", "goal_id": "chest"},
+                             tool="farm_craft", before=gathered, metric="wood_chests_crafted")
+        loop._append(rows, {**gathered, "seq": 4}, "verified", intent=craft, tool="farm_craft",
+                     verified_by="observation", after={**gathered, "seq": 4}, metrics={"wood_chests_crafted": 1})
+    loop._append(rows, state, "resumed", after=state)
+
+
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
@@ -36,6 +82,9 @@ def anyio_backend():
     ("future", None, DAY6),
     ("unbounded", "community_center_defer_rain", DAY),
     ("legacy", "outside_m1_dates", DAY),
+    ("wood_replanned", None, DAY6),
+    ("wood_pending", "community_center_defer_rain", DAY),
+    ("wood_unverified", "community_center_defer_rain", DAY),
 ])
 def test_cli_defers_only_with_permissions(tmp_path, monkeypatch, capsys, case, expected, date):
     monkeypatch.setattr(season_community_center_defer, "_MORNING_POLL_SECONDS", 0.002)
@@ -45,11 +94,17 @@ def test_cli_defers_only_with_permissions(tmp_path, monkeypatch, capsys, case, e
     goals = [goal("intro", "unsupported_community_center_intro" if case == "legacy" else INTRO_METRIC, deadline)]
     if case in {"conflict", "future"}:
         goals.append(goal("manual_chores", "unsupported_manual_chore", DAY6 if case == "conflict" else DAY7))
+    if case.startswith("wood_"):
+        chest = goal("chest", "wood_chests_crafted", "Spring 1, Year 1")
+        chest["success"][0]["value"] = 1
+        goals.append(chest)
     plan = plan_for(*goals)
     source = tmp_path / "plan.json"
     source.write_text(plan.model_dump_json(), encoding="utf-8")
     journal = tmp_path / "run.sqlite"
     world = tmp_path / "world.json"
+    if case.startswith("wood_"):
+        seed_wood_replan(journal, world, plan, case)
     fixture = Path(__file__).parent / "fixtures" / "season_story_permits_stdio.py"
 
     def parameters(backend, owner):
@@ -85,6 +140,11 @@ def test_cli_defers_only_with_permissions(tmp_path, monkeypatch, capsys, case, e
             assert fixture_state["writes"][3][2] >= 800
     intro = next(row for row in report["progress"]["goals"] if row["id"] == "intro")
     assert intro["status"] == ("unsupported" if case == "legacy" else "pending" if expected else "achieved")
+    if case.startswith("wood_"):
+        chest = next(row for row in report["progress"]["goals"] if row["id"] == "chest")
+        assert chest["status"] == ("overdue" if case == "wood_unverified" else "achieved")
+        if chest["evidence"] is not None:
+            assert chest["evidence"]["operation_id"] == "craft"
     if case in {"frozen", "restart"}:
         assert cli.main(args) == code
         assert json.loads(capsys.readouterr().out) == report

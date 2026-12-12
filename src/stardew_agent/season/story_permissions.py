@@ -2,13 +2,15 @@
 
 from ..host_economy import _mapping
 from ..season_community_center_flow import INTRO_METRIC
-from ..season_loop import COMPLETED_ACTION_STATUSES, Data, day_index
+from ..season_loop import COMPLETED_ACTION_STATUSES, WOOD_PICKUP_MISSED, Data, day_index
 from .community_center_progress import community_center_check
 from .contracts import SeasonPlan
 from .fishing_progress import fishing_operation_id
 from .progress import summarize_progress
 
-_RESOLVED = COMPLETED_ACTION_STATUSES | {"blocked", "deferred"}
+# A missed pickup ends the move for replanning without proving the requested pickup.
+# The executor treats no_progress as a hard stop, so it cannot authorize day changes.
+_RESOLVED = COMPLETED_ACTION_STATUSES | {"blocked", "deferred", WOOD_PICKUP_MISSED}
 _ACHIEVED = {"achieved", "achieved_late"}
 
 
