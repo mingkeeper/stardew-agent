@@ -4,7 +4,7 @@ from typing import Any
 
 from .community_center_progress import COMMUNITY_METRICS
 from .contracts import (
-    M1_METRICS, MINE_MATERIAL_METRICS, MINE_METRIC, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC,
+    M1_METRICS, MINE_MATERIAL_METRICS, MINE_METRIC, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC,
     SPRING_5_HARVEST_METRIC, SPRING_12, SPRING_13, SPRING_13_STRAWBERRY_METRIC, SPRING_28, SPRING_FORAGING_METRIC,
     SUMMER_1, SUMMER_1_RELOAD_METRIC, GoalCheck, SeasonPlan, date_order, purchased_crops_check,
 )
@@ -17,7 +17,7 @@ from .wood_progress import WOOD_METRIC
 
 _STAGES = {
     "opening": set(M1_METRICS) | {WILLY_ROD_METRIC, WOOD_METRIC},
-    "spring_farm": {SPRING_5_HARVEST_METRIC, PURCHASED_CROPS_METRIC},
+    "spring_farm": {SPRING_5_HARVEST_METRIC, PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC},
     "shopping": set(SHOPPING_METRIC_TYPES),
     "fishing": {MOUNTAIN_FISH_METRIC},
     "community_center": COMMUNITY_METRICS,
@@ -47,7 +47,7 @@ def _missing_fields(plan: SeasonPlan, check: GoalCheck, deadline: str | None) ->
     """Explain absent bookings without recasting legacy or unsupported goals."""
     metric = check.metric
     if (purchased_crops_check(check) or metric == "shopping_targets_met" and check.matches(True)) and plan.shopping is None:
-        fields = ["shopping.targets", "shopping.budget", "shopping.reserve_gold"]
+        fields = ["shopping.targets"]
         return fields if deadline else [*fields, "goal.deadline"]
     if check.operator == "gte" and type(check.value) is int and check.value > 0:
         if metric == MOUNTAIN_FISH_METRIC and not plan.fishing_bookings:
@@ -120,6 +120,8 @@ def preflight_season(plan: SeasonPlan, *, game_date: str | None = None) -> dict[
 
     if plan.spring_daily_until is not None:
         stage("spring_daily")["through"] = plan.spring_daily_until
+    if "shopping" in stages and plan.shopping is not None and plan.shopping.minimum_mode is not None:
+        stages["shopping"]["minimum_mode"] = plan.shopping.minimum_mode
     if plan.fishing_bookings:
         fishing = stage("fishing")
         fishing["outing_dates"] = [booking.outing_date for booking in plan.fishing_bookings]

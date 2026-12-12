@@ -43,6 +43,7 @@ from .fishing_progress import catch_proof, fishing_operation_id
 from .late_spring_host import make_late_spring_day_decider, spring28_inventory
 from .mine_host import make_first_mine_decider
 from .mine_progress import MINE_METRIC, first_mine_evidence
+from .preflight import preflight_season
 from .progress import summarize_progress, unsupported_goal_metrics
 from .shopping_preview import preview_shopping
 from .spring13_host import make_spring13_host
@@ -224,6 +225,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     fresh = not journal.exists()
     if plan is None and fresh:
         raise ValueError("恢复需要已有运行日志，首次运行请传入 plan 生成的 JSON 文件")
+    if plan is not None:
+        print(json.dumps({"preflight": preflight_season(plan)}, ensure_ascii=False), file=sys.stderr, flush=True)
     mode = "synthetic" if args.backend == "fake" else "live"
 
     async def call_tool(name: str, arguments: dict[str, Any]):
@@ -509,6 +512,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     compile_plan = commands.add_parser("plan", help="用当前已登录的 Codex CLI 解析攻略")
     compile_plan.add_argument("source", help="UTF-8 攻略文件，- 从标准输入读取")
     compile_plan.add_argument("--game-date", help="日期上下文，例如 Spring 1, Year 1")
+    preflight = commands.add_parser("preflight", help="从已有计划只读检查可排阶段和最早缺口")
+    preflight.add_argument("plan", type=Path)
+    preflight.add_argument("--game-date", help="可选游戏日期，只用于标记缺口是否逾期")
     preview = commands.add_parser("preview-shopping", help="从已保存的农场格和商店报价只读预览春种采购")
     preview.add_argument("snapshot", type=Path, help="包含地块、商店观测及采购约束的 JSON")
     run = commands.add_parser("run", help="通过 MCP stdio 执行开局与可选农务、社区中心目标，也可从日志恢复")
@@ -534,6 +540,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if unsupported := unsupported_goal_metrics(plan, goal):
                     print(f"stardew-season: {goal.id} 未支持指标 {', '.join(unsupported)}", file=sys.stderr)
             result = plan.model_dump()
+        elif args.command == "preflight":
+            plan = SeasonPlan.model_validate_json(args.plan.read_bytes())
+            result = preflight_season(plan, game_date=args.game_date)
         elif args.command == "preview-shopping":
             document = json.loads(args.snapshot.read_bytes())
             if not isinstance(document, dict):

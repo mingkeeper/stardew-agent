@@ -12,12 +12,21 @@
 
 ```sh
 uv run --locked stardew-season plan strategy.txt --game-date 'Spring 1, Year 1' > spring-plan.json
+uv run --locked stardew-season preflight spring-plan.json --game-date 'Spring 1, Year 1'
 uv run --locked stardew-season progress spring-plan.json --game-date 'Spring 1, Year 1'
 ```
 
 使用秋季攻略时，将日期和文件名分别改为 `Fall 5, Year 2` 和 `fall-plan.json`。秋季目标会保留，并显示为当前 M1 执行器未支持。日期上下文可省略。`plan -` 从标准输入读入攻略。首次生成后保留计划文件，后续查询直接读取它。
 
 计划包含原文 `source_text`、目标 `goals`、约束 `constraints`、未识别项 `unrecognized` 和可确定的季程范围。每项目标的 `id` 在计划内唯一，`deadline` 采用游戏观测的日期格式，未知时为 `null`。`priority` 从 1 起，数字越小越优先。`prerequisites` 与 `alternatives` 保存前置条件和允许的替代方案。`success` 是一组 `metric`、`operator`、`value` 条件。`eq` 要求值与类型相同，`gte` 和 `lte` 比较整数。请核对未识别条目和模型推断出的条件。
+
+### 执行前预检
+
+`preflight PLAN` 从现有计划输出可安排阶段、运行时需要核实的事项、最早有明确日期的缺口，以及未定日期的目标。报告保留计划中的全部目标、期限、约束和未识别项。可选的 `--game-date` 只用于判断缺口是否过期。单独预检不会连接 MCP 或创建日志。
+
+`run PLAN` 在打开 MCP 或初始化日志前，将同一份预检作为一行 `{"preflight": ...}` 写到标准错误。运行结果的 JSON 仍走标准输出。省略计划文件从已有日志恢复时，可另外运行 `preflight` 查看原计划。预检不增加确认步骤，也不改变动作权限。`execution.status=completed` 仅表示本次执行阶段结束，整季仍为 `not_evaluated`。剩余的未支持项和待核事项保留在 `progress.goals`。
+
+采购缺口可参考 `preview-shopping` 的背包目标，再核对实际授权。该预览不会把买入量转换成库存目标，也不会授权采购。`minimum_mode` 为 `buy` 或 `stock` 的有效计划用现场整单报价核实所需资金，无须补写固定预算。
 
 ### 可选春季采购目标
 
