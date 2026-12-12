@@ -7,6 +7,7 @@ using Netcode;
 using StardewValley;
 using StardewValley.GameData.Objects;
 using StardewValley.GameData.Tools;
+using StardewValley.GameData.Weapons;
 using StardewValley.Inventories;
 using StardewValley.ItemTypeDefinitions;
 using StardewValley.Locations;
@@ -29,6 +30,7 @@ Game1.objectData = new Dictionary<string, ObjectData>
 {
     ["751"] = new() { Name = "Stone", DisplayName = "Copper Node", Description = "Copper Node", Type = "Minerals", Category = -999 },
     ["130"] = new() { Name = "Chest", DisplayName = "Chest", Description = "Chest", Type = "Basic" },
+    ["316"] = new() { Name = "Weeds", DisplayName = "Weeds", Description = "Weeds", Type = "Basic", Category = -999 },
 };
 Game1.toolData = new Dictionary<string, ToolData>
 {
@@ -38,6 +40,13 @@ Game1.toolData = new Dictionary<string, ToolData>
 };
 ItemRegistry.AddTypeDefinition(new ObjectDataDefinition());
 ItemRegistry.AddTypeDefinition(new ToolDataDefinition());
+Game1.weaponData = new Dictionary<string, WeaponData>
+{
+    ["4"] = new() { Name = "Sword", DisplayName = "Sword", Description = "Sword" },
+    ["47"] = new() { Name = "Scythe", DisplayName = "Scythe", Description = "Scythe" },
+    ["53"] = new() { Name = "Golden Scythe", DisplayName = "Golden Scythe", Description = "Golden Scythe" },
+};
+ItemRegistry.AddTypeDefinition(new WeaponDataDefinition());
 
 var mine = (MineShaft)FormatterServices.GetUninitializedObject(typeof(MineShaft));
 var objects = new GameLocation().Objects;
@@ -123,7 +132,67 @@ var nextVisit = Frame();
 Require(nextVisit.GetProperty("visit_id").GetString() != first.GetProperty("visit_id").GetString()
     && nextVisit.GetProperty("nodes")[0].GetProperty("id").GetString() != node.GetProperty("id").GetString(),
     "A previous visit identity stayed valid after a floor change.");
-Console.WriteLine("Native mine node durability, read-only resampling, first pickaxe, damage, stamina and visit boundaries passed.");
+mine.mineLevel = 81;
+var weed = new SObject { ItemId = "316", Name = "Weeds", Category = -999, MinutesUntilReady = 2 };
+var unknown = new SObject { ItemId = "unrecognized-weed", Name = "Weeds", Category = -999 };
+objects.Add(new Vector2(6, 4), weed);
+objects.Add(new Vector2(7, 4), unknown);
+var purple = Frame();
+var weedRow = purple.GetProperty("weeds").EnumerateArray().Single();
+Require(weedRow.GetProperty("item_id").GetString() == "(O)316" && Number(weedRow, "remaining_durability") == 2,
+    "The floor-81 purple weed is missing or an unknown item was advertised.");
+Require(purple.GetProperty("scythe").ValueKind == JsonValueKind.Null,
+    "An axe was advertised as a scythe.");
+farmer.Items[0] = new MeleeWeapon("4");
+farmer.Items[1] = new MeleeWeapon("47");
+farmer.Items[2] = new MeleeWeapon("53");
+var scytheFrame = Frame();
+Require(Number(scytheFrame.GetProperty("scythe"), "slot") == 1
+    && Number(scytheFrame.GetProperty("scythe"), "hit_damage") == 1, "The observed native scythe doesn't match its slot or damage.");
+farmer.Items[1] = null;
+Require(Number(Frame().GetProperty("scythe"), "hit_damage") == 2, "The upgraded native scythe must report its own damage.");
+Require(Frame().GetProperty("weeds")[0].GetProperty("id").GetString() == weedRow.GetProperty("id").GetString()
+    && weed.MinutesUntilReady == 2, "Reading weeds or tools must not change the floor or weed identity.");
+weed.isTemporarilyInvisible = true;
+Require(Frame().GetProperty("weeds").GetArrayLength() == 0, "Invisible or unknown weeds must be excluded.");
+weed.isTemporarilyInvisible = false;
+mine.mineLevel = 82;
+Require(Frame().GetProperty("weeds")[0].GetProperty("id").GetString() != weedRow.GetProperty("id").GetString(),
+    "The stale weed identity crossed mine visits.");
+
+// Exercise the real bridge's damage hooks around synthetic map changes, without invoking the game loop.
+typeof(GameLocation).GetField("terrainFeatures")!.SetValue(mine, new GameLocation().terrainFeatures);
+mine.Map.AddLayer(new xTile.Layers.Layer("Back", mine.Map, new xTile.Dimensions.Size(12, 12),
+    new xTile.Dimensions.Size(16, 16)));
+var blade = (MeleeWeapon)farmer.Items[2];
+blade.mostRecentArea = new Rectangle(6 * 64 + 1, 4 * 64 + 1, 100, 15);
+var swingType = world.Assembly.GetType("AgentControl.Control+ScytheSwing", throwOnError: true)!;
+var swing = Activator.CreateInstance(swingType, mine, farmer, blade, new Point(6, 4), weed)!;
+int? BeforeDamage(Farmer actor)
+{
+    object?[] arguments = { blade, mine, actor, null };
+    swingType.GetMethod("BeforeDamage")!.Invoke(null, arguments);
+    return (int?)arguments[3];
+}
+void AfterDamage(int? before) =>
+    swingType.GetMethod("TrackDamage")!.Invoke(null, new object?[] { blade, mine, farmer, before });
+bool Flag(string name) => (bool)swingType.GetProperty(name)!.GetValue(swing)!;
+Require(BeforeDamage((Farmer)FormatterServices.GetUninitializedObject(typeof(Farmer))) is null,
+    "A different farmer supplied damage evidence.");
+var durability = BeforeDamage(farmer);
+Require(durability == 2, "The original weed was not verified before damage.");
+weed.MinutesUntilReady = 1;
+AfterDamage(durability);
+Require(Flag("MineWeedDamaged") && !Flag("MineWeedRemoved"), "Partial damage was mistaken for removal.");
+durability = BeforeDamage(farmer);
+objects.Remove(new Vector2(6, 4));
+AfterDamage(durability);
+Require(Flag("MineWeedRemoved"), "The tracked sweep did not verify actual removal.");
+var coverage = (HashSet<Point>)swingType.GetField("swept", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(swing)!;
+Require(coverage.Contains(new Point(6, 4)) && coverage.Contains(new Point(7, 4)),
+    "The native sweep was narrowed to its requested target.");
+Require(BeforeDamage(farmer) is null, "A missing object remained eligible for effect evidence.");
+Console.WriteLine("Native mine rock and weed classification, tools, durability, visits and observed sweep effects passed.");
 
 static int? Number(JsonElement row, string name) =>
     row.GetProperty(name) is { ValueKind: JsonValueKind.Number } value ? value.GetInt32() : null;

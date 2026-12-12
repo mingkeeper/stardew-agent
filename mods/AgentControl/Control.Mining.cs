@@ -152,6 +152,12 @@ internal sealed partial class Control
             return;
         }
 
+        if (job.Scythe is { } swing && !player.UsingTool)
+        {
+            FinishMineScythe(job, location, swing);
+            return;
+        }
+
         if (job.Elapsed.ElapsedMilliseconds >= 25000)
         {
             if (action.Drop is not null && Guid.TryParseExact(action.TargetId, "N", out Guid id))
@@ -183,6 +189,9 @@ internal sealed partial class Control
                 break;
             case "mine_transition":
                 MineTransition(job, action, location, player, args);
+                break;
+            case "mine_scythe":
+                MineScythe(job, action, location, player, args);
                 break;
         }
     }

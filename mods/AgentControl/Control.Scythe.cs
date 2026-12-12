@@ -19,8 +19,13 @@ internal sealed partial class Control
             return;
         }
 
+        SwingScythe(job, location, player, slot, scythe);
+    }
+
+    private static void SwingScythe(Job job, GameLocation location, Farmer player, int slot, MeleeWeapon scythe)
+    {
         player.CurrentToolIndex = slot;
-        job.Scythe = new ScytheSwing(location, player, scythe, job.Request.Target);
+        job.Scythe = new ScytheSwing(location, player, scythe, job.Request.Target, job.MineWeed?.Weed);
         job.Invoked = true;
         player.lastClick = job.Request.Target.ToVector2() * 64f + new Vector2(32f);
         player.BeginUsingTool();
@@ -28,6 +33,7 @@ internal sealed partial class Control
 
     internal static void InstallScythe(string modId)
         => new Harmony(modId).Patch(AccessTools.DeclaredMethod(typeof(MeleeWeapon), nameof(MeleeWeapon.DoDamage)),
+            prefix: new HarmonyMethod(typeof(ScytheSwing), nameof(ScytheSwing.BeforeDamage)),
             postfix: new HarmonyMethod(typeof(ScytheSwing), nameof(ScytheSwing.TrackDamage)));
 
     private sealed class ScytheSwing
@@ -37,15 +43,17 @@ internal sealed partial class Control
         private readonly Farmer player;
         private readonly MeleeWeapon scythe;
         private readonly Point target;
+        private readonly StardewValley.Object? mineWeed;
         private readonly Dictionary<Point, TileState> original;
         private readonly HashSet<Point> swept = [];
 
-        public ScytheSwing(GameLocation location, Farmer player, MeleeWeapon scythe, Point target)
+        public ScytheSwing(GameLocation location, Farmer player, MeleeWeapon scythe, Point target, StardewValley.Object? mineWeed)
         {
             this.location = location;
             this.player = player;
             this.scythe = scythe;
             this.target = target;
+            this.mineWeed = mineWeed;
             original = location.Objects.Pairs.Select(pair => pair.Key)
                 .Concat(location.terrainFeatures.Pairs.Select(pair => pair.Key))
                 .Select(tile => tile.ToPoint()).Distinct().ToDictionary(tile => tile, Read);
@@ -53,38 +61,56 @@ internal sealed partial class Control
         }
 
         public bool HasCoverage => swept.Count > 0;
+        public bool MineWeedRemoved { get; private set; }
+        public bool MineWeedDamaged { get; private set; }
 
-        public static void TrackDamage(MeleeWeapon __instance, GameLocation __0, Farmer __5)
+        public static void BeforeDamage(MeleeWeapon __instance, GameLocation __0, Farmer __5, out int? __state)
+        {
+            __state = null;
+            if (activeSwing is not { mineWeed: { } weed } swing || swing.scythe != __instance
+                || swing.location != __0 || swing.player != __5)
+                return;
+            if (__0.Objects.TryGetValue(swing.target.ToVector2(), out var current) && ReferenceEquals(current, weed))
+                __state = weed.MinutesUntilReady;
+        }
+
+        public static void TrackDamage(MeleeWeapon __instance, GameLocation __0, Farmer __5, int? __state)
         {
             if (activeSwing is not { } swing || swing.scythe != __instance || swing.location != __0 || swing.player != __5)
                 return;
             foreach (var tile in Utility.getListOfTileLocationsForBordersOfNonTileRectangle(__instance.mostRecentArea))
             {
                 var point = tile.ToPoint();
-                if (InBounds(__0, point))
-                    swing.swept.Add(point);
+                if (!InBounds(__0, point))
+                    continue;
+                swing.swept.Add(point);
+                if (point == swing.target && __state is { } before)
+                {
+                    if (!__0.Objects.TryGetValue(tile, out var after))
+                        swing.MineWeedRemoved = true;
+                    else if (ReferenceEquals(after, swing.mineWeed) && after.MinutesUntilReady < before)
+                        swing.MineWeedDamaged = true;
+                }
             }
         }
 
-        public object Complete()
+        public SwingEvidence Complete(bool verifyChanges = true)
         {
             activeSwing = null;
             if (player.currentLocation == location && player.CurrentTool == scythe && player.UsingTool)
                 player.completelyStopAnimatingOrDoingAction();
 
             var sweptTiles = swept.OrderBy(tile => tile.Y).ThenBy(tile => tile.X).ToArray();
-            var changed = sweptTiles.Select(tile => (Tile: tile, Before: original.GetValueOrDefault(tile), After: Read(tile)))
-                .Where(change => change.Before != change.After).ToArray();
-            return new
-            {
-                swings = HasCoverage ? 1 : 0,
-                swept_tiles = sweptTiles.Select(Tile).ToArray(),
-                cleared = changed.Where(change =>
+            var changed = verifyChanges ? sweptTiles.Select(tile => (Tile: tile, Before: original.GetValueOrDefault(tile), After: Read(tile)))
+                .Where(change => change.Before != change.After).ToArray() : [];
+            return new SwingEvidence(
+                HasCoverage ? 1 : 0,
+                sweptTiles.Select(Tile).ToArray(),
+                changed.Where(change =>
                     change.Before.ObjectId is not null && change.After.ObjectId is null
                     || change.Before.Grass is not null && change.After.Grass is null).Select(change => Tile(change.Tile)).ToArray(),
-                changed_tiles = changed.Select(change => Tile(change.Tile)).ToArray(),
-                outside_target = changed.Where(change => change.Tile != target).Select(change => Tile(change.Tile)).ToArray(),
-            };
+                changed.Select(change => Tile(change.Tile)).ToArray(),
+                changed.Where(change => change.Tile != target).Select(change => Tile(change.Tile)).ToArray());
         }
 
         private object Tile(Point tile) => new { map_id = location.NameOrUniqueName, x = tile.X, y = tile.Y };
@@ -101,4 +127,7 @@ internal sealed partial class Control
 
         private readonly record struct TileState(string? ObjectId, int? HitsLeft, int? Grass, string? Crop, bool? CropDead);
     }
+
+    private sealed record SwingEvidence(int swings, object[] swept_tiles, object[] cleared, object[] changed_tiles,
+        object[] outside_target);
 }

@@ -865,14 +865,14 @@ internal sealed partial class Control
         }
         else if (job.Pickup is { } pickup)
             after = pickup.Evidence;
+        else if (job.Scythe is { } scythe)
+            after = job.MineWeed is null ? scythe.Complete() : MineScytheEvidence(job, scythe);
         else if (job.Mining is { } mining && Game1.currentLocation is { } current && Game1.player is { } farmer)
         {
             mining.ReleaseWeapon(current, farmer);
             if (!job.IsSurvival)
                 after = mining.Evidence(current, farmer);
         }
-        else if (job.Scythe is { } scythe)
-            after = scythe.Complete();
         if (after is null && job.Request.Command == "island_depart" && job.Social is { } trip
             && Game1.currentLocation is { } islandLocation && Game1.player is { } islandPlayer)
             after = TicketEvidence(job, trip, islandLocation, islandPlayer);
@@ -891,8 +891,8 @@ internal sealed partial class Control
             return;
         }
         var result = Result(job.Request, status, reason, job.NavigationBefore ?? job.Before, after, job.Traversed.ToArray());
-        if (receiptEpoch is { } submittedEpoch)
-            result = result with { control_epoch = submittedEpoch };
+        if (receiptEpoch is not null || job.Request.Command == "mine_scythe")
+            result = result with { control_epoch = receiptEpoch ?? job.Request.Epoch };
         receipts.Add(job.Request.Key, (job.Request, result));
         active = null;
     }
@@ -939,6 +939,7 @@ internal sealed partial class Control
         public GameLocation? SocialOrigin { get; set; }
         public MiningJob? Mining { get; set; }
         public ScytheSwing? Scythe { get; set; }
+        public MineWeedSwing? MineWeed { get; set; }
         public StardewValley.Minigames.IMinigame? SpecialArcade { get; set; }
         public Func<GameLocation, Farmer, bool>? VerifySpecial { get; set; }
         public string? ExpansionTicket { get; set; }
