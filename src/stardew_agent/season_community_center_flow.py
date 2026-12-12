@@ -1,15 +1,52 @@
 """Opt-in handoff from the Spring 5 harvest to the Community Center story."""
 
 from .host_economy import _mapping
-from .season.contracts import SeasonPlan, spring5_harvest_check
+from .season.contracts import M1_METRICS, SeasonPlan, spring5_harvest_check
 from .season.harvest_progress import spring5_harvest_evidence
-from .season_community_center import decide_community_center_intro
+from .season.shopping_progress import journal_snapshot
+from .season.willy_progress import willy_check
+from .season_community_center import _confirmed_open, decide_community_center_intro
 from .season_community_scroll import decide_community_center_scroll
-from .season_loop import Data, Decide, PlannedAction, ReadTool, SeasonPaused, day_index
+from .season_loop import COMPLETED_ACTION_STATUSES, Data, Decide, PlannedAction, ReadTool, SeasonPaused, day_index
 
 INTRO_METRIC = "community_center_intro_completed"
 SCROLL_METRIC = "community_center_scroll_completed"
 _STORY_METRICS = {INTRO_METRIC, SCROLL_METRIC}
+_SPRING_2 = day_index("Spring 2, Year 1")
+
+
+def _early_phase_requested(state: Data, plan: SeasonPlan, records: list[Data], today: int) -> bool:
+    if today > _SPRING_2 or (plan.start_date and today < day_index(plan.start_date)):
+        return False
+    for goal in plan.goals:
+        if goal.deadline is not None and today > day_index(goal.deadline):
+            continue
+        if any(
+            (check.metric in M1_METRICS and type(check.value) is M1_METRICS[check.metric][0])
+            or (today == _SPRING_2 and willy_check(check))
+            for check in goal.success
+        ):
+            return True
+    shopping_deadline = plan.shopping_deadline
+    if today == _SPRING_2 and shopping_deadline is not None and today <= day_index(shopping_deadline):
+        return True
+    return state.get("menu") == "ShippingMenu" and any(
+        row["status"] in COMPLETED_ACTION_STATUSES and row["game_date"] == state["game_date"]
+        and (row.get("evidence") or {}).get("tool") == "farm_sleep" for row in records
+    )
+
+
+def _opening_observed_by(records: list[Data], deadline: int) -> bool:
+    for row in reversed(records):
+        if row["status"] not in COMPLETED_ACTION_STATUSES | {"started", "resumed", "completed"}:
+            continue
+        try:
+            snapshot = journal_snapshot(row, "after")
+            if day_index(snapshot["game_date"]) <= deadline and _confirmed_open(dict(snapshot)):
+                return True
+        except SeasonPaused:
+            continue
+    return False
 
 
 def make_community_center_decider(farm: Decide) -> Decide:
@@ -23,33 +60,43 @@ def make_community_center_decider(farm: Decide) -> Decide:
         if not goals:
             return await farm(state, plan, records, read)
 
+        if any(check.metric not in _STORY_METRICS or check.operator != "eq" or check.value is not True
+               for goal in goals for check in goal.success):
+            raise SeasonPaused("community_center_goal_unsupported")
+
         today = day_index(state["game_date"])
+        run_id = records[0].get("run_id") if records else None
+        scoped = [row for row in records if run_id and row.get("run_id") == run_id
+                  and row.get("save_id") == state.get("save_key")
+                  and row.get("farmer_id") == _mapping(state.get("player")).get("farmer_id")]
+        harvest_requested = any(spring5_harvest_check(check) for goal in plan.goals for check in goal.success)
+        if not harvest_requested and _early_phase_requested(state, plan, scoped, today):
+            action = await farm(state, plan, records, read)
+            if action is not None:
+                return action
+
+        social = _mapping(state.get("social"))
+        event = _mapping(social.get("event_state"))
+        progress = _mapping(social.get("progression"))
+        opening_known = (progress.get("community_center_intro_seen") is True
+                         and progress.get("community_center_available") is True)
         for goal in goals:
-            if any(check.metric not in _STORY_METRICS or check.operator != "eq" or check.value is not True
-                   for check in goal.success):
-                raise SeasonPaused("community_center_goal_unsupported")
-            if goal.deadline is not None and today > day_index(goal.deadline):
+            if goal.deadline is None or today <= (deadline := day_index(goal.deadline)):
+                continue
+            if (not opening_known or any(check.metric != INTRO_METRIC for check in goal.success)
+                    or not _opening_observed_by(scoped, deadline)):
                 raise SeasonPaused("community_center_goal_deadline_passed")
         intro = next((goal for goal in goals if any(check.metric == INTRO_METRIC for check in goal.success)), None)
         scroll = next((goal for goal in goals if any(check.metric == SCROLL_METRIC for check in goal.success)), None)
 
-        if any(spring5_harvest_check(check) for goal in plan.goals for check in goal.success):
-            run_id = records[0].get("run_id") if records else None
-            scoped = [row for row in records if run_id and row.get("run_id") == run_id
-                      and row.get("save_id") == state.get("save_key")
-                      and row.get("farmer_id") == _mapping(state.get("player")).get("farmer_id")]
+        if harvest_requested:
             if spring5_harvest_evidence(scoped) is None:
                 action = await farm(state, plan, records, read)
                 if action is None:
                     raise SeasonPaused("community_center_harvest_unverified")
                 return action
 
-        social = _mapping(state.get("social"))
-        event = _mapping(social.get("event_state"))
-        progress = _mapping(social.get("progression"))
-        ready_for_scroll = (scroll is not None and event.get("active") is False
-                            and progress.get("community_center_intro_seen") is True
-                            and progress.get("community_center_available") is True)
+        ready_for_scroll = scroll is not None and event.get("active") is False and opening_known
         if intro is not None and not ready_for_scroll:
             async def read_intro(tool: str, arguments: Data) -> Data:
                 nonlocal state

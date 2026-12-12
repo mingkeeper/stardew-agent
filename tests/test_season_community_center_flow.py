@@ -10,6 +10,7 @@ from stardew_agent.season.contracts import SPRING_5_HARVEST_METRIC, SeasonPlan
 from stardew_agent.season.harvest_progress import spring5_harvest_evidence
 from stardew_agent.season_community_center_flow import INTRO_METRIC, SCROLL_METRIC, make_community_center_decider
 from stardew_agent.season_loop import SeasonLoop
+from stardew_agent.season_m1_willy import make_m1_willy_shopping_decider
 from stardew_agent.season_m2_farm import decide_m2_farm
 
 from test_season_community_center import BUS, DAY, END, ENTRY, INTERIOR, PLAN, TOWN, initial_state
@@ -290,3 +291,131 @@ async def test_scroll_uses_the_fresh_frame_when_intro_finishes_during_read(monke
     policy = make_community_center_decider(decide_m2_farm)
     action = await policy(world.state, plan_for(goal("intro", INTRO_METRIC), goal("scroll", SCROLL_METRIC)), [], read)
     assert (action.goal_id, action.tool, action.arguments) == ("scroll", "travel_to", {"target": DOOR["destination"]})
+
+
+@pytest.mark.parametrize("day", [1, 2])
+async def test_early_requested_actions_run_before_the_story_and_are_not_replayed(tmp_path, day):
+    world = World()
+    date = f"Spring {day}, Year 1"
+    world.state.update(initial_state(), game_date=date)
+    world.state["player"].update(BUS if day == 1 else {"map_id": "Beach", "x": 38, "y": 0})
+    if day == 1:
+        world.state.update(map_id="Farm", tiles=[{
+            **FARM, "same_frame": True, "in_bounds": True, "has_hoe_dirt": True, "crop": None, "watered": False,
+        }])
+        world.state["player"].update(FARM, watering_can_water=5)
+        world.state["inventory"]["items"] = [{"item_id": "(O)472", "quantity": 1, "slot": 0}]
+        plant = goal("plant", "parsnip_tiles_planted", date)
+        water = goal("water", "parsnip_tiles_watered", date)
+        for farm_goal in (plant, water):
+            farm_goal["success"][0]["value"] = 1
+        plan = plan_for(plant, water, goal("intro", INTRO_METRIC, None))
+    else:
+        world.state["map_id"] = "Beach"
+        world.state["social"]["event_state"].update(
+            active=True, event_id="739330", page_id="willy", controllable=False,
+            options=[{"id": "continue", "available": True}],
+        )
+        world.state.update(menu="DialogueBox", menu_state={"id": "willy", "kind": "dialogue"})
+        plan = plan_for(goal("willy", "bamboo_pole_received", date), goal("intro", INTRO_METRIC, None))
+
+    def apply(tool, args):
+        if tool == "farm_plant":
+            assert args["target"] == FARM
+            world.state["inventory"]["items"].clear()
+            world.state["tiles"][0]["crop"] = {**CROP, "fully_grown": False}
+        elif tool == "farm_water":
+            assert args["target"] == FARM
+            world.state["tiles"][0]["watered"] = True
+        else:
+            assert tool == "event_choose" and args["page_id"] == "willy"
+            world.state["inventory"]["items"].append({"item_id": "(T)BambooPole", "quantity": 1, "slot": 0})
+            world.state["social"]["progression"]["willy_intro_seen"] = True
+            world.state["social"]["event_state"].update(active=False, controllable=True, event_id=None)
+            world.state.update(menu=None, menu_state=None)
+
+    world.apply = apply
+
+    async def opening(state, plan, records, read):
+        # The synthetic farm phase ends on its own day once requested work is done.
+        return await make_m1_willy_shopping_decider("early")(state, plan.model_copy(update={"end_date": date}), records, read)
+
+    def new_loop():
+        return SeasonLoop(world.call, tmp_path / "early.sqlite", run_id="early",
+                          decide=make_community_center_decider(opening), observe_interval=0)
+
+    result = await new_loop().run(plan)
+    expected = ["farm_plant", "farm_water"] if day == 1 else ["event_choose"]
+    assert [tool for tool, _ in world.writes] == expected
+    assert result["reason"] == "community_center_defer_before_spring_5"
+    assert (await new_loop().run(plan))["reason"] == result["reason"]
+    assert [tool for tool, _ in world.writes] == expected
+
+
+async def test_pure_story_does_not_call_farm_before_spring_five(tmp_path):
+    world = World()
+    world.state.update(initial_state(), game_date="Spring 1, Year 1")
+    world.state["player"].update(BUS)
+
+    async def farm(state, plan, records, read):
+        pytest.fail("unrequested farm phase")
+
+    loop = SeasonLoop(world.call, tmp_path / "story.sqlite", run_id="story", decide=make_community_center_decider(farm))
+    assert (await loop.run(plan_for(goal("intro", INTRO_METRIC, None))))["reason"] == "community_center_defer_before_spring_5"
+    assert not world.writes
+
+
+@pytest.mark.parametrize("proof", ["on_time", "late", "foreign", "expired_scroll"])
+async def test_scroll_deadline_is_independent_of_verified_opening(tmp_path, proof):
+    world = World()
+    current = "Spring 6, Year 1"
+    world.state.update(initial_state(), game_date=current, map_id="CommunityCenter", tiles=[
+        {**SCROLL, "same_frame": True, "in_bounds": True},
+    ], interactions=[NOTE])
+    world.state["player"].update(DOOR["destination"])
+    progress = world.state["social"]["progression"]
+    progress.update(community_center_intro_seen=True, community_center_available=True,
+                    community_center_scroll_seen=False, community_center_wizard_letter="none")
+    world.state["seq"] = 4
+    scroll_deadline = DAY if proof == "expired_scroll" else current
+    plan = plan_for(goal("intro", INTRO_METRIC), goal("scroll", SCROLL_METRIC, scroll_deadline))
+
+    def apply(tool, args):
+        event = world.state["social"]["event_state"]
+        if tool == "interact":
+            assert args["target"] == SCROLL and args["object_id"] == NOTE["id"]
+            progress.update(community_center_scroll_seen=True, community_center_wizard_letter="scheduled",
+                            bundle_page={"page_id": "scroll", "bundle_id": None, "can_donate": False})
+            world.state.update(menu="JunimoNoteMenu", menu_state={
+                "id": "scroll", "kind": "JunimoNoteMenu", "object_id": NOTE["id"], "closable": True,
+            })
+            event["controllable"] = False
+        else:
+            assert tool == "menu_close" and args["menu_id"] == "scroll"
+            world.state.update(menu=None, menu_state=None)
+            progress["bundle_page"] = None
+            event["controllable"] = True
+
+    world.apply = apply
+    loop = SeasonLoop(world.call, tmp_path / "deadlines.sqlite", run_id="deadlines",
+                      decide=make_community_center_decider(decide_m2_farm))
+    before = {**deepcopy(world.state), "game_date": DAY, "seq": 1}
+    before["social"]["progression"].update(community_center_intro_seen=False, community_center_available=False)
+    after = {**deepcopy(world.state), "game_date": current if proof == "late" else DAY, "seq": 2}
+    if proof == "foreign":
+        after["save_key"] = "foreign"
+    # A prior verified checkpoint and a later date admitted by the host's day scheduler.
+    rows = []
+    loop._append(rows, before, "started", goals=plan.model_dump(mode="json"), after=before)
+    loop._append(rows, after, "observed", after=after, tool="event_choose")
+    loop._append(rows, deepcopy(world.state), "resumed", after=deepcopy(world.state))
+
+    result = await loop.run(plan)
+    if proof != "on_time":
+        assert result["reason"] == "community_center_goal_deadline_passed"
+        assert not world.writes
+        return
+    assert result == {"status": "completed", "game_date": current}
+    assert [tool for tool, _ in world.writes] == ["interact", "menu_close"]
+    assert await loop.run(plan) == result
+    assert [tool for tool, _ in world.writes] == ["interact", "menu_close"]
