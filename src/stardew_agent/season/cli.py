@@ -18,10 +18,25 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from ..season_loop import TRANSPORT_ERRORS, SeasonLoop
-from .contracts import M1_METRICS, InferredSeasonPlan, SeasonPlan, date_order
+from .contracts import M1_METRICS, SPRING_SHOPPING_SEEDS, InferredSeasonPlan, SeasonPlan, date_order
 from .progress import summarize_progress
 
 _CONTROL_OWNER_ENV = "STARDEW_MCP_CONTROL_OWNER"
+
+
+def _inference_schema() -> dict[str, Any]:
+    schema = InferredSeasonPlan.model_json_schema()
+    # 结构化推理使用封闭对象。未指定的种子键由推理返回 null，落盘时省略。
+    seeds = sorted(SPRING_SHOPPING_SEEDS)
+    schema["required"].append("shopping")
+    schema["properties"]["shopping"].pop("default", None)
+    schema["$defs"]["SpringShopping"]["properties"]["targets"] = {
+        "type": "object",
+        "properties": {seed: {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]} for seed in seeds},
+        "required": seeds,
+        "additionalProperties": False,
+    }
+    return schema
 
 
 def _infer(source_text: str, game_date: str | None) -> SeasonPlan:
@@ -42,6 +57,11 @@ def _infer(source_text: str, game_date: str | None) -> SeasonPlan:
 不能把其他年份、季节、作物或不同操作的目标映射为这些 M1 指标。
 同一目标的所有条件必须同时成立，优先级从 1 起，1 最高。
 写明前置条件和攻略允许的替代方案。预算、保留物品、禁止事项等保存在 constraints。
+春季杂货店采购可额外填 shopping。只在用户明确给出目标背包数量、单轮金币预算、最低保留金币和春季期限时填写。
+targets 使用青豆种子 (O)473、花椰菜种子 (O)474、马铃薯种子 (O)475，未指定的种子键为 null。
+目标背包数量包含已有库存。只给购买增量且无法确定目标库存时，不转换数量。
+budget 和 reserve_gold 是非负整数金币，禁止默认取 0。goal_id 指向已有采购目标，期限取该目标的 deadline。
+种子、数量含糊或预算、保留金、期限任一未定时，shopping 填 null，并在 unrecognized 保留对应原文片段和未定项。
 日期使用 Spring 1, Year 1 格式，季节为 Spring、Summer、Fall、Winter，每季 28 天。
 用已提供的游戏日期作相对日期的上下文。无法确定的日期用 null，不猜年份、数量、价格或 ID。
 不能具体核验或无法解释的内容，将对应原文片段保存在 unrecognized，不发明证据。
@@ -50,7 +70,7 @@ def _infer(source_text: str, game_date: str | None) -> SeasonPlan:
     with TemporaryDirectory(prefix="stardew-season-") as working_dir:
         schema_file = Path(working_dir) / "schema.json"
         result_file = Path(working_dir) / "result.json"
-        schema_file.write_text(json.dumps(InferredSeasonPlan.model_json_schema()), encoding="utf-8")
+        schema_file.write_text(json.dumps(_inference_schema()), encoding="utf-8")
         try:
             subprocess.run(
                 [
@@ -68,7 +88,13 @@ def _infer(source_text: str, game_date: str | None) -> SeasonPlan:
             raise ValueError(f"Codex CLI 返回 {error.returncode}，请检查 codex login status 和客户端连接") from error
         except subprocess.TimeoutExpired as error:
             raise ValueError("Codex CLI 在 120 秒内未返回攻略解析结果") from error
-        inferred = InferredSeasonPlan.model_validate_json(result_file.read_bytes())
+        document = json.loads(result_file.read_bytes())
+        if isinstance(document, dict) and isinstance(shopping := document.get("shopping"), dict):
+            targets = shopping.get("targets")
+            if isinstance(targets, dict):
+                shopping["targets"] = {seed: count for seed, count in targets.items()
+                                       if count is not None or seed not in SPRING_SHOPPING_SEEDS}
+        inferred = InferredSeasonPlan.model_validate(document)
     return SeasonPlan(source_text=source_text, **inferred.model_dump())
 
 
