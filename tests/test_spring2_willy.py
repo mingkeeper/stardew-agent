@@ -5,6 +5,9 @@ import json
 
 import pytest
 
+from stardew_agent.season_loop import SeasonPaused
+from stardew_agent.season_willy import decide_willy_intro
+
 from test_mcp_server import anyio_backend, connect
 
 pytestmark = pytest.mark.anyio
@@ -21,6 +24,7 @@ ROD = "(T)BambooPole"
 async def test_spring2_willy_letter_event_and_rod(scenario):
     beach = {"map_id": "Beach", "x": 38, "y": 0}
     farm = {"map_id": "Farm", "x": 67, "y": 16}
+    town = {"map_id": "Town", "x": 54, "y": 109}
     mailbox = {"id": "mail:68:16", "kind": "mail", "available": True,
                "target": {**farm, "x": 68}}
     local_mail = scenario not in {"unread_letter", "host_mail", "full_before_entry", "mail_unavailable"}
@@ -32,7 +36,9 @@ async def test_spring2_willy_letter_event_and_rod(scenario):
     ]
     if scenario == "already_has_rod":
         inventory.append({"slot": 1, "item_id": ROD, "quantity": 1})
-    position = beach if scenario == "overflow_menu" else farm
+    position = beach if scenario == "overflow_menu" else (
+        town if scenario in {"unread_letter", "host_mail"} else farm
+    )
     page = 1 if scenario == "overflow_menu" else 0
     menu = "overflow" if scenario == "overflow_menu" else None
     game_time = 1720 if scenario == "after_hours" else 900
@@ -52,7 +58,9 @@ async def test_spring2_willy_letter_event_and_rod(scenario):
                     progression.update(willy_intro_mail_received=local_mail or host_mail, willy_intro_seen=seen)
                 menu_state = None
                 if menu == "letter":
-                    menu_state = {"id": menu, "kind": "LetterViewerMenu"}
+                    menu_state = {"id": menu, "kind": "LetterViewerMenu", "closable": True, "letter": {
+                        "mail_id": LETTER, "registered": True, "attachments": False, "ready": True,
+                    }}
                 elif menu == "overflow":
                     menu_state = {"id": menu, "kind": "container", "container": None}
                 reply = {
@@ -62,10 +70,12 @@ async def test_spring2_willy_letter_event_and_rod(scenario):
                     "seq": len(operations), "inventory_capacity": 12,
                     "game_date": {"year": 1, "season": "spring", "day": 2}, "game_time": game_time,
                     "player": {**position, "farmer_id": "Fixture"}, "inventory": inventory, "tiles": [],
+                    "exits": [{"target": {**town, "y": 110}, "destination": beach, "available": True}]
+                    if position == town else [],
                     "menu_state": menu_state,
                     "special": {
                         "next_mail_id": None if local_mail or host_mail or scenario == "mail_unavailable" else LETTER,
-                        "entries": [mailbox], "menu": menu_state,
+                        "entries": [mailbox] if position == farm else [], "menu": menu_state,
                     },
                     "social": {"progression": progression, "event_state": {
                         "active": active, "event_id": EVENT if active else None, "page_id": event_page,
@@ -115,54 +125,131 @@ async def test_spring2_willy_letter_event_and_rod(scenario):
             async def observe():
                 return (await client.call_tool("observe")).structuredContent["observation"]
 
-            async def action(name, **fields):
-                result = await client.call_tool(name, {
-                    "session_id": "spring2", "control_epoch": 0, "operation_id": f"{name}-{len(operations)}", **fields,
+            async def action(decision):
+                assert decision.goal_id == "willy"
+                result = await client.call_tool(decision.tool, {
+                    "session_id": "spring2", "control_epoch": 0,
+                    "operation_id": f"{decision.tool}-{len(operations)}", **decision.arguments,
                 })
                 return result.structuredContent
 
+            route = None
+            if scenario == "unread_letter":
+                route = await observe()
+                assert route["map_id"] == "Town"
+                position = farm  # Set up the mailbox after recording an available Town exit.
             start = await observe()
             assert start["game_date"] == "Spring 2, Year 1"
-            progress = start["social"]["progression"]
-            if scenario == "legacy_observation":
-                assert "willy_intro_seen" not in progress and "willy_intro_mail_received" not in progress
-                assert operations == ["observe"]
-                return
-            assert progress["willy_intro_seen"] is seen
-            assert progress["willy_intro_mail_received"] is (local_mail or host_mail)
-            if start["special"]["next_mail_id"] == LETTER:
-                opened = await action("special_open", target=mailbox["target"], entry_id=mailbox["id"])
-                assert opened["reason"] == "letter_opened" and opened["after"] == {"mail_id": LETTER, "registered": True}
-                letter = (await observe())["special"]["menu"]
-                assert letter["kind"] == "LetterViewerMenu"
-                assert (await action("special_close", menu_id=letter["id"]))["reason"] == "menu_closed"
-                start = await observe()
-                progress = start["social"]["progression"]
-                assert progress["willy_intro_mail_received"] and start["special"]["next_mail_id"] is None
 
-            before = start["inventory"]
-            has_rod = any(row["item_id"] == ROD for row in before["items"])
-            occupied = {row["slot"] for row in before["items"]}
-            if (has_rod or progress["willy_intro_seen"] or not progress["willy_intro_mail_received"]
-                    or len(occupied) >= before["capacity"]
-                    or not 600 <= start["game_time"] <= 1710 or start["menu_state"] is not None):
+            def decide(state):
+                return decide_willy_intro(state, goal_id="willy", beach_route_observation=route)
+
+            if start["special"]["next_mail_id"] == LETTER:
+                opened = await action(decide(start))
+                assert opened["reason"] == "letter_opened" and opened["after"] == {"mail_id": LETTER, "registered": True}
+                assert (await action(decide(await observe())))["reason"] == "menu_closed"
+                start = await observe()
+                assert start["social"]["progression"]["willy_intro_mail_received"]
+                assert start["special"]["next_mail_id"] is None
+
+            pauses = {
+                "seen_without_rod": "willy_rod_missing_after_event", "full_before_entry": "willy_inventory_full",
+                "overflow_menu": "willy_reward_overflow", "legacy_observation": "willy_progress_unknown",
+                "mail_unavailable": "willy_letter_unavailable", "after_hours": "willy_beach_time_unavailable",
+            }
+            if scenario in pauses or scenario == "already_has_rod":
+                if scenario in pauses:
+                    with pytest.raises(SeasonPaused, match=pauses[scenario]):
+                        decide(start)
+                else:
+                    assert decide(start) is None
                 assert operations == (["observe", "special_open", "observe", "special_close", "observe"]
                                       if scenario == "full_before_entry" else ["observe"])
-                assert has_rod is (scenario == "already_has_rod")
-                assert start["social"]["event_state"]["active"] is (scenario == "overflow_menu")
-                if scenario == "overflow_menu":
-                    assert start["menu_state"]["kind"] == "container" and start["menu_state"]["container"] is None
                 return
 
-            assert progress["willy_intro_mail_received"]
-            assert (await action("travel_to", target=beach))["reason"] == "player_busy"
+            assert (await action(decide(start)))["reason"] == "player_busy"
             for reason in ("event_page_changed", "event_finished"):
-                event = (await observe())["social"]["event_state"]
-                assert event["event_id"] == EVENT
-                option = next(row for row in event["options"] if row["available"])
-                assert (await action("event_choose", page_id=event["page_id"], choice_id=option["id"]))["reason"] == reason
+                assert (await action(decide(await observe())))["reason"] == reason
             final = await observe()
-            assert final["social"]["event_state"]["controllable"]
-            assert final["social"]["progression"]["willy_intro_seen"]
+            assert decide(final) is None
             assert [(row["slot"], row["quantity"]) for row in final["inventory"]["items"] if row["item_id"] == ROD] == [(1, 1)]
             assert operations.count("travel_to") == 1
+
+
+@pytest.fixture
+def ready_to_visit():
+    return {
+        "map_id": "Town", "seq": 8, "save_key": "save", "session_id": "spring2", "control_epoch": 0,
+        "game_date": "Spring 2, Year 1", "game_time": 900, "player": {"farmer_id": "farmer"},
+        "inventory": {"capacity": 12, "items": []},
+        "social": {"event_state": {"active": False, "controllable": True}, "progression": {
+            "willy_intro_mail_received": True, "willy_intro_seen": False,
+        }},
+    }
+
+
+def test_willy_uses_observed_beach_coordinates(ready_to_visit):
+    target = {"map_id": "Beach", "x": 71, "y": 3}
+    ready_to_visit["exits"] = [
+        {"target": {"map_id": "Town", "x": 73, "y": 19}, "destination": target, "available": True},
+    ]
+    assert decide_willy_intro(ready_to_visit).arguments == {"target": target}
+
+
+@pytest.mark.parametrize("bad_route", ["absent", "stale_session", "wrong_owner", "future", "blocked"])
+def test_willy_pauses_without_valid_beach_exit(ready_to_visit, bad_route):
+    target = {"map_id": "Beach", "x": 71, "y": 3}
+    route = {**ready_to_visit, "seq": 7, "exits": [
+        {"target": {"map_id": "Town", "x": 73, "y": 19}, "destination": target, "available": bad_route != "blocked"},
+    ]}
+    if bad_route == "stale_session":
+        route["session_id"] = "old"
+    elif bad_route == "wrong_owner":
+        route["player"] = {"farmer_id": "different"}
+    elif bad_route == "future":
+        route["seq"] = 9
+    state = {**ready_to_visit, "map_id": "Farm"}
+    with pytest.raises(SeasonPaused, match="willy_beach_route_unavailable"):
+        decide_willy_intro(state, beach_route_observation=None if bad_route == "absent" else route)
+
+
+def test_willy_does_not_leave_and_reenter_beach(ready_to_visit):
+    with pytest.raises(SeasonPaused, match="willy_event_not_triggered"):
+        decide_willy_intro({**ready_to_visit, "map_id": "Beach"})
+
+
+@pytest.mark.parametrize("capacity,slots", [(None, []), (12, [None]), (12, [0, 0])])
+def test_willy_requires_proof_of_a_free_inventory_slot(ready_to_visit, capacity, slots):
+    ready_to_visit["inventory"] = {"capacity": capacity, "items": [
+        {"slot": slot, "item_id": "(O)388", "quantity": 1} for slot in slots
+    ]}
+    with pytest.raises(SeasonPaused, match="willy_inventory_unknown"):
+        decide_willy_intro(ready_to_visit)
+
+
+@pytest.mark.parametrize(("menu", "slots", "options", "reason"), [
+    ("ItemGrabMenu", 1, [{"id": "continue", "available": True}], "willy_reward_overflow"),
+    ("DialogueBox", 12, [{"id": "continue", "available": True}], "willy_inventory_full"),
+    ("DialogueBox", 1, [{"id": "continue", "available": False}], "willy_event_waiting"),
+    ("DialogueBox", 1, [{"id": "response:0", "available": True}], "willy_event_waiting"),
+])
+def test_willy_pauses_without_safe_event_step(ready_to_visit, menu, slots, options, reason):
+    ready_to_visit.update(map_id="Beach", menu=menu)
+    ready_to_visit["inventory"]["items"] = [
+        {"slot": slot, "item_id": "(O)388", "quantity": 1} for slot in range(slots)
+    ]
+    ready_to_visit["social"]["event_state"] = {
+        "active": True, "event_id": EVENT, "page_id": "willy", "options": options,
+    }
+    with pytest.raises(SeasonPaused, match=reason):
+        decide_willy_intro(ready_to_visit)
+
+
+def test_willy_keeps_advancing_after_rod_fills_last_slot(ready_to_visit):
+    ready_to_visit.update(map_id="Beach", menu="DialogueBox")
+    ready_to_visit["inventory"] = {"capacity": 1, "items": [{"slot": 0, "item_id": ROD, "quantity": 1}]}
+    ready_to_visit["social"]["event_state"] = {
+        "active": True, "event_id": EVENT, "page_id": "willy:end", "options": [{"id": "continue", "available": True}],
+    }
+    action = decide_willy_intro(ready_to_visit)
+    assert (action.tool, action.arguments) == ("event_choose", {"page_id": "willy:end", "choice_id": "continue"})
