@@ -116,7 +116,10 @@ public sealed class ModEntry : Mod
     private void OnWarped(object? sender, WarpedEventArgs e)
     {
         if (Context.ScreenId == 0 && e.IsLocalPlayer)
+        {
             MineWorld.Visit(e.NewLocation);
+            this.control.MineSurvivalWarped(e.NewLocation);
+        }
     }
 
     private void OnButtonPressed(object? sender, ButtonPressedEventArgs e)
@@ -209,7 +212,8 @@ public sealed class ModEntry : Mod
                     this.control.Epoch,
                     this.control.Menus,
                     this.control.FishingActivity,
-                    this.control.Special
+                    this.control.Special,
+                    this.control.MineSurvivalActivity
                 );
                 request.Completion.TrySetResult(payload);
             }

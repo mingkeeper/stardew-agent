@@ -1,0 +1,22 @@
+# AgentControl 矿井实时保护
+
+矿井 81 层的实测记录里，农夫在 `12:33:16.914 UTC` 位于 `(13, 5)`，生命 100，最近一只史莱姆距 6 格。约 12 秒后下一帧观测到生命 0，怪物已到同格。两次观测之间没有动作请求。该记录没有观察到期间的每帧血量或攻击时间。
+
+保护默认关闭。单人普通矿井第 1 至 120 层可使用 AgentControl 的 MCP 工具 `mine_survival`。请求需提供 `session_id`、`control_epoch`、`operation_id` 和以下参数。桥仍用 MCP 进程原有的控制身份。
+
+| `mode` | 参数与效果 |
+| --- | --- |
+| `enable` | 提供 `min_health` 和 `lease_seconds`，生命阈值须低于当前最大生命。取得绑定当前农夫的 1 至 120 秒保护租约。 |
+| `renew` | 提供 `lease_seconds`，使用原所有者、当前代次和新操作 ID。 |
+| `disable` | 使用原所有者和当前代次，停用保护并停止该控制期的动作。 |
+
+原请求重发与轮询只取原回执。保护独立于正在进行的命令和其轮询，动作租约过期也继续保护到保护租约截止。桥端 `observe` 的可选 `mine_survival` 字段给出是否启用、当前状态、剩余租约和被打断的操作 ID。危险时优先停止旧动作，并用原版近战、避让或退出矿井。低于或等于保留生命时优先尝试原版出口，路径不通时尝试一步远离逼近怪物。尚未建立食物消费授权接入。已启动的应对受同一保护租约限制。
+
+保护打断原命令后返回 `mine_survival_interrupted`。若可能已施加作用，回执是 `unknown`。保留原请求代次，允许查原回执。开始应对和恢复操控都会轮换控制代次。宿主应重读当前血量、位置、矿层访问与原操作后态后再规划，保护不会续跑旧命令。停用、玩家接管、离矿、会话变更和租约到期均可结束保护。原生动作已经应用的部分仍需核验。
+
+离线验收使用 AgentControl Release 和无图形状态机夹具。夹具的中间威胁帧是合成数据，覆盖没有动作请求时的风险优先级、阈值、原所有者、临时中断、恢复、租约和接管。实际史莱姆反应距离、动态路线和真实离场效果仍需用独立测试档验证。
+
+```sh
+dotnet build mods/AgentControl/AgentControl.csproj -c Release -p:GamePath="$ISOLATED_GAME_REFERENCES" -p:EnableModDeploy=false -p:EnableModZip=false
+dotnet run --project tests/bridge/MineSurvival -c Release -- "$PWD/mods/AgentControl/bin/Release/net6.0/AgentControl.dll"
+```

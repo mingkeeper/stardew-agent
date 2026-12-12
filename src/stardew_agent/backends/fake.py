@@ -19,6 +19,7 @@ from ..contracts import (
     HOMESTEAD_COMMANDS,
     STORAGE_COMMANDS,
     MINING_COMMANDS,
+    MINE_SURVIVAL_COMMAND,
     SPECIAL_COMMANDS,
     SOCIAL_COMMANDS,
     CapabilitySet,
@@ -175,7 +176,7 @@ class FakeBackend:
             backend=self.name,
             commands={
                 **dict.fromkeys(("observe", "farm_snapshot", *WRITE_COMMANDS), CapabilityStatus.AVAILABLE),
-                **dict.fromkeys((*HOMESTEAD_COMMANDS, *FISHING_COMMANDS, *STORAGE_COMMANDS, *MINING_COMMANDS, *SPECIAL_COMMANDS), CapabilityStatus.MISSING),
+                **dict.fromkeys((*HOMESTEAD_COMMANDS, *FISHING_COMMANDS, *STORAGE_COMMANDS, *MINING_COMMANDS, MINE_SURVIVAL_COMMAND, *SPECIAL_COMMANDS), CapabilityStatus.MISSING),
                 "island_depart": CapabilityStatus.AVAILABLE if self.boat_repaired else CapabilityStatus.MISSING,
             },
             game_version="1.6.15-fake",
@@ -274,7 +275,7 @@ class FakeBackend:
             }
 
         with self.lock:
-            if request.command in (*FISHING_COMMANDS, *STORAGE_COMMANDS, *MINING_COMMANDS, *SPECIAL_COMMANDS):
+            if request.command in (*FISHING_COMMANDS, *STORAGE_COMMANDS, *MINING_COMMANDS, MINE_SURVIVAL_COMMAND, *SPECIAL_COMMANDS):
                 return result("failed", "unsupported_op")
             if request.session_id != START_SESSION_ID:
                 return result("failed", "stale_session")

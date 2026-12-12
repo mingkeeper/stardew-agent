@@ -19,6 +19,7 @@ def test_mining_snapshot_retains_floor_visit_and_health():
     assert _build_observation(payload).to_dict()["mining"] == payload["mining"]
     assert "pickaxe" not in _build_observation(payload).to_dict()["mining"]
     assert _build_observation(payload).to_dict()["player"]["health"] == 42
+    assert "mine_survival" not in _build_observation(payload).to_dict()
     payload.pop("mining")
     assert "mining" not in _build_observation(payload).to_dict()
 

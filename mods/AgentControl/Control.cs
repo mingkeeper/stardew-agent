@@ -28,18 +28,20 @@ internal sealed partial class Control
     internal MenuState Menus { get; } = new();
     public int Epoch { get; private set; }
     internal object? FishingActivity => active?.Fishing?.Evidence();
-    internal bool HasUnfinishedAction => active is not null || receipts.Values.Any(entry => entry.Receipt.status == "unknown");
+    internal bool HasUnfinishedAction => active is not null || mineSurvival.Active
+        || receipts.Values.Any(entry => entry.Receipt.status == "unknown");
     internal bool HasReceipt(string owner, string id) => receipts.ContainsKey((owner, id));
 
     internal static bool Supports(string? command)
         => command is not null && (command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water"
             || Navigation.Commands.Contains(command) || Economy.Commands.Contains(command) || Homestead.Commands.Contains(command)
             || FishingController.Commands.Contains(command) || StorageActions.Contains(command) || MineWorld.Commands.Contains(command)
-            || SocialWorld.Commands.Contains(command) || SpecialWorld.Commands.Contains(command));
+            || SocialWorld.Commands.Contains(command) || SpecialWorld.Commands.Contains(command) || command == MineSurvival.Command);
 
     public void Reset()
     {
         Cancel("save_changed");
+        mineSurvival.Reset();
         receipts.Clear();
         Menus.Reset();
         Special.Reset();
@@ -47,17 +49,20 @@ internal sealed partial class Control
         pickupUncertain = false;
     }
 
-    public void Cancel(string reason, bool invalidateIdle = false)
+    public void Cancel(string reason, bool invalidateIdle = false, bool keepMineSurvival = false)
     {
-        if (active is null && !invalidateIdle)
+        if (active is null && !mineSurvival.Active && !invalidateIdle)
             return;
+        var guarded = mineSurvival.Active;
         Epoch++;
         ArcadeInput.Release();
+        if (!keepMineSurvival)
+            StopMineSurvival(reason);
         if (active is not null)
-            Finish(active, active.Invoked || active.NavigationInvoked || active.Fishing?.HasSubmittedCatch == true
-                || active.Pickup?.Unknown == true ? "unknown" : "cancelled", reason,
+            Finish(active, MayHaveEffect(active) || guarded && active.RouteAttempts != 0 ? "unknown" : "cancelled", reason,
                 SpecialWorld.Commands.Contains(active.Request.Command) && Context.IsWorldReady
-                    && Game1.currentLocation is { } location ? SpecialWorld.Position(location, Game1.player) : null);
+                    && Game1.currentLocation is { } location ? SpecialWorld.Position(location, Game1.player) : null,
+                guarded ? active.Request.Epoch : null);
     }
 
     public object Handle(JObject raw, string session)
@@ -75,7 +80,8 @@ internal sealed partial class Control
         Point target = default;
         if (SpecialWorld.Commands.Contains(command) ? SpecialWorld.NeedsTarget(command)
             : SocialWorld.Commands.Contains(command) ? SocialWorld.NeedsTarget(command)
-            : !Economy.Commands.Contains(command) && !StorageActions.Contains(command) && Homestead.NeedsTarget(command) && command is not ("stop" or "menu_choose" or "menu_close" or "fishing_attach" or "fishing_detach")
+            : !Economy.Commands.Contains(command) && !StorageActions.Contains(command) && Homestead.NeedsTarget(command)
+              && command != MineSurvival.Command && command is not ("stop" or "menu_choose" or "menu_close" or "fishing_attach" or "fishing_detach")
               || command is "chest_transfer" or "storage_label")
         {
             if (raw["target"] is not JObject tile || ReadId(tile["map_id"]) is not { } mapId
@@ -121,6 +127,13 @@ internal sealed partial class Control
         if (Context.IsMultiplayer && command is "interact" or "chest_transfer" or "menu_close"
             && !StorageInteractionAllowed(request, Game1.currentLocation))
             return Result(request, "failed", "multiplayer_unsupported");
+        if (mineSurvival.Active && mineSurvival.Owner != owner)
+            return Result(request, "failed", "control_busy");
+        if (command == MineSurvival.Command)
+            return receipts.Count + (active is null ? 0 : 1) >= MaxReceipts ? Result(request, "failed", "receipt_limit")
+                : HandleMineSurvival(request, Game1.player, Game1.currentLocation);
+        if (mineSurvival.Intervening && command != "stop")
+            return Result(request, "failed", "mine_survival_active");
         if (active is not null && (command != "stop" || active.Request.Owner != owner))
             return Result(request, "failed", "control_busy");
         if (command == "stop")
@@ -146,13 +159,16 @@ internal sealed partial class Control
 
     public void ExpireLease()
     {
-        if (active is not null && Environment.TickCount64 >= active.Lease)
-            Cancel("control_expired");
+        long now = Environment.TickCount64;
+        if (mineSurvival.Expired(now))
+            Cancel("mine_survival_lease_expired", invalidateIdle: true);
+        else if (active is not null && now >= active.Lease)
+            Cancel("control_expired", keepMineSurvival: true);
     }
 
     public void Tick()
     {
-        if (active is not { } job)
+        if (TickMineSurvival() || active is not { } job)
             return;
         var player = Game1.player;
         var location = Game1.currentLocation;
@@ -830,7 +846,10 @@ internal sealed partial class Control
             success ? "completed" : job.NativeAccepted ? "effect_unverified" : "placement_rejected", after);
     }
 
-    private void Finish(Job job, string status, string reason, object? after = null)
+    private static bool MayHaveEffect(Job job) => job.Invoked || job.NavigationInvoked
+        || job.Fishing?.HasSubmittedCatch == true || job.Pickup?.Unknown == true;
+
+    private void Finish(Job job, string status, string reason, object? after = null, int? receiptEpoch = null)
     {
         ReleaseRoute(job);
         if (job.SpecialArcade is not null)
@@ -849,14 +868,32 @@ internal sealed partial class Control
         else if (job.Mining is { } mining && Game1.currentLocation is { } current && Game1.player is { } farmer)
         {
             mining.ReleaseWeapon(current, farmer);
-            after = mining.Evidence(current, farmer);
+            if (!job.IsSurvival)
+                after = mining.Evidence(current, farmer);
         }
         else if (job.Scythe is { } scythe)
             after = scythe.Complete();
         if (after is null && job.Request.Command == "island_depart" && job.Social is { } trip
             && Game1.currentLocation is { } islandLocation && Game1.player is { } islandPlayer)
             after = TicketEvidence(job, trip, islandLocation, islandPlayer);
-        receipts.Add(job.Request.Key, (job.Request, Result(job.Request, status, reason, job.NavigationBefore ?? job.Before, after, job.Traversed.ToArray())));
+        if (job.IsSurvival)
+        {
+            survivalJob = null;
+            survivalRetryAt = Environment.TickCount64 + 450;
+            if (status != "succeeded" && reason != "mine_survival_recheck")
+            {
+                if (job.Request.Command == "mine_engage")
+                    survivalDodgeNext = true;
+                else if (job.Request.Command == "mine_transition" && job.Invoked)
+                    survivalRejectedExit = job.Mining?.TargetId;
+            }
+            mineSurvival.Set("rechecking", reason);
+            return;
+        }
+        var result = Result(job.Request, status, reason, job.NavigationBefore ?? job.Before, after, job.Traversed.ToArray());
+        if (receiptEpoch is { } submittedEpoch)
+            result = result with { control_epoch = submittedEpoch };
+        receipts.Add(job.Request.Key, (job.Request, result));
         active = null;
     }
 
@@ -896,6 +933,7 @@ internal sealed partial class Control
 
     private sealed class Job(Request request)
     {
+        public bool IsSurvival { get; init; }
         public BackpackPickup? Pickup { get; set; }
         public SocialJob? Social { get; set; }
         public GameLocation? SocialOrigin { get; set; }

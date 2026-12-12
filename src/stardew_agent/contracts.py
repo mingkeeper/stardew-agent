@@ -288,6 +288,7 @@ class Observation:
     # Same-frame NPC, quest, event and progression state; absent on older bridges.
     social: dict[str, Any] | None = None
     wood_pickups: dict[str, Any] | None = None
+    mine_survival: dict[str, Any] | None = None
 
     @property
     def map_id(self) -> str:
@@ -320,6 +321,7 @@ class Observation:
             **({"pickups": self.pickups} if self.pickups is not None else {}),
             **({"wood_pickups": self.wood_pickups} if self.wood_pickups is not None else {}),
             **({"mining": self.mining} if self.mining is not None else {}),
+            **({"mine_survival": self.mine_survival} if self.mine_survival is not None else {}),
             **({"special": self.special} if self.special is not None else {}),
             **({"social": self.social} if self.social is not None else {}),
             "player": self.player.to_dict(),
@@ -473,6 +475,7 @@ HOMESTEAD_COMMANDS = ("farm_clear", "farm_scythe", "farm_fill", "farm_fertilize"
                       "farm_build_order", "tool_upgrade_order", "tool_upgrade_collect")
 STORAGE_COMMANDS = ("storage_configure", "storage_label", "storage_expand")
 MINING_COMMANDS = ("mine_node", "mine_pickup", "mine_engage", "mine_transition")
+MINE_SURVIVAL_COMMAND = "mine_survival"
 SPECIAL_COMMANDS = (
     "furniture_place", "furniture_rotate", "furniture_pickup", "special_open",
     "special_choose", "special_close", "museum_donate", "museum_move", "arcade_input",
@@ -480,7 +483,7 @@ SPECIAL_COMMANDS = (
 )
 SOCIAL_COMMANDS = ("talk_to", "give_gift", "quest_accept", "quest_deliver", "quest_claim",
                    "event_choose", "bundle_donate", "joja_purchase", "island_depart")
-WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS, *ECONOMY_COMMANDS, *HOMESTEAD_COMMANDS, *FISHING_COMMANDS, *STORAGE_COMMANDS, *MINING_COMMANDS, *SOCIAL_COMMANDS, *SPECIAL_COMMANDS)
+WRITE_COMMANDS = (*FARM_COMMANDS, *NAVIGATION_COMMANDS, *ECONOMY_COMMANDS, *HOMESTEAD_COMMANDS, *FISHING_COMMANDS, *STORAGE_COMMANDS, *MINING_COMMANDS, MINE_SURVIVAL_COMMAND, *SOCIAL_COMMANDS, *SPECIAL_COMMANDS)
 
 
 @dataclass(frozen=True, slots=True)

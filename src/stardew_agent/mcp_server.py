@@ -19,7 +19,7 @@ from .backends import BRIDGES, DEFAULT_BRIDGE, AgentControlBackend, create_backe
 from .backends.agentcontrol import BRIDGE_ENV
 from .contracts import (
     ActionBackend, ActionRequest, BackendError, CapabilityStatus, DoctorStatus, FISHING_COMMANDS, GameBackend,
-    MINING_COMMANDS, SOCIAL_COMMANDS, SPECIAL_COMMANDS, TileRef, WRITE_COMMANDS,
+    MINING_COMMANDS, MINE_SURVIVAL_COMMAND, SOCIAL_COMMANDS, SPECIAL_COMMANDS, TileRef, WRITE_COMMANDS,
     build_observation_envelope,
 )
 from .skills.farming import action_request, run_action, run_action_request, run_batch
@@ -237,6 +237,30 @@ MINING_TOOLS = (
     _action_tool("mine_transition", "通过当前观察到的原版矿井入口、梯子或电梯到达指定楼层，入口层为 0"),
 )
 
+MINE_SURVIVAL_TOOL = types.Tool(
+    name=MINE_SURVIVAL_COMMAND,
+    description="显式启用、续租或停用单人矿井的实时保护。启用后 AgentControl 会就近防御、避让或在低血时尝试撤离。应对后重新观察。",
+    inputSchema={
+        "type": "object",
+        "properties": {
+            **ACTION_ID_FIELDS,
+            "mode": {"enum": ["enable", "renew", "disable"]},
+            "lease_seconds": {"type": "integer", "minimum": 1, "maximum": 120},
+            "min_health": {"type": "integer", "minimum": 1, "maximum": 999},
+        },
+        "required": [*ACTION_ID_FIELDS, "mode"],
+        "additionalProperties": False,
+        "oneOf": [
+            {"properties": {"mode": {"const": "enable"}}, "required": ["lease_seconds", "min_health"]},
+            {"properties": {"mode": {"const": "renew"}}, "required": ["lease_seconds"],
+             "not": {"required": ["min_health"]}},
+            {"properties": {"mode": {"const": "disable"}},
+             "not": {"anyOf": [{"required": ["lease_seconds"]}, {"required": ["min_health"]}]}},
+        ],
+    },
+    annotations=types.ToolAnnotations(readOnlyHint=False, idempotentHint=True),
+)
+
 NPC_INFO_TOOL = types.Tool(
     name="npc_info", description="查询 NPC 生日、日程和礼物资料。AgentControl 可查询当前安装的游戏数据，离线提供部分原版 1.6.15 示例。",
     inputSchema={"type": "object", "properties": {"npc_id": NPC_ID}, "required": ["npc_id"],
@@ -375,7 +399,8 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
         return [*TOOLS, NPC_INFO_TOOL, FARM_SNAPSHOT_TOOL, *farm_details_tools, *social_tools(),
                 *(tool for tool in ACTION_TOOLS
                   if offers_fishing or tool.name not in STORAGE_FIELDS and tool.name not in {"farm_scythe", "chest_place"}),
-                *((EXIT_TO_TITLE_TOOL, SHOP_BUY_RECEIPT_TOOL, *FISHING_TOOLS, *STORAGE_TOOLS, *MINING_TOOLS, *SPECIAL_TOOLS)
+                *((EXIT_TO_TITLE_TOOL, SHOP_BUY_RECEIPT_TOOL, *FISHING_TOOLS, *STORAGE_TOOLS, *MINING_TOOLS,
+                   MINE_SURVIVAL_TOOL, *SPECIAL_TOOLS)
                   if offers_fishing else ())]
 
     @server.call_tool()
@@ -409,6 +434,17 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                 receipt = await asyncio.to_thread(backend.action, request, poll=True)
             except BackendError as error:
                 receipt = {"status": "unknown", "reason": error.reason, "operation_id": request.operation_id}
+            return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
+        if name == MINE_SURVIVAL_COMMAND:
+            if not isinstance(backend, AgentControlBackend):
+                return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
+            request = ActionRequest(
+                name, arguments["session_id"], int(arguments["control_epoch"]), arguments["operation_id"],
+                action_args={"mode": arguments["mode"], **{
+                    key: int(arguments[key]) for key in ("lease_seconds", "min_health") if key in arguments
+                }},
+            )
+            receipt = await run_action_request(backend, request)
             return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
         if name in STORAGE_WORKFLOWS:
             if not offers_fishing or not isinstance(backend, ActionBackend):
