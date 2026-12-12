@@ -281,6 +281,7 @@ class Observation:
     special: dict[str, Any] | None = None
     # Same-frame NPC, quest, event and progression state; absent on older bridges.
     social: dict[str, Any] | None = None
+    wood_pickups: dict[str, Any] | None = None
 
     @property
     def map_id(self) -> str:
@@ -311,6 +312,7 @@ class Observation:
             **({"fishing": self.fishing} if self.fishing is not None else {}),
             **({"storage": self.storage} if self.storage is not None else {}),
             **({"pickups": self.pickups} if self.pickups is not None else {}),
+            **({"wood_pickups": self.wood_pickups} if self.wood_pickups is not None else {}),
             **({"mining": self.mining} if self.mining is not None else {}),
             **({"special": self.special} if self.special is not None else {}),
             **({"social": self.social} if self.social is not None else {}),
