@@ -3,6 +3,8 @@
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from ..season_community_center_flow import STORY_METRICS
+from .community_center_progress import community_center_check, community_center_evidence
 from .contracts import (
     PURCHASED_CROPS_METRIC, SPRING_5_HARVEST_METRIC, SeasonGoal, SeasonPlan, date_order,
     purchased_crops_check, spring5_harvest_check,
@@ -35,6 +37,8 @@ def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
         purchased_crops_check(check) for check in goal.success if check.metric == PURCHASED_CROPS_METRIC
     ):
         unsupported = [metric for metric in unsupported if metric != PURCHASED_CROPS_METRIC]
+    if all(map(community_center_check, goal.success)):
+        unsupported = [metric for metric in unsupported if metric not in STORY_METRICS]
     if plan.shopping is None or goal.id != plan.shopping.goal_id:
         return unsupported
     return [metric for metric in unsupported if any(
@@ -59,6 +63,8 @@ def summarize_progress(
     shopping_records = []
     willy_records = []
     harvest_records = []
+    story_records = []
+    story_goals = {goal.id for goal in plan.goals if all(map(community_center_check, goal.success))}
     harvest_goals = {goal.id for goal in plan.goals if any(map(spring5_harvest_check, goal.success))}
     willy_goals = {goal.id for goal in plan.goals if any(map(willy_check, goal.success))}
     for record in records:
@@ -69,7 +75,7 @@ def summarize_progress(
         if plan.shopping is not None:
             shopping_records.append(record)
         status = record.get("status")
-        if status not in ("observed", "verified") and not (willy_goals or harvest_goals):
+        if status not in ("observed", "verified") and not (willy_goals or harvest_goals or story_goals):
             continue
         record_date = record.get("game_date")
         operation_id = record.get("operation_id")
@@ -89,6 +95,8 @@ def summarize_progress(
             willy_records.append(record)
         if harvest_goals:
             harvest_records.append(record)
+        if story_goals:
+            story_records.append(record)
         if status not in ("observed", "verified"):
             continue
         evidence = record.get("evidence")
@@ -135,12 +143,18 @@ def summarize_progress(
                 metrics = planted["evidence"]["metrics"]
                 verified.setdefault(goal.id, []).append((date_order(planted["game_date"]), planted, metrics))
                 modes.add(_evidence_mode(planted, planted["evidence"]))
+        story = community_center_evidence(goal, story_records) if goal.id in story_goals else None
+        if story is not None:
+            metrics = story["evidence"]["metrics"]
+            verified.setdefault(goal.id, []).append((date_order(story["game_date"]), story, metrics))
+            modes.add(_evidence_mode(story, story["evidence"]))
         # 同一条后态记录必须满足全部条件，避免跨日拼接成虚假的成功。
         matches = [
             entry for entry in verified.get(goal.id, ())
             if all(
                 (check.metric not in SHOPPING_METRIC_TYPES or entry[1] is shopping)
                 and (check.metric != WILLY_ROD_METRIC or entry[1] is received)
+                and (check.metric not in STORY_METRICS or entry[1] is story)
                 and (check.metric != PURCHASED_CROPS_METRIC or entry[1] is planted)
                 and (check.metric != SPRING_5_HARVEST_METRIC or harvest is not None
                      and entry[1]["evidence"] is harvest["evidence"])
