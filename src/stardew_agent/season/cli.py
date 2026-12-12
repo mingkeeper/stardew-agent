@@ -20,7 +20,7 @@ from mcp.client.stdio import stdio_client
 from ..season_loop import TRANSPORT_ERRORS, SeasonLoop
 from ..season_m1_shopping import make_m1_shopping_decider
 from .contracts import M1_METRICS, SPRING_SHOPPING_SEEDS, InferredSeasonPlan, SeasonPlan, date_order
-from .progress import summarize_progress
+from .progress import summarize_progress, unsupported_goal_metrics
 
 _CONTROL_OWNER_ENV = "STARDEW_MCP_CONTROL_OWNER"
 
@@ -62,6 +62,7 @@ def _infer(source_text: str, game_date: str | None) -> SeasonPlan:
 targets 使用青豆种子 (O)473、花椰菜种子 (O)474、马铃薯种子 (O)475，未指定的种子键为 null。
 目标背包数量包含已有库存。只给购买增量且无法确定目标库存时，不转换数量。
 budget 和 reserve_gold 是非负整数金币，禁止默认取 0。goal_id 指向已有采购目标，期限取该目标的 deadline。
+该目标用 shopping_targets_met 等于 true 表达已完整核实的 targets、budget 与 reserve_gold。独立条件保留在 success 中。
 种子、数量含糊或预算、保留金、期限任一未定时，shopping 填 null，并在 unrecognized 保留对应原文片段和未定项。
 日期使用 Spring 1, Year 1 格式，季节为 Spring、Summer、Fall、Winter，每季 28 天。
 用已提供的游戏日期作相对日期的上下文。无法确定的日期用 null，不猜年份、数量、价格或 ID。
@@ -221,7 +222,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             source = sys.stdin.buffer.read() if args.source == "-" else Path(args.source).read_bytes()
             plan = _infer(source.decode("utf-8"), args.game_date)
             for goal in plan.goals:
-                if unsupported := goal.unsupported_metrics:
+                if unsupported := unsupported_goal_metrics(plan, goal):
                     print(f"stardew-season: {goal.id} 未支持指标 {', '.join(unsupported)}", file=sys.stderr)
             result = plan.model_dump()
         elif args.command == "run":

@@ -51,6 +51,8 @@ uv run --locked stardew-season run --journal spring.sqlite --run-id spring-01
 
 带 `shopping` 的计划会在春 2 的农务结束后按已观测的报价和计划预算采购，执行范围显示为 `m1_shopping`。离店时背包仍有缺额，执行以 `purchase_targets_unmet` 暂停并保留已核实的交易。没有 `shopping` 的计划沿用 `m1`。两种范围的整季状态均为 `not_evaluated`。
 
+`run` 和 `progress` 共用 `shopping` 核验结果。它从同一运行的完成快照和去重后的已核实交易核对目标背包量、预算、保留金与期限。已有库存达标时，需要起点和完成快照支持零支出。`shopping_targets_met` 只表达这些采购条件，目标的额外条件继续独立核验。
+
 ## 执行证据与进度
 
 游戏动作、日调度与恢复由执行器负责，通过 MCP 获取后态。M1 的执行指标如下。
