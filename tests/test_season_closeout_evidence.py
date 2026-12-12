@@ -31,7 +31,8 @@ def derive(records):
 
 
 @pytest.fixture
-async def harvested_journal(tmp_path, anyio_backend):
+async def harvested_journal(tmp_path, anyio_backend, request):
+    with_disposals = getattr(request, "param", False)
     slots = [item(CHEST, 1, 0), item(CROP, 5, 1), item(OLD, 2, 2), item(SEED, 3, 3)]
     state = sample(DATE, items=slots)
     state["map_id"] = state["player"]["map_id"] = "Farm"
@@ -41,7 +42,7 @@ async def harvested_journal(tmp_path, anyio_backend):
     tiles[PURCHASED]["crop"] = {"crop_id": "(O)475", "dead": False, "fully_grown": True}
     tiles[WILD]["obstacle"] = "forage"
     state.update(tiles=list(tiles.values()), interactions=[])
-    actions = iter([
+    schedule = [
         PlannedAction(None, "chest_place", {"target": BOX.to_dict(), "item_id": CHEST, "source_slot": 0, "quality": 0}),
         PlannedAction(None, "farm_harvest", {"target": ORIGINAL.to_dict()}, metadata={"harvest_item_id": CROP}),
         PlannedAction(None, "farm_harvest", {"target": PURCHASED.to_dict()},
@@ -49,7 +50,17 @@ async def harvested_journal(tmp_path, anyio_backend):
         PlannedAction(None, "fish_once", {"target": WATER.to_dict()}),
         PlannedAction(None, "fish_once", {"target": WATER.to_dict()}),
         PlannedAction(None, "farm_clear", {"target": WILD.to_dict(), "obstacle": "forage"}),
-    ])
+    ]
+    if with_disposals:
+        schedule.extend([
+            PlannedAction(None, "farm_ship", {"target": BOX.to_dict(), "item_id": FISH, "source_slot": 6,
+                                             "day": 4, "quality": 0, "quantity": 1, "expected_shipped": 0}),
+            PlannedAction(None, "farm_ship", {"target": BOX.to_dict(), "item_id": FISH, "source_slot": 7,
+                                             "day": 4, "quality": 1, "quantity": 1, "expected_shipped": 0}),
+            PlannedAction(None, "bundle_donate", {"item_id": FORAGE, "quantity": 1, "slot": 10, "quality": 0,
+                                                 "page_id": "spring", "bundle_id": 1, "ingredient_index": 0}),
+        ])
+    actions = iter(schedule)
     quality = 0
 
     async def call(tool, args):
@@ -80,11 +91,18 @@ async def harvested_journal(tmp_path, anyio_backend):
             receipt.update(reason="fish_caught", after={
                 "items": [caught], "catch_kind": "fish", "landed": {"x": WATER.x, "y": WATER.y},
             })
+        elif tool == "farm_ship":
+            bag.remove(next(row for row in bag if row["slot"] == args["source_slot"]))
+            state.setdefault("shipped", []).append(item(FISH, 1, quality=args["quality"]))
+        elif tool == "bundle_donate":
+            next(row for row in bag if row["item_id"] == FORAGE)["quantity"] -= 1
+            state["bundle_completed"] = [FORAGE]
         else:
             assert tool == "farm_clear"
             tiles[WILD].pop("obstacle")
-            bag.append({**item(FORAGE, 1, 10), "category": "forage"})
-            receipt.update(before={"obstacle": "forage"}, after={"cleared": True, "picked_up": {FORAGE: 1}})
+            amount = 2 if with_disposals else 1
+            bag.append({**item(FORAGE, amount, 10), "category": "forage"})
+            receipt.update(before={"obstacle": "forage"}, after={"cleared": True, "picked_up": {FORAGE: amount}})
         return receipt
 
     async def policy(state, plan, records, read):
