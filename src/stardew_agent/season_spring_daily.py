@@ -77,7 +77,7 @@ def make_spring_daily_decider(
 
     async def decide(state: Data, plan: SeasonPlan, records: list[Data], read: ReadTool) -> PlannedAction | None:
         today = day_index(state["game_date"])
-        through = plan.spring_daily_until or plan.end_date
+        through = plan.late_spring_until or plan.spring_daily_until or plan.end_date
         if today < _FIRST - 1 or through is None or day_index(through) < _FIRST:
             action = await earlier(state, plan, records, read)
             if action is None and plan.spring_daily_until is not None:

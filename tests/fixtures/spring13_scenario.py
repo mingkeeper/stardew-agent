@@ -3,7 +3,7 @@
 import json
 import os
 
-from spring5_scenario import Spring5
+from spring5_scenario import HOUSE, Spring5
 from test_season_egg_festival import BUS, DAY, FARM, SEED, TOWN, EggFestival
 
 
@@ -12,7 +12,9 @@ class Spring13(Spring5):
 
     def __init__(self, world, path, *, problem=""):
         super().__init__(world, path, daily=True)
-        self.last_day = 13
+        self.late = problem.startswith("_late")
+        self.last_day = 28 if self.late else 13
+        self.maturity[SEED] = {22, 26}
         self.problem = problem
 
     def egg(self):
@@ -31,6 +33,13 @@ class Spring13(Spring5):
 
     def observe(self, state, targets=()):
         state = super().observe(state, targets)
+        if self.late:
+            for slot, item in enumerate(state["inventory"]["items"]):
+                item["slot"] = slot
+        if self.late and int(state["game_date"].split()[1].rstrip(",")) >= 14:
+            if state["map_id"] == "FarmHouse":
+                state["exits"] = [{"available": True, "target": state["player"], "destination": FARM}]
+            return state
         if state["game_date"] != DAY:
             return state
         world = self.world
@@ -56,20 +65,48 @@ class Spring13(Spring5):
         if state["map_id"] == "Farm":
             for exit in state["exits"]:
                 exit["target"] = {**FARM, "x": 65}
+            if self.late:
+                state["exits"].append({"available": True, "target": {**FARM, "y": 14}, "destination": HOUSE})
             state["inventory"]["items"].extend({"item_id": item, "slot": slot, "quantity": 1, "quality": 0}
-                                                for slot, item in enumerate(("(T)Hoe", "(T)WateringCan"), 15))
+                                                for slot, item in enumerate(("(T)Hoe", "(T)WateringCan"),
+                                                                            len(state["inventory"]["items"]) if self.late else 15))
         return state
 
     async def call(self, tool, args):
         world = self.world
         if world["date"] != DAY:
-            return await super().call(tool, args)
+            day = int(world["date"].split()[1].rstrip(","))
+            target = args.get("target")
+            if self.late and day >= 14 and tool == "farm_harvest" and target["x"] in {63, 64}:
+                tile = next(tile for tile in world["fields"] if (tile["x"], tile["y"]) == (target["x"], target["y"]))
+                assert tile["crop"]["crop_id"] == SEED and tile["crop"]["fully_grown"]
+                tile["crop"]["fully_grown"] = False
+                count = 3 if day == 22 else 1
+                world["pack"]["(O)400"] = world["pack"].get("(O)400", 0) + count
+                receipt = self.effect(tool, args)
+                if not world.get("berry_harvest_started"):
+                    world["berry_harvest_started"] = True
+                    self.path.write_text(json.dumps(world), encoding="utf-8")
+                    os._exit(0)
+                return receipt
+            if self.late and day == 26 and tool == "farm_settle" and self.problem == "_late_short":
+                tile = next(tile for tile in world["fields"] if (tile["x"], tile["y"]) == (63, 16))
+                tile["crop"]["fully_grown"] = False
+            if self.late and day >= 14 and tool == "move_to":
+                world["position"] = target
+                return self.effect(tool, args)
+            response = await super().call(tool, args)
+            if self.late and day == 28 and tool == "farm_details":
+                response["data"].update(wallet=world["wallet"], items=[])
+            return response
         if "festival_plots" not in world:
             world["fields"].extend({**FARM, "x": x, "y": y, "in_bounds": True, "kind": "soil",
                                     "same_frame": True, "walkable": True, "has_hoe_dirt": False, "crop": None,
                                     "tillable": (x, y) in {(63, 16), (64, 16)}, "watered": None}
                                    for x in range(62, 66) for y in range(14, 18))
             world["festival_plots"] = True
+            if self.late:
+                world["pack"]["(O)400"] = 8  # Stock from outside this batch must not count as harvest.
         target = args.get("target")
         if tool == "farm_plant" and args.get("seed_id") == SEED:
             tile = next(tile for tile in world["fields"] if (tile["x"], tile["y"]) == (target["x"], target["y"]))

@@ -12,6 +12,7 @@ from .contracts import (
 )
 from .fishing_progress import fishing_progress
 from .harvest_progress import spring5_harvest_evidence
+from .late_spring_host import STRAWBERRY_METRICS, late_spring_progress, strawberry_check
 from .mine_progress import MINE_METRIC, first_mine_evidence, first_mine_goal
 from .purchased_crop_progress import purchased_crop_evidence
 from .shopping_progress import SHOPPING_METRIC_TYPES, shopping_evidence
@@ -60,6 +61,8 @@ def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
         unsupported = [metric for metric in unsupported if metric not in MINE_MATERIAL_METRICS]
     if plan.spring13_festival is not None and goal.id == plan.spring13_festival.goal_id:
         unsupported = [metric for metric in unsupported if metric != SPRING_13_STRAWBERRY_METRIC]
+    if plan.late_spring_until is not None and all(map(strawberry_check, goal.success)):
+        unsupported = [metric for metric in unsupported if metric not in STRAWBERRY_METRICS]
     if any(goal.id == booking.goal_id for booking in plan.fishing_bookings):
         unsupported = [metric for metric in unsupported if metric != MOUNTAIN_FISH_METRIC]
     if plan.shopping is None or goal.id != plan.shopping.goal_id:
@@ -198,6 +201,11 @@ def summarize_progress(
             metrics = festival_proof["evidence"]["metrics"]
             verified.setdefault(festival_proof["goal_id"], []).append((date_order(festival_proof["game_date"]), festival_proof, metrics))
             modes.add(_evidence_mode(festival_proof, festival_proof["evidence"]))
+    late = None
+    strawberry_proofs = []
+    if plan.late_spring_until is not None:
+        late, strawberry_proofs = late_spring_progress(plan, daily_records, today)
+        modes.update(_evidence_mode(row, row["evidence"]) for row in strawberry_proofs)
     goals = []
     next_deadlines = []
     wood = wood_gathered_evidence(wood_records, start_date=plan.start_date, game_date=game_date)
@@ -239,6 +247,11 @@ def summarize_progress(
             verified.setdefault(goal.id, []).append((date_order(story["game_date"]), story, metrics))
             modes.add(_evidence_mode(story, story["evidence"]))
         candidates = verified.get(goal.id, ())
+        if all(map(strawberry_check, goal.success)):
+            candidates = [
+                (date_order(row["game_date"]), {**row, "goal_id": goal.id}, row["evidence"]["metrics"])
+                for row in strawberry_proofs
+            ]
         if checks_wood and all(wood_check(check) for check in goal.success):
             candidates = [
                 (date_order(row["game_date"]), {**row, "goal_id": goal.id}, row["evidence"]["metrics"]) for row in wood
@@ -313,6 +326,8 @@ def summarize_progress(
         result["spring_daily"] = spring_daily_progress(plan, daily_records, game_date)
     if festival is not None:
         result["spring13_festival"] = festival
+    if late is not None:
+        result["late_spring"] = late
     if plan.shopping is not None:
         due = plan.shopping_deadline
         status = "overdue" if today is not None and due is not None and today > date_order(due) else "pending"
