@@ -1,6 +1,7 @@
 using System.Reflection;
 using Microsoft.Xna.Framework;
 using Newtonsoft.Json.Linq;
+using StardewModdingAPI;
 using StardewValley;
 using StardewValley.GameData.Crops;
 using StardewValley.Locations;
@@ -14,6 +15,8 @@ internal static class FarmDetails
         => typeof(ShippingMenu).GetField(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 
     private static readonly FieldInfo? ShippingTotals = ShippingField("categoryTotals");
+    private static readonly FieldInfo? ShippingCategories = ShippingField("categoryItems");
+    private static readonly FieldInfo? ShippingValues = ShippingField("itemValues");
     private static readonly FieldInfo? ShippingIntro = ShippingField("introTimer");
     private static readonly FieldInfo? ShippingPage = ShippingField("currentPage");
     private static readonly FieldInfo? ShippingOutro = ShippingField("outro");
@@ -24,6 +27,33 @@ internal static class FarmDetails
 
     internal static bool ShippingAccepted(ShippingMenu menu)
         => ShippingOutro?.GetValue(menu) is true;
+
+    private static object? SettlementItems(ShippingMenu menu, Farmer farmer)
+    {
+        // The last category is the complete list, including overnight mini-bin additions.
+        // itemValues holds the amounts actually used by the native itemized menu.
+        if (Context.IsMultiplayer || Game1.multiplayerMode != Game1.singlePlayer
+            || !ReferenceEquals(farmer, Game1.player) || !farmer.IsMainPlayer || !ShippingReady(menu)
+            || ShippingCategories?.GetValue(menu) is not List<List<Item>> { Count: 6 } categories
+            || ShippingTotals?.GetValue(menu) is not List<int> { Count: 6 } totals
+            || ShippingValues?.GetValue(menu) is not Dictionary<Item, int> values
+            || categories[5].Count == 0 || categories[5].Count != values.Count)
+            return null;
+
+        var rows = new List<object>(values.Count);
+        var seen = new HashSet<Item>();
+        long sum = 0;
+        foreach (var item in categories[5])
+        {
+            if (item is not StardewValley.Object obj || string.IsNullOrEmpty(obj.QualifiedItemId)
+                || obj.Stack <= 0 || obj.Quality is < 0 or > 4 || !seen.Add(item)
+                || !values.TryGetValue(item, out int amount) || amount < 0)
+                return null;
+            sum += amount;
+            rows.Add(new { item_id = obj.QualifiedItemId, quality = obj.Quality, quantity = obj.Stack, amount });
+        }
+        return sum == totals[5] ? rows : null;
+    }
 
     public static string? SeedKey(string? seed)
         => seed?.StartsWith("(O)", StringComparison.Ordinal) == true ? seed[3..] : seed;
@@ -108,6 +138,7 @@ internal static class FarmDetails
                 pending_settlement = Game1.activeClickableMenu is ShippingMenu,
                 settlement_ready = Game1.activeClickableMenu is ShippingMenu settlement && ShippingReady(settlement),
                 shipping_income = Game1.activeClickableMenu is ShippingMenu shipping ? (ShippingTotals?.GetValue(shipping) as List<int>)?.LastOrDefault() : (int?)null,
+                settlement_items = Game1.activeClickableMenu is ShippingMenu itemized ? SettlementItems(itemized, farmer) : null,
                 wallet = farmer.Money,
             },
             _ => (object?)null,

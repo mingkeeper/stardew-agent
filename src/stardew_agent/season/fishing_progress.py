@@ -133,9 +133,11 @@ def _income_evidence(
         return result
     sleep = _stage(records, operation, "farm_sleep")
     manifest = _manifest(sleep["metadata"]["shipping_items"])
+    legacy_reason = ("mixed_shipping_manifest" if manifest != quantities
+                     else "complete_itemized_settlement_unavailable")
     result.update(settlement_status="verified", settlement_id=settlement["settlement_id"],
-                  attribution_reason="mixed_shipping_manifest" if manifest != quantities
-                  else "complete_itemized_settlement_unavailable")
+                  fish_income=settlement["fish_income"],
+                  attribution_reason=settlement.get("fish_income_reason", legacy_reason))
     return result
 
 
