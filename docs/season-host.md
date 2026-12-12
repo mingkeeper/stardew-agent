@@ -19,6 +19,16 @@ uv run --locked stardew-season progress spring-plan.json --game-date 'Spring 1, 
 
 计划包含原文 `source_text`、目标 `goals`、约束 `constraints`、未识别项 `unrecognized` 和可确定的季程范围。每项目标的 `id` 在计划内唯一，`deadline` 采用游戏观测的日期格式，未知时为 `null`。`priority` 从 1 起，数字越小越优先。`prerequisites` 与 `alternatives` 保存前置条件和允许的替代方案。`success` 是一组 `metric`、`operator`、`value` 条件。`eq` 要求值与类型相同，`gte` 和 `lte` 比较整数。请核对未识别条目和模型推断出的条件。
 
+### 可选春季采购目标
+
+明确种子、目标背包量、预算、保留金和春季期限时，计划可包含 `shopping`。例如“春 2 结束前把背包马铃薯种子补到 2 颗，预算 180 金，至少保留 100 金”对应下列采购参数。其中 `buy_spring_seeds` 是 `goals` 中的目标 ID，采购直接使用它的 `deadline`。
+
+```json
+{"shopping":{"targets":{"(O)475":2},"budget":180,"reserve_gold":100,"goal_id":"buy_spring_seeds"}}
+```
+
+`targets` 当前接受青豆种子 `(O)473`、花椰菜种子 `(O)474` 和马铃薯种子 `(O)475`。数量是包含已有库存的正整数背包目标。预算和最低保留金均使用非负整数金币。数量等信息含糊时，保留原文和 `unrecognized` 中的未定项，计划省略 `shopping`。旧计划也可省略该字段。采购调度按运行和目标派生稳定轮次 ID，交易操作仍由执行器单笔编号。当前 `run` 的执行范围见下节。
+
 ## 启动与恢复
 
 提交一次攻略并保存生成的计划。`run` 使用同一安装的 MCP 服务，经 stdio 连接已载入的 AgentControl 存档。`STARDEW_GAME_DIR` 和 `STARDEW_BRIDGE_PORT` 沿用 MCP 的连接设置。为这次运行选择新的日志路径和运行 ID。
