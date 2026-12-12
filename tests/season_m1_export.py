@@ -1,0 +1,175 @@
+"""Project SeasonLoop.records() and independent capture into the M1 acceptance format."""
+
+import argparse
+import json
+from pathlib import Path
+
+from season_m1_acceptance import PHASES, parsnip, ref, require, snapshot_key, text, tiles, validate_record
+from stardew_agent.season.contracts import SeasonPlan
+
+
+TOOLS = {
+    "claim": {"interact"}, "crop": {"farm_water"}, "wood": {"farm_clear", "move_to"},
+    "craft": {"farm_craft"}, "place": {"chest_place"}, "deposit": {"chest_transfer"},
+    "withdraw": {"chest_transfer"}, "sleep": {"farm_sleep"}, "resume": {"farm_water"},
+}
+CAPTURE_FACTS = {"start": "fresh_standard_save", "claim_retry": "host_restarted", "wood": "origin",
+                 "resume": "trigger"}
+
+
+def export_record(journal, capture):
+    """Return a validated export without altering the plan, journal or observations."""
+    require(isinstance(journal, list) and journal and journal[0]["status"] == "started",
+            "缺少 SeasonLoop started 记录")
+    started = journal[0]
+    plan = SeasonPlan.model_validate(started["evidence"]["goals"])
+    initial = started["evidence"]["after"]
+    scope = tuple(started[key] for key in ("mode", "run_id", "save_id", "farmer_id"))
+    mode, run_id, save_id, farmer_id = scope
+    identity = (save_id, farmer_id, initial["session_id"])
+    require(capture.get("run_id") == run_id, "独立采证的运行 ID 与宿主日志不一致")
+    for key in ("ingress", "interventions", "checkpoints"):
+        require(isinstance(capture.get(key), list), f"缺少独立采证 {key}")
+
+    rows = {}
+    intents = {}
+    frames = {}
+
+    def check_frame(frame):
+        seq = snapshot_key(frame, identity, frame["game_date"])
+        require(frames.setdefault(seq, frame) == frame, "同一采样编号包含不同的原始快照")
+
+    for row in journal:
+        evidence = row["evidence"]
+        source = evidence.get("ref")
+        require(text(source) and source not in rows, "宿主日志来源缺失或重复")
+        require(tuple(row[key] for key in ("mode", "run_id", "save_id", "farmer_id")) == scope,
+                "宿主日志包含不同运行、存档或农夫")
+        for key in ("before", "after", "observed"):
+            frame = evidence.get(key)
+            if frame is not None:
+                check_frame(frame)
+        rows[source] = row
+        if row["status"] == "intent":
+            op = row["operation_id"]
+            args = evidence["arguments"]
+            require(text(op) and op not in intents and args["operation_id"] == op
+                    and args["session_id"] == identity[2], "宿主操作编号或会话缺失、重复或冲突")
+            intents[op] = row
+
+    checkpoints = capture["checkpoints"]
+    missing = [phase for phase in PHASES if not any(point.get("phase") == phase for point in checkpoints)]
+    require(not missing, f"缺少独立检查点 {', '.join(missing)}")
+    claims = [point for point in checkpoints if point["phase"] == "claim"]
+    require(len(claims) == 1 and claims[0].get("result") in rows, "领取礼盒需要唯一且可定位的宿主结果")
+    claim = rows[claims[0]["result"]]
+    require(claim["operation_id"] in intents, "缺少原领取操作意图")
+
+    def read_frame(pointer):
+        if "capture_ref" in pointer:
+            source = pointer["capture_ref"]
+            require(text(source) and source in capture.get("observations", {}), f"缺少外部原始快照 {source}")
+            frame = capture["observations"][source]
+        else:
+            row_ref, field = pointer["journal_ref"], pointer["field"]
+            require(row_ref in rows and field in ("before", "after"), f"无法定位日志快照 {row_ref} {field}")
+            source = f"{row_ref}/{field}"
+            frame = rows[row_ref]["evidence"].get(field)
+        require(isinstance(frame, dict) and frame, f"缺少原始快照 {source}")
+        check_frame(frame)
+        return frame, source
+
+    records = []
+    for point in checkpoints:
+        phase = point["phase"]
+        result = rows.get(point.get("result"))
+        require(result is not None and text(point.get("ref")), f"{phase} 缺少宿主日志或独立采证来源")
+        op, goal = result["operation_id"], result["goal_id"]
+        details = result["evidence"]
+        before_ref = None
+        additions = {}
+        fact = CAPTURE_FACTS.get(phase)
+        if fact is not None:
+            require(fact in point, f"{phase} 缺少独立采证 {fact}")
+            additions[fact] = point[fact]
+        if phase == "start":
+            require(result is started, "开局检查点必须引用 started")
+            goal = claim["goal_id"]
+        elif phase == "claim_retry":
+            require(result["status"] == "resumed" and op in (None, claim["operation_id"]),
+                    "领取复核需要关联原操作的 resumed 记录")
+            op, goal = claim["operation_id"], claim["goal_id"]
+            additions["target"] = intents[op]["evidence"]["arguments"]["target"]
+            additions["intent_ref"] = intents[op]["evidence"]["ref"]
+            before_ref = {"journal_ref": details["ref"], "field": "before"}
+        else:
+            require(phase in TOOLS and result["status"] in ("observed", "verified") and op in intents,
+                    f"{phase} 缺少配对的宿主意图和观测结果")
+            intent = intents[op]
+            args = intent["evidence"]["arguments"]
+            tool = intent["evidence"]["tool"]
+            require(tool in TOOLS[phase] and details.get("tool") == tool and intent["goal_id"] == goal
+                    and (phase not in ("deposit", "withdraw") or args.get("direction") == phase),
+                    f"{phase} 与宿主操作不匹配")
+            if phase == "claim":
+                require(args.get("object_id", "").startswith("starter_gift:"), "领取意图未指向原生礼盒")
+            additions.update({
+                "tool": tool, "intent_ref": intent["evidence"]["ref"],
+                **{key: args[key] for key in ("target", "item_id", "quality") if key in args},
+            })
+            before_ref = {"journal_ref": intent["evidence"]["ref"], "field": "before"}
+        require(("before" not in point or phase == "crop") and ("after" not in point or phase in ("start", "sleep")),
+                f"{phase} 必须使用该操作原始前后态，特殊采样仅适用于开局、播种前或结算后")
+        after, after_source = read_frame(point.get("after", {"journal_ref": details["ref"], "field": "after"}))
+        require(after["game_date"] == result["game_date"], f"{phase} 后态日期与宿主结果不匹配")
+        if phase == "start":
+            require("before" not in point and after["seq"] <= initial["seq"], "开局检查点必须早于或等于宿主启动观测")
+            before, before_source = None, None
+        else:
+            before, before_source = read_frame(point.get("before", before_ref))
+            require(before["seq"] <= read_frame(before_ref)[0]["seq"]
+                    and after["seq"] >= read_frame({"journal_ref": details["ref"], "field": "after"})[0]["seq"],
+                    f"{phase} 快照未覆盖相应宿主操作")
+        if phase == "resume":
+            target = ref(additions["target"])
+            old, new = tiles(before).get(target), tiles(after).get(target)
+            require(old and new and parsnip(old) and parsnip(new)
+                    and old["watered"] is False and new["watered"] is True,
+                    "春2 浇水操作目标缺少干到湿的独立快照")
+        records.append({
+            "run_id": run_id, "save_id": save_id, "farmer_id": farmer_id, "game_date": after["game_date"],
+            "goal_id": goal, "operation_id": op, "status": "observed",
+            "evidence": {
+                "phase": phase, "before": before, "after": after, "ref": point["ref"],
+                "journal_ref": details["ref"], "before_ref": before_source, "after_ref": after_source,
+                **additions,
+            },
+        })
+    records.sort(key=lambda row: row["evidence"]["after"]["seq"])
+    export = {
+        "mode": mode, "source_text": plan.source_text, "goals": [goal.model_dump(mode="json") for goal in plan.goals],
+        "ingress": capture["ingress"], "interventions": capture["interventions"], "records": records,
+    }
+    validate_record(export)
+    crop = next(row["evidence"] for row in records if row["evidence"]["phase"] == "crop")
+    resume = next(row["evidence"] for row in records if row["evidence"]["phase"] == "resume")
+    previous_crop = tiles(crop["after"]).get(ref(resume["target"]))
+    require(previous_crop and parsnip(previous_crop), "春2 浇水操作目标不在春1 已种田地")
+    return export
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("journal", type=Path)
+    parser.add_argument("capture", type=Path)
+    args = parser.parse_args()
+    try:
+        export = export_record(json.loads(args.journal.read_text(encoding="utf-8")),
+                               json.loads(args.capture.read_text(encoding="utf-8")))
+    except (OSError, KeyError, TypeError, AttributeError, ValueError) as error:
+        parser.exit(1, f"M1 导出失败: {error}\n")
+    print(json.dumps(export, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

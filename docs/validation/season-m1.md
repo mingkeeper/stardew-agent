@@ -26,11 +26,42 @@ dotnet build mods/AgentControl/AgentControl.csproj -c Release -p:GamePath="$STAR
 STARDEW_M1_LIVE=starter_crops uv run --locked pytest -m live tests/live/test_starter_gift.py -k starter_crops -q -s
 ```
 
-测试从农场快照取得候选，再用 `observe` 核对可耕和可走读数，由 `farm_till` 实测能否到达。保留农舍附近一处原版障碍作为对照。15 格播种后先浇 5 格，从观测到的可达水源补满，再浇剩余 10 格。记录逐格坐标、种子差额、湿润状态、水壶读数和采样编号。专项实机待执行。
+测试从农场快照取得候选，再用 `observe` 核对可耕和可走读数，由 `farm_till` 实测能否到达。保留农舍附近一处原版障碍作为对照。15 格播种后先浇 5 格，从观测到的可达水源补满，再浇剩余 10 格。
+
+### 独立实测记录
+
+环境为 macOS、Stardew Valley 1.6.15 build 24356、SMAPI 4.5.2 和 AgentControl 0.10.0。两项用各自的新档、配置目录和回环端口串行执行。
+
+| 场景 | 实机读数 |
+| --- | --- |
+| 原版单人标准档礼盒与播浇 | 仅加载 AgentControl，从原版界面创建。农舍 `(3,7)` 的礼盒消失，背包种子 0 → 15，同号回执一致，新 MCP 客户端用新号返回 `interaction_changed`。采样 58、80、112、123 核对种子 15 → 0，水壶 40 → 35 → 40 → 30。三个水源候选不可达，`Farm (45,51)` 补水成功。春 1 08:00 的采样 123 显示 15 格均湿润且作物存活，障碍对照格保持原样。专项 1 通过、1 排除。 |
+| 一次性 P6Test 夹具木箱 | `p6_fixture create` 和 `p6_fixture chest_place` 准备树和目标格。背包木材在采样 1、91、93 为 0 → 60 → 10。放箱于 `Farm (56,26)` 只扣一个箱，重放回执一致。受阻和旧栏位返回 `placement_blocked`、`source_changed`。采样 105、107、109 的树液背包/同箱数量为 25/0 → 24/1 → 25/0。专项 1 通过、22 排除。 |
+
+木箱专项使用 `250935f`，原生专项使用 `b10870d` 的 pytest 用例和 `250935f` 构建的已加载模组。两提交之间模组源码与构建配置一致，从两提交分别构建 AgentControl 和 P6Fixture 均为零警告、零错误。完整离线套件分别 184 通过、91 排除和 211 通过、92 排除。已停止专用进程、释放端口并移除临时游戏副本和两份测试档。
+
+原生专项的首份 MCP 观测为春 1 06:10，且只覆盖春 1 礼盒与播浇。木箱专项的身份属于 P6Test。两份专项日志各自保留；整合验收仍需新开一档，从 06:00 捕获开局到春 2 自动浇水后的完整同档链路。
 
 ## 导出与采证
 
 将原始材料放在工作树外。保留从创建新档到结束的连续录像、完整宿主输入与动作日志、SMAPI 加载日志、版本和整合分支 SHA。验收人员根据这些材料导出一个 UTF-8 JSON 给 [验收器](../../tests/season_m1_acceptance.py)。导出只供验收，可从现有宿主日志投影，保留日志原件。
+
+### 从 SeasonLoop 日志导出
+
+宿主使用原运行的 `SeasonLoop.records()`，原样将其返回列表保存为 `journal.json`。只读[导出器](../../tests/season_m1_export.py)按 #27 的记录契约对接，并在写出前调用独立校验器。它从 `started.evidence.goals` 读取并验证宿主计划，通过原操作编号关联 `intent`、动作后态和重启后的 `resumed`。目标、动作参数和游戏身份沿用原记录。宿主指标可供进度展示，导出继续依赖原始前后快照。
+
+采证人员另建 `capture.json`，使用以下字段。
+
+- `run_id` 对应宿主运行号，`ingress` 和 `interventions` 提供独立输入流与干预审计。未观察到干预时，审计后的列表为 `[]`。
+- `checkpoints` 每项含下表的 `phase`、可追查日志与录像的独立证据 `ref`，以及指向宿主原记录 `evidence.ref` 的 `result`。开局引用 `started`，领取复核引用 `resumed`，其余引用对应动作的 `observed` 或 `verified`。春 1 作物检查点使用最后一次浇水的结果，木材每次入包增量各用一个检查点。存箱和取箱各链接自己的操作。
+- `before`、`after` 默认分别指向相应意图的前态和结果后态，开局没有前态，领取复核使用 `resumed` 的两份快照。开局、播种前、睡眠结算后可显式补相应的观测。引用日志快照用 `{"journal_ref":"…#journal:42","field":"before"}`。独立录制的完整 `observe.observation` 保存在 `observations` 中，以原始日志定位符为键，用 `{"capture_ref":"mcp.jsonl:17/observation"}` 引用。例如作物阶段可引用首播前同时覆盖全部选定格的观测。输出保留快照、操作意图、宿主结果和独立采证引用。
+- `fresh_standard_save`、`host_restarted`、`origin`、`trigger` 从下表所列独立证据核对后填入对应检查点。宿主日志无法单独证明这些事实。缺少开局观测、同帧地块读数、原操作的恢复记录、同一箱的两次库存变化或春 2 的干湿前后态时，保留原始失败材料并补测对应场景。已有两个专项档不可用于补齐同档证据。
+
+```sh
+uv run --locked python tests/season_m1_export.py journal.json capture.json > m1-record.json
+uv run --locked python tests/season_m1_acceptance.py m1-record.json
+```
+
+### 独立验收记录格式
 
 - 顶层字段为 `mode`（实机 `live`，夹具 `synthetic`）、`source_text`、宿主原始 `goals`（每项含 `id`、`deadline`、`success`、`priority`）、完整用户输入流 `ingress`（每项含 `source_text`、`ref`）、`interventions`（完整外部玩法干预列表）和 `records`。唯一允许的测试故障操作是事先安排的宿主或连接中断，具体过程记在 `claim_retry` 的证据中。没有干预时记录空列表。
 - 每条 `records` 包含 `run_id`、`save_id`、`farmer_id`、`game_date`、`goal_id`、`operation_id`、`status`、`evidence`。存档取 `observe.observation.save_key`，农夫取 `observe.observation.player.farmer_id`，日期取后态原值，例如 `Spring 1, Year 1`。每条通过独立观察归档的记录在导出中用 `status: "observed"`。操作编号和宿主目标号取自原始日志，起点操作编号为 `null`，复核关联原领取操作编号；对于聚合检查点使用该阶段的末次操作编号，并在来源中提供整段记录。
