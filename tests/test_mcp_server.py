@@ -134,9 +134,17 @@ async def test_invalid_arguments_and_wrong_map_leave_the_session_usable():
         assert not (await client.call_tool("observe", {})).isError
 
 
-async def test_stdio_observe_reads_the_agentcontrol_reply_and_its_build():
+@pytest.mark.parametrize("with_wood_provenance", [False, True])
+async def test_stdio_observe_reads_the_agentcontrol_reply_and_its_build(with_wood_provenance):
     target = {"map_id": "Farm", "x": 45, "y": 25}
     requests = []
+    provenance = {"source_operation_id": "clear-tree", "source_target": target, "origin": "tree"}
+    known_drop = {"id": "known", "target": target, "item_id": "(O)388", "quality": 0, "quantity": 2,
+                  "chunk_count": 2, **provenance}
+    unknown_drop = {"id": "unknown", "target": target, "item_id": "(O)388", "quality": 0, "quantity": 1,
+                    "chunk_count": 1}
+    wood_pickups = {"events": [{"event_id": 2, "drop_id": "known", "farmer_id": "Test", "item_id": "(O)388",
+                               "quality": 0, "quantity": 1, **provenance}], "dropped_through": 1}
 
     async def game_bridge(reader, writer):
         try:
@@ -148,6 +156,8 @@ async def test_stdio_observe_reads_the_agentcontrol_reply_and_its_build():
                 "inventory": [{"slot": 1, "name": "防风草种子", "item_id": "(O)472", "quantity": 15}],
                 "tiles": [{**target, "in_bounds": True, "kind": "soil", "watered": False}],
             }
+            if with_wood_provenance:
+                payload.update(pickups=[known_drop, unknown_drop], wood_pickups=wood_pickups)
             writer.write(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
             await writer.drain()
         finally:
@@ -168,6 +178,12 @@ async def test_stdio_observe_reads_the_agentcontrol_reply_and_its_build():
     assert snapshot["inventory"]["items"][0]["item_id"] == "(O)472"
     assert snapshot["tiles"][0]["same_frame"] is True
     assert snapshot["tiles"][0]["watered"] is False
+    if with_wood_provenance:
+        assert snapshot["pickups"] == [known_drop, unknown_drop]
+        assert snapshot["wood_pickups"] == wood_pickups
+        assert snapshot["wood_pickups"]["events"][0]["farmer_id"] == snapshot["player"]["farmer_id"]
+    else:
+        assert "wood_pickups" not in snapshot
 
 
 @pytest.mark.parametrize("args,configured", [

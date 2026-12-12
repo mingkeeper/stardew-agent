@@ -49,6 +49,8 @@ uv run --locked stardew-season run --journal spring.sqlite --run-id spring-01
 
 `run` 默认使用 `live`，离线演示可指定 `--backend fake`。内置假农场适合单日播种，状态随 MCP 进程退出而清除。恢复同一日志时保持后端一致。报告的 `execution` 显示执行器状态，`progress` 显示已核实目标、未支持目标和记录来源。退出码 `0` 表示执行轮结束，`3` 表示暂停并保留断点，`2` 表示输入或本地配置错误。
 
+带 `shopping` 的计划会在春 2 的农务结束后按已观测的报价和计划预算采购，执行范围显示为 `m1_shopping`。离店时背包仍有缺额，执行以 `purchase_targets_unmet` 暂停并保留已核实的交易。没有 `shopping` 的计划沿用 `m1`。两种范围的整季状态均为 `not_evaluated`。
+
 ## 执行证据与进度
 
 游戏动作、日调度与恢复由执行器负责，通过 MCP 获取后态。M1 的执行指标如下。

@@ -354,6 +354,9 @@ internal sealed partial class Control
             }
             else
             {
+                using var woodCapture = !Context.IsMultiplayer && (actual is "tree" or "twig")
+                    ? WoodProvenance.CaptureClear(location, target, job.Request.Id, actual == "twig" ? "branch" : "tree", actual == "tree" ? terrain as Tree : null)
+                    : null;
                 tool.DoFunction(location, target.X * 64 + 32, target.Y * 64 + 32, 1, player);
             }
         }

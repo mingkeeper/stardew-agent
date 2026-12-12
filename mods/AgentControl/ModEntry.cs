@@ -29,6 +29,7 @@ public sealed class ModEntry : Mod
     {
         FishingController.Install(this.ModManifest.UniqueID);
         MineWorld.Install(this.ModManifest.UniqueID);
+        WoodProvenance.Install(this.ModManifest.UniqueID);
         Control.InstallScythe(this.ModManifest.UniqueID);
         ArcadeInput.Install(this.ModManifest.UniqueID);
         PickupCoordination.SetUp(helper.Multiplayer, this.Monitor, this.ModManifest.UniqueID);
@@ -83,6 +84,7 @@ public sealed class ModEntry : Mod
         this.seq = 0;
         this.control.Reset();
         MineWorld.Reset();
+        WoodProvenance.Reset();
         PickupCoordination.Reset();
         ExpansionCoordination.Reset();
         this.Monitor.Log($"AgentControl 会话 {this.sessionId} 开始（存档 {Game1.uniqueIDForThisGame}）", LogLevel.Info);
@@ -97,6 +99,7 @@ public sealed class ModEntry : Mod
         this.seq = 0;
         this.control.Reset();
         MineWorld.Reset();
+        WoodProvenance.Reset();
         PickupCoordination.Reset();
         ExpansionCoordination.Reset();
         this.FailPending("save_not_loaded", "已返回标题，没有载入中的存档");

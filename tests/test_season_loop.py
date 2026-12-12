@@ -628,6 +628,8 @@ async def test_replans_when_wood_drop_changes_before_dispatch(tmp_path, change):
     ("tree", "no_events", False), ("twig", "complete", True), ("tree", "partial", True),
     ("tree", "gap", False), ("tree", "wrong_farmer", False), ("tree", "wrong_amount", False),
     ("tree", "wrong_source", False), ("tree", "duplicated_id", False),
+    ("tree", "retained_after_eviction", True), ("tree", "sparse_old", False),
+    ("tree", "sparse_new", False), ("tree", "changed_overlap", False),
 ])
 async def test_natural_wood_requires_native_receipt_and_conserved_delta(tmp_path, obstacle, case, verified):
     world = World()
@@ -640,12 +642,20 @@ async def test_natural_wood_requires_native_receipt_and_conserved_delta(tmp_path
         world.state["wood_pickups"] = native
     if case == "partial":
         drop["quantity"] = 2
+    retained_history = case in {"retained_after_eviction", "sparse_old", "sparse_new", "changed_overlap"}
 
     def clear(tool, args):
         world.state["tiles"][0]["obstacle"] = None
         if case != "no_events":
             drop.update(origin=origin, source_operation_id=args["operation_id"], source_target=TILE)
         world.state["pickups"] = [drop]
+        if retained_history:
+            earlier = {"drop_id": "earlier", "farmer_id": "farmer", "item_id": "(O)388", "quantity": 1, "quality": 0,
+                       "origin": origin, "source_operation_id": args["operation_id"], "source_target": TILE}
+            ids = [2] if case in {"retained_after_eviction", "sparse_old"} else [1, 2]
+            native["events"] = [{**earlier, "event_id": i} for i in ids]
+            if case == "retained_after_eviction":
+                native["dropped_through"] = 1
 
     world.apply = clear
 
@@ -667,6 +677,12 @@ async def test_natural_wood_requires_native_receipt_and_conserved_delta(tmp_path
                 event["quantity"] = 2
             if case == "wrong_source":
                 event["source_operation_id"] = "unrelated-clearance"
+            if retained_history:
+                event["event_id"] = 3
+            if case == "sparse_new":
+                native["events"].pop(0)
+            if case == "changed_overlap":
+                native["events"][-1]["quantity"] = 2
             native["events"].append(event)
             if case == "duplicated_id":
                 native["events"].append(event.copy())
@@ -698,6 +714,6 @@ async def test_natural_wood_requires_native_receipt_and_conserved_delta(tmp_path
         assert evidence["before"]["seq"] == event_id + 2 and evidence["after"]["seq"] == event_id + 3
         if verified:
             assert evidence["source_target"] == TILE
-            assert evidence["event_ids"] == [event_id]
+            assert evidence["event_ids"] == [3 if retained_history else event_id]
         else:
             assert "event_ids" not in evidence
