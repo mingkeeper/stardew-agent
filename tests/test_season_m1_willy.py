@@ -6,8 +6,8 @@ from uuid import uuid4
 
 import pytest
 
-from stardew_agent import season_willy
-from stardew_agent.season_loop import SeasonLoop
+from stardew_agent import season_m1_willy, season_willy
+from stardew_agent.season_loop import SeasonLoop, SeasonPaused
 from stardew_agent.season_m1_willy import WILLY_ROD_METRIC, make_m1_willy_shopping_decider
 
 from test_mcp_server import anyio_backend, connect
@@ -22,16 +22,22 @@ POSITIONS = {
     "SeedShop": {"map_id": "SeedShop", "x": 6, "y": 29},
 }
 MAILBOX = {"id": "mail:59:18", "kind": "mail", "available": True, "target": {**FARM, "x": 59}}
+SHOP_DOOR = {"map_id": "Town", "x": 43, "y": 56}
 COUNTER = {"id": "counter:8:17", "kind": "counter", "available": True,
            "target": {"map_id": "SeedShop", "x": 8, "y": 17}}
 
 
 @pytest.mark.parametrize("scenario", [
-    "closed_shop_restart", "reward_restart", "late", "legacy", "full", "seen_without_rod", "preclaimed",
+    "opens_at_nine", "closed_shop_restart", "clock_frozen", "too_early", "expired", "reward_restart",
+    "late", "legacy", "full", "seen_without_rod", "preclaimed", "control_changed",
 ])
 async def test_composed_spring2_policy_over_stdio(tmp_path, scenario, monkeypatch):
     monkeypatch.setattr(season_willy, "_PAGE_POLL_SECONDS", 0)
-    plan = make_plan(targets={POTATO: 2})
+    monkeypatch.setattr(season_m1_willy, "_SHOP_POLL_SECONDS", 0.01)
+    if scenario == "clock_frozen":
+        monkeypatch.setattr(season_m1_willy, "_SHOP_WAIT_SECONDS", 0.5)
+    deadline = "Spring 1, Year 1" if scenario == "expired" else SPRING_2
+    plan = make_plan(targets={POTATO: 2}, deadline=deadline)
     if scenario != "legacy":
         plan = plan.model_validate({
             **plan.model_dump(), "source_text": "春 2 浇水、领威利的竹竿，再买土豆种子",
@@ -47,13 +53,15 @@ async def test_composed_spring2_policy_over_stdio(tmp_path, scenario, monkeypatc
     seen = has_rod or scenario == "seen_without_rod"
     closed = scenario == "closed_shop_restart"
     lose_reward_sample = scenario == "reward_restart"
-    game_time = 1720 if scenario == "late" else 900
+    game_time = {"late": 1720, "too_early": 830, "opens_at_nine": 840, "clock_frozen": 850, "control_changed": 850,
+                 "closed_shop_restart": 850, "expired": 850}.get(scenario, 900)
+    gate_samples = []
     actions = []
     errors = []
     page_samples = 0
 
     async def bridge(reader, writer):
-        nonlocal location, menu, page, watered, wallet, seeds, seq, mailed, seen, has_rod, page_samples
+        nonlocal location, menu, page, watered, wallet, seeds, seq, mailed, seen, has_rod, page_samples, game_time
         try:
             request = json.loads(await reader.readline())
             tool = request["op"]
@@ -63,6 +71,12 @@ async def test_composed_spring2_policy_over_stdio(tmp_path, scenario, monkeypatc
                     writer.write(b'{"schema": 1, "ok": false, "error": "sample_timeout"}\n')
                     await writer.drain()
                     return
+                if location == "Town" and has_rod and menu is None and not seeds:
+                    if scenario == "opens_at_nine" and len(gate_samples) in {4, 5}:
+                        game_time = 850 if len(gate_samples) == 4 else 900
+                    if scenario == "closed_shop_restart" and len(gate_samples) == 4:
+                        game_time = 900
+                    gate_samples.append(game_time)
                 page_samples += int(page == 1)
                 page_id = f"willy:{page}" if page and page_samples >= 5 else None
                 menu_name, menu_state = None, None
@@ -97,15 +111,18 @@ async def test_composed_spring2_policy_over_stdio(tmp_path, scenario, monkeypatc
                 reply = {
                     "schema": 1, "ok": True, "action_protocol": 1,
                     "extra_actions": ["special_open", "special_close", "event_choose", "shop_buy"],
-                    "session_id": "spring2", "control_epoch": 0, "seq": seq, "save_key": "fixture",
+                    "session_id": "spring2", "control_epoch": int(scenario == "control_changed" and len(gate_samples) >= 4),
+                    "seq": seq, "save_key": "fixture",
                     "game_date": {"year": 1, "season": "spring", "day": 2}, "game_time": game_time,
                     "player": {**POSITIONS[location], "farmer_id": "Fixture", "watering_can_water": 5},
                     "wallet": wallet, "inventory_capacity": 12,
                     "inventory": [{"slot": slot, "item_id": item, "quantity": count, "quality": 0}
                                   for slot, (item, count) in enumerate(stock)],
                     "tiles": list(tiles.values()),
-                    "exits": [{"target": POSITIONS[location], "destination": POSITIONS[destination],
-                               "available": not (closed and destination == "SeedShop")}
+                    "exits": [{"target": SHOP_DOOR if destination == "SeedShop" else POSITIONS[location],
+                               "destination": POSITIONS[destination],
+                               "kind": "door" if destination == "SeedShop" else "warp",
+                               "available": destination != "SeedShop" or (900 <= game_time < 2100 and not closed)}
                               for destination in destinations[location]],
                     "interactions": [COUNTER] if location == "SeedShop" else [],
                     "menu": menu_name, "menu_state": menu_state,
@@ -133,6 +150,8 @@ async def test_composed_spring2_policy_over_stdio(tmp_path, scenario, monkeypatc
                     menu = None
                 elif tool == "travel_to":
                     location = request["target"]["map_id"]
+                    if location == "SeedShop":
+                        assert game_time >= 900 and not closed
                     if location == "Beach":
                         assert watered and mailed and not seen and game_time <= 1710
                         page = 1
@@ -220,7 +239,19 @@ async def test_composed_spring2_policy_over_stdio(tmp_path, scenario, monkeypatc
     assert water["evidence"]["metrics"]["spring_2_parsnip_tiles_watered"] == 1
     blocked = {"late": "willy_beach_time_unavailable", "full": "willy_inventory_full",
                "seen_without_rod": "willy_rod_missing_after_event"}
-    if scenario in blocked:
+    shopping_blocked = {"too_early": "purchase_shop_closed", "clock_frozen": "purchase_shop_wait_timeout",
+                        "expired": "purchase_deadline_passed", "control_changed": "purchase_shop_wait_context_changed"}
+    if scenario in shopping_blocked:
+        assert result["reason"] == shopping_blocked[scenario]
+        assert has_rod and wallet == 500 and seeds == 0
+        assert all(target != "SeedShop" for _, target in actions)
+        if scenario == "clock_frozen":
+            assert gate_samples == [850] * len(gate_samples) and len(gate_samples) > 3
+        elif scenario == "expired":
+            assert not gate_samples
+        elif scenario == "too_early":
+            assert gate_samples == [830, 830]
+    elif scenario in blocked:
         assert result["reason"] == blocked[scenario]
         assert actions == [("farm_water", "Farm")]
         assert not has_rod and wallet == 500 and seeds == 0
@@ -235,6 +266,37 @@ async def test_composed_spring2_policy_over_stdio(tmp_path, scenario, monkeypatc
         assert {item["item_id"]: item["quantity"] for item in final["inventory"]["items"]} == (
             {POTATO: 2} if scenario == "legacy" else {ROD: 1, POTATO: 2}
         )
+        if scenario == "opens_at_nine":
+            assert gate_samples[:6] == [840, 840, 840, 840, 850, 900]
         if scenario in {"legacy", "preclaimed"}:
             assert actions[1:3] == [("travel_to", "BusStop"), ("travel_to", "Town")]
             assert len(actions) == 8
+
+
+async def test_wednesday_gate_stays_paused_even_just_before_opening():
+    wednesday = "Spring 3, Year 1"
+    plan = make_plan(targets={POTATO: 2}, deadline=wednesday)
+    plan.goals.append(plan.goals[0].model_copy(update={
+        "id": "willy", "deadline": wednesday,
+        "success": [plan.goals[0].success[0].model_copy(
+            update={"metric": WILLY_ROD_METRIC, "operator": "eq", "value": True},
+        )],
+    }))
+    # Supply a shopping-phase checkpoint to isolate the Wednesday gate from M1's calendar.
+    records = [{"status": "verified", "run_id": "wednesday", "save_id": "fixture", "farmer_id": "Fixture",
+                "game_date": wednesday, "metadata": {"m1_willy_phase": "shopping"},
+                "evidence": {"tool": "travel_to"}}]
+    state = {
+        "save_key": "fixture", "map_id": "Town", "game_date": wednesday, "game_time": 850,
+        "wallet": 500, "player": {**POSITIONS["Town"], "farmer_id": "Fixture"},
+        "inventory": {"capacity": 12, "items": [{"item_id": ROD, "slot": 0, "quantity": 1, "quality": 0}]},
+        "social": {"event_state": {"active": False, "controllable": True}},
+        "exits": [{"target": SHOP_DOOR, "destination": POSITIONS["SeedShop"],
+                   "kind": "door", "available": False}],
+    }
+
+    async def unexpected_read(name, arguments):
+        pytest.fail(f"unexpected read: {name}")
+
+    with pytest.raises(SeasonPaused, match="^purchase_shop_closed$"):
+        await make_m1_willy_shopping_decider("wednesday")(state, plan, records, unexpected_read)
