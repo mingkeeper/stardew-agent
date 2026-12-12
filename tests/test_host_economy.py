@@ -74,6 +74,20 @@ def test_wood_tracks_visible_drop_ids_net_pickup_recipe_and_new_chest():
     }
 
 
+def test_shrinking_native_wood_batches_do_not_count_as_backpack_pickups():
+    start = snapshot(1, stack(WOOD, 2), pickups=[drop("batch-a", 3), drop("batch-b", 4)])
+    repeated = snapshot(2, stack(WOOD, 2), pickups=[drop("batch-a", 3), drop("batch-b", 4)])
+    shrunk = snapshot(3, stack(WOOD, 2), pickups=[drop("batch-a", 1)])
+    before_pickup = reconcile_wood([start, repeated, shrunk], shrunk, CHEST)["evidence"]
+    assert before_pickup["wood_drops_seen"] == 7
+    assert before_pickup["wood_picked_up"] == 0
+
+    received = snapshot(4, stack(WOOD, 3), pickups=[])
+    after_pickup = reconcile_wood([start, repeated, shrunk, received], received, CHEST)["evidence"]
+    assert after_pickup["wood_drops_seen"] == 7
+    assert after_pickup["wood_picked_up"] == 1
+
+
 def test_wood_incomplete_snapshots_do_not_turn_into_zero_or_craft_proof():
     start = snapshot(1, stack(WOOD, 0))
     end = snapshot(3, stack(WOOD, None), pickups=None)

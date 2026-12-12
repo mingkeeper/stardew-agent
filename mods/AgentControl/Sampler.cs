@@ -141,7 +141,7 @@ internal static class Sampler
             fishing,
             storage = Storage.Observe(location, player),
             mining = MineWorld.Snapshot(location, player),
-            pickups = BackpackPickup.Observe(location, player).ToArray(),
+            pickups = BackpackPickup.Observe(location, player.StandingPixel).ToArray(),
             exits = Navigation.Exits(location).Select(exit => exit.Snapshot()).ToArray(),
             interactions = Navigation.Interactions(location).Select(interaction => interaction.Snapshot(location)).ToArray(),
             inventory,

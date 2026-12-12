@@ -67,7 +67,7 @@ dotnet build tests/live/fixtures/p6/P6Fixture.csproj -c Release -p:GamePath="$ST
 
 `chest_place` 使用 `target`、`source_slot`、`item_id: "(BC)130"` 和观测到的 `quality`。农夫在同图走近目标，原版检查拒绝被占用或无法放置的格位。放置后回执记录来源栏位前后数量及新箱的 `object_id`，再用 `observe`、`interact` 和 `chest_transfer` 核对存取。沿用同一操作号和原参数重试。换操作号投向已放箱的格位返回 `placement_blocked`。
 
-砍树用 `farm_clear(obstacle="tree")`，倒下的树仍可能留下树桩并返回 `obstacle_remains`。树倒下后先走到落木附近，再读背包中 `(O)388` 的实得增量。`new_debris` 统计地面碎屑，且 `observe.pickups` 目前只列可识别的单块掉落，树木成批碎屑可能缺席。树未倒、落点不可达或背包无可用空间时，不能把木材计入制箱预算。背包至少收到 50 木后，`farm_craft(recipe="Chest", cooking=false)` 才能扣 50 木制作一只普通木箱。
+砍树用 `farm_clear(obstacle="tree")`，倒下的树仍可能留下树桩并返回 `obstacle_remains`。`observe.pickups` 会按原版掉落实体列出可识别的木材碎块。用 `move_to` 走到其 `target` 附近，等待原版拾取，再读背包中 `(O)388` 的实得增量。地面数量和 `new_debris` 都只反映掉落。背包至少收到 50 木后，`farm_craft(recipe="Chest", cooking=false)` 才能扣 50 木制作一只普通木箱。
 
 在加载 P6Fixture 和新版 AgentControl 的独立标准农场，用新建的 `P6Test` 农夫执行 `p6_fixture chest_place`。夹具只准备树和放置测试格，一开始背包须无木材与木箱。用下列命令复跑；本轮仅收集用例，隔离实机仍待验证。
 
