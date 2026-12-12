@@ -5,7 +5,7 @@ from copy import deepcopy
 import pytest
 
 from stardew_agent.contracts import InventoryItem, TileRef
-from stardew_agent.season_fishing import decide_mountain_fishing
+from stardew_agent.season_fishing import decide_mountain_fishing, decide_mountain_fishing_with_search
 from stardew_agent.season_loop import SeasonLoop, SeasonPaused
 
 
@@ -208,13 +208,15 @@ async def test_automatic_cast_recovery_uses_original_intent_without_reselecting(
     path = tmp_path / "native.sqlite"
 
     async def policy(state, plan, records, read):
-        return decide_mountain_fishing(state, records, operation_id="automatic")
+        return await decide_mountain_fishing_with_search(state, records, read, operation_id="automatic")
 
     loop_instance = SeasonLoop(lake.call, path, run_id="spring", decide=policy)
     first = await loop_instance.run(PLAN)
     assert first["status"] == "completed"
     assert [tool for tool, _ in lake.actions] == ["fish_once"]
     lake.state["inventory"]["items"][0].pop("fishing_rod")
-    assert decide_mountain_fishing(lake.state, loop_instance.records(), operation_id="automatic") is None
+    assert await decide_mountain_fishing_with_search(
+        lake.state, loop_instance.records(), lake.call, operation_id="automatic",
+    ) is None
     resumed = await SeasonLoop(lake.call, path, run_id="spring", decide=policy).run(PLAN)
     assert resumed["status"] == "completed" and len(lake.actions) == 1

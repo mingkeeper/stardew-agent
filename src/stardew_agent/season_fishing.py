@@ -1,12 +1,12 @@
 """One observed Mountain Lake cast with the original Bamboo Pole."""
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
 from math import isfinite
 
 from .contracts import TileRef
 from .host_economy import _inventory, _mapping, _newer, _number, _rows
-from .season_loop import COMPLETED_ACTION_STATUSES, Data, PlannedAction, SeasonPaused
+from .season_loop import COMPLETED_ACTION_STATUSES, Data, PlannedAction, ReadTool, SeasonPaused
 
 _BAMBOO_POLE = "(T)BambooPole"
 _ROUTE = {
@@ -15,6 +15,11 @@ _ROUTE = {
 }
 _MIN_CAST_ENERGY = 8  # Level-zero cast cost, https://stardewvalleywiki.com/Fishing#Energy
 _DIRECTIONS = ((0, -1), (1, 0), (0, 1), (-1, 0))
+_TARGET_BATCH = 16
+_SURVEY_STEP = 8
+_MAX_SURVEY_RADIUS = 48
+_MAX_SURVEY_MOVES = 24
+_Point = tuple[int, int]
 
 
 def _observed_route(state: Data) -> PlannedAction:
@@ -59,7 +64,27 @@ def _tile_observed(state: Data, point: TileRef, flag: str) -> bool:
                for row in _rows(state.get("tiles")) or ())
 
 
-def _select_full_cast(state: Data, rod_slot: int) -> tuple[TileRef, TileRef, int]:
+def _mountain_tiles(state: Data) -> dict[_Point, Data]:
+    return {(row["x"], row["y"]): row for row in _rows(state.get("tiles")) or ()
+            if row.get("map_id") == "Mountain" and row.get("same_frame") is True and row.get("in_bounds") is True
+            and _number(row.get("x")) is not None and _number(row.get("y")) is not None}
+
+
+def _reachable_stands(origin: _Point, tiles: dict[_Point, Data]) -> dict[_Point, int]:
+    if tiles.get(origin, {}).get("walkable") is not True:
+        return {}
+    pending, distances = deque([origin]), {origin: 0}
+    while pending:
+        x, y = pending.popleft()
+        for dx, dy in _DIRECTIONS:
+            neighbor = (x + dx, y + dy)
+            if neighbor not in distances and tiles.get(neighbor, {}).get("walkable") is True:
+                distances[neighbor] = distances[x, y] + 1
+                pending.append(neighbor)
+    return distances
+
+
+def _full_casts(state: Data, rod_slot: int, tiles: dict[_Point, Data]) -> Iterator[tuple[_Point, _Point]]:
     items = _rows(_mapping(state.get("inventory")).get("items")) or ()
     rod = next((item for item in items if item.get("slot") == rod_slot and item.get("item_id") == _BAMBOO_POLE), {})
     profile = _mapping(_mapping(rod.get("fishing_rod")).get("full_cast"))
@@ -72,20 +97,9 @@ def _select_full_cast(state: Data, rod_slot: int) -> tuple[TileRef, TileRef, int
             or horizontal != vertical + 56):
         raise SeasonPaused("fishing_cast_basis_unknown")
 
-    # A connected chain of observed passable tiles is required before walking to another stand.
-    tiles = {(row["x"], row["y"]): row for row in _rows(state.get("tiles")) or ()
-             if row.get("map_id") == "Mountain" and row.get("same_frame") is True and row.get("in_bounds") is True
-             and _number(row.get("x")) is not None and _number(row.get("y")) is not None}
     origin = (x, y)
-    reachable = deque([origin]) if tiles.get(origin, {}).get("walkable") is True else deque()
-    visited = {origin}
-    while reachable:
-        sx, sy = reachable.popleft()
+    for sx, sy in _reachable_stands(origin, tiles):
         for dx, dy in _DIRECTIONS:
-            neighbor = (sx + dx, sy + dy)
-            if neighbor not in visited and tiles.get(neighbor, {}).get("walkable") is True:
-                reachable.append(neighbor)
-                visited.add(neighbor)
             if (sx, sy) == origin:
                 landing = ((pixel_x + dx * horizontal) // 64, (pixel_y + dy * vertical) // 64)
             elif dx == 0:
@@ -93,8 +107,14 @@ def _select_full_cast(state: Data, rod_slot: int) -> tuple[TileRef, TileRef, int
                 landing = (sx, sy + dy * (vertical // 64))
             else:
                 continue
-            if tiles.get(landing, {}).get("fishable") is True:
-                return TileRef("Mountain", sx, sy), TileRef("Mountain", *landing), 100
+            yield (sx, sy), landing
+
+
+def _select_full_cast(state: Data, rod_slot: int) -> tuple[TileRef, TileRef, int]:
+    tiles = _mountain_tiles(state)
+    for stand, landing in _full_casts(state, rod_slot, tiles):
+        if tiles.get(landing, {}).get("fishable") is True:
+            return TileRef("Mountain", *stand), TileRef("Mountain", *landing), 100
     raise SeasonPaused("fishing_spot_unverified")
 
 
@@ -180,3 +200,110 @@ def decide_mountain_fishing(
         "stand_x": stand.x, "stand_y": stand.y, "target": target.to_dict(), "rod_slot": rod_slot,
         "rod_id": _BAMBOO_POLE, "cast_power": cast_power, "bite_timeout_seconds": 45,
     }, metadata={"mountain_cast": operation_id})
+
+
+async def decide_mountain_fishing_with_search(
+    state: Data, records: Sequence[Data], read: ReadTool, *,
+    operation_id: str, goal_id: str | None = None,
+) -> PlannedAction | None:
+    """Find one full cast using targeted observations and journaled same-map moves.
+
+    Only a fresh connected path authorizes a move. Distant water samples help
+    choose where to explore, and each cast still needs its own same-frame proof.
+    """
+    def decide(frame: Data) -> PlannedAction | None:
+        try:
+            return decide_mountain_fishing(frame, records, operation_id=operation_id, goal_id=goal_id)
+        except SeasonPaused as error:
+            if str(error) != "fishing_spot_unverified":
+                raise
+            return None
+
+    try:
+        action = decide_mountain_fishing(state, records, operation_id=operation_id, goal_id=goal_id)
+    except SeasonPaused as error:
+        if str(error) != "fishing_spot_unverified":
+            raise
+        action = None
+    else:
+        if action is None or action.tool != "move_to":
+            return action
+
+    player = _mapping(state.get("player"))
+    origin = (player["x"], player["y"])
+    moves = [_mapping(row.get("metadata")) for row in records if row["status"] in COMPLETED_ACTION_STATUSES
+             and _mapping(row.get("metadata")).get("mountain_search") == operation_id]
+    visited = {origin, *(tuple(move["origin"]) for move in moves)}
+
+    def movement(target: _Point, hint: _Point) -> PlannedAction:
+        if len(moves) >= _MAX_SURVEY_MOVES or target in visited:
+            raise SeasonPaused("fishing_search_exhausted")
+        return PlannedAction(None, "move_to", {"target": TileRef("Mountain", *target).to_dict()},
+                             metadata={"mountain_search": operation_id, "origin": list(origin), "water": list(hint)})
+
+    def suggested_move(action: PlannedAction, frame: Data) -> PlannedAction:
+        target = action.arguments["target"]
+        _, landing, _ = _select_full_cast(frame, _require_rod_and_capacity(frame))
+        return movement((target["x"], target["y"]), (landing.x, landing.y))
+
+    if action is not None:
+        return suggested_move(action, state)
+
+    async def observe(points: list[_Point]) -> AsyncIterator[Data]:
+        nonlocal state
+        for start in range(0, len(points), _TARGET_BATCH):
+            batch = [TileRef("Mountain", *point).to_dict() for point in points[start:start + _TARGET_BATCH]]
+            sample = _mapping((await read("observe", {"targets": batch})).get("observation"))
+            player = _mapping(sample.get("player"))
+            if (not _newer(state, sample) or sample.get("map_id") != "Mountain"
+                    or (player.get("x"), player.get("y")) != origin):
+                raise SeasonPaused("fishing_search_context_changed")
+            state = sample
+            yield state
+
+    def distance(point: _Point, reference: _Point) -> int:
+        return abs(point[0] - reference[0]) + abs(point[1] - reference[1])
+
+    def find_water(frame: Data) -> _Point | None:
+        return min((point for point, tile in _mountain_tiles(frame).items() if tile.get("fishable") is True),
+                   key=lambda point: (distance(point, origin), point), default=None)
+
+    tiles = _mountain_tiles(state)
+    landings = list(dict.fromkeys(landing for _, landing in
+                                 _full_casts(state, _require_rod_and_capacity(state), tiles)
+                                 if min(landing) >= 0 and landing not in tiles))
+    if moves:
+        water = tuple(moves[-1]["water"])
+        if water not in landings:
+            landings.insert(0, water)
+    hint = find_water(state)
+    async for sample in observe(landings):
+        action = decide(sample)
+        if action is not None:
+            return suggested_move(action, sample) if action.tool == "move_to" else action
+        if hint is None:
+            hint = find_water(sample)
+
+    if hint is None:
+        x, y = origin
+        for radius in range(_SURVEY_STEP, _MAX_SURVEY_RADIUS + 1, _SURVEY_STEP):
+            ring = [(x + dx, y + dy) for dx in range(-radius, radius + 1, _SURVEY_STEP)
+                    for dy in range(-radius, radius + 1, _SURVEY_STEP)
+                    if max(abs(dx), abs(dy)) == radius and min(x + dx, y + dy) >= 0]
+            async for sample in observe(ring):
+                action = decide(sample)
+                if action is not None:
+                    return suggested_move(action, sample) if action.tool == "move_to" else action
+                observed = find_water(sample)
+                if observed is not None and (hint is None or distance(observed, origin) < distance(hint, origin)):
+                    hint = observed
+            if hint is not None:
+                break
+    if hint is None:
+        raise SeasonPaused("fishing_water_unobserved")
+    distances = _reachable_stands(origin, _mountain_tiles(state))
+    target = min(distances.keys() - visited,
+                 key=lambda point: (distance(point, hint), -distances[point], point), default=None)
+    if target is None:
+        raise SeasonPaused("fishing_search_exhausted")
+    return movement(target, hint)
