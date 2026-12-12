@@ -11,7 +11,8 @@ from .season_loop import COMPLETED_ACTION_STATUSES, Data, Decide, PlannedAction,
 
 INTRO_METRIC = "community_center_intro_completed"
 SCROLL_METRIC = "community_center_scroll_completed"
-_STORY_METRICS = {INTRO_METRIC, SCROLL_METRIC}
+INTRO_OBSERVATION_ADVANCED = "community_center_intro_observation_advanced"
+STORY_METRICS = frozenset({INTRO_METRIC, SCROLL_METRIC})
 _SPRING_2 = day_index("Spring 2, Year 1")
 
 
@@ -56,11 +57,11 @@ def make_community_center_decider(farm: Decide) -> Decide:
     reason leaves the plan in the journal for the caller's next scheduling decision.
     """
     async def decide(state: Data, plan: SeasonPlan, records: list[Data], read: ReadTool) -> PlannedAction | None:
-        goals = [goal for goal in plan.goals if any(check.metric in _STORY_METRICS for check in goal.success)]
+        goals = [goal for goal in plan.goals if any(check.metric in STORY_METRICS for check in goal.success)]
         if not goals:
             return await farm(state, plan, records, read)
 
-        if any(check.metric not in _STORY_METRICS or check.operator != "eq" or check.value is not True
+        if any(check.metric not in STORY_METRICS or check.operator != "eq" or check.value is not True
                for goal in goals for check in goal.success):
             raise SeasonPaused("community_center_goal_unsupported")
 
@@ -98,6 +99,8 @@ def make_community_center_decider(farm: Decide) -> Decide:
 
         ready_for_scroll = scroll is not None and event.get("active") is False and opening_known
         if intro is not None and not ready_for_scroll:
+            initial_state = state
+
             async def read_intro(tool: str, arguments: Data) -> Data:
                 nonlocal state
                 reply = await read(tool, arguments)
@@ -109,6 +112,10 @@ def make_community_center_decider(farm: Decide) -> Decide:
             action = await decide_community_center_intro(state, read_intro, goal_id=intro.id)
             if action is not None:
                 return action
+            if scroll is None and state is not initial_state:
+                # SeasonLoop still holds the original event frame. Resume on the same day
+                # so the terminal record is written with a freshly observed playable frame.
+                raise SeasonPaused(INTRO_OBSERVATION_ADVANCED)
 
         if scroll is not None:
             return decide_community_center_scroll(state, goal_id=scroll.id)
