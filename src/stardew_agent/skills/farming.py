@@ -46,8 +46,11 @@ def action_request(command: str, arguments: dict[str, Any]) -> ActionRequest:
 async def run_action(
     backend: ActionBackend, command: str, arguments: dict[str, Any]
 ) -> dict[str, Any]:
-    request = action_request(command, arguments)
-    long_action = command in {"travel_to", "fish_once", "island_depart", "special_choose"}
+    return await run_action_request(backend, action_request(command, arguments))
+
+
+async def run_action_request(backend: ActionBackend, request: ActionRequest) -> dict[str, Any]:
+    long_action = request.command in {"travel_to", "fish_once", "island_depart", "special_choose"}
     poll = False
     last_reason = "action_timeout"
     try:
