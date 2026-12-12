@@ -16,6 +16,43 @@ from .season_loop import (
 _BATCH = "spring_planting_batch"
 
 
+def _planting_journal(
+    state: Data, records: Sequence[Data], batch_id: str, wanted: Mapping[str, int],
+) -> tuple[list[Data], dict[TileRef, str]]:
+    metadata = {_BATCH: batch_id, "spring_planting_quantities": wanted}
+    batch = [row for row in records if row.get("metadata", {}).get(_BATCH) == batch_id]
+    if any(row["metadata"] != metadata for row in batch):
+        raise SeasonPaused("spring_planting_batch_changed")
+    if any((row["save_id"], row["farmer_id"]) != (state["save_key"], state["player"]["farmer_id"])
+           for row in batch):
+        raise SeasonPaused("spring_planting_save_changed")
+
+    settled = {row["operation_id"] for row in batch
+               if row["status"] in COMPLETED_ACTION_STATUSES | {"blocked", "deferred"}}
+    completed = {row["operation_id"]: row["evidence"] for row in batch if row["status"] in COMPLETED_ACTION_STATUSES}
+    planted: dict[TileRef, str] = {}
+    for row in batch:
+        if row["status"] != "intent":
+            continue
+        operation = row["operation_id"]
+        if operation not in settled:
+            raise SeasonPaused("spring_planting_action_pending")
+        evidence = row["evidence"]
+        if evidence["tool"] == "farm_plant" and operation in completed:
+            if completed[operation].get("verified_by") != "observation":
+                raise SeasonPaused("spring_planting_effect_unverified")
+            args = evidence["arguments"]
+            target, seed = ref(args["target"]), args["seed_id"]
+            if target in planted or seed not in wanted:
+                raise SeasonPaused("spring_planting_batch_changed")
+            planted[target] = seed
+
+    count = Counter(planted.values())
+    if any(count[seed] > wanted[seed] for seed in count):
+        raise SeasonPaused("spring_planting_batch_changed")
+    return batch, planted
+
+
 def decide_spring_planting(
     state: Data, records: Sequence[Data], *, batch_id: str, quantities: Mapping[str, int],
     goal_id: str | None = None,
@@ -41,39 +78,12 @@ def decide_spring_planting(
     if state.get("menu") is not None or state.get("menu_state") or state.get("fishing"):
         raise SeasonPaused("spring_planting_player_busy")
 
-    batch = [row for row in records if row.get("metadata", {}).get(_BATCH) == batch_id]
-    if any(row["metadata"] != metadata for row in batch):
-        raise SeasonPaused("spring_planting_batch_changed")
-    if any((row["save_id"], row["farmer_id"]) != (state["save_key"], state["player"]["farmer_id"])
-           for row in batch):
-        raise SeasonPaused("spring_planting_save_changed")
+    batch, planted = _planting_journal(state, records, batch_id, wanted)
+    count = Counter(planted.values())
 
     def action(tool: str, target: TileRef, **arguments: str) -> PlannedAction:
         return PlannedAction(goal_id, tool, {"target": target.to_dict(), **arguments}, metadata=metadata)
 
-    settled = {row["operation_id"] for row in batch
-               if row["status"] in COMPLETED_ACTION_STATUSES | {"blocked", "deferred"}}
-    completed = {row["operation_id"]: row["evidence"] for row in batch if row["status"] in COMPLETED_ACTION_STATUSES}
-    planted: dict[TileRef, str] = {}
-    for row in batch:
-        if row["status"] != "intent":
-            continue
-        operation = row["operation_id"]
-        if operation not in settled:
-            raise SeasonPaused("spring_planting_action_pending")
-        evidence = row["evidence"]
-        if evidence["tool"] == "farm_plant" and operation in completed:
-            if completed[operation].get("verified_by") != "observation":
-                raise SeasonPaused("spring_planting_effect_unverified")
-            args = evidence["arguments"]
-            target, seed = ref(args["target"]), args["seed_id"]
-            if target in planted or seed not in wanted:
-                raise SeasonPaused("spring_planting_batch_changed")
-            planted[target] = seed
-
-    count = Counter(planted.values())
-    if any(count[seed] > wanted[seed] for seed in count):
-        raise SeasonPaused("spring_planting_batch_changed")
     if not wanted:
         return None
 
