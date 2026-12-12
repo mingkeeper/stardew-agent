@@ -20,13 +20,15 @@ from mcp.client.stdio import stdio_client
 from ..season_community_center_flow import (
     INTRO_METRIC, INTRO_OBSERVATION_ADVANCED, SCROLL_METRIC, STORY_METRICS, make_community_center_decider,
 )
-from ..season_loop import TRANSPORT_ERRORS, SeasonLoop
+from ..season_loop import TRANSPORT_ERRORS, SeasonLoop, SeasonPaused
 from ..season_m1_willy import make_m1_willy_shopping_decider
+from ..season_m2_fishing import make_m2_fishing_decider
 from ..season_m2_host import make_m2_farm_decider
 from .contracts import (
-    M1_METRICS, PURCHASED_CROPS_METRIC, SPRING_5, SPRING_5_HARVEST_METRIC, SPRING_SHOPPING_SEEDS,
+    M1_METRICS, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, SPRING_5, SPRING_5_HARVEST_METRIC, SPRING_SHOPPING_SEEDS,
     InferredSeasonPlan, SeasonPlan, date_order, purchased_crops_check, spring5_harvest_check,
 )
+from .fishing_progress import catch_proof, fishing_operation_id
 from .progress import summarize_progress, unsupported_goal_metrics
 from .shopping_preview import preview_shopping
 from .willy_progress import willy_check
@@ -38,8 +40,9 @@ def _inference_schema() -> dict[str, Any]:
     schema = InferredSeasonPlan.model_json_schema()
     # 结构化推理使用封闭对象。未指定的种子键由推理返回 null，落盘时省略。
     seeds = sorted(SPRING_SHOPPING_SEEDS)
-    schema["required"].append("shopping")
-    schema["properties"]["shopping"].pop("default", None)
+    for field in ("shopping", "fishing"):
+        schema["required"].append(field)
+        schema["properties"][field].pop("default", None)
     schema["$defs"]["SpringShopping"]["properties"]["targets"] = {
         "type": "object",
         "properties": {seed: {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]} for seed in seeds},
@@ -81,6 +84,10 @@ budget 和 reserve_gold 是非负整数金币，禁止默认取 0。goal_id 指�
 仅在原文明确要求种下并浇湿同一轮新购春种，且填写了有效 shopping 时，另建目标使用 {PURCHASED_CROPS_METRIC} eq true。
 仅要求达到背包库存、只提到播种或只提到浇水时，不使用该指标。保留目标原有期限；不能推断需要续跑到春 5。
 种子、数量含糊或预算、保留金、期限任一未定时，shopping 填 null，并在 unrecognized 保留对应原文片段和未定项。
+只在攻略明确指定第一年春 2 至春 5 的某天去山湖，并说明要钓到多少条鱼时，建立独立 {MOUNTAIN_FISH_METRIC} gte 正整数目标。
+fishing 填该目标的 goal_id 和确切 outing_date，只有明确要求出货多余鱼获才将 ship_surplus 设为 true。
+抛竿次数不等于鱼获。日期、鱼获数量未定或仅给期限时，fishing 填 null，保留原文和未定参数。禁止推断购竿、补给花费、预算或出货授权。
+如果额外的返程、时间或留存限制不能由此计划表达，保留在 constraints 及 unrecognized，并省略 fishing。
 日期使用 Spring 1, Year 1 格式，季节为 Spring、Summer、Fall、Winter，每季 28 天。
 用已提供的游戏日期作相对日期的上下文。无法确定的日期用 null，不猜年份、数量、价格或 ID。
 不能具体核验或无法解释的内容，将对应原文片段保存在 unrecognized，不发明证据。
@@ -192,6 +199,28 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     story_ids = {goal.id for goal in plan.goals if any(check.metric in STORY_METRICS for check in goal.success)}
     if spring5 or purchased_crops:
         loop.decide = make_m2_farm_decider(m1)
+    booking = plan.fishing
+    fishing_goal = plan.fishing_goal
+    if booking is not None and fishing_goal is not None:
+        operation = fishing_operation_id(args.run_id, fishing_goal.id)
+        target = fishing_goal.success[0].value
+        fishing = make_m2_fishing_decider(
+            m1, operation_id=operation, outing_date=booking.outing_date, target_catches=target,
+            return_by=2200, return_reserve_minutes=240, finish_by=2400,
+            goal_id=fishing_goal.id, ship_surplus=booking.ship_surplus,
+        )
+
+        async def decide_fishing(state, plan, records, read):
+            action = await fishing(state, plan, records, read)
+            if action is None:
+                scoped = [row for row in records if (row.get("run_id"), row.get("save_id"), row.get("farmer_id"))
+                          == (args.run_id, state["save_key"], state["player"]["farmer_id"])]
+                count = sum(row["quantity"] for row in catch_proof(scoped, booking, operation))
+                if not fishing_goal.success[0].matches(count):
+                    raise SeasonPaused("m2_fishing_target_unmet")
+            return action
+
+        loop.decide = decide_fishing
     if story_ids:
         loop.decide = make_community_center_decider(loop.decide)
     owner = _control_owner(journal, args.run_id, fresh=fresh) if mode == "live" else None
@@ -220,6 +249,9 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     if execution["status"] == "completed":
         if spring5 and date_order(execution["game_date"]) < date_order(SPRING_5):
             execution = {**execution, "status": "paused", "reason": "legacy_m1_completed", "operation_id": None}
+        elif fishing_goal is not None and any(goal["id"] == fishing_goal.id and goal["evidence"] is None
+                                               for goal in progress["goals"]):
+            execution = {**execution, "status": "paused", "reason": "m2_fishing_target_unmet", "operation_id": None}
         elif story_ids and any(goal["id"] in story_ids and goal["evidence"] is None for goal in progress["goals"]):
             execution = {**execution, "status": "paused", "reason": "community_center_completion_unverified",
                          "operation_id": None}
@@ -228,6 +260,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         scope += "_shopping"
     if story_ids:
         scope = "community_center"
+    elif booking is not None:
+        scope = "mountain_fishing"
     elif spring5 and execution.get("reason") != "legacy_m1_completed":
         scope = "m2_farm"
     elif purchased_crops:

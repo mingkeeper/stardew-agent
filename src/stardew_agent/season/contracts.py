@@ -9,6 +9,7 @@ from pydantic import (
 
 from ..host_economy import _SPRING_SEEDS as SPRING_SHOPPING_SEEDS
 
+MOUNTAIN_FISH_METRIC = "mountain_lake_fish_caught"
 SPRING_5 = "Spring 5, Year 1"
 PURCHASED_CROPS_METRIC = "purchased_spring_crops_planted_and_watered"
 SPRING_5_HARVEST_METRIC = "spring_5_original_parsnips_harvested"
@@ -95,6 +96,16 @@ class SeasonGoal(BaseModel):
         ))
 
 
+class MountainFishing(BaseModel):
+    """One explicitly scheduled outing; shipping is independently authorized."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    goal_id: Identifier
+    outing_date: str
+    ship_surplus: bool
+
+
 class SpringShopping(BaseModel):
     """一轮春种采购的背包目标与消费上限。"""
 
@@ -124,6 +135,7 @@ class InferredSeasonPlan(BaseModel):
     constraints: list[Nonempty]
     unrecognized: list[Nonempty]
     shopping: SpringShopping | None = None
+    fishing: MountainFishing | None = None
 
     @property
     def shopping_deadline(self) -> str | None:
@@ -131,11 +143,17 @@ class InferredSeasonPlan(BaseModel):
             return None
         return next((goal.deadline for goal in self.goals if goal.id == self.shopping.goal_id), None)
 
+    @property
+    def fishing_goal(self) -> SeasonGoal | None:
+        return next((goal for goal in self.goals if self.fishing and goal.id == self.fishing.goal_id), None)
+
     @model_serializer(mode="wrap")
     def serialize_plan(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         document = handler(self)
         if self.shopping is None:
             document.pop("shopping", None)  # 旧 SQLite 日志按完整计划比对。
+        if self.fishing is None:
+            document.pop("fishing", None)
         return document
 
     @model_validator(mode="after")
@@ -157,6 +175,16 @@ class InferredSeasonPlan(BaseModel):
         deadline = self.shopping_deadline
         if self.shopping is not None and (deadline is None or date_order(deadline)[1] != _SEASONS.index("Spring")):
             raise ValueError("采购目标须引用具有明确春季期限的目标 ID")
+        if self.fishing is not None:
+            goal = self.fishing_goal
+            day = date_order(self.fishing.outing_date)
+            if (goal is None or len(goal.success) != 1 or goal.success[0].metric != MOUNTAIN_FISH_METRIC
+                    or goal.success[0].operator != "gte" or type(goal.success[0].value) is not int
+                    or goal.success[0].value <= 0):
+                raise ValueError("山湖行程须引用单独的正数鱼获下限目标")
+            if (not (1, 0, 2) <= day <= (1, 0, 5) or start and day < start or end and day > end
+                    or goal.deadline and day > date_order(goal.deadline)):
+                raise ValueError("山湖行程须在第一年春二至春五，且符合计划范围及目标期限")
         return self
 
 

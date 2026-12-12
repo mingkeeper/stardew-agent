@@ -6,9 +6,10 @@ from typing import Any
 from ..season_community_center_flow import STORY_METRICS
 from .community_center_progress import community_center_check, community_center_evidence
 from .contracts import (
-    PURCHASED_CROPS_METRIC, SPRING_5_HARVEST_METRIC, SeasonGoal, SeasonPlan, date_order,
+    MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, SPRING_5_HARVEST_METRIC, SeasonGoal, SeasonPlan, date_order,
     purchased_crops_check, spring5_harvest_check,
 )
+from .fishing_progress import fishing_progress
 from .harvest_progress import spring5_harvest_evidence
 from .purchased_crop_progress import purchased_crop_evidence
 from .shopping_progress import SHOPPING_METRIC_TYPES, shopping_evidence
@@ -39,6 +40,8 @@ def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
         unsupported = [metric for metric in unsupported if metric != PURCHASED_CROPS_METRIC]
     if all(map(community_center_check, goal.success)):
         unsupported = [metric for metric in unsupported if metric not in STORY_METRICS]
+    if plan.fishing is not None and goal.id == plan.fishing.goal_id:
+        unsupported = [metric for metric in unsupported if metric != MOUNTAIN_FISH_METRIC]
     if plan.shopping is None or goal.id != plan.shopping.goal_id:
         return unsupported
     return [metric for metric in unsupported if any(
@@ -64,6 +67,7 @@ def summarize_progress(
     willy_records = []
     harvest_records = []
     story_records = []
+    fishing_records = []
     story_goals = {goal.id for goal in plan.goals if all(map(community_center_check, goal.success))}
     harvest_goals = {goal.id for goal in plan.goals if any(map(spring5_harvest_check, goal.success))}
     willy_goals = {goal.id for goal in plan.goals if any(map(willy_check, goal.success))}
@@ -75,7 +79,7 @@ def summarize_progress(
         if plan.shopping is not None:
             shopping_records.append(record)
         status = record.get("status")
-        if status not in ("observed", "verified") and not (willy_goals or harvest_goals or story_goals):
+        if status not in ("observed", "verified") and not (willy_goals or harvest_goals or story_goals or plan.fishing is not None):
             continue
         record_date = record.get("game_date")
         operation_id = record.get("operation_id")
@@ -97,6 +101,8 @@ def summarize_progress(
             harvest_records.append(record)
         if story_goals:
             story_records.append(record)
+        if plan.fishing is not None:
+            fishing_records.append(record)
         if status not in ("observed", "verified"):
             continue
         evidence = record.get("evidence")
@@ -124,6 +130,14 @@ def summarize_progress(
         metrics = harvest["evidence"]["metrics"]
         for goal_id in harvest_goals:
             verified.setdefault(goal_id, []).append((date_order(harvest["game_date"]), {**harvest, "goal_id": goal_id}, metrics))
+    fishing = fish = None
+    fishing_goal = plan.fishing_goal
+    if plan.fishing is not None and fishing_goal is not None:
+        fishing, fish = fishing_progress(fishing_records, plan.fishing, fishing_goal, run_id)
+        if fish is not None:
+            metrics = fish["evidence"]["metrics"]
+            verified.setdefault(fishing_goal.id, []).append((date_order(fish["game_date"]), fish, metrics))
+            modes.add(_evidence_mode(fish, fish["evidence"]))
     goals = []
     next_deadlines = []
     for goal in sorted(plan.goals, key=lambda goal: goal.priority):
@@ -154,6 +168,7 @@ def summarize_progress(
             if all(
                 (check.metric not in SHOPPING_METRIC_TYPES or entry[1] is shopping)
                 and (check.metric != WILLY_ROD_METRIC or entry[1] is received)
+                and (check.metric != MOUNTAIN_FISH_METRIC or entry[1] is fish)
                 and (check.metric not in STORY_METRICS or entry[1] is story)
                 and (check.metric != PURCHASED_CROPS_METRIC or entry[1] is planted)
                 and (check.metric != SPRING_5_HARVEST_METRIC or harvest is not None
@@ -191,6 +206,8 @@ def summarize_progress(
         "constraints": plan.constraints,
         "unrecognized": plan.unrecognized,
     }
+    if fishing is not None:
+        result["fishing"] = fishing
     if plan.shopping is not None:
         due = plan.shopping_deadline
         status = "overdue" if today is not None and due is not None and today > date_order(due) else "pending"
