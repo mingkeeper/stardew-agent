@@ -10,7 +10,9 @@ import pytest
 from mcp import StdioServerParameters
 
 from stardew_agent.season import cli
-from stardew_agent.season.contracts import MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC
+from stardew_agent.season.contracts import (
+    FISH_INCOME_POSITIVE_METRIC, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC,
+)
 from stardew_agent.season_loop import SeasonLoop
 
 from test_season_preflight import original_guide_plan, spring
@@ -18,11 +20,12 @@ from test_season_preflight import original_guide_plan, spring
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
-@pytest.mark.parametrize("mode", ["original", "classic", "buy", "stock"])
+@pytest.mark.parametrize("mode", ["original", "current_original", "classic", "buy", "stock"])
 def test_preflight_before_formal_cli_writes(tmp_path, monkeypatch, capsys, mode):
     original = original_guide_plan().model_dump()
     source = original.pop("source_text")
-    explicit = mode != "original"
+    explicit = mode in {"classic", "buy", "stock"}
+    current_original = mode == "current_original"
     if explicit:
         source = source.replace("钓鱼赚钱", "春二去山湖至少钓一条鱼并留在背包")
         source += "\n在播种当天明确浇湿三种新购春种。"
@@ -43,6 +46,17 @@ def test_preflight_before_formal_cli_writes(tmp_path, monkeypatch, capsys, mode)
         }
         if mode != "classic":
             original["shopping"]["minimum_mode"] = mode
+    elif current_original:
+        goals = {goal["id"]: goal for goal in original["goals"]}
+        goals["catch_income"].update(deadline=None, success=[{
+            "metric": FISH_INCOME_POSITIVE_METRIC, "operator": "eq", "value": True,
+        }])
+        goals["stock"]["success"][0]["metric"] = "shopping_targets_met"
+        goals["purchased_crops"]["success"][0]["metric"] = PURCHASED_PLANTING_METRIC
+        original["fishing_income"] = [{"goal_id": "catch_income", "outing_date": spring(2)}]
+        original["shopping"] = {"goal_id": "stock", "targets": {"(O)473": 1, "(O)474": 1, "(O)475": 1},
+                                "budget": None, "reserve_gold": None, "minimum_mode": "buy"}
+        original["unrecognized"].remove("春种预算和最低留款未定")
 
     model = tmp_path / "codex"
     model.write_text('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\nshift\ncat > "$0.prompt"\n'
@@ -65,8 +79,10 @@ def test_preflight_before_formal_cli_writes(tmp_path, monkeypatch, capsys, mode)
     preflight = json.loads(capsys.readouterr().out)
     expected_gap = {
         "date": spring(5 if explicit else 2), "goal_ids": ["materials" if explicit else "catch_income"],
-        "past_deadline": not explicit,
+        "past_deadline": mode == "original",
     }
+    if current_original:
+        expected_gap["date_basis"] = "outing_date"
     assert preflight["first_gap"] == expected_gap
     assert preflight["unrecognized"] == original["unrecognized"] and preflight["constraints"] == original["constraints"]
     assert len(preflight["goals"]) == len(compiled["goals"]) == 23
@@ -81,6 +97,9 @@ def test_preflight_before_formal_cli_writes(tmp_path, monkeypatch, capsys, mode)
         assert stages["shopping"].get("minimum_mode") == (None if mode == "classic" else mode)
         assert "purchased_crops" in stages["spring_farm"]["goal_ids"]
         assert "settlement_evidence" not in stages["fishing"]["runtime_reads"]
+    elif current_original:
+        assert by_id["stock"]["status"] == "runtime_check"
+        assert by_id["catch_income"]["inputs"] == [{"field": "fishing_income.ship_surplus", "source": "user_decision"}]
     else:
         assert by_id["catch_income"]["status"] == by_id["stock"]["status"] == "unsupported"
         current = deepcopy(compiled)
@@ -113,7 +132,7 @@ def test_preflight_before_formal_cli_writes(tmp_path, monkeypatch, capsys, mode)
     def parameters(backend, owner):
         assert backend == "fake" and owner is None and before_write
         return StdioServerParameters(command=sys.executable, args=[
-            str(FIXTURES / "season_stdio.py"), str(world), "0", "0", "spring_daily",
+            str(FIXTURES / "season_stdio.py"), str(world), "0", "0", "minimum_original" if current_original else "spring_daily",
         ])
 
     monkeypatch.setattr(cli, "SeasonLoop", InspectingLoop)
@@ -136,13 +155,16 @@ def test_preflight_before_formal_cli_writes(tmp_path, monkeypatch, capsys, mode)
     assert result["execution"]["scope"] == "community_center"
     assert result["season_completion"] == "not_evaluated"
     unsupported = {row["id"] for row in result["progress"]["goals"] if row["status"] == "unsupported"}
-    assert len(unsupported) == (8 if explicit else 11)
+    assert len(unsupported) == (8 if explicit else 9 if current_original else 11)
     assert {"materials", "reserve", "rounds"} <= unsupported
     assert result["progress"]["unrecognized"] == original["unrecognized"]
     writes = json.loads(world.read_text())["writes"]
-    assert sum(tool == "shop_buy" for tool, _ in writes) == (3 if explicit else 0)
+    assert sum(tool == "shop_buy" for tool, _ in writes) == (3 if explicit or current_original else 0)
     assert sum(tool == "fish_once" for tool, _ in writes) == int(explicit)
     rows = SeasonLoop(None, journal, run_id="preflight").records()
+    if current_original:
+        assert not any(tool == "farm_ship" for tool, _ in writes)
+        assert not any(row["metadata"].get("fishing_day") for row in rows)
     assert rows[0]["evidence"]["goals"] == compiled
     assert cli.main(run) == 0
     captured = capsys.readouterr()
