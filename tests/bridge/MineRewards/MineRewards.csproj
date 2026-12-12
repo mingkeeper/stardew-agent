@@ -7,6 +7,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
     <Reference Include="Stardew Valley" HintPath="$(GamePath)/Stardew Valley.dll" />
     <Reference Include="StardewValley.GameData" HintPath="$(GamePath)/StardewValley.GameData.dll" />
     <Reference Include="MonoGame.Framework" HintPath="$(GamePath)/MonoGame.Framework.dll" />
