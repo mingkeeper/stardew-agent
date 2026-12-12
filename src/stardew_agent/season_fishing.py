@@ -1,0 +1,135 @@
+"""One observed Mountain Lake cast with the original Bamboo Pole."""
+
+from collections.abc import Sequence
+from math import isfinite
+
+from .contracts import TileRef
+from .host_economy import _inventory, _mapping, _newer, _number, _rows
+from .season_loop import COMPLETED_ACTION_STATUSES, Data, PlannedAction, SeasonPaused
+
+_BAMBOO_POLE = "(T)BambooPole"
+_ROUTE = {
+    "FarmHouse": ("Farm",), "Farm": ("Backwoods", "BusStop"), "Backwoods": ("Mountain",),
+    "BusStop": ("Town",), "Beach": ("Town",), "SeedShop": ("Town",), "Town": ("Mountain",),
+}
+_MIN_CAST_ENERGY = 8  # Level-zero cast cost, https://stardewvalleywiki.com/Fishing#Energy
+
+
+def _observed_route(state: Data) -> PlannedAction:
+    location = state.get("map_id")
+    exits = _rows(state.get("exits")) or ()
+    for destination in _ROUTE.get(location, ()):
+        for row in exits:
+            target = _mapping(row.get("destination"))
+            if (row.get("available") is True and _mapping(row.get("target")).get("map_id") == location
+                    and target.get("map_id") == destination
+                    and all(_number(target.get(axis)) is not None for axis in ("x", "y"))):
+                return PlannedAction(None, "travel_to", {"target": dict(target)})
+    raise SeasonPaused("fishing_route_unavailable")
+
+
+def _require_rod_and_capacity(state: Data) -> int:
+    inventory = _inventory(state.get("inventory"))
+    if inventory is None:
+        raise SeasonPaused("fishing_inventory_unknown")
+    rod = inventory.find(_BAMBOO_POLE)
+    if rod is None:
+        raise SeasonPaused("fishing_rod_missing")
+    slots = {item.slot for item in inventory.items}
+    capacity = inventory.capacity
+    if not capacity or len(slots) != len(inventory.items) or any(slot is None or slot >= capacity for slot in slots):
+        raise SeasonPaused("fishing_inventory_unknown")
+    if rod.slot is None or rod.slot > 255 or rod.quantity != 1:
+        raise SeasonPaused("fishing_inventory_unknown")
+    if len(slots) == capacity:
+        raise SeasonPaused("fishing_inventory_full")
+    energy = _mapping(state.get("player")).get("energy")
+    if type(energy) not in {int, float} or not isfinite(energy):
+        raise SeasonPaused("fishing_energy_unknown")
+    if energy < _MIN_CAST_ENERGY:
+        raise SeasonPaused("fishing_energy_low")
+    return rod.slot
+
+
+def _tile_observed(state: Data, point: TileRef, flag: str) -> bool:
+    return any(all(row.get(key) == value for key, value in point.to_dict().items())
+               and all(row.get(field) is True for field in ("same_frame", "in_bounds", flag))
+               for row in _rows(state.get("tiles")) or ())
+
+
+def _verified_fish(intent: Data, after: Data, receipt: Data) -> bool:
+    before = intent["evidence"]["before"]
+    args = intent["evidence"]["arguments"]
+    details = _mapping(receipt.get("after"))
+    caught = _rows(details.get("items"))
+    landed = _mapping(details.get("landed"))
+    if (receipt.get("status") != "succeeded" or receipt.get("reason") not in {"fish_caught", "treasure_caught"}
+            or details.get("catch_kind") != "fish" or details.get("pending_items") not in (None, [])
+            or not all(receipt.get(key) == args.get(key) for key in ("operation_id", "session_id", "control_epoch"))
+            or not all(landed.get(axis) == args["target"][axis] for axis in ("x", "y"))
+            or not _newer(before, after) or caught is None or len(caught) != 1):
+        return False
+    item = caught[0]
+    item_id = item.get("item_id")
+    quality = _number(item.get("quality"))
+    quantity = _number(item.get("quantity"))
+    old_bag = _inventory(before.get("inventory"))
+    new_bag = _inventory(after.get("inventory"))
+    if (not isinstance(item_id, str) or not item_id or quality is None or not quantity
+            or old_bag is None or new_bag is None):
+        return False
+    old = old_bag.quantity_of(item_id, quality=quality)
+    new = new_bag.quantity_of(item_id, quality=quality)
+    return old is not None and new is not None and new - old == quantity
+
+
+def decide_mountain_fishing(
+    state: Data, records: Sequence[Data], *, operation_id: str,
+    stand: TileRef, target: TileRef, cast_power: int, goal_id: str | None = None,
+) -> PlannedAction | None:
+    """Return one travel, stand or cast action, or finish once the fish is in the bag.
+
+    Supply the cast geometry and calibrated power. On Mountain, request both tiles in
+    one observe call. The bridge still checks the native landing. Reuse operation_id
+    for this cast across resumes. This policy leaves any sale to its caller.
+    """
+    if (not operation_id or stand.map_id != "Mountain" or target.map_id != "Mountain" or stand == target
+            or any(_number(value) is None for value in (stand.x, stand.y, target.x, target.y))
+            or (stand.x != target.x and stand.y != target.y)
+            or _number(cast_power) is None or not 10 <= cast_power <= 100):
+        raise ValueError("山湖抛竿需要同轴的山湖站位和水格、有效力度与单竿编号")
+
+    intent = next((row for row in records if row["status"] == "intent"
+                   and row["evidence"].get("tool") == "fish_once"
+                   and _mapping(row.get("metadata")).get("mountain_cast") == operation_id), None)
+    if intent is not None:
+        args = intent["evidence"]["arguments"]
+        if (args.get("target") != target.to_dict() or args.get("cast_power") != cast_power
+                or (args.get("stand_x"), args.get("stand_y")) != (stand.x, stand.y)):
+            raise SeasonPaused("fishing_cast_changed")
+        op = intent["operation_id"]
+        relevant = [row for row in records if row["operation_id"] == op]
+        receipt = next((row["evidence"]["receipt"] for row in reversed(relevant) if row["status"] == "receipt"), {})
+        done = next((row for row in reversed(relevant) if row["status"] in COMPLETED_ACTION_STATUSES), None)
+        if done is None:
+            raise SeasonPaused("fishing_cast_pending")
+        if not _verified_fish(intent, done["evidence"]["after"], receipt):
+            raise SeasonPaused("fishing_catch_unverified")
+        return None
+
+    rod_slot = _require_rod_and_capacity(state)
+    event = _mapping(_mapping(state.get("social")).get("event_state"))
+    if (state.get("menu") is not None or state.get("menu_state") or state.get("fishing")
+            or event.get("active") is True or event.get("controllable") is False):
+        raise SeasonPaused("fishing_player_busy")
+    if state.get("map_id") != "Mountain":
+        return _observed_route(state)
+    if not _tile_observed(state, stand, "walkable") or not _tile_observed(state, target, "fishable"):
+        raise SeasonPaused("fishing_spot_unverified")
+    player = _mapping(state.get("player"))
+    if any(player.get(axis) != value for axis, value in stand.to_dict().items()):
+        return PlannedAction(None, "move_to", {"target": stand.to_dict()})
+    return PlannedAction(goal_id, "fish_once", {
+        "stand_x": stand.x, "stand_y": stand.y, "target": target.to_dict(), "rod_slot": rod_slot,
+        "rod_id": _BAMBOO_POLE, "cast_power": cast_power, "bite_timeout_seconds": 45,
+    }, metadata={"mountain_cast": operation_id})
