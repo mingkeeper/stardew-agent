@@ -6,12 +6,14 @@ from ..season_fishing_income import _LIMITS
 from .community_center_progress import COMMUNITY_METRICS
 from .contracts import (
     FISH_INCOME_METRICS,
-    M1_METRICS, MINE_MATERIAL_METRICS, MINE_METRIC, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC,
+    M1_METRICS, MINE_MATERIAL_METRICS, MINE_METRIC, MOUNTAIN_FISH_METRIC, OPTIONAL_MINE_METRICS,
+    PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC,
     SPRING_5_HARVEST_METRIC, SPRING_12, SPRING_13, SPRING_13_STRAWBERRY_METRIC, SPRING_28, SPRING_FORAGING_METRIC,
     SUMMER_1, SUMMER_1_RELOAD_METRIC, GoalCheck, MountainFishingIncome, SeasonPlan, date_order, fishing_income_check,
     purchased_crops_check,
 )
 from .late_spring_host import STRAWBERRY_METRICS, strawberry_check
+from .optional_mine_host import RUNTIME_LIMITS, optional_mine_window
 from .progress import unsupported_goal_metrics
 from .shopping_progress import SHOPPING_METRIC_TYPES
 from .willy_progress import WILLY_ROD_METRIC
@@ -27,6 +29,7 @@ _STAGES = {
     "community_center": COMMUNITY_METRICS,
     "spring_foraging": {SPRING_FORAGING_METRIC},
     "mine": MINE_MATERIAL_METRICS | {MINE_METRIC},
+    "optional_mining": OPTIONAL_MINE_METRICS,
     "spring13_festival": {SPRING_13_STRAWBERRY_METRIC},
     "late_spring": STRAWBERRY_METRICS,
     "summer1_reload": {SUMMER_1_RELOAD_METRIC},
@@ -41,6 +44,7 @@ _RUNTIME_READS = {
     "community_center": ["story_availability", "event_evidence"],
     "spring_foraging": ["scroll_deciphering", "retained_inventory", "donation_evidence"],
     "mine": ["mine_access", "stamina", "visit_and_material_evidence"],
+    "optional_mining": ["mine_access", "observed_clock", "available_exits", "stamina", "pickaxe", "visit_and_material_evidence"],
     "spring_daily": ["crop_state", "overnight_and_settlement_evidence"],
     "spring13_festival": ["festival_availability", "shop_quotes", "same_night_planting_capacity"],
     "late_spring": ["original_batch", "crop_state", "harvest_evidence"],
@@ -117,6 +121,8 @@ def preflight_season(plan: SeasonPlan, *, game_date: str | None = None) -> dict[
 
     goals, dated, undated = [], [], []
     income_bookings = {booking.goal_id: booking for booking in plan.fishing_income or ()}
+    optional_mine = plan.authorized_optional_mining
+    window = optional_mine_window(optional_mine) if optional_mine is not None else None
     for goal in sorted(plan.goals, key=lambda item: item.priority):
         income = income_bookings.get(goal.id)
         unsupported = unsupported_goal_metrics(plan, goal)
@@ -131,6 +137,11 @@ def preflight_season(plan: SeasonPlan, *, game_date: str | None = None) -> dict[
             row["outing_date"] = income.outing_date if income else None
             row["runtime_inputs"] = [f"fishing_income.{key}" for key in _LIMITS
                                      if income is None or getattr(income, key) is None]
+        if window is not None and goal.id == window.goal_id:
+            row["runtime_inputs"] = [f"optional_mining.{key}" for key in RUNTIME_LIMITS if getattr(optional_mine, key) is None]
+            stage("optional_mining").update(game_date=window.game_date, source_clause=window.source_clause)
+        elif plan.optional_mining is not None and goal.id == plan.optional_mining.goal_id:
+            row["optional_mining_reason"] = "window_conflict" if optional_mine is not None else "source_binding_unverified"
         if status == "runtime_check":
             metrics = {check.metric for check in goal.success}
             for name, stage_metrics in _STAGES.items():
