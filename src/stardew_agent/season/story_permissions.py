@@ -80,6 +80,11 @@ def _day_available(state: Data, plan: SeasonPlan, records: list[Data], *, close_
                       for row in records)
         if outing["verified_catches"] < outing["target_catches"] or (shipped and outing["settlement"] is None):
             return False
+    for outing in progress.get("fishing_income", ()):
+        if day_index(outing["outing_date"]) > today:
+            future_outings.add(outing["goal_id"])
+        elif outing["status"] != "achieved":
+            return False
 
     for row in progress["goals"]:
         if row["id"] in stage_goals or row["status"] in _ACHIEVED:

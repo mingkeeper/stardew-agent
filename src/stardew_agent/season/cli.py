@@ -26,7 +26,7 @@ from ..season_community_wizard_flow import WIZARD_METRIC, make_community_center_
 from ..season_fishing import _observed_route
 from ..season_loop import TRANSPORT_ERRORS, SeasonLoop, SeasonPaused, day_index
 from ..season_m1_willy import make_m1_willy_shopping_decider
-from ..season_m2_fishing import FishingOuting, make_m2_fishing_decider, make_m2_fishing_itinerary_decider
+from ..season_m2_fishing import FishingIncomeOuting, FishingOuting, make_m2_fishing_decider, make_m2_fishing_itinerary_decider
 from ..season_m2_host import make_m2_farm_decider
 from ..season_mine_outing import make_mine_outing_policy, mine_outing_progress
 from ..season_spring_boundary import _sleep_intents, make_spring_boundary_decider
@@ -34,11 +34,13 @@ from ..season_spring_care import decide_spring_crop_day
 from ..season_spring_daily import make_spring_daily_decider
 from ..season_spring_foraging import make_spring_foraging_policy
 from .contracts import (
+    FISH_INCOME_METRIC, FISH_INCOME_POSITIVE_METRIC,
     M1_METRICS, MINE_COAL_METRIC, MINE_COPPER_METRIC, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC,
     SPRING_5, SPRING_5_HARVEST_METRIC, SPRING_13, SPRING_13_STRAWBERRY_METRIC, SPRING_28, SPRING_FORAGING_METRIC, SPRING_SHOPPING_SEEDS,
     STRAWBERRY_QUANTITY_METRIC, STRAWBERRY_ROUNDS_METRIC, SUMMER_1, SUMMER_1_RELOAD_METRIC,
     InferredSeasonPlan, SeasonPlan, date_order, purchased_crops_check, spring5_harvest_check,
 )
+from .fishing_income_progress import income_outing_settings
 from .fishing_progress import catch_proof, fishing_operation_id
 from .late_spring_host import make_late_spring_day_decider, spring28_inventory
 from .mine_host import make_first_mine_decider
@@ -60,7 +62,7 @@ def _inference_schema() -> dict[str, Any]:
     schema = InferredSeasonPlan.model_json_schema()
     # 结构化推理使用封闭对象。未指定的种子键由推理返回 null，落盘时省略。
     seeds = sorted(SPRING_SHOPPING_SEEDS)
-    for field in ("shopping", "fishing", "fishing_itinerary", "mining", "spring_daily_until", "spring13_festival",
+    for field in ("shopping", "fishing", "fishing_itinerary", "fishing_income", "mining", "spring_daily_until", "spring13_festival",
                   "late_spring_until", "summer_seed_reserve_gold", "summer1_reload_goal_id"):
         schema["required"].append(field)
         schema["properties"][field].pop("default", None)
@@ -132,6 +134,9 @@ fishing 填该目标的 goal_id 和确切 outing_date，只有明确要求出货
 如果明确安排第一年春 2 至春 4 的两个或三个不同日期，且每一天都明示山湖鱼获数量，改用 fishing_itinerary，每天用不同目标 ID 及该日独立的出货授权，fishing 填 null。
 多日数量不能拆分自累计目标、平均分配或沿用前一天。逐日日期或数量未定时，保留原文及未定参数，fishing 和 fishing_itinerary 均填 null。
 抛竿次数不等于鱼获。日期、鱼获数量未定或仅给期限时，fishing 填 null，保留原文和未定参数。禁止推断购竿、补给花费、预算或出货授权。
+原文明确要求靠钓鱼获得正收入、未指定金额时，另用 {FISH_INCOME_POSITIVE_METRIC} eq true。明示至少到账多少金时，另用 {FISH_INCOME_METRIC} gte 正整数。原文只要求钓到或留包时，沿用鱼获目标，不产生收入目标或出货授权。
+仅在明确第一年春二至春四的某个出钓日、山湖地点、开始时刻 start_at、返场截止 return_by、完成时刻 finish_by、返程预留分钟 return_reserve_minutes、最多抛竿数 max_casts，并明确允许出货余鱼与正常过夜结算时，添加对应 fishing_income 项。location 用 Mountain，时刻用游戏 HHMM，ship_surplus 填 true，goal_id 引用对应的独立收入目标。计划日期范围和明示的收入期限须涵盖次晨结算。
+缺任何条件时保留收入目标、原文和未定参数，fishing_income 填 null 或只保留其他完整日期，禁止用钱包差额、默认鱼获数量或默认出货许可补齐。不同日期的鱼获或收入各自独立，同一天有不能按单一行程表达的多个授权时保留未识别条件，不擅自拼合。
 如果额外的返程、时间或留存限制不能由此计划表达，保留在 constraints 及 unrecognized，并省略 fishing。
 日期使用 Spring 1, Year 1 格式，季节为 Spring、Summer、Fall、Winter，每季 28 天。
 用已提供的游戏日期作相对日期的上下文。无法确定的日期用 null，不猜年份、数量、价格或 ID。
@@ -254,17 +259,22 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     if spring5 or purchased_crops:
         loop.decide = make_m2_farm_decider(m1)
     bookings = plan.fishing_bookings
+    income_bookings = plan.fishing_income or ()
     fishing_ids = {booking.goal_id for booking in bookings}
-    if bookings:
-        targets = {goal.id: goal.success[0].value for goal in plan.goals if goal.id in fishing_ids}
+    if bookings or income_bookings:
+        goals = {goal.id: goal for goal in plan.goals}
         itinerary = plan.fishing_itinerary is not None
         outings = [FishingOuting(
             operation_id=fishing_operation_id(args.run_id, booking.goal_id, booking.outing_date if itinerary else None),
-            outing_date=booking.outing_date, target_catches=targets[booking.goal_id],
+            outing_date=booking.outing_date, target_catches=goals[booking.goal_id].success[0].value,
             return_by=2200, return_reserve_minutes=240, finish_by=2400,
             goal_id=booking.goal_id, ship_surplus=booking.ship_surplus,
         ) for booking in bookings]
-        if itinerary:
+        if income_bookings:
+            income_outings = [FishingIncomeOuting(**income_outing_settings(booking, goals[booking.goal_id], args.run_id))
+                              for booking in income_bookings]
+            fishing = make_m2_fishing_itinerary_decider(m1, outings=[*outings, *income_outings])
+        elif itinerary:
             fishing = make_m2_fishing_itinerary_decider(m1, outings=outings)
         else:
             single, = outings
@@ -294,7 +304,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         async def before_wizard(state, plan, records, read):
             if daily_until and not story_ids and day_index(state["game_date"]) > day_index(SPRING_5):
                 return None
-            if story_ids or spring5 or bookings or _early_phase_requested(
+            if story_ids or spring5 or bookings or income_bookings or _early_phase_requested(
                 state, plan, records, day_index(state["game_date"]),
             ):
                 return await prior(state, plan, records, read)
@@ -335,7 +345,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         bundle_prior = loop.decide
 
         async def before_bundle(state, plan, records, read):
-            if (wizard_ids or story_ids or mine_ids or spring5 or bookings or purchased_crops
+            if (wizard_ids or story_ids or mine_ids or spring5 or bookings or income_bookings or purchased_crops
                     or _early_phase_requested(state, plan, records, day_index(state["game_date"]))):
                 return await bundle_prior(state, plan, records, read)
             return None
@@ -433,6 +443,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         plan, records, run_id=args.run_id, save_id=first.get("save_id"), farmer_id=first.get("farmer_id"),
         game_date=execution["game_date"],
     )
+    income_statuses = {item["status"] for item in progress.get("fishing_income", ())}
     if summer:
         closeout = progress["spring_boundary"].get("spring_closeout", closeout)
     if execution["status"] == "completed":
@@ -451,6 +462,9 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         elif any(goal["id"] in fishing_ids and goal["evidence"] is None
                                                for goal in progress["goals"]):
             execution = {**execution, "status": "paused", "reason": "m2_fishing_target_unmet", "operation_id": None}
+        elif income_statuses - {"achieved"}:
+            reason = "fishing_income_target_unmet" if "unmet" in income_statuses else "fishing_income_unverified"
+            execution = {**execution, "status": "paused", "reason": reason, "operation_id": None}
         elif mine_ids and any(goal["id"] in mine_ids and goal["evidence"] is None for goal in progress["goals"]):
             execution = {**execution, "status": "paused", "reason": "mine_completion_unverified",
                          "operation_id": None}
@@ -490,6 +504,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         scope = "mine_outing"
     elif mine_ids:
         scope = "first_mine"
+    elif income_bookings:
+        scope = "mountain_fishing_income"
     elif bookings:
         scope = "mountain_fishing"
     elif spring5 and execution.get("reason") != "legacy_m1_completed":
