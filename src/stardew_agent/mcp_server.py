@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -14,14 +15,14 @@ from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
 from . import __version__
-from .backends import BRIDGES, DEFAULT_BRIDGE, create_backend
+from .backends import BRIDGES, DEFAULT_BRIDGE, AgentControlBackend, create_backend
 from .backends.agentcontrol import BRIDGE_ENV
 from .contracts import (
     ActionBackend, BackendError, CapabilityStatus, DoctorStatus, FISHING_COMMANDS, GameBackend,
     MINING_COMMANDS, SOCIAL_COMMANDS, SPECIAL_COMMANDS, TileRef, WRITE_COMMANDS,
     build_observation_envelope,
 )
-from .skills.farming import run_action, run_batch
+from .skills.farming import action_request, run_action, run_batch
 from .skills.fishing import FISHING_FIELDS, FISHING_TARGETS
 from .skills.homestead import BATCH_ACTIONS, HOMESTEAD_FIELDS, MENU_COMMANDS, TARGETLESS_COMMANDS
 from .skills.inventory import ECONOMY_FIELDS, ECONOMY_OPTIONAL_FIELDS
@@ -148,6 +149,14 @@ def _action_tool(name: str, description: str) -> types.Tool:
         },
         annotations=types.ToolAnnotations(readOnlyHint=False, idempotentHint=True),
     )
+
+
+SHOP_BUY_RECEIPT_TOOL = types.Tool(
+    name="shop_buy_receipt",
+    description="只查询原购种请求的回执，传入原 shop_buy 的完整参数。取得回执后重读钱包和库存核对结果。",
+    inputSchema=_action_tool("shop_buy", "").inputSchema,
+    annotations=types.ToolAnnotations(readOnlyHint=True, idempotentHint=True),
+)
 
 
 ACTION_TOOLS = (
@@ -319,7 +328,12 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
     config_error = None
     try:
         backend = create_backend(backend_name, bridge=bridge)
+        if isinstance(backend, AgentControlBackend) and (owner := os.getenv("STARDEW_MCP_CONTROL_OWNER")) is not None:
+            if re.fullmatch("[0-9a-f]{32}", owner) is None:
+                raise ValueError("STARDEW_MCP_CONTROL_OWNER 必须是 32 位小写十六进制控制标识")
+            backend.owner = owner
     except ValueError as error:
+        backend = None
         config_error = str(error)
     batch_plans: dict[tuple[str, str], str] = {}
     storage_plans = {}
@@ -341,7 +355,8 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
         return [*TOOLS, NPC_INFO_TOOL, FARM_SNAPSHOT_TOOL, *farm_details_tools, *social_tools(),
                 *(tool for tool in ACTION_TOOLS
                   if offers_fishing or tool.name not in STORAGE_FIELDS and tool.name not in {"farm_scythe", "chest_place"}),
-                *((*FISHING_TOOLS, *STORAGE_TOOLS, *MINING_TOOLS, *SPECIAL_TOOLS) if offers_fishing else ())]
+                *((SHOP_BUY_RECEIPT_TOOL, *FISHING_TOOLS, *STORAGE_TOOLS, *MINING_TOOLS, *SPECIAL_TOOLS)
+                  if offers_fishing else ())]
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
@@ -350,6 +365,15 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                 "backend": backend_name, "ok": False, "status": "config_invalid",
                 "message": config_error,
             }, is_error=name != "doctor")
+        if name == "shop_buy_receipt":
+            if not isinstance(backend, AgentControlBackend):
+                return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
+            request = action_request("shop_buy", arguments)
+            try:
+                receipt = await asyncio.to_thread(backend.action, request, poll=True)
+            except BackendError as error:
+                receipt = {"status": "unknown", "reason": error.reason, "operation_id": request.operation_id}
+            return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
         if name in STORAGE_WORKFLOWS:
             if not offers_fishing or not isinstance(backend, ActionBackend):
                 return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
