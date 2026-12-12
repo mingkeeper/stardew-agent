@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from .contracts import TileRef
 from .season.contracts import M1_METRICS, SeasonPlan
 from .season_loop import (
     COMPLETED_ACTION_STATUSES, Data, PlannedAction, ReadTool, SeasonPaused, crop_targets, day_index, quantity, ref,
@@ -28,6 +29,53 @@ def _distance(left: Data, right: Data) -> int:
 def _parsnip(tile: Data) -> bool:
     crop = tile.get("crop") or {}
     return crop.get("crop_id") in {"472", SEED} and crop.get("dead") is not True
+
+
+def _tillable(tile: Data) -> bool:
+    return (tile.get("tillable") is True and tile.get("has_hoe_dirt") is False
+            and tile.get("walkable") is True and tile.get("kind") != "obstacle" and not tile.get("obstacle"))
+
+
+async def _find_tile(read: ReadTool, targets: list[Data], condition) -> Data | None:
+    # observe accepts up to sixteen explicit coordinates per frame.
+    for i in range(0, len(targets), 16):
+        batch = targets[i:i + 16]
+        sample = (await read("observe", {"targets": batch}))["observation"]
+        scoped = {ref(tile): tile for tile in sample["tiles"] if tile.get("same_frame") is True}
+        for target in batch:
+            tile = scoped.get(ref(target), {})
+            if condition(tile):
+                return tile
+    return None
+
+
+async def _farm_ground(read: ReadTool, state: Data, blocked: set) -> Data | None:
+    candidates = []
+    cursor = None
+    for _ in range(32):
+        args = {"page_size": 256, **({"cursor": cursor} if cursor else {})}
+        page = await read("farm_snapshot", args)
+        candidates.extend(ref(tile).to_dict() for tile in page["tiles"]
+                          if tile.get("map_id") == state["map_id"] and tile.get("tillable") is True
+                          and ("farm_till", ref(tile)) not in blocked)
+        cursor = page.get("next_cursor")
+        if not cursor:
+            break
+    candidates.sort(key=lambda tile: _distance(tile, state["player"]))
+    return await _find_tile(read, candidates, _tillable)
+
+
+async def _water_source(read: ReadTool, state: Data, blocked: set) -> Data | None:
+    origin = state["player"]
+    stride = 3
+    reach = 54
+    x0, y0 = (origin[key] // stride * stride for key in ("x", "y"))
+    probes = (TileRef(state["map_id"], x, y)
+              for y in range(max(0, y0 - reach), y0 + reach + 1, stride)
+              for x in range(max(0, x0 - reach), x0 + reach + 1, stride))
+    targets = sorted((probe.to_dict() for probe in probes if ("farm_fill", probe) not in blocked),
+                     key=lambda tile: _distance(tile, origin))
+    return await _find_tile(read, targets, lambda tile: tile.get("water_source") is True)
 
 
 def _travel(state: Data, map_id: str, goal: str | None) -> PlannedAction:
@@ -140,6 +188,8 @@ async def decide_m1(state: Data, plan: SeasonPlan, records: list[Data],
                 source = next((tile for tile in tiles if tile.get("water_source") is True
                                and ("farm_fill", ref(tile)) not in blocked), None)
                 if source is None:
+                    source = await _water_source(read, state, blocked)
+                if source is None:
                     raise SeasonPaused("water_source_not_observed")
                 return tile_action(water_metric, "farm_fill", source)
             return tile_action(water_metric, "farm_water", dry)
@@ -147,8 +197,10 @@ async def decide_m1(state: Data, plan: SeasonPlan, records: list[Data],
             count = max(goals.get(PLANT, (None, 0))[1], goals.get(WATER, (None, 0))[1])
             empty = [tile for tile in tiles if not tile.get("crop") and tile.get("has_hoe_dirt") is True]
             if len(crops) + len(empty) < count:
-                ground = next((tile for tile in tiles if tile.get("tillable") is True and tile.get("has_hoe_dirt") is False
+                ground = next((tile for tile in tiles if _tillable(tile)
                                and ("farm_till", ref(tile)) not in blocked), None)
+                if ground is None:
+                    ground = await _farm_ground(read, state, blocked)
                 if ground:
                     return tile_action(PLANT, "farm_till", ground)
                 return _explore(state, records, tiles, goal_id(PLANT))
@@ -217,8 +269,10 @@ def _chest_action(state: Data, records: list[Data], tiles: list[Data], blocked: 
         ground = next((tile for tile in tiles if tile.get("walkable") is True and not tile.get("obstacle")
                        and not tile.get("has_hoe_dirt") and ref(tile) != ref(state["player"])
                        and ("chest_place", ref(tile)) not in blocked), None)
-        if slot is None or ground is None:
-            raise SeasonPaused("chest_or_placeable_tile_not_observed")
+        if slot is None:
+            raise SeasonPaused("crafted_chest_not_observed")
+        if ground is None:
+            return _explore(state, records, tiles, place_goal)
         return action(place_goal, "chest_place", {"target": ref(ground).to_dict(), "item_id": CHEST,
                                                  "source_slot": slot["slot"], "quality": slot["quality"]}, PLACE)
     if TRANSFER not in goals:

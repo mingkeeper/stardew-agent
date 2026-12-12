@@ -25,7 +25,7 @@ ReadTool = Callable[[str, Data], Awaitable[Data]]
 TRANSPORT_ERRORS = (OSError, McpError, EndOfStream, BrokenResourceError, ClosedResourceError)
 CONTROL_REASONS = {"player_takeover", "control_expired", "stopped", "stale_control", "control_busy"}
 BLOCKED_TILE_REASONS = {"unreachable", "out_of_bounds", "obstacle_mismatch", "tool_level_low", "occupied",
-                        "not_tillable", "placement_blocked"}
+                        "not_tillable", "placement_blocked", "not_water_source"}
 SAVING_REASONS = {"save_not_loaded", "sample_timeout", "player_unavailable"}
 COMPLETED_ACTION_STATUSES = {"observed", "verified"}
 
@@ -101,7 +101,7 @@ def _observed_effect(intent: Data, after: Data) -> bool:
     if tool == "move_to" and args.get("pickup"):
         old = quantity(before["inventory"]["items"], "(O)388")
         new = quantity(after["inventory"]["items"], "(O)388")
-        return isinstance(old, int) and isinstance(new, int) and new > old
+        return before["map_id"] == after["map_id"] and isinstance(old, int) and isinstance(new, int) and new > old
     if tool in {"move_to", "travel_to"}:
         return ref(after["player"]) == ref(target)
     if tool == "interact" and args["object_id"].startswith("starter_gift:"):
@@ -164,6 +164,24 @@ def _observed_effect(intent: Data, after: Data) -> bool:
 
 def _game_progress(state: Data) -> Data:
     return {key: state.get(key) for key in ("map_id", "player", "wallet", "inventory", "menu_state", "pickups")}
+
+
+def _source_matches(action: PlannedAction, state: Data) -> bool:
+    if action.tool not in {"chest_place", "chest_transfer"}:
+        return True
+    args = action.arguments
+    items = state["inventory"]["items"]
+    if action.tool == "chest_transfer":
+        menu = state.get("menu_state") or {}
+        container = menu.get("container") or {}
+        if menu.get("id") != args["menu_id"] or container.get("target") != args["target"]:
+            return False
+        if args["direction"] == "withdraw":
+            items = container["items"]
+    return any(item["slot"] == args["source_slot"] and item["item_id"] == args["item_id"]
+               and item["quality"] == args["quality"] and type(item.get("quantity")) is int
+               and item["quantity"] >= args.get("quantity", 1)
+               for item in items)
 
 
 def _metrics(intent: Data, state: Data, records: list[Data]) -> Data:
@@ -329,6 +347,36 @@ class SeasonLoop:
             if current["seq"] <= previous["seq"]:
                 raise SeasonPaused("stale_observation")
 
+    async def _recover_purchase(self, intent: Data, state: Data) -> tuple[Data, Data]:
+        before = intent["evidence"]["before"]
+        args = intent["evidence"]["arguments"]
+        self._guard(before, state)
+        for attempt in range(6):
+            receipt = await self._call("shop_buy_receipt", dict(args))
+            if not all(receipt.get(key) == args[key] for key in ("operation_id", "session_id", "control_epoch")):
+                raise SeasonPaused("receipt_mismatch")
+            if receipt.get("status") != "running" or attempt == 5:
+                break
+            await asyncio.sleep(self.observe_interval)
+            observed = await self._observe()
+            self._guard(state, observed)
+            state = observed
+        if receipt.get("status") != "succeeded":
+            raise SeasonPaused("effect_unverified")
+        observed = await self._observe()
+        self._guard(state, observed)
+        reported_before, reported_after = receipt.get("before") or {}, receipt.get("after") or {}
+        old_stock, new_stock = reported_before.get("inventory"), reported_after.get("inventory")
+        if (reported_before.get("wallet") != before.get("wallet")
+                or reported_after.get("wallet") != observed.get("wallet")
+                or reported_after.get("quantity") != args["quantity"]
+                or reported_after.get("unit_price") != args["expected_unit_price"]
+                or reported_after.get("total") != args["quantity"] * args["expected_unit_price"]
+                or type(old_stock) is not int or type(new_stock) is not int
+                or new_stock - old_stock != args["quantity"]):
+            raise SeasonPaused("effect_unverified")
+        return receipt, observed
+
     async def _targeted(self, state: Data, targets: list[Data], *, overnight: bool = False) -> Data:
         missing = list({ref(target): target for target in targets
                         if target["map_id"] == state["map_id"] and not tile_at(state, target)}.values())
@@ -350,10 +398,11 @@ class SeasonLoop:
         if receipt and receipt.get("reason") in CONTROL_REASONS and not resume:
             raise SeasonPaused(receipt["reason"])
         gift = tool == "interact" and details["arguments"]["object_id"].startswith("starter_gift:")
+        pickup = tool == "move_to" and bool(details["arguments"].get("pickup"))
         wait = overnight and (receipt is None or receipt.get("status") in {"unknown", "succeeded"})
-        if wait or gift:
-            for _ in range(100 if overnight else 12):
-                if _observed_effect(intent, state):
+        if wait or gift or pickup:
+            for _ in range(100 if overnight else 24):
+                if _observed_effect(intent, state) and (not gift or state.get("menu") is not None):
                     break
                 await asyncio.sleep(self.observe_interval)
                 try:
@@ -371,6 +420,20 @@ class SeasonLoop:
         proved = _observed_effect(intent, state)
         receipted = receipt is not None and receipt.get("status") == "succeeded"
         reason = receipt.get("reason") if receipt else None
+        temporarily_blocked = (
+            reason == "player_busy" and tool in {"travel_to", "farm_till", "farm_plant", "farm_water",
+                                                  "farm_clear", "farm_fill", "move_to", "farm_sleep"}
+            or reason in {"source_changed", "slot_changed", "stale_menu"}
+            and tool in {"chest_place", "chest_transfer"}
+        )
+        if receipt and receipt.get("status") == "failed" and temporarily_blocked:
+            retries = sum(row["status"] == "deferred" and row["game_date"] == state["game_date"]
+                          and row["evidence"]["tool"] == tool for row in records)
+            if retries >= 12:
+                raise SeasonPaused(reason)
+            self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=reason)
+            await asyncio.sleep(self.observe_interval)
+            return state
         if (receipt and receipt.get("status") == "failed" and reason in BLOCKED_TILE_REASONS
                 and target and tool in {"farm_clear", "farm_till", "farm_fill", "move_to", "chest_place"}):
             self._append(records, state, "blocked", intent=intent, after=state, reason=reason,
@@ -423,8 +486,10 @@ class SeasonLoop:
                     pending = next(row for row in reversed(records)
                                    if row["status"] == "intent" and row["operation_id"] == last["operation_id"])
                     anchor = pending["evidence"]["before"]
-                    # Future receipt lookup must validate the current context before reconciling the pending intent.
                     receipt = last["evidence"].get("receipt")
+                    if pending["evidence"]["tool"] == "shop_buy":
+                        receipt, state = await self._recover_purchase(pending, state)
+                        self._append(records, state, "receipt", intent=pending, receipt=receipt, source="shop_buy_receipt")
                     state = await self._finish_intent(records, pending, state, receipt, resume=resume_control)
                     verified = state
                     state = await self._observe()
@@ -461,6 +526,8 @@ class SeasonLoop:
                 observed = await self._observe()
                 self._guard(state, observed)
                 state = await self._targeted(observed, crop_targets(records) + ([target] if target else []))
+                if not _source_matches(action, state):
+                    continue
                 args = {**action.arguments, "operation_id": uuid4().hex,
                         "session_id": state["session_id"], "control_epoch": state["control_epoch"]}
                 anchor = state
