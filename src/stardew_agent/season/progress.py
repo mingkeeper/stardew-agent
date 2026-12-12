@@ -3,7 +3,8 @@
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from .contracts import SeasonPlan, date_order
+from .contracts import SeasonGoal, SeasonPlan, date_order
+from .shopping_progress import SHOPPING_METRIC_TYPES, shopping_evidence
 
 _SPRING_2 = "Spring 2, Year 1"
 _SPRING_2_METRICS = {"spring_2_reached", "spring_2_parsnip_tiles_watered"}
@@ -16,6 +17,15 @@ def _evidence_mode(record: Mapping[str, Any], evidence: Mapping[str, Any]) -> st
     if record.get("mode") == "live" and isinstance(ref, str) and ref.strip():
         return "live"
     return "unverified"
+
+
+def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
+    unsupported = goal.unsupported_metrics
+    if plan.shopping is None or goal.id != plan.shopping.goal_id:
+        return unsupported
+    return [metric for metric in unsupported if any(
+        check.metric == metric and type(check.value) is not SHOPPING_METRIC_TYPES.get(metric) for check in goal.success
+    )]
 
 
 def summarize_progress(
@@ -32,11 +42,14 @@ def summarize_progress(
     start = date_order(plan.start_date) if plan.start_date is not None else None
     verified = {}
     modes: set[str] = set()
+    shopping_records = []
     for record in records:
         if not all(scope.values()):
             raise ValueError("读取执行记录需要运行、存档和农夫标识")
         if any(record.get(key) != value for key, value in scope.items()):
             continue
+        if plan.shopping is not None:
+            shopping_records.append(record)
         status = record.get("status")
         if status not in ("observed", "verified"):
             continue
@@ -69,16 +82,22 @@ def summarize_progress(
         modes.add(_evidence_mode(record, evidence))
         verified.setdefault(goal_id, []).append((date, record, metrics))
 
+    shopping = shopping_evidence(plan, shopping_records, game_date)
+    if shopping is not None:
+        metrics = shopping["evidence"]["metrics"]
+        verified.setdefault(shopping["goal_id"], []).append((date_order(shopping["game_date"]), shopping, metrics))
+        modes.add(_evidence_mode(shopping, shopping["evidence"]))
     goals = []
     next_deadlines = []
     for goal in sorted(plan.goals, key=lambda goal: goal.priority):
         deadline = date_order(goal.deadline) if goal.deadline is not None else None
-        unsupported = goal.unsupported_metrics
+        unsupported = unsupported_goal_metrics(plan, goal)
         # 同一条后态记录必须满足全部条件，避免跨日拼接成虚假的成功。
         matches = [
             entry for entry in verified.get(goal.id, ())
             if all(
-                (check.metric not in _SPRING_2_METRICS or entry[1]["game_date"] == _SPRING_2)
+                (check.metric not in SHOPPING_METRIC_TYPES or entry[1] is shopping)
+                and (check.metric not in _SPRING_2_METRICS or entry[1]["game_date"] == _SPRING_2)
                 and check.matches(entry[2].get(check.metric)) for check in goal.success
             )
         ]
@@ -96,7 +115,7 @@ def summarize_progress(
                 next_deadlines.append(goal.deadline)
         goals.append({**goal.model_dump(), "status": status, "evidence": evidence, "unsupported_metrics": unsupported})
 
-    return {
+    result = {
         **scope,
         "game_date": game_date,
         "evidence_mode": "mixed" if len(modes) > 1 else next(iter(modes), "unverified"),
@@ -108,3 +127,9 @@ def summarize_progress(
         "constraints": plan.constraints,
         "unrecognized": plan.unrecognized,
     }
+    if plan.shopping is not None:
+        due = plan.shopping_deadline
+        status = "overdue" if today is not None and due is not None and today > date_order(due) else "pending"
+        result["shopping"] = {"goal_id": plan.shopping.goal_id,
+                              "status": "achieved" if shopping is not None else status, "evidence": shopping}
+    return result

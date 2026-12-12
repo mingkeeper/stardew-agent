@@ -56,7 +56,7 @@ def test_full_spring_plan_resumes_m1_without_losing_later_goals(tmp_path, monkey
     source = tmp_path / "strategy.txt"
     source.write_text(
         "第一年春 1 只领一次礼盒，播 15 格防风草并浇透。采木制箱、放置并存取一次，正常上床过夜。\n"
-        "春 2 给昨天的地浇一格，再读信领竹竿；春 4 之前买花椰菜、马铃薯和青豆种子。\n"
+        "春 2 给昨天的地浇一格，再读信领竹竿。用初始的500金购买一些土豆种子和少量花椰菜、青豆种子。\n"
         "春 13 买草莓，春末收两轮，夏 1 重载核对存档。每种作物留一份。\n",
         encoding="utf-8",
     )
@@ -83,7 +83,7 @@ def test_full_spring_plan_resumes_m1_without_losing_later_goals(tmp_path, monkey
         inputs.append(text)
         return SeasonPlan.model_validate({
             "source_text": text, "start_date": DAY_ONE, "end_date": SUMMER_ONE,
-            "constraints": ["每种作物留一份"], "unrecognized": [], "goals": [
+            "constraints": ["每种作物留一份"], "unrecognized": ["一些土豆和少量花椰菜、青豆的数量未定"], "goals": [
                 {"id": name, "deadline": deadline, "priority": priority, "prerequisites": [], "alternatives": [],
                  "success": [{"metric": metric, "operator": "eq", "value": value}]}
                 for priority, (name, deadline, metric, value) in enumerate(early + later, 1)
@@ -118,6 +118,7 @@ def test_full_spring_plan_resumes_m1_without_losing_later_goals(tmp_path, monkey
     resumed = json.loads(capsys.readouterr().out)
     assert resumed["execution"] == {"status": "completed", "scope": "m1", "game_date": DAY_TWO}
     assert resumed["season_completion"] == "not_evaluated"
+    assert "shopping" not in resumed["progress"]
     assert resumed["progress"]["achieved"] == len(early)
     assert [goal["status"] for goal in resumed["progress"]["goals"]] == ["achieved"] * len(early) + ["unsupported"] * len(later)
     assert resumed["progress"]["goals"][0]["evidence"]["operation_id"] == first_operation
@@ -142,7 +143,7 @@ def test_run_shops_after_watering_and_recovers_paid_purchase(tmp_path, monkeypat
     potato = "(O)475"
     document = plan_for("春 1 播种，春 2 浇水后把背包马铃薯种子补到 2 颗。", "parsnip_tiles_planted", 1).model_dump()
     document["end_date"] = DAY_TWO
-    document["goals"][1].update(deadline=DAY_TWO, success=[{"metric": "unsupported_potato_stock", "operator": "gte", "value": 2}])
+    document["goals"][1].update(deadline=DAY_TWO, success=[{"metric": "shopping_targets_met", "operator": "eq", "value": True}])
     document["goals"].append({**document["goals"][0], "id": "water", "deadline": DAY_TWO, "success": [
         {"metric": "spring_2_parsnip_tiles_watered", "operator": "gte", "value": 1},
     ]})
@@ -172,6 +173,9 @@ def test_run_shops_after_watering_and_recovers_paid_purchase(tmp_path, monkeypat
     assert report["execution"]["status"] == ("completed" if exit_code == 0 else "paused")
     assert report["season_completion"] == "not_evaluated"
     assert next(goal["status"] for goal in report["progress"]["goals"] if goal["id"] == "water") == "achieved"
+    assert next(goal["status"] for goal in report["progress"]["goals"] if goal["id"] == "other") == (
+        "achieved" if exit_code == 0 else "pending"
+    )
     if exit_code == 3:
         assert report["execution"]["reason"] == "purchase_targets_unmet"
         assert cli.main(args) == 3
@@ -189,6 +193,12 @@ def test_run_shops_after_watering_and_recovers_paid_purchase(tmp_path, monkeypat
     purchase_intents = [row for row in rows if row["status"] == "intent" and row["evidence"]["tool"] == "shop_buy"]
     assert len(purchase_intents) == 1
     assert purchase_intents[0]["metadata"]["purchase_round"]["operation_id"] == "spring-shop:shopping:other"
+    plan.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+    records = tmp_path / "journal.jsonl"
+    records.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    assert cli.main(["progress", str(plan), "--records", str(records), "--run-id", "spring-shop",
+                     "--save-id", "fixture-save", "--farmer-id", "fixture-farmer", "--game-date", DAY_TWO]) == 0
+    assert json.loads(capsys.readouterr().out) == report["progress"]
 
 
 def test_live_owner_is_private_and_scoped_to_run(tmp_path, monkeypatch, capsys):
