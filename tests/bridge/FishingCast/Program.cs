@@ -6,6 +6,7 @@ using System.Runtime.Loader;
 using System.Text.Json;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Content;
 using Netcode;
 using StardewValley;
 using StardewValley.Buffs;
@@ -13,8 +14,8 @@ using StardewValley.Inventories;
 using StardewValley.Network;
 using StardewValley.Tools;
 
-if (args.Length != 2)
-    throw new ArgumentException("Expected the game assembly directory and AgentControl.dll path.");
+if (args.Length is not (2 or 3))
+    throw new ArgumentException("Expected the game assembly directory, AgentControl.dll path and optional Content directory.");
 AssemblyLoadContext.Default.Resolving += (_, name) =>
 {
     string path = Path.Combine(args[0], name.Name + ".dll");
@@ -47,6 +48,42 @@ var mod = Assembly.LoadFrom(args[1]);
 var profile = mod.GetType("AgentControl.FishingController")!
     .GetMethod("DescribeFullCast", BindingFlags.Static | BindingFlags.NonPublic)!;
 var nativeTile = typeof(FishingRod).GetMethod("calculateBobberTile", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+if (args.Length == 3)
+{
+    using var content = new ContentManager(new EmptyServices(), Path.GetFullPath(args[2]));
+    var town = new GameLocation { map = content.Load<xTile.Map>("Maps/Town") };
+    var mountain = new GameLocation { map = content.Load<xTile.Map>("Maps/Mountain") };
+    town.updateWarps();
+    var exits = town.warps.Where(warp => warp.TargetName == "Mountain" && !warp.npcOnly.Value)
+        .Select(warp => new
+        {
+            target = new { map_id = "Town", x = warp.X, y = warp.Y },
+            destination = new { map_id = "Mountain", x = warp.TargetX, y = warp.TargetY },
+            available = town.isCollidingWithWarp(
+                new Rectangle(warp.X * 64 + 16, warp.Y * 64 + 16, 32, 32), farmer)?.TargetName == warp.TargetName,
+        }).ToArray();
+    Require(exits.Length > 0, "Town asset does not have a player warp into Mountain.");
+    var entry = exits.First(exit => exit.available).destination;
+    var stand = new Point(entry.x * 64 + 32, entry.y * 64 + 32);
+    Set(typeof(Character), farmer, "cachedStandingPixel", stand);
+    var layer = mountain.map.GetLayer("Back") ?? throw new InvalidOperationException("Mountain has no Back layer.");
+    var tiles = from y in Enumerable.Range(0, layer.LayerHeight)
+                from x in Enumerable.Range(0, layer.LayerWidth)
+                select new
+                {
+                    map_id = "Mountain", x, y, in_bounds = true,
+                    walkable = mountain.isTilePassable(new Vector2(x, y)),
+                    fishable = mountain.isTileFishable(x, y),
+                };
+    Console.WriteLine(JsonSerializer.Serialize(new
+    {
+        exits, tiles, entry,
+        full_cast = profile.Invoke(null, new object[] { rod, farmer }),
+        game_version = typeof(FishingRod).Assembly.GetName().Version?.ToString(),
+    }));
+    return;
+}
 
 // Only skip the update's visual setup, stopping exactly after vanilla sets the bobber position.
 var harmony = new Harmony("stardew-agent.headless-fishing-cast");
@@ -113,4 +150,9 @@ static class Headless
     internal sealed class DrawingBoundary : Exception { }
     public static bool Skip() => false;
     public static void StopBeforeDrawing() => throw new DrawingBoundary();
+}
+
+sealed class EmptyServices : IServiceProvider
+{
+    public object? GetService(Type serviceType) => null;
 }
