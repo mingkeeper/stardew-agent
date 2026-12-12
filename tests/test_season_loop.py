@@ -433,3 +433,62 @@ async def test_no_progress_stops_same_action(tmp_path):
     assert (await loop.run(GOALS))["reason"] == "no_progress"
     assert (await loop.run(GOALS))["reason"] == "no_progress"
     assert len(world.writes) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("restart", [False, True])
+async def test_native_wood_move_waits_for_backpack_evidence(tmp_path, restart):
+    world = World()
+    target = TILE if not restart else {**TILE, "x": 1}
+    world.state["tiles"][0].update(target)
+    drop_id = "40e2a622-7d15-4a66-8ebc-18b3bd6449b1"
+    wood = {"slot": 0, "item_id": "(O)388", "quantity": 3}
+    world.state["inventory"]["items"] = [wood]
+    world.state["pickups"] = [{"id": drop_id, "item_id": wood["item_id"], "quantity": 5, "target": target}]
+    arrival_seq = None
+    pickup_seq = None
+
+    def arrive(tool, args):
+        nonlocal arrival_seq, pickup_seq
+        world.state["player"].update(target)
+        arrival_seq = world.state["seq"] + 1
+        if not restart:
+            pickup_seq = arrival_seq + 2
+
+    async def call(tool, args):
+        if tool == "observe" and world.state["seq"] + 1 == pickup_seq:
+            wood["quantity"] += 5
+            world.state["pickups"] = []
+        return await world.call(tool, args)
+
+    async def decide(state, goals, records, read):
+        if any(row["status"] == "verified" for row in records):
+            return None
+        return PlannedAction("wood", "move_to", {"target": target}, metadata={"native_wood_drop": drop_id})
+
+    world.apply = arrive
+    path = tmp_path / "run.sqlite"
+    loop = SeasonLoop(call, path, run_id="run", decide=decide, observe_interval=0)
+    result = await loop.run(GOALS)
+    if restart:
+        assert (result["status"], result["reason"]) == ("paused", "effect_unverified")
+        assert [row["status"] for row in loop.records()] == ["started", "intent", "receipt", "paused"]
+        assert world.state["seq"] == arrival_seq + 24
+        pickup_seq = world.state["seq"] + 2
+        loop = SeasonLoop(call, path, run_id="run", decide=decide, observe_interval=0)
+        result = await loop.run(GOALS)
+
+    assert result["status"] == "completed"
+    (tool, args), = world.writes
+    assert tool == "move_to"
+    assert {"native_wood_drop", "pickup"}.isdisjoint(args)
+    intent, = (row for row in loop.records() if row["status"] == "intent")
+    verified, = (row for row in loop.records() if row["status"] == "verified")
+    assert verified["operation_id"] == intent["operation_id"] == args["operation_id"]
+    assert verified["metadata"]["native_wood_drop"] == drop_id
+    assert verified["evidence"]["tool"] == tool
+    assert verified["evidence"]["verified_by"] == "observation"
+    before, after = intent["evidence"]["before"], verified["evidence"]["after"]
+    assert before["inventory"]["items"][0]["quantity"] == 3
+    assert after["seq"] == pickup_seq > arrival_seq
+    assert after["inventory"]["items"][0]["quantity"] == 8

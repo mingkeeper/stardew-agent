@@ -98,7 +98,7 @@ def _observed_effect(intent: Data, after: Data) -> bool:
                 and (after.get("menu") == "ShippingMenu" or isinstance(time, int) and 600 <= time < 900))
     if tool in {"farm_settle", "menu_close"}:
         return (before.get("menu_state") or {}).get("id") == args["menu_id"] and after.get("menu") is None
-    if tool == "move_to" and args.get("pickup"):
+    if tool == "move_to" and (args.get("pickup") or intent.get("metadata", {}).get("native_wood_drop")):
         old = quantity(before["inventory"]["items"], "(O)388")
         new = quantity(after["inventory"]["items"], "(O)388")
         return before["map_id"] == after["map_id"] and isinstance(old, int) and isinstance(new, int) and new > old
@@ -398,7 +398,8 @@ class SeasonLoop:
         if receipt and receipt.get("reason") in CONTROL_REASONS and not resume:
             raise SeasonPaused(receipt["reason"])
         gift = tool == "interact" and details["arguments"]["object_id"].startswith("starter_gift:")
-        pickup = tool == "move_to" and bool(details["arguments"].get("pickup"))
+        native_wood_move = tool == "move_to" and bool(intent.get("metadata", {}).get("native_wood_drop"))
+        pickup = native_wood_move or (tool == "move_to" and bool(details["arguments"].get("pickup")))
         wait = overnight and (receipt is None or receipt.get("status") in {"unknown", "succeeded"})
         if wait or gift or pickup:
             for _ in range(100 if overnight else 24):
@@ -440,12 +441,12 @@ class SeasonLoop:
                          tool=tool, target=target)
             return state
         partial_clear = tool == "farm_clear" and receipt and receipt.get("status") == "partial" and reason == "obstacle_remains"
-        requires_postcondition = (gift or bool(details["arguments"].get("pickup"))
+        requires_postcondition = (gift or native_wood_move or bool(details["arguments"].get("pickup"))
                                   or tool in {"farm_till", "farm_plant", "farm_water", "farm_sleep",
                                               "farm_craft", "chest_place", "chest_transfer", "shop_buy"})
         progressed = proved or _game_progress(before) != _game_progress(state)
         if not proved and (not same_control or requires_postcondition or (not receipted and not partial_clear)):
-            if receipted and not progressed and not (overnight or gift):
+            if receipted and not progressed and not (overnight or gift or native_wood_move):
                 self._append(records, state, "no_progress", intent=intent, after=state)
                 raise SeasonPaused("no_progress")
             raise SeasonPaused("effect_unverified")
