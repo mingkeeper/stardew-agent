@@ -12,6 +12,7 @@ from .host_economy import _inventory, _mapping, _newer, _number, _rows
 from .season.contracts import SeasonPlan, date_order
 from .season_fishing import _clock_minutes
 from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, PlannedAction, SeasonLoop, SeasonPaused
+from .season_mine_route import mine_shortcut
 
 _COPPER = "(O)378"
 _COAL = "(O)382"
@@ -170,7 +171,9 @@ def _restore(records: list[Data], goal_id: str, settings: Data, latest: Data | N
     if not records:
         return ledger
     receipts = {row["operation_id"]: row for row in records if row["status"] == "receipt"}
-    completed = {row["operation_id"]: row for row in records if row["status"] in COMPLETED_ACTION_STATUSES}
+    # The executor's no-progress frame can still prove a broken shortcut node in the report.
+    completed = {row["operation_id"]: row for row in records if row["status"] in COMPLETED_ACTION_STATUSES
+                 or row["status"] == "no_progress" and "mine_shortcut" in row["metadata"]}
     for intent in records:
         if intent["status"] != "intent" or _MARKER not in intent["metadata"]:
             continue
@@ -229,9 +232,18 @@ def _mine_materials_policy(
     settings = {"required": required, "max_hits": max_hits, "finish_by": finish_by, "stamina_reserve": stamina_reserve}
     latest = None
     planned = None
+    planned_shortcut = None
+
+    def shortcut(state: Data, destination: Mapping, reserved_hits: int, ledger: _Ledger):
+        clock = _clock_minutes(state.get("game_time"))
+        return mine_shortcut(
+            state, destination, hit_budget=max_hits - ledger.hits - reserved_hits,
+            energy_budget=state["player"]["energy"] - stamina_reserve - 2 * reserved_hits,
+            action_budget=(deadline - clock) // _ACTION_MINUTES - 1, tried=ledger.tried,
+        )
 
     async def decide(state, _plan, records, _read):
-        nonlocal planned
+        nonlocal planned, planned_shortcut
         ledger = _restore(records, goal_id, settings)
         if ledger.pause:
             raise SeasonPaused(ledger.pause)
@@ -250,6 +262,8 @@ def _mine_materials_policy(
                      and _number(row.get("quantity")) and _number(row.get("chunk_count"))
                      and _number(row.get("quality")) is not None), None)
         extra = {}
+        metadata = {_MARKER: settings}
+        planned_shortcut = None
         tool, target = "mine_pickup", drop
         if target is None:
             tool = "mine_node"
@@ -268,10 +282,17 @@ def _mine_materials_policy(
             if candidate is None:
                 raise SeasonPaused("mine_materials_no_source")
             target, limit = candidate
-            extra["max_hits"] = min(budget, affordable, limit)
+            reserved_hits = min(budget, affordable, limit)
+            extra["max_hits"] = reserved_hits
+            candidate = shortcut(state, target, reserved_hits, ledger)
+            if candidate is not None:
+                planned_shortcut = (target, reserved_hits, ledger, candidate)
+                target = candidate.blocker
+                extra["max_hits"] = candidate.hits
+                metadata["mine_shortcut"] = candidate.estimate
         planned = (state, target, stock)
         return PlannedAction(goal_id, tool, {"visit_id": visit, "target_id": target["id"],
-                             "target": dict(target["target"]), **extra}, metadata={_MARKER: settings})
+                             "target": dict(target["target"]), **extra}, metadata=metadata)
 
     async def fenced_call(tool: str, args: Data):
         nonlocal latest
@@ -281,11 +302,17 @@ def _mine_materials_policy(
                 if (latest is None or not _newer(frame, latest) or _site(frame) != _site(latest)
                         or any(latest.get(key) != args[key] for key in ("session_id", "control_epoch"))):
                     raise SeasonPaused("mine_materials_context_changed")
-                _ready(latest, deadline, stamina_reserve, args.get("max_hits", 0))
+                _ready(latest, deadline, stamina_reserve, args.get("max_hits", 0) if planned_shortcut is None else 0)
                 if _stock(latest) != stock:
                     raise SeasonPaused("mine_materials_inventory_changed")
                 if target not in _targets(latest, tool):
                     raise SeasonPaused("mine_materials_source_changed")
+                if planned_shortcut is not None:
+                    destination, reserved_hits, ledger, proposed = planned_shortcut
+                    fresh = shortcut(latest, destination, reserved_hits, ledger)
+                    if (destination not in _targets(latest, tool) or fresh is None
+                            or (fresh.blocker, fresh.hits, fresh.pickaxe) != (proposed.blocker, proposed.hits, proposed.pickaxe)):
+                        raise SeasonPaused("mine_shortcut_changed")
             except SeasonPaused as error:
                 return {"status": "failed", "reason": str(error), "source": "mine_materials_preflight", **{
                     key: args[key] for key in ("operation_id", "session_id", "control_epoch")
