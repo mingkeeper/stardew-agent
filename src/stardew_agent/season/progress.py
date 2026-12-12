@@ -45,7 +45,7 @@ def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
         unsupported = [metric for metric in unsupported if metric != MINE_METRIC]
     if plan.mining is not None and goal.id == plan.mining.materials_goal_id:
         unsupported = [metric for metric in unsupported if metric not in MINE_MATERIAL_METRICS]
-    if plan.fishing is not None and goal.id == plan.fishing.goal_id:
+    if any(goal.id == booking.goal_id for booking in plan.fishing_bookings):
         unsupported = [metric for metric in unsupported if metric != MOUNTAIN_FISH_METRIC]
     if plan.shopping is None or goal.id != plan.shopping.goal_id:
         return unsupported
@@ -73,6 +73,8 @@ def summarize_progress(
     harvest_records = []
     story_records = []
     fishing_records = []
+    bookings = plan.fishing_bookings
+    itinerary = plan.fishing_itinerary is not None
     mine_records = []
     mine_goals = {goal.id for goal in plan.goals if first_mine_goal(goal)}
     story_goals = {goal.id for goal in plan.goals if community_center_goal(goal)}
@@ -86,7 +88,7 @@ def summarize_progress(
         if plan.shopping is not None:
             shopping_records.append(record)
         status = record.get("status")
-        if status not in ("observed", "verified") and not (willy_goals or harvest_goals or story_goals or mine_goals or plan.fishing is not None):
+        if status not in ("observed", "verified") and not (willy_goals or harvest_goals or story_goals or mine_goals or bookings):
             continue
         record_date = record.get("game_date")
         operation_id = record.get("operation_id")
@@ -110,7 +112,7 @@ def summarize_progress(
             story_records.append(record)
         if mine_goals:
             mine_records.append(record)
-        if plan.fishing is not None:
+        if bookings:
             fishing_records.append(record)
         if status not in ("observed", "verified"):
             continue
@@ -139,13 +141,19 @@ def summarize_progress(
         metrics = harvest["evidence"]["metrics"]
         for goal_id in harvest_goals:
             verified.setdefault(goal_id, []).append((date_order(harvest["game_date"]), {**harvest, "goal_id": goal_id}, metrics))
-    fishing = fish = None
-    fishing_goal = plan.fishing_goal
-    if plan.fishing is not None and fishing_goal is not None:
-        fishing, fish = fishing_progress(fishing_records, plan.fishing, fishing_goal, run_id)
+    fishing = []
+    fish_proofs = {}
+    fishing_dates = {}
+    goals_by_id = {goal.id: goal for goal in plan.goals}
+    for booking in bookings:
+        goal_id = booking.goal_id
+        outing, fish = fishing_progress(fishing_records, booking, goals_by_id[goal_id], run_id, itinerary=itinerary)
+        fishing.append(outing)
+        fishing_dates[goal_id] = booking.outing_date
         if fish is not None:
             metrics = fish["evidence"]["metrics"]
-            verified.setdefault(fishing_goal.id, []).append((date_order(fish["game_date"]), fish, metrics))
+            fish_proofs[goal_id] = fish
+            verified.setdefault(goal_id, []).append((date_order(fish["game_date"]), fish, metrics))
             modes.add(_evidence_mode(fish, fish["evidence"]))
     mine = first_mine_evidence(mine_records, mine_goals)
     if mine is not None:
@@ -163,7 +171,8 @@ def summarize_progress(
     goals = []
     next_deadlines = []
     for goal in sorted(plan.goals, key=lambda goal: goal.priority):
-        deadline = date_order(goal.deadline) if goal.deadline is not None else None
+        due = fishing_dates[goal.id] if itinerary and goal.id in fishing_dates else goal.deadline
+        deadline = date_order(due) if due is not None else None
         unsupported = unsupported_goal_metrics(plan, goal)
         willy = willy_evidence(goal.id, willy_records) if goal.id in willy_goals else None
         received = willy[1] if willy is not None and willy[0] else None
@@ -190,7 +199,7 @@ def summarize_progress(
             if all(
                 (check.metric not in SHOPPING_METRIC_TYPES or entry[1] is shopping)
                 and (check.metric != WILLY_ROD_METRIC or entry[1] is received)
-                and (check.metric != MOUNTAIN_FISH_METRIC or entry[1] is fish)
+                and (check.metric != MOUNTAIN_FISH_METRIC or entry[1] is fish_proofs.get(goal.id))
                 and (check.metric != MINE_METRIC or mine is not None and entry[1]["evidence"] is mine["evidence"])
                 and (check.metric not in MINE_MATERIAL_METRICS or entry[1] is materials)
                 and (check.metric not in COMMUNITY_METRICS or entry[1] is story)
@@ -214,8 +223,8 @@ def summarize_progress(
             status = "overdue"
         else:
             status = "pending"
-            if goal.deadline is not None:
-                next_deadlines.append(goal.deadline)
+            if due is not None:
+                next_deadlines.append(due)
         goals.append({**goal.model_dump(), "status": status, "evidence": evidence, "unsupported_metrics": unsupported})
 
     result = {
@@ -230,8 +239,10 @@ def summarize_progress(
         "constraints": plan.constraints,
         "unrecognized": plan.unrecognized,
     }
-    if fishing is not None:
-        result["fishing"] = fishing
+    if itinerary:
+        result["fishing_itinerary"] = fishing
+    elif fishing:
+        result["fishing"] = fishing[0]
     if mining is not None:
         result["mining"] = mining
     if plan.shopping is not None:

@@ -56,7 +56,7 @@ def make_first_mine_decider(farm: Decide, followup: Decide | None, *, harvest: b
                        if community_center_goal(goal) and any(check.metric == INTRO_METRIC for check in goal.success)]
         intro_ids = {goal.id for goal in intro_goals}
         opening_started = any(row["status"] == "intent" and row.get("goal_id") in intro_ids for row in scoped)
-        farm_pending = (not (started or opening_started) and (plan.fishing is not None
+        farm_pending = (not (started or opening_started) and (plan.fishing_bookings
                         or harvest and spring5_harvest_evidence(scoped) is None
                         or _early_phase_requested(state, plan, scoped, today)))
         if first_mine_evidence(scoped, goal_ids) is not None:

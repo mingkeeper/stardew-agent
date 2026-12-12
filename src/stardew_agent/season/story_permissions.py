@@ -6,7 +6,6 @@ from ..season_community_wizard_flow import WIZARD_METRIC
 from ..season_loop import COMPLETED_ACTION_STATUSES, WOOD_PICKUP_MISSED, Data, day_index
 from .community_center_progress import community_center_check
 from .contracts import SeasonPlan
-from .fishing_progress import fishing_operation_id
 from .progress import summarize_progress
 
 # A missed pickup ends the move for replanning without proving the requested pickup.
@@ -70,10 +69,13 @@ def _day_available(state: Data, plan: SeasonPlan, records: list[Data], *, close_
     if shopping is not None and shopping["status"] != "achieved":
         return False
 
-    fishing = plan.fishing
-    if fishing is not None and day_index(fishing.outing_date) <= today:
-        outing = progress["fishing"]
-        operation = fishing_operation_id(run_id, fishing.goal_id)
+    outings = progress.get("fishing_itinerary", [progress["fishing"]] if "fishing" in progress else [])
+    future_outings = set()
+    for outing in outings:
+        if day_index(outing["outing_date"]) > today:
+            future_outings.add(outing["goal_id"])
+            continue
+        operation = outing["operation_id"]
         shipped = any(row["status"] == "intent" and _mapping(row.get("metadata")).get("fishing_shipping") == operation
                       for row in records)
         if outing["verified_catches"] < outing["target_catches"] or (shipped and outing["settlement"] is None):
@@ -89,7 +91,7 @@ def _day_available(state: Data, plan: SeasonPlan, records: list[Data], *, close_
             if close_day and deadline is not None and day_index(deadline) <= today:
                 return False
             continue
-        if fishing is not None and row["id"] == fishing.goal_id and day_index(fishing.outing_date) > today:
+        if row["id"] in future_outings:
             continue
         wholly_unsupported = row["status"] == "unsupported" and all(
             check["metric"] in row["unsupported_metrics"] for check in row["success"]
