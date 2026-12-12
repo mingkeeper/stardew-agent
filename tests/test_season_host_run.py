@@ -6,6 +6,7 @@ import sys
 import sysconfig
 from pathlib import Path
 
+import pytest
 from mcp import StdioServerParameters
 
 from stardew_agent.season import cli
@@ -131,6 +132,63 @@ def test_full_spring_plan_resumes_m1_without_losing_later_goals(tmp_path, monkey
     assert rows[0]["evidence"]["goals"] == document
     assert not any((row.get("metadata") or {}).get("purchase_round") for row in rows)
     assert inputs == [source.read_text(encoding="utf-8")]
+
+
+@pytest.mark.parametrize(("budget", "reserve", "expected_count", "exit_code"), [
+    (120, 350, 2, 0), (70, 350, 1, 3), (300, 400, 1, 3),
+])
+def test_run_shops_after_watering_and_recovers_paid_purchase(tmp_path, monkeypatch, capsys,
+                                                            budget, reserve, expected_count, exit_code):
+    potato = "(O)475"
+    document = plan_for("春 1 播种，春 2 浇水后把背包马铃薯种子补到 2 颗。", "parsnip_tiles_planted", 1).model_dump()
+    document["end_date"] = DAY_TWO
+    document["goals"][1].update(deadline=DAY_TWO, success=[{"metric": "unsupported_potato_stock", "operator": "gte", "value": 2}])
+    document["goals"].append({**document["goals"][0], "id": "water", "deadline": DAY_TWO, "success": [
+        {"metric": "spring_2_parsnip_tiles_watered", "operator": "gte", "value": 1},
+    ]})
+    document["shopping"] = {"targets": {potato: 2}, "budget": budget, "reserve_gold": reserve, "goal_id": "other"}
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+    world = tmp_path / "world.json"
+    journal = tmp_path / "run.sqlite"
+    fixture = Path(__file__).parent / "fixtures" / "season_stdio.py"
+
+    def parameters(backend, owner):
+        assert backend == "fake" and owner is None
+        return StdioServerParameters(command=sys.executable, args=[str(fixture), str(world)])
+
+    monkeypatch.setattr(cli, "_mcp_parameters", parameters)
+    args = ["run", "--backend", "fake", "--run-id", "spring-shop", "--journal", str(journal)]
+    assert cli.main([*args, str(plan)]) == 3  # Gift response lost.
+    capsys.readouterr()
+    plan.unlink()
+    assert cli.main(args) == 3  # Purchase response lost after the debit.
+    paused = json.loads(capsys.readouterr().out)
+    assert paused["execution"]["reason"] == "disconnected"
+    actual_exit_code = cli.main(args)
+    report = json.loads(capsys.readouterr().out)
+    assert actual_exit_code == exit_code, report["execution"]
+    assert report["execution"]["scope"] == "m1_shopping"
+    assert report["execution"]["status"] == ("completed" if exit_code == 0 else "paused")
+    assert report["season_completion"] == "not_evaluated"
+    assert next(goal["status"] for goal in report["progress"]["goals"] if goal["id"] == "water") == "achieved"
+    if exit_code == 3:
+        assert report["execution"]["reason"] == "purchase_targets_unmet"
+        assert cli.main(args) == 3
+        assert json.loads(capsys.readouterr().out)["execution"]["reason"] == "purchase_targets_unmet"
+
+    state = json.loads(world.read_text())
+    assert state["writes"].index(["farm_water", DAY_TWO]) < state["writes"].index(["shop_buy", DAY_TWO])
+    assert [purchase["quantity"] for purchase in state["purchases"]] == [expected_count]
+    assert state["receipt_queries"] == [state["purchases"][0]["operation_id"]]
+    assert state["pack"][potato] == expected_count
+    assert state["wallet"] == 500 - expected_count * 60
+    assert state["wallet"] >= reserve and 500 - state["wallet"] <= budget
+    rows = SeasonLoop(parameters, journal, run_id="spring-shop").records()
+    assert rows[0]["evidence"]["goals"]["shopping"] == document["shopping"]
+    purchase_intents = [row for row in rows if row["status"] == "intent" and row["evidence"]["tool"] == "shop_buy"]
+    assert len(purchase_intents) == 1
+    assert purchase_intents[0]["metadata"]["purchase_round"]["operation_id"] == "spring-shop:shopping:other"
 
 
 def test_live_owner_is_private_and_scoped_to_run(tmp_path, monkeypatch, capsys):
