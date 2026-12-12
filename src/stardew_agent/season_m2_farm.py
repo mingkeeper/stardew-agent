@@ -1,11 +1,13 @@
-"""Opt-in parsnip care and harvest through Spring 5 in the same SeasonLoop journal."""
+"""Opt-in spring crop care and parsnip harvest through Spring 5."""
 
+from .contracts import TileRef
 from .season.contracts import SeasonPlan
 from .season_loop import (
-    COMPLETED_ACTION_STATUSES, Data, PlannedAction, ReadTool, SeasonPaused, _mature_parsnip,
+    COMPLETED_ACTION_STATUSES, Data, PlannedAction, ReadTool, SeasonLoop, SeasonPaused, _equivalent_item, _mature_parsnip,
     crop_targets, day_index, ref, tile_at,
 )
 from .season_m1 import _menu_action, _parsnip, _travel, _water_source, decide_m1
+from .season_purchased_crops import purchased_crop_targets
 
 
 _SPRING_1 = day_index("Spring 1, Year 1")
@@ -14,8 +16,66 @@ _SPRING_5 = _SPRING_1 + 4
 _PHASE = "m2_farm_phase"
 
 
+async def _refill(state: Data, records: list[Data], read: ReadTool) -> Data:
+    blocked = {("farm_fill", ref(row["evidence"]["target"])) for row in records
+               if row["status"] == "blocked" and row["game_date"] == state["game_date"]
+               and row["evidence"]["tool"] == "farm_fill"}
+    source = next((tile for tile in state["tiles"] if tile.get("same_frame") is True
+                   and tile.get("water_source") is True and ("farm_fill", ref(tile)) not in blocked), None)
+    if source is None:
+        source = await _water_source(read, state, blocked)
+    if source is None:
+        raise SeasonPaused("water_source_not_observed")
+    return ref(source).to_dict()
+
+
+async def _purchased_water(state: Data, targets: dict[TileRef, str], records: list[Data], read: ReadTool) -> PlannedAction | None:
+    pending = list(targets)
+    blocked = {ref(row["evidence"]["target"]) for row in records
+               if row["status"] == "blocked" and row["game_date"] == state["game_date"]
+               and row["evidence"]["tool"] == "farm_water"}
+    blocked_dry = False
+    while pending:
+        visible = [target for target in pending if tile_at(state, target.to_dict())]
+        if not visible:
+            batch = pending[:16]
+            latest = (await read("observe", {"targets": [target.to_dict() for target in batch]}))["observation"]
+            SeasonLoop._guard(state, latest)
+            if latest["map_id"] != "Farm":
+                raise SeasonPaused("map_changed")
+            if latest.get("menu") is not None or latest.get("menu_state"):
+                raise SeasonPaused("spring_planting_player_busy")
+            state = latest
+            visible = batch
+        for target in visible:
+            tile = tile_at(state, target.to_dict())
+            if tile.get("in_bounds") is not True or "crop" not in tile:
+                raise SeasonPaused("spring_purchased_crop_not_observed")
+            crop = tile["crop"] or {}
+            if (not _equivalent_item(crop.get("crop_id"), targets[target])
+                    or crop.get("dead") is True or crop.get("fully_grown") is True):
+                continue
+            if tile.get("watered") is True:
+                continue
+            if tile.get("watered") is not False:
+                raise SeasonPaused("spring_plot_water_unknown")
+            if target in blocked:
+                blocked_dry = True
+                continue
+            left = state["player"].get("watering_can_water")
+            if type(left) is not int or left < 0:
+                raise SeasonPaused("spring_watering_can_unknown")
+            tool = "farm_water" if left else "farm_fill"
+            destination = target.to_dict() if left else await _refill(state, records, read)
+            return PlannedAction(None, tool, {"target": destination}, metadata={_PHASE: "purchased_care"})
+        pending = [target for target in pending if target not in visible]
+    if blocked_dry:
+        raise SeasonPaused("spring_plot_unreachable")
+    return None
+
+
 async def decide_m2_farm(state: Data, plan: SeasonPlan, records: list[Data], read: ReadTool) -> PlannedAction | None:
-    """Return the next farm action, or None once the original Spring 5 harvest is verified.
+    """Return the next farm action until the Spring 5 harvest and that day's care are complete.
 
     A combined policy should continue with its next required phase before returning None to SeasonLoop.
     """
@@ -41,7 +101,8 @@ async def decide_m2_farm(state: Data, plan: SeasonPlan, records: list[Data], rea
     for row in records:
         if row["status"] == "intent" and row["operation_id"] in verified_harvests:
             targets.pop(ref(row["evidence"]["arguments"]["target"]), None)
-    if not targets:
+    purchases = purchased_crop_targets(state, plan, records) if today > _SPRING_2 else {}
+    if not targets and not purchases:
         return None
 
     if state.get("menu") == "ShippingMenu":
@@ -69,25 +130,24 @@ async def decide_m2_farm(state: Data, plan: SeasonPlan, records: list[Data], rea
         raise SeasonPaused("m2_original_parsnips_not_observed")
     if today == _SPRING_5:
         mature = next((tile for tile in crops if _mature_parsnip(tile)), None)
-        if not mature:
+        if mature:
+            return PlannedAction(None, "farm_harvest", {"target": ref(mature).to_dict()},
+                                 metadata={_PHASE: "care", "harvest_item_id": "(O)24"})
+    else:
+        growing = [tile for tile in crops if not _mature_parsnip(tile)]
+        dry = next((tile for tile in growing if tile.get("watered") is False), None)
+        if dry:
+            if state["player"].get("watering_can_water") == 0:
+                return farm_action("farm_fill", {"target": await _refill(state, records, read)})
+            return farm_action("farm_water", {"target": ref(dry).to_dict()})
+        if any(tile.get("watered") is not True for tile in growing):
+            raise SeasonPaused("parsnip_water_state_unknown")
+    if purchases:
+        water = await _purchased_water(state, purchases, records, read)
+        if water:
+            return water
+    if today == _SPRING_5:
+        if targets:
             raise SeasonPaused("parsnip_harvest_not_ready")
-        return PlannedAction(None, "farm_harvest", {"target": ref(mature).to_dict()},
-                             metadata={_PHASE: "care", "harvest_item_id": "(O)24"})
-
-    growing = [tile for tile in crops if not _mature_parsnip(tile)]
-    dry = next((tile for tile in growing if tile.get("watered") is False), None)
-    if dry:
-        if state["player"].get("watering_can_water") == 0:
-            blocked = {("farm_fill", ref(row["evidence"]["target"])) for row in records
-                       if row["status"] == "blocked" and row["game_date"] == date and row["evidence"]["tool"] == "farm_fill"}
-            source = next((tile for tile in state["tiles"] if tile.get("same_frame") is True
-                           and tile.get("water_source") is True and ("farm_fill", ref(tile)) not in blocked), None)
-            if source is None:
-                source = await _water_source(read, state, blocked)
-            if source is None:
-                raise SeasonPaused("water_source_not_observed")
-            return farm_action("farm_fill", {"target": ref(source).to_dict()})
-        return farm_action("farm_water", {"target": ref(dry).to_dict()})
-    if any(tile.get("watered") is not True for tile in growing):
-        raise SeasonPaused("parsnip_water_state_unknown")
+        return None
     return farm_action("travel_to", _travel(state, "FarmHouse", None).arguments, phase="bedtime")

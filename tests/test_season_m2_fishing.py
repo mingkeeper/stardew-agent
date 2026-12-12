@@ -267,6 +267,23 @@ async def test_requested_fishing_hands_back_to_original_crop_care(tmp_path, outi
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("outing_day", [3, 5])
+async def test_purchased_crops_are_wet_before_later_fishing_handoff(tmp_path, outing_day):
+    plan, farm, loop = prepare(tmp_path, outing_day=outing_day, jobs=True, case="keep",
+                               compose=make_m2_fishing_decider)
+    result = await loop().run(plan)
+    assert result == {"status": "completed", "game_date": date(5)}
+    targets = [args["target"] for _, tool, args in farm.writes if tool == "farm_plant"]
+    assert len(targets) == 2
+    first_cast = next(index for index, (_, tool, _) in enumerate(farm.writes) if tool == "fish_once")
+    assert [args["target"] for day, tool, args in farm.writes[:first_cast]
+            if day == outing_day and tool == "farm_water" and args["target"] in targets] == targets
+    assert Counter(day for day, tool, args in farm.writes if tool == "farm_water" and args["target"] in targets) == {
+        day: 2 for day in (2, 3, 4, 5)
+    }
+
+
+@pytest.mark.anyio
 async def test_later_booking_does_not_generate_unrequested_farm_days(tmp_path):
     plan, farm, loop = prepare(tmp_path, outing_day=3, harvest=False, compose=make_m2_fishing_decider)
     result = await loop().run(plan)
