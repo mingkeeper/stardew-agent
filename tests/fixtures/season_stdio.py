@@ -14,10 +14,16 @@ DAY_ONE = "Spring 1, Year 1"
 DAY_TWO = "Spring 2, Year 1"
 GIFT = {"map_id": "FarmHouse", "x": 7, "y": 4}
 FARM = {"map_id": "Farm", "x": 1, "y": 2}
+BUS = {"map_id": "BusStop", "x": 1, "y": 2}
+TOWN = {"map_id": "Town", "x": 1, "y": 2}
+SHOP = {"map_id": "SeedShop", "x": 1, "y": 2}
+COUNTER = {**SHOP, "x": 4}
 GIFT_ID = "starter_gift:7:4"
 WOOD = "(O)388"
 CHEST = "(BC)130"
 SEED = "(O)472"
+POTATO = "(O)475"
+PRICE = 60
 
 
 async def serve(path: Path) -> None:
@@ -26,37 +32,46 @@ async def serve(path: Path) -> None:
         "fields": [{**FARM, "x": x, "in_bounds": True, "same_frame": True, "walkable": True,
                     "tillable": True, "has_hoe_dirt": False, "crop": None, "watered": None}
                    for x in range(2, 19)],
-        "writes": [], "chest": None, "box": {},
+        "writes": [], "chest": None, "box": {}, "wallet": 500, "purchases": [], "receipt_queries": [],
     }
     if world["seq"] == 0:
         world["fields"][-1].update(walkable=False, tillable=False, obstacle="tree")
 
     def items(stock):
-        return [{"item_id": item, "name": item, "quantity": count, "slot": slot, "quality": 0}
+        return [{"item_id": item, "name": item, "quantity": count, "slot": slot, "quality": 0, "max_stack": 999}
                 for slot, (item, count) in enumerate(stock.items()) if count]
 
     def observe():
         position, menu, date = (world[key] for key in ("position", "menu", "date"))
-        farm = position["map_id"] == "Farm"
+        location = position["map_id"]
+        farm = location == "Farm"
         interactions = []
         if farm and world["chest"]:
             interactions.append({"id": "chest", "kind": "chest", "target": world["chest"], "available": True})
-        if not farm and not world["claims"]:
+        if location == "FarmHouse" and not world["claims"]:
             interactions.append({"id": GIFT_ID, "kind": "starter_gift", "target": GIFT, "available": True})
+        if location == "SeedShop":
+            interactions.append({"id": "counter", "kind": "counter", "target": COUNTER, "available": True})
+        exits = {"FarmHouse": [FARM], "Farm": [GIFT, BUS], "BusStop": [TOWN], "Town": [SHOP], "SeedShop": [TOWN]}
         menu_states = {
             "DialogueBox": {"id": "intro", "kind": "dialogue", "options": [{"id": "continue", "available": True}]},
             "ItemGrabMenu": {"id": "chest", "kind": "container", "closable": True,
                              "container": {"target": world["chest"], "items": items(world["box"])}},
             "ShippingMenu": {"id": "shipping"},
+            "ShopMenu": {"id": "shop", "kind": "shop", "closable": True, "object_id": "counter",
+                         "shop": {"currency": 0, "balance": world["wallet"], "entries": [
+                             {"id": "potato", "item_id": POTATO, "quality": 0, "price": PRICE,
+                              "available": True, "supported": True, "stock": 20 - world["pack"].get(POTATO, 0)},
+                         ]}},
         }
         return {
             "save_key": "fixture-save", "session_id": "fixture-session", "control_epoch": 0, "seq": world["seq"],
             "game_date": date, "game_time": 600, "map_id": position["map_id"], "menu": menu,
-            "menu_state": menu_states.get(menu), "wallet": 500,
+            "menu_state": menu_states.get(menu), "wallet": world["wallet"],
             "player": {**position, "farmer_id": "fixture-farmer", "watering_can_water": 40},
             "tiles": world["fields"] if farm else [{**GIFT, "same_frame": True}],
-            "inventory": {"items": items(world["pack"])}, "interactions": interactions,
-            "exits": [{"available": True, "destination": GIFT if farm else FARM}],
+            "inventory": {"items": items(world["pack"]), "capacity": 12}, "interactions": interactions,
+            "exits": [{"available": True, "destination": target} for target in exits[location]],
         }
 
     server = Server("stardew-mcp")
@@ -65,7 +80,7 @@ async def serve(path: Path) -> None:
     async def list_tools():
         names = ("observe", "interact", "menu_choose", "menu_close", "travel_to", "farm_till", "farm_plant",
                  "farm_water", "farm_clear", "farm_craft", "chest_place", "chest_transfer", "farm_details",
-                 "farm_sleep", "farm_settle")
+                 "farm_sleep", "farm_settle", "shop_buy", "shop_buy_receipt")
         return [Tool(name=name, inputSchema={"type": "object"}) for name in names]
 
     @server.call_tool()
@@ -77,6 +92,11 @@ async def serve(path: Path) -> None:
         if name == "farm_details":
             return {"ok": True, "day": int(world["date"] == DAY_TWO), "menu_id": "shipping",
                     "data": {"bed": GIFT, "settlement_ready": True}}
+        if name == "shop_buy_receipt":
+            assert arguments == world["purchases"][-1]
+            world["receipt_queries"].append(arguments["operation_id"])
+            path.write_text(json.dumps(world))
+            return world["last_receipt"]
         target, pack = arguments.get("target"), world["pack"]
         result = {"status": "succeeded", "operation_id": arguments["operation_id"], "session_id": "fixture-session"}
         world["writes"].append([name, world["date"]])
@@ -115,6 +135,9 @@ async def serve(path: Path) -> None:
             assert pack[CHEST] == 1
             pack[CHEST] = 0
             world["chest"] = target
+        elif name == "interact" and arguments["object_id"] == "counter":
+            assert target == COUNTER and world["date"] == DAY_TWO
+            world["menu"] = "ShopMenu"
         elif name == "interact":
             assert target == world["chest"]
             world["menu"] = "ItemGrabMenu"
@@ -130,6 +153,19 @@ async def serve(path: Path) -> None:
             for tile in world["fields"]:
                 if tile["crop"]:
                     tile["watered"] = False
+        elif name == "shop_buy":
+            assert world["menu"] == "ShopMenu" and arguments["offer_id"] == "potato"
+            assert arguments["expected_unit_price"] == PRICE and world["date"] == DAY_TWO
+            count = arguments["quantity"]
+            result["before"] = {"wallet": world["wallet"], "inventory": pack.get(POTATO, 0)}
+            world["wallet"] -= count * PRICE
+            pack[POTATO] = pack.get(POTATO, 0) + count
+            result["after"] = {"wallet": world["wallet"], "inventory": pack[POTATO], "quantity": count,
+                               "unit_price": PRICE, "total": count * PRICE}
+            world["purchases"].append(arguments)
+            world["last_receipt"] = {**result, "control_epoch": arguments["control_epoch"]}
+            path.write_text(json.dumps(world))
+            os._exit(0)  # The debit is durable before the connection drops.
         else:
             raise AssertionError(f"Unexpected tool {name}")
         path.write_text(json.dumps(world))

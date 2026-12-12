@@ -18,6 +18,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from ..season_loop import TRANSPORT_ERRORS, SeasonLoop
+from ..season_m1_shopping import make_m1_shopping_decider
 from .contracts import M1_METRICS, SPRING_SHOPPING_SEEDS, InferredSeasonPlan, SeasonPlan, date_order
 from .progress import summarize_progress
 
@@ -159,7 +160,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     async def call_tool(name: str, arguments: dict[str, Any]):
         return await client.call_tool(name, arguments)
 
-    loop = SeasonLoop(call_tool, journal, run_id=args.run_id, mode=mode)
+    loop = SeasonLoop(call_tool, journal, run_id=args.run_id, mode=mode,
+                      decide=make_m1_shopping_decider(args.run_id))
     if plan is None:
         existing = loop.records()
         if not existing:
@@ -187,7 +189,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         game_date=execution["game_date"],
     )
     return {
-        "execution": {**execution, "scope": "m1"},
+        "execution": {**execution, "scope": "m1_shopping" if plan.shopping is not None else "m1"},
         "season_completion": "not_evaluated",
         "progress": progress,
     }
@@ -199,7 +201,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     compile_plan = commands.add_parser("plan", help="用当前已登录的 Codex CLI 解析攻略")
     compile_plan.add_argument("source", help="UTF-8 攻略文件，- 从标准输入读取")
     compile_plan.add_argument("--game-date", help="日期上下文，例如 Spring 1, Year 1")
-    run = commands.add_parser("run", help="通过 MCP stdio 执行计划的 M1 开局，或从已有日志恢复")
+    run = commands.add_parser("run", help="通过 MCP stdio 执行 M1 开局和可选采购，或从已有日志恢复")
     run.add_argument("plan", nargs="?", type=Path, help="首次运行使用计划 JSON；恢复时从日志读取")
     run.add_argument("--journal", required=True, type=Path, help="本次运行的 SQLite 日志")
     run.add_argument("--run-id", required=True, help="本次运行的标识，恢复时使用同一值")
