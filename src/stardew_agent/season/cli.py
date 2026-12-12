@@ -23,6 +23,7 @@ from ..season_community_center_flow import (
     INTRO_METRIC, INTRO_OBSERVATION_ADVANCED, SCROLL_METRIC, STORY_METRICS, _early_phase_requested, make_community_center_decider,
 )
 from ..season_community_wizard_flow import WIZARD_METRIC, make_community_center_wizard_decider
+from ..season_fishing import _observed_route
 from ..season_loop import TRANSPORT_ERRORS, SeasonLoop, SeasonPaused, day_index
 from ..season_m1_willy import make_m1_willy_shopping_decider
 from ..season_m2_fishing import FishingOuting, make_m2_fishing_decider, make_m2_fishing_itinerary_decider
@@ -31,9 +32,10 @@ from ..season_mine_outing import make_mine_outing_policy, mine_outing_progress
 from ..season_spring_boundary import _sleep_intents, make_spring_boundary_decider
 from ..season_spring_care import decide_spring_crop_day
 from ..season_spring_daily import make_spring_daily_decider
+from ..season_spring_foraging import make_spring_foraging_policy
 from .contracts import (
     M1_METRICS, MINE_COAL_METRIC, MINE_COPPER_METRIC, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC,
-    SPRING_5, SPRING_5_HARVEST_METRIC, SPRING_13, SPRING_13_STRAWBERRY_METRIC, SPRING_28, SPRING_SHOPPING_SEEDS,
+    SPRING_5, SPRING_5_HARVEST_METRIC, SPRING_13, SPRING_13_STRAWBERRY_METRIC, SPRING_28, SPRING_FORAGING_METRIC, SPRING_SHOPPING_SEEDS,
     STRAWBERRY_QUANTITY_METRIC, STRAWBERRY_ROUNDS_METRIC, SUMMER_1, SUMMER_1_RELOAD_METRIC,
     InferredSeasonPlan, SeasonPlan, date_order, purchased_crops_check, spring5_harvest_check,
 )
@@ -50,6 +52,7 @@ from .willy_progress import willy_check
 from .wood_progress import WOOD_METRIC
 
 _CONTROL_OWNER_ENV = "STARDEW_MCP_CONTROL_OWNER"
+_FORAGING_RETURN = {"CommunityCenter": ("Town",), "Town": ("BusStop",), "BusStop": ("Farm",)}
 
 
 def _inference_schema() -> dict[str, Any]:
@@ -91,6 +94,7 @@ def _infer(source_text: str, game_date: str | None) -> SeasonPlan:
 明确要求调查首张卷轴时，用 {SCROLL_METRIC} eq true，核验卷轴及巫师邀请状态。
 分别建立目标并保留原文各自的期限；只要求调查卷轴时不增列开场目标。
 明确要求应邀见巫师完成原版剧情并解读卷轴时，另建 {WIZARD_METRIC} eq true 目标并保留自身期限。
+仅在原文明确要求完成春季采集包时，另建唯一的 {SPRING_FORAGING_METRIC} eq true 目标并保留原定期限。单纯留存物品、调查卷轴或见巫师不授权捐献。宿主在确认卷轴已解读后才允许捐献，每种背包至少留一份，不代领包奖励。原文如有其他捐献限制无法执行，保留在 constraints 和 unrecognized，省略捐献目标。
 开场、看卷轴和收到邀请只能证明各自的进度。献祭另列未支持目标，不用剧情或解读推断献祭。
 明确要求到达矿井首层时，单列 {MINE_METRIC} eq true，保留原期限。执行时核对原版初次剧情。
 仅在原文明示首次在首层采集、铜矿石或煤的正数实收下限、采集期限、敲击总上限、最晚返大厅 HHMM 和体力留量时填写 mining。
@@ -239,6 +243,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     )
     story_ids = {goal.id for goal in plan.goals if any(check.metric in STORY_METRICS for check in goal.success)}
     wizard_ids = {goal.id for goal in plan.goals if any(check.metric == WIZARD_METRIC for check in goal.success)}
+    foraging_goal = plan.spring_foraging_goal
+    foraging_report = None
     if spring5 or purchased_crops:
         loop.decide = make_m2_farm_decider(m1)
     bookings = plan.fishing_bookings
@@ -319,13 +325,40 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
 
         followup = loop.decide if story_ids or wizard_ids else after_mine if daily_until else None
         loop.decide = make_first_mine_decider(farm, followup, harvest=spring5, outing=outing)
+    if foraging_goal is not None:
+        bundle_prior = loop.decide
+
+        async def before_bundle(state, plan, records, read):
+            if (wizard_ids or story_ids or mine_ids or spring5 or bookings or purchased_crops
+                    or _early_phase_requested(state, plan, records, day_index(state["game_date"]))):
+                return await bundle_prior(state, plan, records, read)
+            return None
+
+        async def after_bundle(state, _plan, _records, _read):
+            if daily_until and state["map_id"] in _FORAGING_RETURN:
+                return _observed_route(state, _FORAGING_RETURN, reason="spring_foraging_return_unavailable")
+            return None
+
+        loop.decide, loop.call_tool, foraging_report = make_spring_foraging_policy(
+            loop.call_tool, run_id=args.run_id, goal_id=foraging_goal.id, wizard=before_bundle, following=after_bundle,
+        )
     if daily_until:
+        phase_ids = story_ids | wizard_ids | ({foraging_goal.id} if foraging_goal else set())
+
         def story_pending(state, plan, records):
-            if not (story_ids or wizard_ids):
+            if not phase_ids:
                 return False
             progress = summarize_progress(plan, records, run_id=args.run_id, save_id=state["save_key"],
                                           farmer_id=state["player"]["farmer_id"], game_date=state["game_date"])
-            return any(goal["id"] in story_ids | wizard_ids and goal["evidence"] is None for goal in progress["goals"])
+            for goal in progress["goals"]:
+                if goal["id"] not in phase_ids:
+                    continue
+                if goal["evidence"] is None:
+                    return True
+                if (foraging_goal is not None and goal["id"] == foraging_goal.id
+                        and goal["evidence"]["game_date"] == state["game_date"] and state["map_id"] in _FORAGING_RETURN):
+                    return True
+            return False
 
         schedule = {f"Spring {day}, Year 1": decide_spring_crop_day for day in range(6, date_order(daily_until)[2] + 1)}
         if plan.spring13_festival is not None:
@@ -375,6 +408,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                     while (reason := execution.get("reason")) in rechecks:
                         rechecks.remove(reason)
                         execution = await runner(loop, plan, resume_control=args.resume_control)
+                    if foraging_report is not None:
+                        execution = foraging_report(execution, loop.records())
                     if (closeout is None and late_until == SPRING_28 and execution["status"] == "completed"
                             and execution["game_date"] == SPRING_28):
                         try:
@@ -424,6 +459,10 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         elif wizard_ids and any(goal["id"] in wizard_ids and goal["evidence"] is None for goal in progress["goals"]):
             execution = {**execution, "status": "paused", "reason": "wizard_completion_unverified",
                          "operation_id": None}
+        elif foraging_goal is not None and any(goal["id"] == foraging_goal.id and goal["evidence"] is None
+                                               for goal in progress["goals"]):
+            execution = {**execution, "status": "paused", "reason": "spring_foraging_handoff_unverified",
+                         "operation_id": None}
     scope = "m1_willy" if any(willy_check(check) for goal in plan.goals for check in goal.success) else "m1"
     if plan.shopping is not None:
         scope += "_shopping"
@@ -435,6 +474,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         scope = "spring13_festival"
     elif daily_until:
         scope = "spring_daily"
+    elif foraging_goal is not None:
+        scope = "spring_foraging"
     elif wizard_ids:
         scope = "community_center_wizard"
     elif story_ids:
