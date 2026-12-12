@@ -75,6 +75,7 @@ class Crop:
     growth_stage: int | None = None
     dead: bool | None = None
     fully_grown: bool | None = None
+    forage_crop_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.crop_id == "":
@@ -87,6 +88,7 @@ class Crop:
             "growth_stage": self.growth_stage,
             **({"dead": self.dead} if self.dead is not None else {}),
             **({"fully_grown": self.fully_grown} if self.fully_grown is not None else {}),
+            **({"forage_crop_id": self.forage_crop_id} if self.forage_crop_id is not None else {}),
         }
 
 

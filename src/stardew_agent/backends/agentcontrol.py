@@ -284,6 +284,7 @@ def _parse_tile(raw: Mapping[str, Any]) -> Tile | None:
             growth_stage=_as_int(crop_raw.get("growth_stage")),
             dead=_as_bool(crop_raw.get("dead")),
             fully_grown=_as_bool(crop_raw.get("fully_grown")),
+            forage_crop_id=_as_str(crop_raw.get("forage_crop_id")),
         )
     return Tile(
         ref=TileRef(map_id, x, y),

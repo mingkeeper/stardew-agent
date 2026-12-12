@@ -315,7 +315,9 @@ internal sealed partial class Control
             player.CurrentToolIndex = slot;
         }
 
-        string id = ItemRegistry.QualifyItemId(crop.indexOfHarvest.Value);
+        // Native wild onions create the item in Crop.harvest without setting indexOfHarvest.
+        string id = crop.forageCrop.Value && crop.whichForageCrop.Value == Crop.forageCrop_springOnionID
+            ? "(O)399" : ItemRegistry.QualifyItemId(crop.indexOfHarvest.Value);
         int before = CountItem(player.Items, id);
         int debris = location.debris.Count;
         job.NavigationBefore = new { item_id = id, quantity = before, mature = true };
