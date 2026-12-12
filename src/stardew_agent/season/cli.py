@@ -25,6 +25,7 @@ from .contracts import (
     InferredSeasonPlan, SeasonPlan, date_order, spring5_harvest_check,
 )
 from .progress import summarize_progress, unsupported_goal_metrics
+from .shopping_preview import preview_shopping
 from .willy_progress import willy_check
 
 _CONTROL_OWNER_ENV = "STARDEW_MCP_CONTROL_OWNER"
@@ -220,6 +221,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     compile_plan = commands.add_parser("plan", help="用当前已登录的 Codex CLI 解析攻略")
     compile_plan.add_argument("source", help="UTF-8 攻略文件，- 从标准输入读取")
     compile_plan.add_argument("--game-date", help="日期上下文，例如 Spring 1, Year 1")
+    preview = commands.add_parser("preview-shopping", help="从已保存的农场格和商店报价只读预览春种采购")
+    preview.add_argument("snapshot", type=Path, help="包含地块、商店观测及采购约束的 JSON")
     run = commands.add_parser("run", help="通过 MCP stdio 执行开局和可选春 5 农务，或从已有日志恢复")
     run.add_argument("plan", nargs="?", type=Path, help="首次运行使用计划 JSON；恢复时从日志读取")
     run.add_argument("--journal", required=True, type=Path, help="本次运行的 SQLite 日志")
@@ -243,6 +246,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if unsupported := unsupported_goal_metrics(plan, goal):
                     print(f"stardew-season: {goal.id} 未支持指标 {', '.join(unsupported)}", file=sys.stderr)
             result = plan.model_dump()
+        elif args.command == "preview-shopping":
+            document = json.loads(args.snapshot.read_bytes())
+            if not isinstance(document, dict):
+                raise ValueError("采购预览文件须为 JSON 对象")
+            result = preview_shopping(document)
         elif args.command == "run":
             if not args.run_id.strip():
                 raise ValueError("运行标识不能为空")

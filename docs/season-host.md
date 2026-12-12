@@ -29,6 +29,19 @@ uv run --locked stardew-season progress spring-plan.json --game-date 'Spring 1, 
 
 `targets` 当前接受青豆种子 `(O)473`、花椰菜种子 `(O)474` 和马铃薯种子 `(O)475`。数量是包含已有库存的正整数背包目标。预算和最低保留金均使用非负整数金币。数量等信息含糊时，保留原文和 `unrecognized` 中的未定项，计划省略 `shopping`。旧计划也可省略该字段。采购调度按运行和目标派生稳定轮次 ID，交易操作仍由执行器单笔编号。当前 `run` 的执行范围见下节。
 
+## 只读购种预览
+
+运行 `uv run --locked stardew-season preview-shopping input.json`。这个命令读取本地 JSON，并把分配、预计支出与余额输出到标准输出。预览是可选步骤，现有计划和采购入口照常可用。
+
+| 输入字段 | 含义 |
+| --- | --- |
+| `farm`、`shop` | 两次 MCP `observe` 的 `observation` 对象。先在农场按目标格观测，再读取皮埃尔商店的金币报价。两次采样须属于同一存档、农夫、日期、游戏会话与控制代次。 |
+| `plots` | 调用方已核对当天能到达且完成播浇的空闲格，每项提供农场坐标 `x`、`y`。需要耕作的格也须计入当天能力。`trellis: true` 单独声明不会阻挡后续路线的青豆架位。 |
+| `explicit_targets`、`flexible` | 明确的背包目标映射及数量未指定的种子 ID 列表。明确数量优先。可行时每个灵活品种先占一格，之后把余量给灵活清单中的马铃薯。 |
+| `budget`、`reserve_gold`、`goal_id` | 采购上限、钱包保护余额及现有计划中的春季目标 ID。留款包含已确定的夏季购种金。 |
+
+已有种子计入分配，也占用地块。预览合并计算共用背包空栏，显示每种的已有量、新购量、报价和格坐标。有短缺或证据不足时，查看 `shortfalls` 或 `reason`。结果中的 `shopping` 可直接交给引用相同目标的显式计划。报价或地块变化后可重跑预览。
+
 ## 启动与恢复
 
 提交一次攻略并保存生成的计划。`run` 使用同一安装的 MCP 服务，经 stdio 连接已载入的 AgentControl 存档。`STARDEW_GAME_DIR` 和 `STARDEW_BRIDGE_PORT` 沿用 MCP 的连接设置。为这次运行选择新的日志路径和运行 ID。
