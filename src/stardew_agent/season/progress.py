@@ -3,8 +3,7 @@
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from ..season_community_center_flow import STORY_METRICS
-from .community_center_progress import community_center_check, community_center_evidence
+from .community_center_progress import COMMUNITY_METRICS, community_center_evidence, community_center_goal
 from .contracts import (
     MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, SPRING_5_HARVEST_METRIC, SeasonGoal, SeasonPlan, date_order,
     purchased_crops_check, spring5_harvest_check,
@@ -38,8 +37,8 @@ def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
         purchased_crops_check(check) for check in goal.success if check.metric == PURCHASED_CROPS_METRIC
     ):
         unsupported = [metric for metric in unsupported if metric != PURCHASED_CROPS_METRIC]
-    if all(map(community_center_check, goal.success)):
-        unsupported = [metric for metric in unsupported if metric not in STORY_METRICS]
+    if community_center_goal(goal):
+        unsupported = [metric for metric in unsupported if metric not in COMMUNITY_METRICS]
     if plan.fishing is not None and goal.id == plan.fishing.goal_id:
         unsupported = [metric for metric in unsupported if metric != MOUNTAIN_FISH_METRIC]
     if plan.shopping is None or goal.id != plan.shopping.goal_id:
@@ -68,7 +67,7 @@ def summarize_progress(
     harvest_records = []
     story_records = []
     fishing_records = []
-    story_goals = {goal.id for goal in plan.goals if all(map(community_center_check, goal.success))}
+    story_goals = {goal.id for goal in plan.goals if community_center_goal(goal)}
     harvest_goals = {goal.id for goal in plan.goals if any(map(spring5_harvest_check, goal.success))}
     willy_goals = {goal.id for goal in plan.goals if any(map(willy_check, goal.success))}
     for record in records:
@@ -169,7 +168,7 @@ def summarize_progress(
                 (check.metric not in SHOPPING_METRIC_TYPES or entry[1] is shopping)
                 and (check.metric != WILLY_ROD_METRIC or entry[1] is received)
                 and (check.metric != MOUNTAIN_FISH_METRIC or entry[1] is fish)
-                and (check.metric not in STORY_METRICS or entry[1] is story)
+                and (check.metric not in COMMUNITY_METRICS or entry[1] is story)
                 and (check.metric != PURCHASED_CROPS_METRIC or entry[1] is planted)
                 and (check.metric != SPRING_5_HARVEST_METRIC or harvest is not None
                      and entry[1]["evidence"] is harvest["evidence"])

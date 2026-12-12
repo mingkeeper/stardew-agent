@@ -19,9 +19,10 @@ from mcp.client.stdio import stdio_client
 
 from ..season_community_center_defer import make_community_center_defer_decider
 from ..season_community_center_flow import (
-    INTRO_METRIC, INTRO_OBSERVATION_ADVANCED, SCROLL_METRIC, STORY_METRICS, make_community_center_decider,
+    INTRO_METRIC, INTRO_OBSERVATION_ADVANCED, SCROLL_METRIC, STORY_METRICS, _early_phase_requested, make_community_center_decider,
 )
-from ..season_loop import TRANSPORT_ERRORS, SeasonLoop, SeasonPaused
+from ..season_community_wizard_flow import WIZARD_METRIC, make_community_center_wizard_decider
+from ..season_loop import TRANSPORT_ERRORS, SeasonLoop, SeasonPaused, day_index
 from ..season_m1_willy import make_m1_willy_shopping_decider
 from ..season_m2_fishing import make_m2_fishing_decider
 from ..season_m2_host import make_m2_farm_decider
@@ -32,7 +33,7 @@ from .contracts import (
 from .fishing_progress import catch_proof, fishing_operation_id
 from .progress import summarize_progress, unsupported_goal_metrics
 from .shopping_preview import preview_shopping
-from .story_permissions import can_close_day, can_wait_for_intro
+from .story_permissions import can_close_day, can_close_day_for_wizard, can_wait_for_intro
 from .willy_progress import willy_check
 
 _CONTROL_OWNER_ENV = "STARDEW_MCP_CONTROL_OWNER"
@@ -73,7 +74,9 @@ def _infer(source_text: str, game_date: str | None) -> SeasonPlan:
 原文要求收首批原格防风草且未指定只收部分时，可使用该指标，原格照料是收获的前置；其余作物、未支持剧情和献祭保留为独立未支持目标。
 原文明确要求完成社区中心开场并确认开放时，用 {INTRO_METRIC} eq true。
 明确要求调查首张卷轴时，用 {SCROLL_METRIC} eq true，核验卷轴及巫师邀请状态。
-分别建立目标并保留原文各自的期限；只要求调查卷轴时不增列开场目标。结识巫师、解读和献祭分别保留，禁止以开场、卷轴或邀请推断其完成。
+分别建立目标并保留原文各自的期限；只要求调查卷轴时不增列开场目标。
+明确要求应邀见巫师完成原版剧情并解读卷轴时，另建 {WIZARD_METRIC} eq true 目标并保留自身期限。
+开场、看卷轴和收到邀请只能证明各自的进度。献祭另列未支持目标，不用剧情或解读推断献祭。
 无法用上面指标完整表达的条件保留为独立的未支持目标，使用以 unsupported_ 开头的指标。
 不能把其他年份、季节、作物或不同操作的目标映射为这些 M1 指标。
 同一目标的所有条件必须同时成立，优先级从 1 起，1 最高。
@@ -199,6 +202,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         purchased_crops_check(check) for goal in plan.goals for check in goal.success
     )
     story_ids = {goal.id for goal in plan.goals if any(check.metric in STORY_METRICS for check in goal.success)}
+    wizard_ids = {goal.id for goal in plan.goals if any(check.metric == WIZARD_METRIC for check in goal.success)}
     if spring5 or purchased_crops:
         loop.decide = make_m2_farm_decider(m1)
     booking = plan.fishing
@@ -228,6 +232,17 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         loop.decide = make_community_center_defer_decider(
             story, can_close_day=can_close_day, can_wait_for_intro=can_wait_for_intro,
         )
+    if wizard_ids:
+        prior = loop.decide
+
+        async def before_wizard(state, plan, records, read):
+            if story_ids or spring5 or booking is not None or _early_phase_requested(
+                state, plan, records, day_index(state["game_date"]),
+            ):
+                return await prior(state, plan, records, read)
+            return None
+
+        loop.decide = make_community_center_wizard_decider(before_wizard, can_close_day=can_close_day_for_wizard)
     owner = _control_owner(journal, args.run_id, fresh=fresh) if mode == "live" else None
     if mode == "live" and owner is None:
         execution = _paused("control_owner_unavailable")
@@ -240,7 +255,13 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                     execution = _paused("disconnected")
                 else:
                     execution = await loop.run(plan, resume_control=args.resume_control)
-                    if story_ids and execution.get("reason") == INTRO_OBSERVATION_ADVANCED:
+                    rechecks = set()
+                    if story_ids:
+                        rechecks.add(INTRO_OBSERVATION_ADVANCED)
+                    if wizard_ids:
+                        rechecks.add("wizard_intro_observation_advanced")
+                    while (reason := execution.get("reason")) in rechecks:
+                        rechecks.remove(reason)
                         execution = await loop.run(plan, resume_control=args.resume_control)
 
     records = loop.records()
@@ -260,10 +281,15 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         elif story_ids and any(goal["id"] in story_ids and goal["evidence"] is None for goal in progress["goals"]):
             execution = {**execution, "status": "paused", "reason": "community_center_completion_unverified",
                          "operation_id": None}
+        elif wizard_ids and any(goal["id"] in wizard_ids and goal["evidence"] is None for goal in progress["goals"]):
+            execution = {**execution, "status": "paused", "reason": "wizard_completion_unverified",
+                         "operation_id": None}
     scope = "m1_willy" if any(willy_check(check) for goal in plan.goals for check in goal.success) else "m1"
     if plan.shopping is not None:
         scope += "_shopping"
-    if story_ids:
+    if wizard_ids:
+        scope = "community_center_wizard"
+    elif story_ids:
         scope = "community_center"
     elif booking is not None:
         scope = "mountain_fishing"

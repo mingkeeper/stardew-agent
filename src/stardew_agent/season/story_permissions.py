@@ -1,7 +1,8 @@
 """CLI permissions for deferring the Community Center around the rest of a plan."""
 
 from ..host_economy import _mapping
-from ..season_community_center_flow import INTRO_METRIC
+from ..season_community_center_flow import INTRO_METRIC, STORY_METRICS
+from ..season_community_wizard_flow import WIZARD_METRIC
 from ..season_loop import COMPLETED_ACTION_STATUSES, WOOD_PICKUP_MISSED, Data, day_index
 from .community_center_progress import community_center_check
 from .contracts import SeasonPlan
@@ -14,7 +15,7 @@ _RESOLVED = COMPLETED_ACTION_STATUSES | {"blocked", "deferred", WOOD_PICKUP_MISS
 _ACHIEVED = {"achieved", "achieved_late"}
 
 
-def _day_available(state: Data, plan: SeasonPlan, records: list[Data], *, close_day: bool) -> bool:
+def _day_available(state: Data, plan: SeasonPlan, records: list[Data], *, close_day: bool, wizard: bool = False) -> bool:
     if not records:
         return False
     run_id = records[0].get("run_id")
@@ -42,21 +43,28 @@ def _day_available(state: Data, plan: SeasonPlan, records: list[Data], *, close_
     if plan.start_date is not None and today < day_index(plan.start_date):
         return False
     boundary = today + int(close_day)
-    story_goals = {goal.id for goal in plan.goals if all(map(community_center_check, goal.success))}
-    intro_goals = {goal.id for goal in plan.goals if goal.id in story_goals
-                   and any(check.metric == INTRO_METRIC for check in goal.success)}
-    if not intro_goals:
+    story_goals = {goal.id for goal in plan.goals if all(
+        check.metric in STORY_METRICS and community_center_check(check) for check in goal.success
+    )}
+    wizard_goals = {goal.id for goal in plan.goals if all(
+        check.metric == WIZARD_METRIC and community_center_check(check) for check in goal.success
+    )}
+    stage_goals = wizard_goals if wizard else story_goals
+    pending_ids = wizard_goals if wizard else {
+        goal.id for goal in plan.goals if goal.id in story_goals
+        and any(check.metric == INTRO_METRIC for check in goal.success)
+    }
+    if not pending_ids:
         return False
-    story_deadlines = [goal.deadline for goal in plan.goals if goal.id in story_goals and goal.deadline]
+    deadlines = [goal.deadline for goal in plan.goals if goal.id in stage_goals and goal.deadline]
     if plan.end_date is not None:
-        story_deadlines.append(plan.end_date)
-    if not story_deadlines or any(day_index(deadline) < boundary for deadline in story_deadlines):
+        deadlines.append(plan.end_date)
+    if (not deadlines and not wizard) or any(day_index(deadline) < boundary for deadline in deadlines):
         return False
 
     progress = summarize_progress(plan, records, run_id=run_id, save_id=save_id,
                                   farmer_id=farmer_id, game_date=current)
-    if not any(row["status"] == "pending" and row["id"] in intro_goals
-               for row in progress["goals"]):
+    if not any(row["status"] == "pending" and row["id"] in pending_ids for row in progress["goals"]):
         return False
     shopping = progress.get("shopping")
     if shopping is not None and shopping["status"] != "achieved":
@@ -72,11 +80,17 @@ def _day_available(state: Data, plan: SeasonPlan, records: list[Data], *, close_
             return False
 
     for row in progress["goals"]:
-        if row["id"] in story_goals or row["status"] in _ACHIEVED:
+        if row["id"] in stage_goals or row["status"] in _ACHIEVED:
+            continue
+        deadline = row["deadline"]
+        if not wizard and row["id"] in wizard_goals:
+            # An opening night may leave future wizard work for later, but
+            # must not move past an unfinished goal already due.
+            if close_day and deadline is not None and day_index(deadline) <= today:
+                return False
             continue
         if fishing is not None and row["id"] == fishing.goal_id and day_index(fishing.outing_date) > today:
             continue
-        deadline = row["deadline"]
         wholly_unsupported = row["status"] == "unsupported" and all(
             check["metric"] in row["unsupported_metrics"] for check in row["success"]
         )
@@ -91,3 +105,8 @@ def can_close_day(state: Data, plan: SeasonPlan, records: list[Data]) -> bool:
 
 def can_wait_for_intro(state: Data, plan: SeasonPlan, records: list[Data]) -> bool:
     return _day_available(state, plan, records, close_day=False)
+
+
+
+def can_close_day_for_wizard(state: Data, plan: SeasonPlan, records: list[Data]) -> bool:
+    return _day_available(state, plan, records, close_day=True, wizard=True)
