@@ -43,9 +43,14 @@ def crop_records(*, watered=False):
         {"status": "intent", "operation_id": "plant", "game_date": "Spring 1, Year 1",
          "evidence": {"tool": "farm_plant", "arguments": {"target": FARM}}},
         {"status": "verified", "operation_id": "plant", "evidence": {"tool": "farm_plant"}},
-    ] + ([{"status": "verified", "operation_id": "water", "evidence": {
-        "tool": "farm_water", "metrics": {"spring_2_parsnip_tiles_watered": 1},
-    }}] if watered else [])
+    ] + ([
+        {"status": "intent", "operation_id": "water", "game_date": SPRING_2,
+         "evidence": {"tool": "farm_water", "arguments": {"target": FARM}}},
+        {"status": "receipt", "operation_id": "water", "evidence": {"receipt": {"status": "succeeded"}}},
+        {"status": "verified", "operation_id": "water", "game_date": SPRING_2,
+         "evidence": {"tool": "farm_water", "verified_by": "observation", "after": farm_state(watered=True),
+                      "metrics": {"spring_2_parsnip_tiles_watered": 1}}},
+    ] if watered else [])
 
 
 async def no_read(name, args):

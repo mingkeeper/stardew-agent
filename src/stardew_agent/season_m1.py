@@ -7,7 +7,7 @@ from .contracts import TileRef
 from .season.contracts import M1_METRICS, SeasonPlan
 from .season_loop import (
     COMPLETED_ACTION_STATUSES, Data, PlannedAction, ReadTool, SeasonLoop, SeasonPaused,
-    crop_targets, day_index, quantity, ref,
+    crop_targets, day_index, quantity, ref, spring2_watered_targets,
 )
 
 
@@ -176,9 +176,16 @@ async def decide_m1(state: Data, plan: SeasonPlan, records: list[Data],
     tiles = sorted((tile for tile in state["tiles"] if tile.get("in_bounds") is True and tile.get("same_frame") is True),
                    key=lambda tile: (_distance(tile, player), tile["y"], tile["x"]))
     crops = [tile for tile in tiles if _parsnip(tile)]
+    dry_crops = [tile for tile in crops if tile.get("watered") is False]
     if not first_day:
         planted_targets = {ref(target) for target in crop_targets(records, planted_only=True)}
         crops = [tile for tile in crops if ref(tile) in planted_targets]
+        wet_targets = {ref(tile) for tile in crops if tile.get("watered") is True}
+        wet_required = next_water_count if next_water_count is not None else len(planted_targets)
+        watered_targets = spring2_watered_targets(records) if next_water_count is not None else set()
+        needs_actions = next_water_count is not None and len(watered_targets) < next_water_count
+        dry_crops = [tile for tile in crops if tile.get("watered") is False
+                     and (ref(tile) not in watered_targets if needs_actions else len(wet_targets) < wet_required)]
 
     def tile_action(metric: str, tool: str, tile: Data, **args: Any) -> PlannedAction:
         return PlannedAction(goal_id(metric), tool, {"target": ref(tile).to_dict(), **args},
@@ -187,9 +194,7 @@ async def decide_m1(state: Data, plan: SeasonPlan, records: list[Data],
     if state["map_id"] == "Farm":
         if menu and not (need_chest and menu.get("kind") == "container"):
             return _menu_action(menu, goal_id(PLACE))
-        dry = next((tile for tile in crops if tile.get("watered") is False), None)
-        remaining = next_water_count is None or evidence.get(NEXT_WATER, 0) < next_water_count
-        if dry and (need_water or need_plant) and (first_day or remaining) and not menu:
+        if dry_crops and (need_water or need_plant) and not menu:
             if player.get("watering_can_water") == 0:
                 source = next((tile for tile in tiles if tile.get("water_source") is True
                                and ("farm_fill", ref(tile)) not in blocked), None)
@@ -198,7 +203,7 @@ async def decide_m1(state: Data, plan: SeasonPlan, records: list[Data],
                 if source is None:
                     raise SeasonPaused("water_source_not_observed")
                 return tile_action(water_metric, "farm_fill", source)
-            return tile_action(water_metric, "farm_water", dry)
+            return tile_action(water_metric, "farm_water", dry_crops[0])
         if need_plant and not menu:
             count = max(goals.get(PLANT, (None, 0))[1], goals.get(WATER, (None, 0))[1])
             empty = [tile for tile in tiles if not tile.get("crop") and tile.get("has_hoe_dirt") is True]
@@ -220,10 +225,9 @@ async def decide_m1(state: Data, plan: SeasonPlan, records: list[Data],
                 return action
 
     if not first_day:
-        wet = sum(tile.get("watered") is True for tile in crops)
-        if need_water and (not crops or wet < (next_water_count if next_water_count is not None else len(crops))):
+        if need_water and (not planted_targets or len(wet_targets) < wet_required):
             raise SeasonPaused("parsnip_tiles_not_observed")
-        if NEXT_WATER in goals and evidence.get(NEXT_WATER, 0) < next_water_count:
+        if needs_actions:
             raise SeasonPaused("spring_2_watering_not_observed")
         return None
     if end == first:
