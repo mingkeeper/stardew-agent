@@ -412,6 +412,7 @@ async def test_mcp_exposes_starter_gift_interaction_and_claim_evidence():
                     "schema": 1, "ok": True, "bridge": "AgentControl 0.10.0", "save_key": "test-save",
                     "session_id": "test-session", "seq": 1, "control_epoch": 0,
                     "player": {**target, "x": 4, "farmer_id": "Test"}, "inventory": [], "tiles": [],
+                    "game_date": {"year": 1, "season": "spring", "day": 1},
                     "interactions": [gift],
                 }
             else:
@@ -429,6 +430,7 @@ async def test_mcp_exposes_starter_gift_interaction_and_claim_evidence():
             observed = await client.call_tool("observe", {})
             assert not observed.isError, observed.structuredContent
             state = observed.structuredContent["observation"]
+            assert state["game_date"] == "Spring 1, Year 1"
             assert state["interactions"] == [gift]
             claimed = await client.call_tool("interact", {
                 "session_id": state["session_id"], "control_epoch": state["control_epoch"],
