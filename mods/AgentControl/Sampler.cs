@@ -237,6 +237,7 @@ internal static class Sampler
                     growth_stage = crop.currentPhase?.Value,
                     dead = crop.dead?.Value,
                     forage = crop.forageCrop?.Value,
+                    forage_crop_id = crop.forageCrop?.Value == true ? crop.whichForageCrop.Value : null,
                     fully_grown = hoeDirt?.readyForHarvest(),
                 };
             }

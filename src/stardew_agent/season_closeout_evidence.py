@@ -11,6 +11,7 @@ from .season_closeout import _target
 from .season_fishing import _verified_fish
 from .season_loop import COMPLETED_ACTION_STATUSES, Data, SeasonPaused, _observed_effect, tile_at
 from .season_spring_harvest import MARKER, spring_crop_harvest_evidence
+from .season_spring_onion import SPRING_ONION, spring_onion_harvest_quantity
 
 _TOOLS = {"farm_harvest", "fish_once", "farm_clear", "chest_place"}
 
@@ -93,7 +94,7 @@ def derive_spring_closeout_inputs(
                     placements.append({**trace, "target": target.to_dict()})
                 continue
 
-            if tool == "farm_harvest":
+            if tool == "farm_harvest" and target.map_id != "Forest":
                 if proof.get("verified_by") != "observation":
                     continue
                 if MARKER in _mapping(intent.get("metadata")):
@@ -121,6 +122,8 @@ def derive_spring_closeout_inputs(
                     if not _verified_fish(intent, after, receipt):
                         continue
                     item = receipt["after"]["items"][0]["item_id"]
+                elif tool == "farm_harvest":
+                    item = SPRING_ONION if spring_onion_harvest_quantity(intent, after, receipt) else None
                 elif args.get("obstacle") == "forage" and proof.get("verified_by") == "observation":
                     item = _foraged(before, after, args["target"], receipt)
                 else:
