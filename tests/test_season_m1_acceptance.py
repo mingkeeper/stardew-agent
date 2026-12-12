@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-from season_m1_acceptance import CHEST, DAY1, DAY2, SEED, WOOD, validate_record
+from season_m1_acceptance import CHEST, DAY1, DAY2, SEED, WOOD, WOOD_PICKUP, validate_record
 from season_m1_export import export_record
 from stardew_agent.contracts import Crop, Inventory, InventoryItem, Observation, PlayerState, Tile, TileKind, TileRef
 
@@ -169,6 +169,159 @@ def test_exports_host_records_without_rewriting_sources(host_export, run):
     assert crop["before"] == evidence(run, "crop")["before"]
     assert crop["after"] == evidence(run, "crop")["after"]
     assert crop["intent_ref"] != crop["journal_ref"]
+
+
+@pytest.fixture
+def natural_export(host_export):
+    journal, capture = host_export
+    checkpoint = next(point for point in capture["checkpoints"] if point["phase"] == "wood")
+    source_index = next(index for index, row in enumerate(journal) if row["evidence"]["ref"] == checkpoint["result"])
+    intent, result = journal[source_index - 1:source_index + 1]
+    target = intent["evidence"]["arguments"]["target"]
+    before = intent["evidence"]["before"]
+    after = result["evidence"]["after"]
+    source_before = deepcopy(before)
+    source_before["seq"] -= 1
+    source_before["tiles"] = [
+        Tile(TileRef(**target), TileKind.OBSTACLE, False, False, None, obstacle="tree").to_dict(),
+    ]
+    source_before["pickups"] = []
+    intent["evidence"]["before"] = source_before
+    intent["evidence"]["arguments"]["obstacle"] = "tree"
+    before["pickups"] = [{
+        "id": "native-wood-guid", "item_id": WOOD, "quality": 0,
+        "target": target, "quantity": 12, "chunk_count": 4,
+        "source_operation_id": intent["operation_id"], "source_target": target, "origin": "tree",
+    }]
+    before["wood_pickups"] = {"dropped_through": 0, "events": []}
+    after["pickups"] = []
+    after["wood_pickups"] = {"dropped_through": 0, "events": [{
+        "event_id": 1, "drop_id": "native-wood-guid", "farmer_id": "farmer",
+        "item_id": WOOD, "quality": 0, "quantity": 12,
+        "source_operation_id": intent["operation_id"], "source_target": target, "origin": "tree",
+    }]}
+    result["evidence"]["after"] = before
+    event = {
+        **result, "status": WOOD_PICKUP, "operation_id": None, "goal_id": None,
+        "evidence": {
+            "ref": "/test/run.sqlite#journal:900", "origin": "tree", "drop_id": "native-wood-guid",
+            "source_operation_id": intent["operation_id"], "before": before, "after": after,
+        },
+    }
+    journal.insert(source_index + 1, event)
+    checkpoint.pop("origin")
+    checkpoint["result"] = event["evidence"]["ref"]
+    return journal, capture, event
+
+
+def test_exports_natural_pickup_with_its_actual_clear_source(natural_export):
+    journal, capture, event = natural_export
+    original = deepcopy((journal, capture))
+    export = export_record(journal, capture)
+    projected = next(row for row in export["records"] if row["status"] == WOOD_PICKUP)
+    assert projected["operation_id"] is None
+    assert projected["evidence"]["drop_id"] == event["evidence"]["drop_id"]
+    assert projected["evidence"]["source"]["operation_id"] == event["evidence"]["source_operation_id"]
+    assert projected["evidence"]["before"] == event["evidence"]["before"]
+    assert projected["evidence"]["after"] == event["evidence"]["after"]
+    assert (journal, capture) == original
+
+
+@pytest.mark.parametrize(("field", "value", "message"), [
+    ("drop_id", "other-guid", "实收的木材 GUID"),
+    ("source_operation_id", None, "原清障来源"),
+    ("origin", "branch", "原清障来源"),
+])
+def test_rejects_unknown_or_unrelated_drop_sources(natural_export, field, value, message):
+    journal, capture, event = natural_export
+    event["evidence"][field] = value
+    with pytest.raises(ValueError, match=message):
+        export_record(journal, capture)
+
+
+def test_rejects_source_guids_that_were_present_before_clearing(natural_export):
+    journal, capture, event = natural_export
+    source = next(row for row in journal if row["operation_id"] == event["evidence"]["source_operation_id"]
+                  and row["status"] == "intent")
+    source["evidence"]["before"]["pickups"] = event["evidence"]["before"]["pickups"]
+    with pytest.raises(ValueError, match="清障前已可见"):
+        export_record(journal, capture)
+
+
+@pytest.mark.parametrize(("key", "value", "message"), [
+    ("save_key", "other-save", "快照身份"),
+    ("control_epoch", 1, "控制代次"),
+])
+def test_rejects_natural_pickup_outside_source_scope(natural_export, key, value, message):
+    journal, capture, event = natural_export
+    event["evidence"]["after"][key] = value
+    with pytest.raises(ValueError, match=message):
+        export_record(journal, capture)
+
+
+def test_rejects_natural_pickup_with_incorrect_wood_delta(natural_export):
+    journal, capture, event = natural_export
+    event["evidence"]["after"]["inventory"]["items"][-1]["quantity"] = 11
+    with pytest.raises(ValueError, match="掉落与背包增量不守恒"):
+        export_record(journal, capture)
+
+
+def test_rejects_counting_same_natural_pickup_twice(natural_export):
+    journal, capture, event = natural_export
+    duplicate = deepcopy(event)
+    duplicate["evidence"]["ref"] = "/test/run.sqlite#journal:901"
+    journal.append(duplicate)
+    point = next(point for point in capture["checkpoints"] if point["result"] == event["evidence"]["ref"])
+    capture["checkpoints"].append({**point, "result": duplicate["evidence"]["ref"]})
+    with pytest.raises(ValueError, match="实收事件重复计数"):
+        export_record(journal, capture)
+
+
+def test_accepts_two_native_events_from_the_same_drop(natural_export):
+    journal, capture, row = natural_export
+    proof = row["evidence"]
+    final = proof["after"]
+    first = deepcopy(final)
+    first["seq"] -= 1
+    first["inventory"]["items"][-1]["quantity"] = 5
+    first["wood_pickups"]["events"][0]["quantity"] = 5
+    first["pickups"] = [{**proof["before"]["pickups"][0], "quantity": 7, "chunk_count": 3}]
+    final["wood_pickups"]["events"] = [
+        first["wood_pickups"]["events"][0], {**final["wood_pickups"]["events"][0], "event_id": 2, "quantity": 7},
+    ]
+    proof["after"] = first
+    second = {**row, "evidence": {**proof, "ref": "/test/run.sqlite#journal:901", "before": first, "after": final}}
+    journal.insert(journal.index(row) + 1, second)
+    point = next(point for point in capture["checkpoints"] if point["result"] == proof["ref"])
+    capture["checkpoints"].append({**point, "result": second["evidence"]["ref"]})
+    export = export_record(journal, capture)
+    assert [entry["evidence"]["drop_id"] for entry in export["records"] if entry["status"] == WOOD_PICKUP] == [
+        "native-wood-guid", "native-wood-guid",
+    ]
+
+
+def test_rejects_inferred_pickup_when_bridge_has_no_native_events(natural_export):
+    journal, capture, row = natural_export
+    for side in ("before", "after"):
+        del row["evidence"][side]["wood_pickups"]
+    with pytest.raises(ValueError, match="缺少桥端原生木材实收记录"):
+        export_record(journal, capture)
+
+
+def test_rejects_native_pickup_across_evicted_events(natural_export):
+    journal, capture, row = natural_export
+    after = row["evidence"]["after"]["wood_pickups"]
+    after["dropped_through"] = 1
+    after["events"][0]["event_id"] = 2
+    with pytest.raises(ValueError, match="原生实收区间缺失"):
+        export_record(journal, capture)
+
+
+def test_rejects_native_event_without_source(natural_export):
+    journal, capture, row = natural_export
+    row["evidence"]["after"]["wood_pickups"]["events"][0]["source_operation_id"] = None
+    with pytest.raises(ValueError, match="实收的木材 GUID"):
+        export_record(journal, capture)
 
 
 def test_export_reports_all_missing_checkpoints(host_export):

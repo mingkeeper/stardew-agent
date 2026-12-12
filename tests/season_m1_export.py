@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from season_m1_acceptance import PHASES, parsnip, ref, require, snapshot_key, text, tiles, validate_record
+from season_m1_acceptance import PHASES, WOOD_PICKUP, parsnip, ref, require, snapshot_key, text, tiles, validate_record
 from stardew_agent.season.contracts import SeasonPlan
 
 
@@ -89,10 +89,40 @@ def export_record(journal, capture):
         before_ref = None
         additions = {}
         fact = CAPTURE_FACTS.get(phase)
-        if fact is not None:
+        natural = phase == "wood" and result["status"] == WOOD_PICKUP
+        if fact is not None and not natural:
             require(fact in point, f"{phase} 缺少独立采证 {fact}")
             additions[fact] = point[fact]
-        if phase == "start":
+        if natural:
+            require(op is None, "自然入包观测不应有写入操作编号")
+            source_op = details.get("source_operation_id")
+            source_intent = intents.get(source_op)
+            source_results = [row for row in journal if row["operation_id"] == source_op
+                              and row["status"] in ("observed", "verified")
+                              and row["evidence"].get("tool") == "farm_clear"]
+            require(source_intent and len(source_results) == 1
+                    and source_intent["evidence"]["tool"] == "farm_clear",
+                    "自然入包缺少可定位的原清障来源")
+            source = source_intent["evidence"]
+            outcome = source_results[0]["evidence"]
+            args = source["arguments"]
+            require(source_intent["game_date"] == source_results[0]["game_date"] == result["game_date"]
+                    and args.get("control_epoch") == source["before"].get("control_epoch"),
+                    "自然入包与原清障操作的日期或控制代次不符")
+            require(details.get("origin") and point.get("origin", details["origin"]) == details["origin"]
+                    and goal in (None, source_intent["goal_id"]), "自然入包来源或目标与独立采证冲突")
+            goal = source_intent["goal_id"]
+            before_ref = {"journal_ref": details["ref"], "field": "before"}
+            additions = {
+                "target": args["target"], "origin": details["origin"],
+                "drop_id": details.get("drop_id"), "source_operation_id": source_op,
+                "source": {
+                    "operation_id": source_op, "tool": source["tool"], "obstacle": args["obstacle"],
+                    "target": args["target"], "intent_ref": source["ref"], "ref": outcome["ref"],
+                    "before": source["before"], "after": outcome["after"],
+                },
+            }
+        elif phase == "start":
             require(result is started, "开局检查点必须引用 started")
             goal = claim["goal_id"]
         elif phase == "claim_retry":
@@ -138,7 +168,7 @@ def export_record(journal, capture):
                     "春2 浇水操作目标缺少干到湿的独立快照")
         records.append({
             "run_id": run_id, "save_id": save_id, "farmer_id": farmer_id, "game_date": after["game_date"],
-            "goal_id": goal, "operation_id": op, "status": "observed",
+            "goal_id": goal, "operation_id": op, "status": WOOD_PICKUP if natural else "observed",
             "evidence": {
                 "phase": phase, "before": before, "after": after, "ref": point["ref"],
                 "journal_ref": details["ref"], "before_ref": before_source, "after_ref": after_source,
