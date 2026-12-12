@@ -6,9 +6,9 @@ from .season_fishing import _observed_route
 from .season_loop import COMPLETED_ACTION_STATUSES, Data, PlannedAction, ReadTool, SeasonPaused, _equivalent_item, ref
 from .season_m2_farm import _purchased_approach, _purchased_tiles, _purchased_water
 from .season_purchased_crops import purchased_crop_targets
+from .season_spring_harvest import MARKER as _HARVEST, _CROPS as _PRODUCE
 
-_HARVEST = "spring_crop_harvest"
-_PRODUCE = {"(O)473": "(O)188", "(O)474": "(O)190", "(O)475": "(O)192"}
+_STRAWBERRY_BATCH = "strawberry_care_batch"
 
 
 def _harvested_today(state: Data, records: list[Data], targets: dict[TileRef, str]) -> set[TileRef]:
@@ -18,7 +18,8 @@ def _harvested_today(state: Data, records: list[Data], targets: dict[TileRef, st
     intents = []
     for row in records:
         if ((row.get("run_id"), row.get("save_id"), row.get("farmer_id")) != scope
-                or _HARVEST not in row.get("metadata", {})):
+                or _HARVEST not in row.get("metadata", {})
+                or _STRAWBERRY_BATCH in row["metadata"]):
             continue
         if row["status"] == "intent":
             intents.append(row)
@@ -65,6 +66,16 @@ async def decide_spring_crop_day(
     if not targets:
         return None
     harvested = _harvested_today(state, records, targets)
+    return await _decide_crop_targets(state, records, read, targets, harvested)
+
+
+async def _decide_crop_targets(
+    state: Data, records: list[Data], read: ReadTool, targets: dict[TileRef, str], harvested: set[TileRef],
+    *, strawberry_batch: str | None = None,
+) -> PlannedAction | None:
+    if not targets:
+        return None
+    date = state["game_date"]
     if state.get("menu") is not None or state.get("menu_state") or state.get("fishing"):
         raise SeasonPaused("spring_planting_player_busy")
     if state["map_id"] == "FarmHouse":
@@ -76,11 +87,16 @@ async def decide_spring_crop_day(
     async for sampled, target, tile in _purchased_tiles(state, targets, read):
         seed = targets[target]
         crop = tile["crop"]
+        strawberry = strawberry_batch is not None and seed == "(O)745"
         if crop is None:
+            if strawberry:
+                raise SeasonPaused("strawberry_care_plot_changed")
             continue
         if not isinstance(crop, dict) or not isinstance(crop.get("crop_id"), str) or not crop["crop_id"]:
             raise SeasonPaused("spring_crop_identity_unknown")
         if not _equivalent_item(crop["crop_id"], seed) or crop.get("dead") is True:
+            if strawberry:
+                raise SeasonPaused("strawberry_care_plot_changed")
             continue
         mature = crop.get("fully_grown")
         if crop.get("dead") is not False or type(mature) is not bool:
@@ -95,6 +111,8 @@ async def decide_spring_crop_day(
                        and row["evidence"]["tool"] == "move_to"}
             stand = await _purchased_approach(sampled, target, blocked, read)
             return PlannedAction(None, "move_to", {"target": stand.to_dict()})
-        return PlannedAction(None, "farm_harvest", {"target": target.to_dict()},
-                             metadata={_HARVEST: {"seed_id": seed, "item_id": _PRODUCE[seed]}})
+        metadata = {_HARVEST: {"seed_id": seed, "item_id": _PRODUCE[seed]}}
+        if strawberry:
+            metadata[_STRAWBERRY_BATCH] = strawberry_batch
+        return PlannedAction(None, "farm_harvest", {"target": target.to_dict()}, metadata=metadata)
     return await _purchased_water(state, targets, records, read)
