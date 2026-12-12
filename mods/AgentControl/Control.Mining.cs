@@ -258,12 +258,12 @@ internal sealed partial class Control
         }
         if (Environment.TickCount64 < action.NextAction)
             return;
-        int slot = Enumerable.Range(0, player.Items.Count).FirstOrDefault(i => At(player.Items, i) is Pickaxe, -1);
-        if (At(player.Items, slot) is not Pickaxe pickaxe)
+        if (MineWorld.FirstPickaxe(player) is not { } selected)
         {
             Finish(job, "failed", "pickaxe_missing");
             return;
         }
+        var (slot, pickaxe) = selected;
         if (!pickaxe.isEfficient.Value && player.Stamina < Math.Max(0, 2 - player.MiningLevel * 0.1f))
         {
             Finish(job, "failed", "energy_low");

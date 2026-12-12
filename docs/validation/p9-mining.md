@@ -34,6 +34,22 @@
 
 已有 SeasonLoop 的宿主可调用 `make_mine_outing_policy`，把返回的决策和工具调用一起接入，并在大厅交接时用同一日志生成报告。
 
+## 清障工具观测
+
+`observe.mining.nodes[*].remaining_durability` 是原版可破石节点当前耐久，取自同帧 `MinutesUntilReady`，负值按 0 返回。节点仍在且耐久为 0 时也需要一次原版敲击。普通可破石之外的障碍按未知处理。`observe.mining.pickaxe` 是 `mine_node` 会选用的首把镐，包含背包格、物品 ID、升级等级、`hit_damage` 和 `stamina_per_hit_upper_bound`。原版未蓄力镐的伤害为 `max(1, upgrade_level + 1) + additionalPower`，体力上界为 2，省力镐为 0。无镐返回 `null`。无法核实原版伤害、镐的实现或等级时，相应字段为 `null`。旧桥省略这些字段。
+
+宿主可用 `max(1, ceil(remaining_durability / hit_damage))` 估算敲击上界，并与敲击预算、体力及返程时间对照。矿层访问、工具或耐久发生变化后先重新读取。是否腾出可走地块仍须检查动作回执和新一帧碰撞证据。
+
+此阶段用隔离程序集运行无界面专项，验证原版对象耐久、首镐次序、额外威力、未知工具、重复读取和访问变更。公共路径评分在独立分支验证了合成对照，长绕路 16 步、4 秒，清障路线 4 步、估算 3.5 秒，短绕路 6 步、1.5 秒时保留原路。无可用工具、体力不足或缺已观测通路时不建议清障。自动清障、动态重规划、清障回执恢复及实机距离均待接入验证。
+
+复跑无界面专项时，`STARDEW_GAME_DIR` 指向隔离的游戏程序集目录。
+
+```sh
+dotnet build mods/AgentControl/AgentControl.csproj -c Release -p:GamePath="$STARDEW_GAME_DIR" -p:EnableModDeploy=false -p:EnableModZip=false
+dotnet build tests/bridge/MineClearance/MineClearance.csproj -c Release -p:GamePath="$STARDEW_GAME_DIR"
+dotnet tests/bridge/MineClearance/bin/Release/net6.0/MineClearance.dll "$STARDEW_GAME_DIR" mods/AgentControl/bin/Release/net6.0/AgentControl.dll
+```
+
 ## 复跑
 
 以 Release 构建 `mods/AgentControl/AgentControl.csproj` 和 `tests/live/fixtures/p9/P9Fixture.csproj`。在隔离游戏副本加载两个模组。在标题画面的 SMAPI 控制台执行 `p9_fixture_create`，创建名为 `P9Test` 的专用档。启动游戏时设置 `STARDEW_P9_FIXTURE_REQUEST`，让实机测试可准备确定的节点、怪物和背包状态。原版交互和入包由 AgentControl 执行。
