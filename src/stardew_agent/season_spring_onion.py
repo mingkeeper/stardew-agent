@@ -1,13 +1,13 @@
 """One explicitly authorized Spring 1 spring onion outing."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from math import isfinite
 
 from .contracts import TileRef
 from .host_economy import _inventory, _mapping, _newer, _number, _quantity, _rows
 from .season.shopping_progress import journal_snapshot
-from .season_fishing import _OUTING_ACTION_MINUTES, _clock_minutes, _observed_route
+from .season_fishing import _DIRECTIONS, _OUTING_ACTION_MINUTES, _clock_minutes, _observed_route, _reachable_stands
 from .season_loop import COMPLETED_ACTION_STATUSES, Data, Decide, PlannedAction, ReadTool, SeasonPaused, tile_at
 
 SPRING_ONION = "(O)399"
@@ -16,6 +16,10 @@ _OUTBOUND = {"FarmHouse": ("Farm",), "Farm": ("Forest",)}
 _HOMEWARD = {"Forest": ("Farm",)}
 _TRAVEL_MINUTES = _OUTING_ACTION_MINUTES["travel_to"]
 _PICK_MINUTES = _OUTING_ACTION_MINUTES["move_to"]
+_MAX_SEARCH_MOVES = 24
+# Forest.DayUpdate samples clump origins east of x=69 and south of y=67.
+_SPAWN_MIN_X, _SPAWN_MIN_Y = 70, 68
+_Point = tuple[int, int]
 
 
 def _is_onion(tile: Data) -> bool:
@@ -97,6 +101,81 @@ def _require_free_player(state: Data) -> None:
         raise SeasonPaused("menu_not_ready")
 
 
+def _point(row: Data) -> _Point:
+    return row["x"], row["y"]
+
+
+def _neighbors(point: _Point) -> Iterator[_Point]:
+    x, y = point
+    return ((x + dx, y + dy) for dx, dy in _DIRECTIONS)
+
+
+def _walkable(tile: Data) -> bool:
+    return (tile.get("map_id") == "Forest" and tile.get("same_frame") is True and tile.get("in_bounds") is True
+            and tile.get("walkable") is True and tile.get("kind") != "obstacle")
+
+
+def spring_onion_search_source_matches(action: PlannedAction, state: Data) -> bool:
+    """Guard the original tile and clock again immediately before a search write."""
+    source = action.metadata["spring_onion_search_source"]
+    if (state.get("map_id") != "Forest" or state.get("game_date") != _DATE
+            or list(_point(state["player"])) != source["origin"]
+            or _stop_reason(state, source["time_needed"], source["deadline"], source["stamina_reserve"])):
+        return False
+    _require_free_player(state)
+    target = action.arguments["target"]
+    tile = tile_at(state, target)
+    if action.tool == "farm_harvest":
+        return _is_onion(tile) and _point(target) in _neighbors(_point(state["player"]))
+    return _walkable(tile)
+
+
+def _forest_tiles(state: Data) -> dict[_Point, Data]:
+    return {_point(tile): tile for tile in _rows(state.get("tiles")) or ()
+            if tile.get("map_id") == "Forest" and tile.get("same_frame") is True
+            and all(_number(tile.get(axis)) is not None for axis in ("x", "y"))}
+
+
+def _search_step(state: Data, visited: set[_Point]) -> tuple[str, _Point] | None:
+    origin = _point(state["player"])
+    tiles = _forest_tiles(state)
+    reachable = _reachable_stands(origin, {point: tile for point, tile in tiles.items() if _walkable(tile)})
+    stands = [(reachable[stand], onion, stand) for onion, tile in tiles.items() if _is_onion(tile)
+              for stand in _neighbors(onion) if stand in reachable and (stand == origin or stand not in visited)]
+    if stands:
+        _, onion, stand = min(stands)
+        return ("farm_harvest", onion) if stand == origin else ("move_to", stand)
+
+    def rank(point: _Point) -> tuple[int, int, int, _Point]:
+        x, y = point
+        gap = max(_SPAWN_MIN_X - x, 0) + max(_SPAWN_MIN_Y - y, 0)
+        if origin[1] >= _SPAWN_MIN_Y + 12:
+            distance_from_explored = min(abs(x - vx) + abs(y - vy) for vx, vy in visited)
+            return gap, -distance_from_explored, -x, point
+        return gap, abs(x - _SPAWN_MIN_X), -reachable[point], point
+
+    frontier = (point for point in reachable.keys() - visited
+                if any(min(neighbor) >= 0 and neighbor not in tiles for neighbor in _neighbors(point)))
+    target = min(frontier, key=rank, default=None)
+    return ("move_to", target) if target is not None else None
+
+
+async def _search_frame(state: Data, read: ReadTool) -> Data:
+    x, y = _point(state["player"])
+    tiles = _forest_tiles(state)
+    # Extend the visible cross by at most 16 tiles. The bridge returns the
+    # default neighborhood and all requested tiles in one frame.
+    probes = [(x + dx * step, y + dy * step) for step in range(1, 9) for dx, dy in _DIRECTIONS]
+    targets = [TileRef("Forest", *point).to_dict() for point in probes if min(point) >= 0 and point not in tiles][:16]
+    if not targets:
+        return state
+    fresh = _mapping((await read("observe", {"targets": targets})).get("observation"))
+    if not _newer(state, fresh) or fresh.get("map_id") != "Forest" or _point(fresh["player"]) != (x, y):
+        raise SeasonPaused("spring_onion_survey_unverified")
+    _require_free_player(fresh)
+    return fresh
+
+
 def make_spring_onion_decider(
     *, operation_id: str, target_count: int, return_by: int, return_reserve_minutes: int,
     stamina_reserve: int, survey_tiles: Sequence[TileRef] = (), goal_id: str | None = None,
@@ -105,8 +184,9 @@ def make_spring_onion_decider(
 
     The count authorizes net new onions. Supply an HHMM deadline, a return
     allowance in game minutes and up to 16 optional Forest coordinates to read
-    when the default observation has no mature onion. Completion requires the
-    target and an on-time return to Farm. The journal records individual picks.
+    when the default observation has no mature onion. Omit coordinates to
+    search from the observed Forest entry and walk only confirmed paths.
+    Completion requires the target and an on-time return to Farm.
     """
     deadline = _clock_minutes(return_by)
     if (not isinstance(operation_id, str) or not operation_id.strip() or not _number(target_count)
@@ -140,7 +220,29 @@ def make_spring_onion_decider(
                            goal_id=goal_id, metadata=marker)
 
         if returning is None and location == "Forest":
+            _observed_route(state, _HOMEWARD, reason="spring_onion_return_route_unavailable")
             returning = _stop_reason(state, reserve + _PICK_MINUTES, deadline, stamina_reserve)
+            if returning is None and not survey:
+                moves = [row for row in intents if row["evidence"]["tool"] == "move_to"]
+                origin = _point(state["player"])
+                visited = {origin, *(_point(row["evidence"]["arguments"]["target"]) for row in moves),
+                           *(tuple(row["metadata"]["spring_onion_search_source"]["origin"]) for row in moves)}
+                action = _search_step(state, visited)
+                if action is None or action[0] == "move_to":
+                    state = await _search_frame(state, read)
+                    _observed_route(state, _HOMEWARD, reason="spring_onion_return_route_unavailable")
+                    action = _search_step(state, visited)
+                if action is not None and (action[0] != "move_to" or len(moves) < _MAX_SEARCH_MOVES):
+                    tool, target = action
+                    time_needed = reserve + _PICK_MINUTES * (2 if tool == "move_to" else 1)
+                    returning = _stop_reason(state, time_needed, deadline, stamina_reserve)
+                    if returning is None:
+                        source = {"origin": list(origin), "time_needed": time_needed,
+                                  "deadline": deadline, "stamina_reserve": stamina_reserve}
+                        return PlannedAction(goal_id, tool, {"target": TileRef("Forest", *target).to_dict()},
+                                             metadata={**marker, "spring_onion_search_source": source})
+                returning = returning or _stop_reason(state, reserve + _PICK_MINUTES, deadline, stamina_reserve)
+                returning = returning or "spring_onion_search_exhausted"
             if returning is None:
                 tiles = [row for row in _rows(state.get("tiles")) or () if _is_onion(row)]
                 if not tiles and survey:
