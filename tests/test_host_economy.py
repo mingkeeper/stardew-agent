@@ -1,11 +1,15 @@
 """使用 AgentControl 经 MCP 返回的字段验证宿主对账。"""
 
 import pytest
+from mcp.shared.exceptions import McpError
+from mcp.types import ErrorData
 
 from stardew_agent.contracts import Inventory, InventoryItem, TileRef
 from stardew_agent.host_economy import (
     plan_purchase,
+    purchase_spring_seeds,
     reconcile_wood,
+    ship_surplus_once,
     shipping_surplus,
     verify_purchase,
 )
@@ -155,3 +159,173 @@ def test_shipping_keeps_one_across_qualities_and_observed_chests():
     assert shipping_surplus(backpack, FISH, {CHEST: stored}) is None
     assert shipping_surplus(backpack, FISH, {CHEST: None}) is None
     assert shipping_surplus(backpack, FISH, {OTHER_CHEST: {**stored, "control_epoch": 0}}) is None
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+POTATO, CAULIFLOWER, BEAN = "(O)475", "(O)474", "(O)473"
+BIN = TileRef("Farm", 71, 14)
+
+
+class EconomyClient:
+    def __init__(self, observations, *, receipts=(), bins=()):
+        self.observations = iter(observations)
+        self.receipts = iter(receipts)
+        self.bins = iter(bins)
+        self.calls = []
+
+    async def read(self, name, args):
+        if name == "observe":
+            assert args == {}
+            return {"observation": next(self.observations)}
+        assert (name, args) == ("farm_details", {"section": "shipping"})
+        return next(self.bins)
+
+    async def execute(self, name, args):
+        self.calls.append((name, args))
+        receipt = next(self.receipts)
+        if isinstance(receipt, Exception):
+            raise receipt
+        return receipt
+
+
+def store(seq, wallet, *items, **prices):
+    offers = [shop(item_id=item, id=f"offer:{seq}:{item}", price=price, infinite=True, stock=None)
+              ["shop"]["entries"][0] for item, price in prices.items()]
+    menu = {"id": f"menu:{seq}", "kind": "shop",
+            "shop": {"currency": 0, "balance": wallet, "entries": offers}}
+    return snapshot(seq, *items, wallet=wallet, menu_state=menu, game_date="Spring 2, Year 1")
+
+
+@pytest.mark.anyio
+async def test_spring_purchase_requotes_after_every_purchase_and_reconciles_lost_receipt():
+    p, c, b = stack(POTATO, 2), stack(CAULIFLOWER, 2, slot=1), stack(BEAN, 1, slot=2)
+    client = EconomyClient([
+        store(1, 500, stack(POTATO, 1), **{POTATO: 50, CAULIFLOWER: 80, BEAN: 60}),
+        store(2, 450, p, **{CAULIFLOWER: 85, BEAN: 60}),
+        store(3, 280, p, c, **{BEAN: 65}),
+        store(4, 215, p, c, b),
+        store(5, 215, p, c, b),
+    ], receipts=[McpError(ErrorData(code=408, message="Response timed out")),
+                 {"status": "succeeded"}, {"status": "succeeded"}])
+
+    result = await purchase_spring_seeds(client.read, client.execute, {POTATO: 2, CAULIFLOWER: 2, BEAN: 1},
+                                         budget=285, operation_id="spring-two")
+
+    assert result["status"] == "succeeded"
+    assert result["remaining"] == {POTATO: 0, CAULIFLOWER: 0, BEAN: 0}
+    assert result["verified_spent"] == 285
+    assert [row["receipt"] for row in result["evidence"]] == [None, "succeeded", "succeeded"]
+    assert [(name, args["menu_id"], args["quantity"], args["expected_unit_price"])
+            for name, args in client.calls] == [
+                ("shop_buy", "menu:1", 1, 50), ("shop_buy", "menu:2", 2, 85), ("shop_buy", "menu:3", 1, 65),
+            ]
+    assert len({args["operation_id"] for _, args in client.calls}) == 3
+
+    resumed = await purchase_spring_seeds(client.read, client.execute, {POTATO: 2, CAULIFLOWER: 2, BEAN: 1},
+                                          budget=285, operation_id="spring-two")
+    assert resumed["status"] == "succeeded"
+    assert resumed["evidence"] == []
+    assert len(client.calls) == 3
+
+
+@pytest.mark.anyio
+async def test_unknown_purchase_stops_before_any_further_payment():
+    client = EconomyClient([store(1, 500, **{POTATO: 50, CAULIFLOWER: 80}),
+                            store(2, 450, **{CAULIFLOWER: 80})], receipts=[None])
+
+    result = await purchase_spring_seeds(client.read, client.execute, {POTATO: 1, CAULIFLOWER: 1},
+                                         budget=500, operation_id="lost")
+
+    assert result["status"] == "unknown"
+    assert len(client.calls) == 1
+    assert result["evidence"][0]["verified"] is False
+
+
+@pytest.mark.anyio
+async def test_purchase_partial_budget_never_spends_the_reserve():
+    client = EconomyClient([store(1, 500, **{POTATO: 50, CAULIFLOWER: 80}),
+                            store(2, 400, stack(POTATO, 2), **{POTATO: 50, CAULIFLOWER: 80})],
+                           receipts=[{"status": "succeeded"}])
+
+    result = await purchase_spring_seeds(client.read, client.execute, {POTATO: 3, CAULIFLOWER: 1},
+                                         budget=150, reserve_gold=380, operation_id="partial")
+
+    assert result["status"] == "partial"
+    assert result["remaining"] == {POTATO: 1, CAULIFLOWER: 1}
+    assert result["verified_spent"] == 100
+    assert len(client.calls) == 1
+
+
+@pytest.mark.anyio
+async def test_spring_purchase_does_not_send_writes_with_a_full_backpack():
+    full = [stack("(T)Hoe", 1, slot=slot) for slot in range(12)]
+    client = EconomyClient([store(1, 500, *full, **{POTATO: 50, BEAN: 60})])
+
+    result = await purchase_spring_seeds(client.read, client.execute, {POTATO: 2, BEAN: 1},
+                                         budget=500, operation_id="full")
+
+    assert result["status"] == "blocked"
+    assert result["remaining"] == {POTATO: 2, BEAN: 1}
+    assert client.calls == []
+
+
+def shipping_details(quantity=0, *, day=1):
+    return {"ok": True, "section": "shipping", "day": day, "map_id": "Farm", "data": {
+        "shipping_bin": BIN.to_dict(), "pending_settlement": False,
+        "items": [{"item_id": FISH, "quality": 2, "quantity": quantity}] if quantity else [],
+    }}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("evidence", ["stale", "removed", "unknown", "new_control"])
+async def test_last_backpack_copy_is_kept_if_chest_audit_is_unusable(evidence):
+    old = snapshot(4, menu_state=box(CHEST, stack(FISH, 1)))
+    frames = {
+        "stale": old, "removed": snapshot(6, menu_state=box(CHEST)),
+        "unknown": None, "new_control": snapshot(6, control_epoch=2, menu_state=box(CHEST, stack(FISH, 1))),
+    }
+    backpack = stack(FISH, 1, quality=2)
+    client = EconomyClient([snapshot(5, backpack), snapshot(7, backpack)])
+
+    async def audit():
+        return {CHEST: frames[evidence]}
+
+    result = await ship_surplus_once(client.read, client.execute, FISH, operation_id="keep", audit_chests=audit)
+
+    assert result["reason"] == "keep_one"
+    assert client.calls == []
+
+
+@pytest.mark.anyio
+async def test_shipping_uses_current_audit_and_reconciles_a_lost_receipt_once():
+    fish = stack(FISH, 1, quality=2)
+    client = EconomyClient([snapshot(5, fish), snapshot(7, fish), snapshot(8)], receipts=[TimeoutError()],
+                           bins=[shipping_details(2), shipping_details(3)])
+
+    async def audit():
+        return {CHEST: snapshot(6, menu_state=box(CHEST, stack(FISH, 1)))}
+
+    result = await ship_surplus_once(client.read, client.execute, FISH, operation_id="ship", audit_chests=audit)
+
+    assert result["status"] == "succeeded"
+    assert result["quantity"] == 1
+    assert client.calls == [("farm_ship", {"operation_id": "ship", "control_epoch": 1, "session_id": "loaded-save",
+                                           "target": BIN.to_dict(), "day": 1, "expected_shipped": 2,
+                                           "item_id": FISH, "quantity": 1, "quality": 2, "source_slot": 0})]
+
+
+@pytest.mark.anyio
+async def test_shipping_without_chests_reserves_across_quality_and_requires_bin_delta():
+    silver = stack(FISH, 2, quality=2)
+    ordinary = stack(FISH, 1, slot=1)
+    client = EconomyClient([snapshot(5, silver, ordinary), snapshot(6, ordinary)], receipts=[None],
+                           bins=[shipping_details(), shipping_details()])
+
+    result = await ship_surplus_once(client.read, client.execute, FISH, operation_id="unverified")
+
+    assert client.calls[0][1]["quantity"] == 2
+    assert result["status"] == "unknown"
