@@ -80,7 +80,8 @@ class CraftsRoom:
                 "social": {"event_state": {"active": False, "controllable": not self.menu}, "progression": {
                     "community_center_available": True, "community_center_wizard_intro_seen": self.wizard,
                     "community_center_scroll_deciphered": self.deciphered, "route": "joja" if self.joja else "undecided",
-                    "joja_member": self.joja, "bundle_page": page, "bundle_progress": {str(BUNDLE): self.flags},
+                    "joja_member": self.joja, "bundle_page": page,
+                    "bundle_progress": {str(BUNDLE): self.flags + [all(self.flags)] * 8},
                 }},
                 "menu": "JunimoNoteMenu" if self.menu else None,
                 "menu_state": {"id": self.page_id, "kind": "JunimoNoteMenu", "object_id": OBJECT} if self.menu else None,

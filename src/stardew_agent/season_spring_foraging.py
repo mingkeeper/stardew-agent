@@ -32,9 +32,10 @@ def _access(state: Mapping) -> None:
 
 def _flags(state: Mapping, bundle_id: int) -> tuple[bool, ...]:
     flags = _mapping(_progress(state).get("bundle_progress")).get(str(bundle_id))
-    if not isinstance(flags, (list, tuple)) or len(flags) != len(_ITEMS) or any(type(flag) is not bool for flag in flags):
+    if not isinstance(flags, (list, tuple)) or len(flags) < len(_ITEMS) or any(type(flag) is not bool for flag in flags):
         raise SeasonPaused("spring_foraging_slots_unverified")
-    return tuple(flags)
+    # The native net array can allocate one flag per ingredient data token, not per ingredient.
+    return tuple(flags[:len(_ITEMS)])
 
 
 def _page(state: Mapping) -> tuple[str, int, list[Mapping], bool]:
