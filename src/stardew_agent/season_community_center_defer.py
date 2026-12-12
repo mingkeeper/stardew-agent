@@ -28,14 +28,14 @@ async def _shipping_details(state: Data, read: ReadTool) -> Data:
     return details
 
 
-def _night_checkpoint(state: Data, records: list[Data]) -> Data | None:
+def _night_checkpoint(state: Data, records: list[Data], marker: str = _NIGHT) -> Data | None:
     if not records:
         return None
     identity = (records[0].get("run_id"), state.get("save_key"), _mapping(state.get("player")).get("farmer_id"))
     return next((row for row in reversed(records)
                  if (row.get("run_id"), row.get("save_id"), row.get("farmer_id")) == identity
                  and row["game_date"] == state["game_date"] and row["status"] in COMPLETED_ACTION_STATUSES
-                 and (row.get("metadata") or {}).get(_NIGHT)), None)
+                 and (row.get("metadata") or {}).get(marker)), None)
 
 
 async def _wait_for_opening(
@@ -77,6 +77,37 @@ async def _wait_for_opening(
     raise SeasonPaused("community_center_wait_timeout" if deadline <= idle_deadline else "community_center_wait_clock_frozen")
 
 
+async def _plan_night_settlement(state: Data, read: ReadTool, night: Data, marker: str) -> PlannedAction:
+    if (state["map_id"] != "FarmHouse" or night["evidence"].get("verified_by") != "observation"
+            or day_index(night["metadata"][marker]) + 1 != day_index(state["game_date"])):
+        raise SeasonPaused("community_center_defer_shipping_unverified")
+    shipping = await _shipping_details(state, read)
+    data = _mapping(shipping.get("data"))
+    menu_id = shipping.get("menu_id")
+    if (not menu_id or _mapping(state.get("menu_state")).get("id") != menu_id
+            or data.get("pending_settlement") is not True):
+        raise SeasonPaused("community_center_defer_shipping_unverified")
+    if data.get("settlement_ready") is not True:
+        raise SeasonPaused("settlement_not_ready")
+    return PlannedAction(None, "farm_settle", {"day": shipping["day"], "menu_id": menu_id},
+                         metadata={marker: night["metadata"][marker]})
+
+
+async def _plan_night_sleep(
+    state: Data, read: ReadTool, marker: str, *, routes: dict[str, tuple[str, ...]] = _HOME_ROUTE,
+) -> PlannedAction:
+    if state["map_id"] != "FarmHouse":
+        return _observed_route(state, routes, reason="community_center_defer_home_unavailable")
+    shipping = await _shipping_details(state, read)
+    data = _mapping(shipping.get("data"))
+    bed = _mapping(data.get("bed"))
+    if (bed.get("map_id") != "FarmHouse" or any(_number(bed.get(axis)) is None for axis in ("x", "y"))
+            or data.get("pending_settlement") is not False or shipping.get("menu_id") is not None):
+        raise SeasonPaused("community_center_defer_bed_unverified")
+    return PlannedAction(None, "farm_sleep", {"target": dict(bed), "day": shipping["day"]},
+                         metadata={marker: state["game_date"]})
+
+
 def make_community_center_defer_decider(
     story: Decide, *, can_close_day: _DayPermission, can_wait_for_intro: _DayPermission | None = None,
 ) -> Decide:
@@ -89,19 +120,7 @@ def make_community_center_defer_decider(
         if state.get("menu") == "ShippingMenu":
             night = _night_checkpoint(state, records)
             if night is not None and night["evidence"].get("tool") == "farm_sleep":
-                if (state["map_id"] != "FarmHouse" or night["evidence"].get("verified_by") != "observation"
-                        or day_index(night["metadata"][_NIGHT]) + 1 != day_index(state["game_date"])):
-                    raise SeasonPaused("community_center_defer_shipping_unverified")
-                shipping = await _shipping_details(state, read)
-                data = _mapping(shipping.get("data"))
-                menu_id = shipping.get("menu_id")
-                if (not menu_id or _mapping(state.get("menu_state")).get("id") != menu_id
-                        or data.get("pending_settlement") is not True):
-                    raise SeasonPaused("community_center_defer_shipping_unverified")
-                if data.get("settlement_ready") is not True:
-                    raise SeasonPaused("settlement_not_ready")
-                return PlannedAction(None, "farm_settle", {"day": shipping["day"], "menu_id": menu_id},
-                                     metadata={_NIGHT: night["metadata"][_NIGHT]})
+                return await _plan_night_settlement(state, read, night, _NIGHT)
 
         try:
             return await story(state, plan, records, read)
@@ -134,15 +153,6 @@ def make_community_center_defer_decider(
             if can_close_day(state, plan, records) is not True:
                 raise
 
-        if state["map_id"] != "FarmHouse":
-            return _observed_route(state, _HOME_ROUTE, reason="community_center_defer_home_unavailable")
-        shipping = await _shipping_details(state, read)
-        data = _mapping(shipping.get("data"))
-        bed = _mapping(data.get("bed"))
-        if (bed.get("map_id") != "FarmHouse" or any(_number(bed.get(axis)) is None for axis in ("x", "y"))
-                or data.get("pending_settlement") is not False or shipping.get("menu_id") is not None):
-            raise SeasonPaused("community_center_defer_bed_unverified")
-        return PlannedAction(None, "farm_sleep", {"target": dict(bed), "day": shipping["day"]},
-                             metadata={_NIGHT: state["game_date"]})
+        return await _plan_night_sleep(state, read, _NIGHT)
 
     return decide
