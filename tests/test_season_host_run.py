@@ -210,7 +210,7 @@ def test_run_shops_after_watering_and_recovers_paid_purchase(tmp_path, monkeypat
     assert json.loads(capsys.readouterr().out) == report["progress"]
 
 
-@pytest.mark.parametrize("scenario", ["farm", "willy_shopping", "legacy"])
+@pytest.mark.parametrize("scenario", ["farm", "willy_shopping", "willy_shopping_plant", "legacy"])
 def test_run_hands_off_to_spring_five(tmp_path, monkeypatch, capsys, scenario):
     day_five = "Spring 5, Year 1"
     source = tmp_path / "guide.txt"
@@ -236,6 +236,13 @@ def test_run_hands_off_to_spring_five(tmp_path, monkeypatch, capsys, scenario):
     if scenario == "farm":
         document.pop("shopping")
         document["goals"] = [goal for goal in document["goals"] if goal["id"] not in {"other", "willy"}]
+    elif scenario == "willy_shopping_plant":
+        original += "把本轮新买的种子种下并浇湿。"
+        source.write_text(original, encoding="utf-8")
+        document["source_text"] = original
+        document["goals"].append({**document["goals"][0], "id": "grow", "deadline": DAY_TWO, "success": [
+            {"metric": "purchased_spring_crops_planted_and_watered", "operator": "eq", "value": True},
+        ]})
     inferences = []
 
     def infer(text, date):
@@ -286,7 +293,7 @@ def test_run_hands_off_to_spring_five(tmp_path, monkeypatch, capsys, scenario):
     assert rows[0]["evidence"]["goals"]["source_text"] == original
     status = {goal["id"]: goal["status"] for goal in report["progress"]["goals"]}
     assert status["harvest"] == "pending"
-    if scenario == "willy_shopping":
+    if scenario in {"willy_shopping", "willy_shopping_plant"}:
         assert status["other"] == status["willy"] == "achieved"
 
     assert cli.main(args) == 0
@@ -297,10 +304,10 @@ def test_run_hands_off_to_spring_five(tmp_path, monkeypatch, capsys, scenario):
     assert status == {goal["id"]: "achieved" for goal in document["goals"]} | {"center": "unsupported"}
     state = json.loads(world.read_text())
     assert state["writes"].count(["farm_sleep", DAY_TWO]) == 1
-    assert state["writes"].count(["farm_water", DAY_TWO]) == 2
+    assert state["writes"].count(["farm_water", DAY_TWO]) == (4 if scenario == "willy_shopping_plant" else 2)
     assert state["writes"].count(["farm_harvest", day_five]) == 2
     assert state["pack"]["(O)24"] == 2
-    if scenario == "willy_shopping":
+    if scenario in {"willy_shopping", "willy_shopping_plant"}:
         assert state["writes"].count(["event_choose", DAY_TWO]) == 1
         assert state["writes"].count(["shop_buy", DAY_TWO]) == 1
         assert state["receipt_queries"] == [state["purchases"][0]["operation_id"]]
@@ -401,3 +408,87 @@ def test_lost_live_owner_pauses_pending_purchase_before_mcp_start(tmp_path, monk
     assert report["execution"]["reason"] == "control_owner_unavailable"
     assert state["wallet"] == 480 and len(writes) == 1
     assert loop.records() == pending
+
+
+@pytest.mark.parametrize(("scenario", "opening", "planted", "remaining", "planting_status"), [
+    ("explicit", 1, 1, 1, "achieved"),
+    ("inventory_only", 1, 0, 2, None),
+    ("stock_already_met", 2, 0, 2, "pending"),
+    ("expired", 1, 0, 2, "overdue"),
+    ("no_shopping", 1, 0, 1, "unsupported"),
+])
+def test_run_only_plants_the_explicit_net_purchase(tmp_path, monkeypatch, capsys,
+                                                   scenario, opening, planted, remaining, planting_status):
+    metric = "purchased_spring_crops_planted_and_watered"
+    source = "春 1 种一格防风草，春 2 将背包土豆种子补到两颗，预算 120 金，留 350 金。"
+    if planting_status is not None:
+        source += "把这轮新买的种子全部种下并浇湿。"
+    document = plan_for(source, "parsnip_tiles_planted", 1).model_dump()
+    document["end_date"] = SUMMER_ONE
+    document["goals"][1].update(deadline=DAY_TWO, success=[
+        {"metric": "shopping_targets_met", "operator": "eq", "value": True},
+    ])
+    if scenario != "no_shopping":
+        document["shopping"] = {"targets": {"(O)475": 2}, "budget": 120, "reserve_gold": 350, "goal_id": "other"}
+    if planting_status is not None:
+        document["goals"].append({**document["goals"][0], "id": "grow",
+                                  "deadline": DAY_ONE if scenario == "expired" else DAY_TWO,
+                                  "success": [{"metric": metric, "operator": "eq", "value": True}]})
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(document), encoding="utf-8")
+    world = tmp_path / "world.json"
+    journal = tmp_path / "run.sqlite"
+    fixture = Path(__file__).parent / "fixtures" / "season_stdio.py"
+
+    def parameters(backend, owner):
+        assert backend == "fake" and owner is None
+        return StdioServerParameters(command=sys.executable, args=[
+            str(fixture), str(world), str(opening), str(int(bool(planted))),
+        ])
+
+    monkeypatch.setattr(cli, "_mcp_parameters", parameters)
+    args = ["run", "--backend", "fake", "--run-id", "crop-round", "--journal", str(journal)]
+    assert cli.main([*args, str(plan)]) == 3  # Gift credited before disconnection.
+    capsys.readouterr()
+    if opening < 2 and scenario != "no_shopping":
+        assert cli.main(args) == 3  # Debit recorded before disconnection.
+        assert json.loads(capsys.readouterr().out)["execution"]["reason"] == "disconnected"
+    if planted:
+        code = cli.main(args)
+        paused = json.loads(capsys.readouterr().out)
+        assert code == 3, paused["execution"]  # Crop planted before disconnection.
+        assert paused["execution"]["reason"] == "disconnected"
+        assert paused["progress"]["shopping"]["status"] == "achieved"
+        assert next(goal["status"] for goal in paused["progress"]["goals"] if goal["id"] == "grow") == "pending"
+
+    assert cli.main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["execution"]["status"] == "completed"
+    assert report["execution"]["game_date"] == DAY_TWO
+    assert report["season_completion"] == "not_evaluated"
+    statuses = {goal["id"]: goal["status"] for goal in report["progress"]["goals"]}
+    assert statuses.get("grow") == planting_status
+    assert statuses["other"] == ("unsupported" if scenario == "no_shopping" else "achieved")
+    state = json.loads(world.read_text())
+    assert state["pack"]["(O)475"] == remaining
+    assert len(state["purchases"]) == (opening < 2 and scenario != "no_shopping")
+    assert state["writes"].count(["farm_plant", DAY_TWO]) == planted
+    assert ["farm_sleep", DAY_TWO] not in state["writes"]
+    if not planted:
+        return
+    rows = SeasonLoop(parameters, journal, run_id="crop-round").records()
+    log = tmp_path / "export.jsonl"
+    progress_args = ["progress", str(plan), "--records", str(log), "--run-id", "crop-round",
+                     "--save-id", "fixture-save", "--farmer-id", "fixture-farmer", "--game-date", DAY_TWO]
+    log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    assert cli.main(progress_args) == 0
+    assert json.loads(capsys.readouterr().out) == report["progress"]
+    water = next(row for row in rows if row.get("goal_id") == "grow" and row["status"] == "verified"
+                 and row["evidence"]["tool"] == "farm_water")
+    water["evidence"].pop("after")
+    water["evidence"]["metrics"] = {metric: True}
+    log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    assert cli.main(progress_args) == 0
+    progress = json.loads(capsys.readouterr().out)
+    assert next(goal["status"] for goal in progress["goals"] if goal["id"] == "grow") == "pending"
+    assert progress["shopping"]["status"] == "achieved"

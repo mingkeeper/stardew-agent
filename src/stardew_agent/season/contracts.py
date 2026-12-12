@@ -10,6 +10,7 @@ from pydantic import (
 from ..host_economy import _SPRING_SEEDS as SPRING_SHOPPING_SEEDS
 
 SPRING_5 = "Spring 5, Year 1"
+PURCHASED_CROPS_METRIC = "purchased_spring_crops_planted_and_watered"
 SPRING_5_HARVEST_METRIC = "spring_5_original_parsnips_harvested"
 
 _SEASONS = ("Spring", "Summer", "Fall", "Winter")
@@ -59,6 +60,10 @@ class GoalCheck(BaseModel):
             return actual == self.value
         assert type(actual) is int and type(self.value) is int
         return actual >= self.value if self.operator == "gte" else actual <= self.value
+
+
+def purchased_crops_check(check: GoalCheck) -> bool:
+    return check.metric == PURCHASED_CROPS_METRIC and check.operator == "eq" and check.value is True
 
 
 def spring5_harvest_check(check: GoalCheck) -> bool:

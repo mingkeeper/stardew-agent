@@ -21,8 +21,8 @@ from ..season_loop import TRANSPORT_ERRORS, SeasonLoop
 from ..season_m1_willy import make_m1_willy_shopping_decider
 from ..season_m2_host import make_m2_farm_decider
 from .contracts import (
-    M1_METRICS, SPRING_5, SPRING_5_HARVEST_METRIC, SPRING_SHOPPING_SEEDS,
-    InferredSeasonPlan, SeasonPlan, date_order, spring5_harvest_check,
+    M1_METRICS, PURCHASED_CROPS_METRIC, SPRING_5, SPRING_5_HARVEST_METRIC, SPRING_SHOPPING_SEEDS,
+    InferredSeasonPlan, SeasonPlan, date_order, purchased_crops_check, spring5_harvest_check,
 )
 from .progress import summarize_progress, unsupported_goal_metrics
 from .shopping_preview import preview_shopping
@@ -72,6 +72,8 @@ targets 使用青豆种子 (O)473、花椰菜种子 (O)474、马铃薯种子 (O)
 目标背包数量包含已有库存。只给购买增量且无法确定目标库存时，不转换数量。
 budget 和 reserve_gold 是非负整数金币，禁止默认取 0。goal_id 指向已有采购目标，期限取该目标的 deadline。
 该目标用 shopping_targets_met 等于 true 表达已完整核实的 targets、budget 与 reserve_gold。独立条件保留在 success 中。
+仅在原文明确要求种下并浇湿同一轮新购春种，且填写了有效 shopping 时，另建目标使用 {PURCHASED_CROPS_METRIC} eq true。
+仅要求达到背包库存、只提到播种或只提到浇水时，不使用该指标。保留目标原有期限；不能推断需要续跑到春 5。
 种子、数量含糊或预算、保留金、期限任一未定时，shopping 填 null，并在 unrecognized 保留对应原文片段和未定项。
 日期使用 Spring 1, Year 1 格式，季节为 Spring、Summer、Fall、Winter，每季 28 天。
 用已提供的游戏日期作相对日期的上下文。无法确定的日期用 null，不猜年份、数量、价格或 ID。
@@ -178,7 +180,10 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("运行日志尚无计划，请传入原计划文件")
         plan = SeasonPlan.model_validate(existing[0]["evidence"]["goals"])
     spring5 = any(spring5_harvest_check(check) for goal in plan.goals for check in goal.success)
-    if spring5:
+    purchased_crops = plan.shopping is not None and any(
+        purchased_crops_check(check) for goal in plan.goals for check in goal.success
+    )
+    if spring5 or purchased_crops:
         loop.decide = make_m2_farm_decider(m1)
     owner = _control_owner(journal, args.run_id, fresh=fresh) if mode == "live" else None
     if mode == "live" and owner is None:
@@ -208,6 +213,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         scope += "_shopping"
     if spring5 and execution.get("reason") != "legacy_m1_completed":
         scope = "m2_farm"
+    elif purchased_crops:
+        scope += "_planting"
     return {
         "execution": {**execution, "scope": scope},
         "season_completion": "not_evaluated",
@@ -223,7 +230,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     compile_plan.add_argument("--game-date", help="日期上下文，例如 Spring 1, Year 1")
     preview = commands.add_parser("preview-shopping", help="从已保存的农场格和商店报价只读预览春种采购")
     preview.add_argument("snapshot", type=Path, help="包含地块、商店观测及采购约束的 JSON")
-    run = commands.add_parser("run", help="通过 MCP stdio 执行开局和可选春 5 农务，或从已有日志恢复")
+    run = commands.add_parser("run", help="通过 MCP stdio 执行开局和可选春种播浇或春 5 农务，也可从日志恢复")
     run.add_argument("plan", nargs="?", type=Path, help="首次运行使用计划 JSON；恢复时从日志读取")
     run.add_argument("--journal", required=True, type=Path, help="本次运行的 SQLite 日志")
     run.add_argument("--run-id", required=True, help="本次运行的标识，恢复时使用同一值")

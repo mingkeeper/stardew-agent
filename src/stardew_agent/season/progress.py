@@ -4,9 +4,11 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from .contracts import (
-    SPRING_5_HARVEST_METRIC, SeasonGoal, SeasonPlan, date_order, spring5_harvest_check,
+    PURCHASED_CROPS_METRIC, SPRING_5_HARVEST_METRIC, SeasonGoal, SeasonPlan, date_order,
+    purchased_crops_check, spring5_harvest_check,
 )
 from .harvest_progress import spring5_harvest_evidence
+from .purchased_crop_progress import purchased_crop_evidence
 from .shopping_progress import SHOPPING_METRIC_TYPES, shopping_evidence
 from .willy_progress import WILLY_ROD_METRIC, willy_check, willy_evidence
 
@@ -29,6 +31,10 @@ def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
         unsupported = [metric for metric in unsupported if metric != WILLY_ROD_METRIC]
     if all(spring5_harvest_check(check) for check in goal.success if check.metric == SPRING_5_HARVEST_METRIC):
         unsupported = [metric for metric in unsupported if metric != SPRING_5_HARVEST_METRIC]
+    if plan.shopping is not None and all(
+        purchased_crops_check(check) for check in goal.success if check.metric == PURCHASED_CROPS_METRIC
+    ):
+        unsupported = [metric for metric in unsupported if metric != PURCHASED_CROPS_METRIC]
     if plan.shopping is None or goal.id != plan.shopping.goal_id:
         return unsupported
     return [metric for metric in unsupported if any(
@@ -120,12 +126,22 @@ def summarize_progress(
         if received is not None:
             verified.setdefault(goal.id, []).append((date_order(received["game_date"]), received, received["evidence"]["metrics"]))
             modes.add(_evidence_mode(received, received["evidence"]))
+        planted = None
+        if (plan.shopping is not None and shopping is not None
+                and (deadline is None or date_order(shopping["game_date"]) <= deadline)
+                and any(map(purchased_crops_check, goal.success))):
+            planted = purchased_crop_evidence(plan.shopping, shopping, shopping_records, goal.id)
+            if planted is not None:
+                metrics = planted["evidence"]["metrics"]
+                verified.setdefault(goal.id, []).append((date_order(planted["game_date"]), planted, metrics))
+                modes.add(_evidence_mode(planted, planted["evidence"]))
         # 同一条后态记录必须满足全部条件，避免跨日拼接成虚假的成功。
         matches = [
             entry for entry in verified.get(goal.id, ())
             if all(
                 (check.metric not in SHOPPING_METRIC_TYPES or entry[1] is shopping)
                 and (check.metric != WILLY_ROD_METRIC or entry[1] is received)
+                and (check.metric != PURCHASED_CROPS_METRIC or entry[1] is planted)
                 and (check.metric != SPRING_5_HARVEST_METRIC or harvest is not None
                      and entry[1]["evidence"] is harvest["evidence"])
                 and (check.metric not in _SPRING_2_METRICS or entry[1]["game_date"] == _SPRING_2)

@@ -2,13 +2,12 @@
 
 from dataclasses import replace
 
-from .season.contracts import SeasonPlan
+from .season.contracts import SeasonPlan, purchased_crops_check, spring5_harvest_check
 from .season_loop import COMPLETED_ACTION_STATUSES, Data, Decide, PlannedAction, ReadTool, SeasonPaused, day_index
 from .season_m1 import _travel
 from .season_m2_farm import _PHASE, _SPRING_2, decide_m2_farm
 from .season_purchased_crops import decide_purchased_spring_crops
 
-_PURCHASED_CROPS_METRIC = "purchased_spring_crops_planted_and_watered"
 _RETURN_ROUTE = {"SeedShop": "Town", "Beach": "Town", "Town": "BusStop", "BusStop": "Farm"}
 
 
@@ -19,6 +18,9 @@ def make_m2_farm_decider(m1: Decide) -> Decide:
         farm_started = any(row["status"] in COMPLETED_ACTION_STATUSES and row["metadata"].get(_PHASE)
                            for row in records)
         today = day_index(state["game_date"])
+        spring5 = any(spring5_harvest_check(check) for goal in plan.goals for check in goal.success)
+        if today > _SPRING_2 and not spring5:
+            raise SeasonPaused("outside_m1_dates")
         if today <= _SPRING_2 and not farm_started:
             shopping = plan.shopping
             planting_goal = None
@@ -26,8 +28,7 @@ def make_m2_farm_decider(m1: Decide) -> Decide:
                 planting_goal = next((
                     goal for goal in plan.goals
                     if (goal.deadline is None or today <= day_index(goal.deadline))
-                    and any(check.metric == _PURCHASED_CROPS_METRIC
-                            and check.operator == "eq" and check.value is True for check in goal.success)
+                    and any(map(purchased_crops_check, goal.success))
                 ), None)
             planting_started = False
             if planting_goal is not None:
@@ -55,6 +56,8 @@ def make_m2_farm_decider(m1: Decide) -> Decide:
                 if action is not None:
                     return action
 
+        if not spring5:
+            return None
         destination = _RETURN_ROUTE.get(state["map_id"])
         if destination:
             return replace(_travel(state, destination, None), metadata={_PHASE: "return"})

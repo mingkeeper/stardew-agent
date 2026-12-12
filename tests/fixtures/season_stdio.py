@@ -27,9 +27,9 @@ POTATO = "(O)475"
 PRICE = 60
 
 
-async def serve(path: Path) -> None:
+async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = False) -> None:
     world = json.loads(path.read_text()) if path.exists() else {
-        "seq": 0, "claims": [], "date": DAY_ONE, "position": GIFT, "pack": {}, "menu": None,
+        "seq": 0, "claims": [], "date": DAY_ONE, "position": GIFT, "pack": {POTATO: starting_potatoes} if starting_potatoes else {}, "menu": None,
         "fields": [{**FARM, "x": x, "in_bounds": True, "same_frame": True, "walkable": True,
                     "tillable": True, "has_hoe_dirt": False, "crop": None, "watered": None}
                    for x in range(2, 19)],
@@ -37,6 +37,8 @@ async def serve(path: Path) -> None:
     }
     if world["seq"] == 0:
         world["fields"][-1].update(walkable=False, tillable=False, obstacle="tree")
+        world["fields"].insert(0, {**FARM, "in_bounds": True, "same_frame": True, "walkable": True,
+                                   "tillable": False, "has_hoe_dirt": False, "crop": None, "watered": None})
 
     def items(stock):
         return [{"item_id": item, "name": item, "quantity": count, "slot": slot, "quality": 0, "max_stack": 999}
@@ -72,10 +74,11 @@ async def serve(path: Path) -> None:
             "save_key": "fixture-save", "session_id": "fixture-session", "control_epoch": 0, "seq": world["seq"],
             "game_date": date, "game_time": 600, "map_id": position["map_id"], "menu": menu,
             "menu_state": menu_states.get(menu), "wallet": world["wallet"],
-            "player": {**position, "farmer_id": "fixture-farmer", "watering_can_water": 40},
+            "player": {**position, "farmer_id": "fixture-farmer", "watering_can_water": world.get("water", 40)},
             "tiles": world["fields"] if farm else [{**GIFT, "same_frame": True}],
             "inventory": {"items": items(world["pack"]), "capacity": 12}, "interactions": interactions,
-            "exits": [{"available": True, "target": position, "destination": target} for target in exits[location]],
+            "exits": [{"available": True, "target": {**position, "x": 0} if farm else position, "destination": target}
+                      for target in exits[location]],
             "social": {"event_state": {"active": active, "controllable": not active,
                                         "event_id": "739330" if active else None, "page_id": "willy" if active else None,
                                         "options": [{"id": "continue", "available": True}] if active else []},
@@ -129,12 +132,18 @@ async def serve(path: Path) -> None:
             if name == "farm_till":
                 tile.update(has_hoe_dirt=True, watered=False)
             elif name == "farm_plant":
-                assert pack[SEED] > 0 and tile["crop"] is None
-                pack[SEED] -= 1
-                tile["crop"] = {"crop_id": SEED, "dead": False}
+                seed = arguments["seed_id"]
+                assert pack[seed] > 0 and tile["crop"] is None
+                pack[seed] -= 1
+                tile["crop"] = {"crop_id": seed, "dead": False}
+                if seed == POTATO and interrupt_plant and not world.get("plant_interrupted"):
+                    world["plant_interrupted"] = True
+                    path.write_text(json.dumps(world))
+                    os._exit(0)  # The seed was planted before the response was lost.
             elif name == "farm_water":
                 assert tile["watered"] is False
                 tile["watered"] = True
+                world["water"] = world.get("water", 40) - 1
             else:
                 assert tile["obstacle"] == "tree"
                 tile.update(obstacle=None, walkable=True)
@@ -163,12 +172,13 @@ async def serve(path: Path) -> None:
             destination[item] = destination.get(item, 0) + count
         elif name == "farm_sleep":
             day = int(world["date"].split()[1].rstrip(","))
-            assert day < 5 and all(tile["watered"] for tile in world["fields"] if tile["crop"])
-            world.update(date=f"Spring {day + 1}, Year 1", menu="ShippingMenu")
+            assert day < 5 and all(tile["watered"] for tile in world["fields"]
+                                   if tile["crop"] and (day <= 2 or tile["crop"]["crop_id"] == SEED))
+            world.update(date=f"Spring {day + 1}, Year 1", menu="ShippingMenu", water=40)
             for tile in world["fields"]:
                 if tile["crop"]:
                     tile["watered"] = False
-                    tile["crop"]["fully_grown"] = day == 4
+                    tile["crop"]["fully_grown"] = day == 4 and tile["crop"]["crop_id"] == SEED
             if day == 2:
                 path.write_text(json.dumps(world))
                 os._exit(0)  # The Spring 3 transition lands before its reply.
@@ -200,4 +210,5 @@ async def serve(path: Path) -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(serve(Path(sys.argv[1])))
+    opening, interrupt = map(int, sys.argv[2:]) if len(sys.argv) > 2 else (0, 0)
+    asyncio.run(serve(Path(sys.argv[1]), opening, bool(interrupt)))
