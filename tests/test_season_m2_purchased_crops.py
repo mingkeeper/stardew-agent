@@ -6,8 +6,10 @@ from copy import deepcopy
 import pytest
 
 from stardew_agent.season.contracts import SPRING_5, SPRING_5_HARVEST_METRIC, SeasonGoal
-from stardew_agent.season_loop import SeasonLoop
+from stardew_agent.season_loop import SeasonLoop, SeasonPaused, ref
+from stardew_agent.season_m2_farm import _purchased_water
 from stardew_agent.season_m2_host import make_m2_farm_decider
+from stardew_agent.season_purchased_crops import purchased_crop_targets
 
 from test_season_farm_plots import BEAN, CAULIFLOWER, POTATO, point, tile
 from test_season_purchased_crops import ENTRIES, departed
@@ -49,7 +51,7 @@ async def test_only_explicit_purchased_crop_goal_uses_the_purchase_return(case):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("case", ["explicit", "inventory_only", "lost_return", "lost_plant"])
+@pytest.mark.parametrize("case", ["explicit", "inventory_only", "lost_return", "lost_plant", "lost_water", "rain", "changed_crop", "distant"])
 async def test_purchased_crop_phase_resumes_and_then_cares_for_original_parsnip_until_spring5(tmp_path, case):
     town, plan, records = departed()
     day_two = town["game_date"]
@@ -65,9 +67,19 @@ async def test_purchased_crop_phase_resumes_and_then_cares_for_original_parsnip_
         {**original, "status": "observed", "evidence": {"tool": "farm_plant", "verified_by": "observation"}},
     ]
 
+    if case == "distant":
+        # Keep the 16 early preflight targets full after the original parsnip.
+        for index in range(15):
+            till = {**records[0], "operation_id": f"old-till:{index}"}
+            records[3:3] = [
+                {**till, "status": "intent",
+                 "evidence": {"tool": "farm_till", "arguments": {"target": point(20 + index, 0)}}},
+                {**till, "status": "observed", "evidence": {"tool": "farm_till", "verified_by": "observation"}},
+            ]
+
     state = deepcopy(town)
     state.update(game_time=900, tiles=[], menu=None, menu_state=None, interactions=[])
-    state["player"]["watering_can_water"] = 10
+    state["player"]["watering_can_water"] = 20 if case == "distant" else 10
     pack = state["inventory"]["items"]
     for slot, item in enumerate(pack):
         item["slot"] = slot
@@ -81,6 +93,7 @@ async def test_purchased_crop_phase_resumes_and_then_cares_for_original_parsnip_
     actions = []
     opening_calls = []
     interrupted = False
+    changed = set()
     day = 2
 
     async def m1(observation, plan, records, read):
@@ -92,7 +105,13 @@ async def test_purchased_crop_phase_resumes_and_then_cares_for_original_parsnip_
         nonlocal day, interrupted
         if tool == "observe":
             state["seq"] += 1
-            return {"ok": True, "observation": deepcopy(state)}
+            snapshot = deepcopy(state)
+            if case == "distant" and day > 2 and snapshot["map_id"] == "Farm":
+                player = snapshot["player"]
+                requested = {ref(target) for target in args.get("targets", ())}
+                snapshot["tiles"] = [row for row in snapshot["tiles"] if ref(row) in requested
+                                     or max(abs(row[axis] - player[axis]) for axis in ("x", "y")) <= 1]
+            return {"ok": True, "observation": snapshot}
         if tool == "farm_details":
             assert args == {"section": "shipping"}
             return {"ok": True, "data": {"bed": bed}, "day": day - 1}
@@ -112,13 +131,29 @@ async def test_purchased_crop_phase_resumes_and_then_cares_for_original_parsnip_
                 raise ConnectionError("return arrived before the reply")
         elif tool == "farm_sleep":
             assert state["map_id"] == "FarmHouse" and target == bed and 2 <= day < 5
+            assert all(row["watered"] is True for row in fields if row.get("crop") and not row["crop"].get("dead")
+                       and (row["x"], row["y"]) not in changed)
             assert row_at(farm, OLD_CROP)["watered"] is True
             day += 1
+            if case == "distant" and day == 3:
+                entries["Farm"] = point(8, 8)
+                state["exits"][0]["destination"] = entries["Farm"]
             state.update(game_date=f"Spring {day}, Year 1", game_time=600)
             for row in fields:
                 if row.get("crop"):
-                    row["watered"] = False
+                    row["watered"] = case == "rain" and day == 4
+                    if case == "changed_crop" and day == 4:
+                        if row["crop"]["crop_id"] == BEAN:
+                            row["crop"]["dead"] = True
+                        elif row["crop"]["crop_id"] == CAULIFLOWER:
+                            row["crop"] = {"crop_id": "472", "dead": False}
+                        else:
+                            continue
+                        changed.add((row["x"], row["y"]))
             row_at(farm, OLD_CROP)["crop"]["fully_grown"] = day == 5
+        elif tool == "move_to":
+            assert case == "distant" and state["map_id"] == "Farm"
+            state["player"].update(target)
         else:
             assert state["map_id"] == "Farm"
             field = row_at(farm, target)
@@ -138,6 +173,12 @@ async def test_purchased_crop_phase_resumes_and_then_cares_for_original_parsnip_
                 assert field["crop"] is not None and field["watered"] is False
                 field["watered"] = True
                 state["player"]["watering_can_water"] -= 1
+                if case == "lost_water" and day == 3 and target != OLD_CROP and not interrupted:
+                    interrupted = True
+                    raise ConnectionError("purchased crop became wet before the reply")
+            elif tool == "farm_fill":
+                assert field.get("water_source") and state["player"]["watering_can_water"] == 0
+                state["player"]["watering_can_water"] = 15
             elif tool == "farm_harvest":
                 assert day == 5 and target == OLD_CROP and field["crop"]["fully_grown"]
                 field["crop"] = None
@@ -158,7 +199,9 @@ async def test_purchased_crop_phase_resumes_and_then_cares_for_original_parsnip_
 
     assert result == {"status": "completed", "game_date": SPRING_5}
     assert opening_calls == ["Town"]
-    assert [day for day, tool, args in actions if tool == "farm_water" and args["target"] == OLD_CROP] == [3, 4]
+    if case == "distant":
+        assert any(day == 3 and tool == "move_to" for day, tool, _ in actions)
+    assert [day for day, tool, args in actions if tool == "farm_water" and args["target"] == OLD_CROP] == ([3] if case == "rain" else [3, 4])
     assert [args["target"] for _, tool, args in actions if tool == "farm_harvest"] == [OLD_CROP]
     plants = [(day, args) for day, tool, args in actions if tool == "farm_plant"]
     if case == "inventory_only":
@@ -170,10 +213,76 @@ async def test_purchased_crop_phase_resumes_and_then_cares_for_original_parsnip_
     assert Counter(args["seed_id"] for _, args in plants) == {BEAN: 1, CAULIFLOWER: 1, POTATO: 2}
     assert len({(args["target"]["x"], args["target"]["y"]) for _, args in plants}) == len(plants)
     assert all(day == 2 for day, _ in plants)
-    assert {tuple(args["target"][axis] for axis in ("x", "y"))
-            for _, tool, args in actions if tool == "farm_water" and args["target"] != OLD_CROP} == {
-        tuple(args["target"][axis] for axis in ("x", "y")) for _, args in plants
-    }
+    assert Counter((day, args["target"]["x"], args["target"]["y"])
+                   for day, tool, args in actions if tool == "farm_water" and args["target"] != OLD_CROP) == Counter(
+        (day, args["target"]["x"], args["target"]["y"]) for day in (2, 3, 4, 5) for _, args in plants
+        if not (day == 4 and case == "rain")
+        and (day < 4 or (args["target"]["x"], args["target"]["y"]) not in changed)
+    )
+    followup = [row for row in loop.records() if row.get("metadata", {}).get("m2_farm_phase") == "purchased_care"]
+    assert followup and all(row["goal_id"] is None for row in followup)
+
     evidence = [row for row in loop.records() if row.get("goal_id") == "grow" and row["status"] == "verified"]
     assert Counter(row["evidence"]["tool"] for row in evidence) >= Counter(farm_plant=4, farm_water=4)
     assert all(row["evidence"]["verified_by"] == "observation" for row in evidence)
+
+@pytest.mark.parametrize("case", ["verified", "save", "farmer", "run", "batch", "receipt", "goal", "seed"])
+def test_later_care_requires_scoped_observed_sowing(case):
+    state, plan, records = departed()
+    add_goal(plan, "grow", PLANTING, state["game_date"])
+    spot = point(2, 1)
+    sowed = {**records[0], "game_date": state["game_date"], "goal_id": "grow", "operation_id": "planted",
+             "metadata": {"spring_planting_batch": "r:shopping:purchase:purchased-crops"}}
+    intent = {**sowed, "status": "intent", "evidence": {"tool": "farm_plant", "arguments": {
+        "target": spot, "seed_id": "(O)472" if case == "seed" else BEAN,
+    }}}
+    outcome = {**sowed, "status": "verified", "evidence": {
+        "tool": "farm_plant", "verified_by": "receipt" if case == "receipt" else "observation",
+    }}
+    if case in {"save", "farmer", "run", "goal"}:
+        field = {"save": "save_id", "farmer": "farmer_id", "run": "run_id", "goal": "goal_id"}[case]
+        outcome[field] = "other"
+    if case == "batch":
+        intent["metadata"] = {"spring_planting_batch": "different"}
+    state["game_date"] = "Spring 4, Year 1"
+    targets = purchased_crop_targets(state, plan, [*records, intent, outcome])
+    assert targets == ({ref(spot): BEAN} if case == "verified" else {})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["dry", "wet", "stale", "missing"])
+async def test_later_care_reobserves_planted_tiles_outside_radius(case):
+    pulled = []
+    state, _, _ = departed()
+    state.update(map_id="Farm", tiles=[], game_date="Spring 4, Year 1")
+    state["player"]["watering_can_water"] = 3
+    spot, stand = point(8, 8), point(8, 7)
+    crop = tile(8, 8, crop={"crop_id": BEAN, "dead": False}, watered=case == "wet")
+
+    async def read(tool, args):
+        assert tool == "observe"
+        pulled.append(args)
+        after = {**state, "seq": state["seq"] + (0 if case == "stale" else len(pulled)), "tiles": []}
+        if len(pulled) == 1:
+            assert args == {"targets": [spot]}
+            if case != "missing":
+                after["tiles"] = [crop]
+        else:
+            assert case == "dry" and stand in args["targets"]
+            after["tiles"] = [tile(8, 7)]
+        return {"observation": after}
+
+    if case in {"stale", "missing"}:
+        with pytest.raises(SeasonPaused, match="stale_observation" if case == "stale" else "spring_purchased_crop_not_observed"):
+            await _purchased_water(state, {ref(spot): BEAN}, [], read)
+    else:
+        action = await _purchased_water(state, {ref(spot): BEAN}, [], read)
+        if case == "wet":
+            assert action is None
+        else:
+            assert action.tool == "move_to" and action.arguments == {"target": stand}
+            state["player"].update(stand)
+            state["tiles"] = [crop]
+            action = await _purchased_water(state, {ref(spot): BEAN}, [], read)
+            assert action.tool == "farm_water" and action.arguments == {"target": spot}
+    assert len(pulled) == (2 if case == "dry" else 1)

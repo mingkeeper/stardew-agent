@@ -17,15 +17,22 @@ DAY5 = "Spring 5, Year 1"
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsys, explicit):
+@pytest.mark.parametrize("scenario", ["original", "booked", "purchases_opening", "purchases_mine"])
+def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsys, scenario):
+    explicit = scenario != "original"
+    fishing = scenario == "booked"
+    mine = scenario in {"booked", "purchases_mine"}
+    center = scenario != "purchases_mine"
     original = (FIXTURES / "spring5_original_guide.txt").read_text(encoding="utf-8")
     source = original
     if explicit:
-        source = source.replace("并钓鱼赚钱", "并在春2去山湖钓到至少一条鱼，留在背包")
+        source = source.replace("并钓鱼赚钱", "并在春2去山湖钓到至少一条鱼，留在背包" if fishing else "")
         source = source.replace("春4结束前采购并种下花椰菜、马铃薯和青豆，至少各一颗。",
                                 "春2把背包花椰菜、马铃薯和青豆种子补到各一颗，预算300金，至少留200金，播种并浇湿新购种子。")
-        source = source.replace("有条件时下矿收铜和煤", "春5完成矿井原版开场并进入首层；有条件时收铜和煤")
+        source = (source.replace("有条件时下矿收铜和煤", "春5完成矿井原版开场并进入首层；有条件时收铜和煤")
+                  if mine else source.replace("；有条件时下矿收铜和煤", ""))
+    if not center:
+        source = source.replace("，自然触发社区中心剧情", "")
     goals = []
 
     def add(name, metric, value, date, operator="eq"):
@@ -42,7 +49,8 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
     add("second_water", "spring_2_parsnip_tiles_watered", 1, DAY2, "gte")
     add("willy", "bamboo_pole_received", True, DAY2)
     add("harvest", "spring_5_original_parsnips_harvested", True, DAY5)
-    add("center", "community_center_intro_completed", True, DAY5)
+    if center:
+        add("center", "community_center_intro_completed", True, DAY5)
     add("copper_coal", "unsupported_mine_copper_and_coal", True, DAY5)
     add("festival", "unsupported_strawberry_seeds_purchased", True, "Spring 13, Year 1")
     add("summer", "unsupported_summer_reload", True, "Summer 1, Year 1")
@@ -51,11 +59,13 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
     if explicit:
         add("stock", "shopping_targets_met", True, DAY2)
         add("purchased_crops", "purchased_spring_crops_planted_and_watered", True, DAY2)
-        add("catch", "mountain_lake_fish_caught", 1, DAY2, "gte")
-        add("mine", "mine_first_floor_entered", True, DAY5)
-        plan.update(shopping={"targets": {"(O)473": 1, "(O)474": 1, "(O)475": 1}, "budget": 300,
-                              "reserve_gold": 200, "goal_id": "stock"},
-                    fishing={"goal_id": "catch", "outing_date": DAY2, "ship_surplus": False})
+        plan["shopping"] = {"targets": {"(O)473": 1, "(O)474": 1, "(O)475": 1}, "budget": 300,
+                            "reserve_gold": 200, "goal_id": "stock"}
+        if fishing:
+            add("catch", "mountain_lake_fish_caught", 1, DAY2, "gte")
+            plan["fishing"] = {"goal_id": "catch", "outing_date": DAY2, "ship_surplus": False}
+        if mine:
+            add("mine", "mine_first_floor_entered", True, DAY5)
     else:
         plan["unrecognized"] = ["春种采购预算与留款数量未定", "钓鱼地点和鱼获数量未定"]
         add("stock", "unsupported_spring_seed_purchase", True, "Spring 4, Year 1")
@@ -74,7 +84,7 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
     document = json.loads(capsys.readouterr().out)
     assert document["source_text"] == source
     assert document["unrecognized"] == plan["unrecognized"]
-    assert bool(document.get("shopping")) == bool(document.get("fishing")) == explicit
+    assert bool(document.get("shopping")) == explicit and bool(document.get("fishing")) == fishing
     plan_path = tmp_path / "plan.json"
     plan_path.write_text(json.dumps(document), encoding="utf-8")
 
@@ -101,12 +111,14 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
     else:
         pytest.fail("did not reach a stable result")
     assert code == 0, report["execution"]
-    assert disconnects.count(DAY5) == (2 if explicit else 1)
+    assert disconnects.count(DAY5) == int(center) + int(mine)
     assert report["execution"]["game_date"] == DAY5
     assert report["season_completion"] == "not_evaluated"
     statuses = {row["id"]: row["status"] for row in report["progress"]["goals"]}
     assert all(statuses[key] == "achieved" for key in ("gift", "plant", "water", "craft", "place", "transfer",
-                                                      "day_two", "second_water", "willy", "harvest", "center"))
+                                                      "day_two", "second_water", "willy", "harvest"))
+    if center:
+        assert statuses["center"] == "achieved"
     assert statuses["summer"] == statuses["festival"] == statuses["copper_coal"] == "unsupported"
     state = json.loads(world.read_text())
     writes = state["writes"]
@@ -118,25 +130,47 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
         DAY1, DAY2, "Spring 3, Year 1", "Spring 4, Year 1",
     ]
     if explicit:
-        assert all(statuses[key] == "achieved" for key in ("stock", "purchased_crops", "catch", "mine"))
-        assert writes.count(["fish_once", DAY2]) == 1
+        assert statuses["stock"] == statuses["purchased_crops"] == "achieved"
+        if fishing:
+            assert statuses["catch"] == "achieved"
+        if mine:
+            assert statuses["mine"] == "achieved"
+        assert writes.count(["fish_once", DAY2]) == int(fishing)
         assert writes.count(["farm_plant", DAY2]) == 3
         assert len(state["purchases"]) == 3 and state["wallet"] == 300
         assert state["receipt_queries"] == [state["purchases"][0]["operation_id"]]
-        assert writes.count(["mine_transition", DAY5]) == 2  # Entry and exit, once each.
+        assert writes.count(["mine_transition", DAY5]) == (1 + int(center) if mine else 0)
     else:
         assert statuses["stock"] == statuses["catch"] == "unsupported"
         assert not {"shop_buy", "fish_once", "mine_transition"} & {tool for tool, _ in writes}
     rows = SeasonLoop(None, journal, run_id="spring5").records()
     if explicit:
-        opening = next(row for row in rows if row["status"] == "intent" and row["goal_id"] == "center"
-                       and row["evidence"]["tool"] == "event_choose")
-        first_mine = next(row for row in rows if row["status"] == "intent" and row["goal_id"] == "mine")
-        assert opening["evidence"]["before"]["social"]["event_state"]["event_id"] == "611439"
-        assert opening["evidence"]["before"]["game_time"] <= 1300
-        assert rows.index(opening) < rows.index(first_mine)
-        assert sum(row["status"] == "intent" and row["goal_id"] == "center"
-                   and row["evidence"]["tool"] == "travel_to" for row in rows) == 2
+        purchased = [row["evidence"]["arguments"]["target"] for row in rows
+                     if row["status"] == "intent" and row["goal_id"] == "purchased_crops"
+                     and row["evidence"]["tool"] == "farm_plant"]
+        assert len(purchased) == 3
+        spring5_water = [row for row in rows if row["status"] == "intent" and row["game_date"] == DAY5
+                         and row["evidence"]["tool"] == "farm_water"]
+        assert [row["evidence"]["arguments"]["target"] for row in spring5_water] == purchased
+        harvests = [row for row in rows if row["status"] == "intent" and row["evidence"]["tool"] == "farm_harvest"]
+        last_harvest = harvests[-1]
+        # Both wrappers can leave the farm as soon as this harvest is verified.
+        assert all(rows.index(harvests[-2]) < rows.index(water) < rows.index(last_harvest) for water in spring5_water)
+        for water in spring5_water:
+            done, = [row for row in rows if row["operation_id"] == water["operation_id"] and row["status"] == "observed"]
+            assert done["evidence"]["verified_by"] == "observation"
+            assert rows.index(done) < rows.index(last_harvest)
+        if center:
+            opening = next(row for row in rows if row["status"] == "intent" and row["goal_id"] == "center"
+                           and row["evidence"]["tool"] == "event_choose")
+            assert opening["evidence"]["before"]["social"]["event_state"]["event_id"] == "611439"
+            assert 800 <= opening["evidence"]["before"]["game_time"] <= 1300
+            assert rows.index(last_harvest) < rows.index(opening)
+            assert sum(row["status"] == "intent" and row["goal_id"] == "center"
+                       and row["evidence"]["tool"] == "travel_to" for row in rows) == 2
+        if mine:
+            first_mine = next(row for row in rows if row["status"] == "intent" and row["goal_id"] == "mine")
+            assert rows.index(opening if center else last_harvest) < rows.index(first_mine)
     assert [row["game_date"] for row in rows if row["status"] == "completed"] == [DAY5]
     assert rows[0]["evidence"]["goals"] == document
     assert cli.main(args) == 0

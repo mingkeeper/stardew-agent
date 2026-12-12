@@ -3,10 +3,11 @@
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 
+from .contracts import TileRef
 from .host_economy import _inventory, _newer, _number
-from .season.contracts import SeasonPlan, date_order
+from .season.contracts import SeasonPlan, date_order, purchased_crops_check
 from .season.shopping_progress import journal_snapshot, shopping_evidence
-from .season_loop import COMPLETED_ACTION_STATUSES, Data, PlannedAction, SeasonPaused, _equivalent_item
+from .season_loop import COMPLETED_ACTION_STATUSES, Data, PlannedAction, SeasonPaused, _equivalent_item, ref
 from .season_purchase import _checkpoint
 from .season_spring_planting import _planting_journal, decide_spring_planting
 
@@ -58,6 +59,37 @@ def net_purchased_seeds(
     opening: Counter[tuple[str, int]], closing: Counter[tuple[str, int]], targets: Mapping[str, int],
 ) -> dict[str, int]:
     return {seed: added for seed in targets if (added := seed_total(closing, seed) - seed_total(opening, seed)) > 0}
+
+
+def purchased_crop_targets(state: Data, plan: SeasonPlan, records: Sequence[Data]) -> dict[TileRef, str]:
+    """Read only verified Spring 2 sowing from this run's explicitly requested batch."""
+    opening_day = "Spring 2, Year 1"
+    shopping = plan.shopping
+    if shopping is None or not records or records[0].get("status") != "started":
+        return {}
+    goals = {goal.id for goal in plan.goals
+             if (goal.deadline is None or date_order(goal.deadline) >= date_order(opening_day))
+             and any(map(purchased_crops_check, goal.success))}
+    run_id = records[0].get("run_id")
+    if not goals or not isinstance(run_id, str) or not run_id.strip():
+        return {}
+    scope = (run_id, state["save_key"], state["player"]["farmer_id"])
+    if (records[0].get("run_id"), records[0].get("save_id"), records[0].get("farmer_id")) != scope:
+        return {}
+    batch = f"{run_id}:shopping:{shopping.goal_id}:purchased-crops"
+    sowing = [row for row in records if (row.get("run_id"), row.get("save_id"), row.get("farmer_id")) == scope
+              and row.get("game_date") == opening_day and row.get("goal_id") in goals
+              and row.get("metadata", {}).get("spring_planting_batch") == batch
+              and row["evidence"].get("tool") == "farm_plant"]
+    verified = {row["operation_id"] for row in sowing if row["status"] in COMPLETED_ACTION_STATUSES
+                and row["evidence"].get("verified_by") == "observation"}
+    targets = {}
+    for row in sowing:
+        if row["status"] == "intent" and row["operation_id"] in verified:
+            args = row["evidence"]["arguments"]
+            if args["target"]["map_id"] == "Farm" and args["seed_id"] in shopping.targets:
+                targets[ref(args["target"])] = args["seed_id"]
+    return targets
 
 
 def decide_purchased_spring_crops(
