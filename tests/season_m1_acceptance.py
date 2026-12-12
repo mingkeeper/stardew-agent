@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from itertools import accumulate
 from pathlib import Path
 
 from stardew_agent.contracts import Inventory, InventoryItem, TileRef
@@ -95,7 +96,7 @@ def wood_receipts(snapshot):
     return dropped, indexed
 
 
-def validate_wood_pickup(evidence, identity):
+def validate_wood_pickup(evidence, identity, *, spent=0):
     source = evidence.get("source") or {}
     source_op = evidence.get("source_operation_id")
     drop_id = evidence.get("drop_id")
@@ -164,9 +165,39 @@ def validate_wood_pickup(evidence, identity):
                         "原生掉落观测与实收事件的清障来源冲突")
     amount = sum(event["quantity"] for event in arrivals)
     old, new = quantity(before, WOOD, quality), quantity(after, WOOD, quality)
-    require(old is not None and new == old + amount and quantity(after, WOOD) == quantity(before, WOOD) + amount,
+    require(old is not None and new == old + amount - spent
+            and quantity(after, WOOD) == quantity(before, WOOD) + amount - spent,
             "自然入包掉落与背包增量不守恒")
     return (source_before, source_after), set(event_ids)
+
+
+def validate_craft_pickup(row, identity):
+    evidence = row["evidence"]
+    before, after, pickup = evidence["before"], evidence["after"], evidence["craft_wood_pickup"]
+    source = pickup["source"]
+    epoch = before["control_epoch"]
+    receipt, clearance = pickup["receipt"], source["receipt"]
+    wood = quantity(before, WOOD)
+    report = receipt.get("after") or {}
+    frames, ids = validate_wood_pickup({**pickup, "before": before, "after": after}, identity, spent=50)
+    _, current = wood_receipts(after)
+    arrivals = [current[key] for key in pickup["event_ids"]]
+    require(text(pickup.get("receipt_ref")) and text(source.get("receipt_ref"))
+            and receipt.get("operation_id") == row["operation_id"] and receipt.get("status") == "succeeded"
+            and clearance.get("operation_id") == source["operation_id"] and clearance.get("target") == source["target"]
+            and clearance.get("status") in ("succeeded", "partial")
+            and all(r.get("session_id") == identity[2] and r.get("control_epoch") == epoch for r in (receipt, clearance))
+            and any((receipt.get("before") or {}).get("ingredients") == {"388": count}
+                    for count in accumulate((event["quantity"] for event in arrivals), initial=wood))
+            and report.get("recipe") == "Chest" and report.get("cooking") is False
+            and report.get("consumed") == {"388": 50} and report.get("item_id") == CHEST
+            and type(report.get("gained")) is int and report["gained"] == 1,
+            "制箱同窗实收缺少匹配的制箱及清障回执")
+    require(type(pickup.get("quantity")) is int and pickup["quantity"] == sum(event["quantity"] for event in arrivals)
+            and pickup["drop_id"] == arrivals[0]["drop_id"] and arrivals[0]["quality"] == 0
+            and quantity(before, WOOD, 0) == wood,
+            "制箱同窗实收数量、品质或首个 GUID 不符")
+    return frames, ids
 
 
 def index_evidence(run):
@@ -222,8 +253,14 @@ def index_evidence(run):
         date = DAY2 if phase in ("sleep", "resume") else DAY1
         after_seq = snapshot_key(after, identity, date)
         snapshots = (after,) if before is None else (before, after)
+        require(phase == "craft" or "craft_wood_pickup" not in evidence, "制箱同窗实收必须与原制箱操作配对")
         if natural or (phase == "wood" and "drop_id" in evidence):
             source_frames, event_ids = validate_wood_pickup(evidence, identity)
+        elif "craft_wood_pickup" in evidence:
+            source_frames, event_ids = validate_craft_pickup(row, identity)
+        else:
+            event_ids = set()
+        if event_ids:
             require(not wood_event_ids.intersection(event_ids), "原生木材实收事件重复计数")
             wood_event_ids.update(event_ids)
             snapshots += source_frames
@@ -292,8 +329,9 @@ def validate_record(run):
                 and quantity(pickup["before"], WOOD) == balance and gathered is not None and gathered > balance,
                 "自然木材的入包增量缺失或木材账目不连续")
         balance = gathered
+    during_craft = craft.get("craft_wood_pickup", {}).get("quantity", 0)
     require(craft["tool"] == "farm_craft" and balance >= 50
-            and (quantity(craft["before"], WOOD), quantity(craft["after"], WOOD)) == (balance, balance - 50)
+            and (quantity(craft["before"], WOOD), quantity(craft["after"], WOOD)) == (balance, balance - 50 + during_craft)
             and (quantity(craft["before"], CHEST), quantity(craft["after"], CHEST)) == (0, 1),
             "制箱需要实扣 50 木且木箱入包 1 个")
 

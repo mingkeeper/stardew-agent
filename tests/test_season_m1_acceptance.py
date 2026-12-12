@@ -800,3 +800,70 @@ def test_rejects_reused_frame(run):
     sleep["after"]["seq"] = sleep["before"]["seq"]
     with pytest.raises(ValueError, match="更新的后态"):
         validate_record(run)
+
+
+@pytest.mark.parametrize("fault", [None, "missing_proof", "receipt", "source_receipt", "wrong_events", "wrong_quantity"])
+def test_exports_craft_and_native_wood_as_one_observation(natural_export, fault):
+    journal, capture, event = natural_export
+    wood = event["evidence"]
+    source_id = wood["source_operation_id"]
+    source_intent = next(row for row in journal if row["operation_id"] == source_id and row["status"] == "intent")
+    target = source_intent["evidence"]["arguments"]["target"]
+    craft = next(row for row in journal if row["status"] == "intent" and row["evidence"]["tool"] == "farm_craft")
+    result = next(row for row in journal if row["operation_id"] == craft["operation_id"] and row["status"] == "verified")
+    before, after = craft["evidence"]["before"], result["evidence"]["after"]
+    craft["evidence"]["arguments"].update(recipe="Chest", cooking=False)
+    previous = wood["after"]["wood_pickups"]
+    before["wood_pickups"] = deepcopy(previous)
+    native = {**previous["events"][0], "event_id": 2, "quantity": 1}
+    after["wood_pickups"] = {"dropped_through": 0, "events": [*deepcopy(previous["events"]), native]}
+
+    # Pickup adds one more wood throughout the later chest round trip.
+    for row in journal[journal.index(result):]:
+        for key in ("before", "after"):
+            frame = row["evidence"].get(key)
+            if frame:
+                material = next((item for item in frame["inventory"]["items"] if item["item_id"] == WOOD), None)
+                if material:
+                    material["quantity"] += 1
+                else:
+                    frame["inventory"]["items"].append(InventoryItem(WOOD, "Wood", 1, 1, 0).to_dict())
+
+    def add_receipt(intent, proof):
+        receipt = {
+            **{key: intent["evidence"]["arguments"][key] for key in ("operation_id", "session_id", "control_epoch")},
+            **proof,
+        }
+        row = {**intent, "status": "receipt",
+               "evidence": {"ref": f"receipt-{intent['operation_id']}", "receipt": receipt}}
+        journal.insert(journal.index(intent) + 1, row)
+        return receipt
+
+    clear_receipt = add_receipt(source_intent, {"status": "partial", "target": target})
+    receipt = add_receipt(craft, {
+        "status": "succeeded", "before": {"ingredients": {"388": 51}},
+        "after": {"recipe": "Chest", "cooking": False, "consumed": {"388": 50}, "item_id": CHEST, "gained": 1},
+    })
+    pickup = {key: wood[key] for key in ("source_operation_id", "origin", "drop_id")}
+    pickup.update(source_target=target, event_ids=[2], quantity=1)
+    result["evidence"]["craft_wood_pickup"] = pickup
+    if fault == "missing_proof":
+        result["evidence"].pop("craft_wood_pickup")
+    elif fault == "receipt":
+        receipt["after"]["consumed"]["388"] = 49
+    elif fault == "source_receipt":
+        clear_receipt["target"] = {**target, "x": 0}
+    elif fault == "wrong_events":
+        pickup["event_ids"] = [1]
+    elif fault == "wrong_quantity":
+        pickup["quantity"] = 2
+    original = deepcopy((journal, capture))
+    if fault:
+        with pytest.raises(ValueError):
+            export_record(journal, capture)
+    else:
+        projected = evidence(export_record(journal, capture), "craft")
+        assert projected["before"] == before and projected["after"] == after
+        assert projected["craft_wood_pickup"]["event_ids"] == [2]
+        assert projected["craft_wood_pickup"]["receipt"] == receipt
+    assert (journal, capture) == original

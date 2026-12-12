@@ -6,6 +6,7 @@ import sqlite3
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
+from itertools import accumulate
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -115,9 +116,6 @@ def _observed_effect(intent: Data, after: Data, records: list[Data] | None = Non
         return (before["map_id"] == after["map_id"] and isinstance(old, list) and isinstance(new, list)
                 and any(row["id"] == gift for row in old) and all(row["id"] != gift for row in new)
                 and _inventory_change(before, after, "(O)472", 15))
-    if tool == "farm_craft" and args["recipe"] == "Chest" and not args["cooking"]:
-        return (_inventory_change(before, after, "(O)388", -50)
-                and _inventory_change(before, after, "(BC)130", 1))
     if tool == "farm_clear":
         new = tile_at(after, target)
         return (tile_at(before, target).get("obstacle") == args["obstacle"]
@@ -238,7 +236,8 @@ def _wood_candidate(state: Data, drop_id: str, target: Data) -> Data | None:
 def _farmer_wood_events(before: Data, after: Data) -> list[Data]:
     if any(before[key] != after[key] for key in ("session_id", "control_epoch")):
         return []
-    return [event for event in _wood_pickup_events(before, after) if event.get("farmer_id") == before["player"]["farmer_id"]]
+    return [event for event in _wood_pickup_events(before, after) or ()
+            if event.get("farmer_id") == before["player"]["farmer_id"]]
 
 
 def _wood_move_evidence(records: list[Data], intent: Data, after: Data) -> Data | None:
@@ -268,25 +267,25 @@ def _wood_move_evidence(records: list[Data], intent: Data, after: Data) -> Data 
     return None
 
 
-def _wood_pickup_events(before: Data, after: Data) -> list[Data]:
+def _wood_pickup_events(before: Data, after: Data) -> list[Data] | None:
     old, new = before.get("wood_pickups"), after.get("wood_pickups")
     if not isinstance(old, dict) or not isinstance(new, dict):
-        return []
+        return None
     for batch in (old, new):
         if (type(batch.get("dropped_through")) is not int or batch["dropped_through"] < 0
                 or not isinstance(batch.get("events"), list)):
-            return []
+            return None
         if any(not isinstance(event, dict) or type(event.get("event_id")) is not int or event["event_id"] != expected
                for expected, event in enumerate(batch["events"], batch["dropped_through"] + 1)):
-            return []
+            return None
     # The preflight frames have already been checked to belong to the same session.
     old_floor, new_floor = old["dropped_through"], new["dropped_through"]
     cursor = old_floor + len(old["events"])
     if not old_floor <= new_floor <= cursor:
-        return []
+        return None
     already_read = cursor - new_floor
     if new["events"][:already_read] != old["events"][new_floor - old_floor:]:
-        return []
+        return None
     return new["events"][already_read:]
 
 
@@ -311,7 +310,8 @@ def _wood_pickup_origin(records: list[Data], before: Data, after: Data, candidat
     event_ids = {event["event_id"] for event in events}
     for row in records:
         details = row["evidence"]
-        if (not event_ids.isdisjoint(details.get("event_ids", ()))
+        claimed = details.get("craft_wood_pickup", details)
+        if (not event_ids.isdisjoint(claimed.get("event_ids", ()))
                 and details["after"]["session_id"] == before["session_id"]):
             return unknown
     operation_id = source["source_operation_id"]
@@ -330,6 +330,70 @@ def _wood_pickup_origin(records: list[Data], before: Data, after: Data, candidat
             or clearance["seq"] >= before["seq"]):
         return unknown
     return {**source, "event_ids": [event["event_id"] for event in events]}
+
+
+def _chest_craft_evidence(records: list[Data], intent: Data, after: Data, receipt: Data | None) -> Data | None:
+    before = intent["evidence"]["before"]
+    if not _inventory_change(before, after, "(BC)130", 1):
+        return None
+    if "wood_pickups" not in before and "wood_pickups" not in after:
+        events = []
+    else:
+        events = _wood_pickup_events(before, after)
+    if events == []:
+        return {} if _inventory_change(before, after, "(O)388", -50) else None
+    if (not events or not receipt or any(before[key] != after[key]
+            for key in ("save_key", "session_id", "control_epoch", "game_date", "map_id"))
+            or before["seq"] >= after["seq"] or before["player"]["farmer_id"] != after["player"]["farmer_id"]
+            or any(event.get("farmer_id") != before["player"]["farmer_id"]
+                   or type(event.get("quantity")) is not int or event["quantity"] <= 0 for event in events)):
+        return None
+    wood = quantity(before["inventory"]["items"], "(O)388", 0)
+    ingredients, reported = receipt.get("before"), receipt.get("after")
+    if (wood is None or wood < 50 or quantity(before["inventory"]["items"], "(O)388") != wood
+            or any(receipt.get(key) != value for key, value in {
+                "operation_id": intent["operation_id"], "session_id": before["session_id"],
+                "control_epoch": before["control_epoch"], "status": "succeeded",
+            }.items())
+            or not isinstance(ingredients, dict)
+            or not any(ingredients.get("ingredients") == {"388": count}
+                       for count in accumulate((event["quantity"] for event in events), initial=wood))
+            or not isinstance(reported, dict) or reported.get("cooking") is not False
+            or type(reported.get("gained")) is not int
+            or any(reported.get(key) != value for key, value in {
+                "recipe": "Chest", "consumed": {"388": 50}, "item_id": "(BC)130", "gained": 1,
+            }.items())):
+        return None
+    amount = sum(event["quantity"] for event in events)
+    if not all(_inventory_change(before, after, "(O)388", amount - 50, grade) for grade in (None, 0)):
+        return None
+    first_drop = {"id": events[0].get("drop_id"), "quality": 0}
+    source = _wood_pickup_origin(records, before, after, first_drop, events, amount)
+    if not source.get("source_operation_id"):
+        return None
+    source_rows = [row for row in records if row["operation_id"] == source["source_operation_id"]]
+    received = [row["evidence"]["receipt"] for row in source_rows if row["status"] == "receipt"]
+    if (len(received) != 1 or received[0].get("operation_id") != source["source_operation_id"]
+            or received[0].get("target") != source["source_target"]
+            or not _wood_clearance_observed(source_rows, before, source, events)):
+        return None
+    return {"craft_wood_pickup": {**source, "drop_id": first_drop["id"], "quantity": amount}}
+
+
+def _wood_clearance_observed(source_rows: list[Data], before: Data, source: Data, events: list[Data]) -> bool:
+    clearance = next(row["evidence"] for row in source_rows if row["status"] == "intent")
+    outcomes = [row["evidence"]["after"] for row in source_rows if row["status"] in COMPLETED_ACTION_STATUSES
+                and row["evidence"].get("tool") == "farm_clear"]
+    start = clearance["before"]
+    guids = {event["drop_id"] for event in events}
+    if len(outcomes) != 1:
+        return False
+    cleared = outcomes[0]
+    return (start["seq"] < cleared["seq"] <= before["seq"]
+            and all(cleared[key] == before[key] for key in ("save_key", "session_id", "control_epoch", "game_date", "map_id"))
+            and cleared["player"]["farmer_id"] == before["player"]["farmer_id"]
+            and tile_at(start, source["source_target"]).get("obstacle") == clearance["arguments"]["obstacle"]
+            and not any(drop.get("id") in guids for drop in start.get("pickups") or ()))
 
 
 def _incidental_wood_evidence(records: list[Data], intent: Data, after: Data,
@@ -373,18 +437,7 @@ def _incidental_wood_evidence(records: list[Data], intent: Data, after: Data,
             for frame in (candidate, remaining) for key in ("source_operation_id", "source_target", "origin"))):
         return None
     source_rows = [row for row in records if row["operation_id"] == source["source_operation_id"]]
-    clearance = next(row["evidence"] for row in source_rows if row["status"] == "intent")
-    outcomes = [row["evidence"]["after"] for row in source_rows if row["status"] in COMPLETED_ACTION_STATUSES
-                and row["evidence"].get("tool") == "farm_clear"]
-    if len(outcomes) != 1:
-        return None
-    cleared = outcomes[0]
-    drop_ids = {event["drop_id"] for event in events}
-    if (not clearance["before"]["seq"] < cleared["seq"] <= before["seq"]
-            or any(cleared[key] != before[key] for key in ("save_key", "session_id", "control_epoch", "game_date", "map_id"))
-            or cleared["player"]["farmer_id"] != before["player"]["farmer_id"]
-            or tile_at(clearance["before"], source["source_target"]).get("obstacle") != clearance["arguments"]["obstacle"]
-            or any(drop.get("id") in drop_ids for drop in clearance["before"].get("pickups") or ())):
+    if not _wood_clearance_observed(source_rows, before, source, events):
         return None
     frames = {"before": before, "after": after}
     missed = {**frames, "tool": "move_to", "drop_id": drop_id, "next_target": next_target, "receipt": receipt}
@@ -480,7 +533,12 @@ def _wood_accounting(records: list[Data], state: Data) -> Data | None:
                                      and evidence.get("tool") in {"farm_clear", "move_to"}):
             gathering.append(evidence["before" if status == "intent" else "after"])
     gathering.append(craft["evidence"]["before"])
-    return reconcile_wood(gathering, state, ref(box["target"]), receipt)["evidence"]
+    picked_during_craft = next((row["evidence"]["craft_wood_pickup"]["quantity"] for row in records
+                               if row["operation_id"] == craft["operation_id"]
+                               and row["status"] in COMPLETED_ACTION_STATUSES
+                               and "craft_wood_pickup" in row["evidence"]), 0)
+    return reconcile_wood(gathering, state, ref(box["target"]), receipt,
+                          wood_picked_up_during_craft=picked_during_craft)["evidence"]
 
 
 class _JournalChanged(Exception):
@@ -686,10 +744,16 @@ class SeasonLoop:
                 self._guard(state, observed, overnight=overnight)
                 state = observed
         target = details["arguments"].get("target")
-        targets = ([target] if target else []) + crop_targets(records)
-        state = await self._targeted(state, list({ref(tile): tile for tile in targets}.values()), overnight=overnight)
-        pickup_evidence = _wood_move_evidence(records, intent, state) if pickup else None
-        proved = pickup_evidence is not None if pickup else _observed_effect(intent, state)
+        chest_craft = tool == "farm_craft" and details["arguments"]["recipe"] == "Chest" and not details["arguments"]["cooking"]
+        if chest_craft:
+            # Use the first inventory observation before any unrelated tile refresh can widen the event window.
+            effect_evidence = _chest_craft_evidence(records, intent, state, receipt)
+            proved = effect_evidence is not None
+        else:
+            targets = ([target] if target else []) + crop_targets(records)
+            state = await self._targeted(state, list({ref(tile): tile for tile in targets}.values()), overnight=overnight)
+            effect_evidence = _wood_move_evidence(records, intent, state) if pickup else None
+            proved = effect_evidence is not None if pickup else _observed_effect(intent, state)
         receipted = receipt is not None and receipt.get("status") == "succeeded"
         reason = receipt.get("reason") if receipt else None
         temporarily_blocked = (
@@ -724,7 +788,7 @@ class SeasonLoop:
                                               "farm_craft", "chest_place", "chest_transfer", "shop_buy"})
         progressed = proved or _game_progress(before) != _game_progress(state)
         if not proved and (not same_control or requires_postcondition or (not receipted and not partial_clear)):
-            if receipted and not progressed and not (overnight or gift or tracked_wood_move or parsnip_harvest):
+            if receipted and not progressed and not (overnight or gift or tracked_wood_move or parsnip_harvest or chest_craft):
                 self._append(records, state, "no_progress", intent=intent, after=state)
                 raise SeasonPaused("no_progress")
             raise SeasonPaused("effect_unverified")
@@ -737,7 +801,7 @@ class SeasonLoop:
         if apparent_watering:
             status = "observed"
         self._append(records, state, status, intent=intent,
-                     **(pickup_evidence or {}),
+                     **(effect_evidence or {}),
                      after=state, verified_by="observation" if proved else "receipt",
                      metrics=_metrics(intent, state, records) if proved and not apparent_watering else {},
                      tool=tool, wood_accounting=wood)

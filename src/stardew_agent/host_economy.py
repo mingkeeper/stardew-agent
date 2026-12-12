@@ -89,12 +89,13 @@ def _wood_drops(frames: Sequence[Mapping[str, Any]]) -> int | None:
 
 def reconcile_wood(
     gathering: Sequence[Mapping[str, Any]], final: Mapping[str, Any], chest: TileRef,
-    craft_receipt: Mapping[str, Any] | None = None,
+    craft_receipt: Mapping[str, Any] | None = None, *, wood_picked_up_during_craft: int = 0,
 ) -> dict[str, Any]:
     """核算一次采木窗口以及同日新箱中的木材。
 
     gathering 应覆盖从采木前到结束的观测。宿主须确保窗口内背包木材只因拾取而变化，
-    并绑定随后制作这口新箱的回执。掉落只统计窗口内看见的木材实体。
+    并绑定随后制作这口新箱的回执。同次制作期间的独立实收只计入已验证的数量。
+    掉落只统计窗口内看见的木材实体。
     final 应同时读取背包和这口新箱；unaccounted_wood 是仍需解释的差额。
     """
     save, farmer, date, session, _ = _context(final)
@@ -120,6 +121,8 @@ def reconcile_wood(
             and after.get("cooking") is False and after.get("item_id") == "(BC)130"
             and _number(after.get("gained")) == 1 and _number(consumed.get("388")) == 50):
         spent = 50
+    if picked is not None and spent is not None:
+        picked += wood_picked_up_during_craft
 
     backpack = _quantity(final.get("inventory"), _WOOD)
     stored = _quantity(_chest_inventory(final, chest), _WOOD)
