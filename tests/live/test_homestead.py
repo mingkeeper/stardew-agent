@@ -182,6 +182,28 @@ async def test_p6_clear_and_fertilize():
         print("P6 field", json.dumps({"clear": cleared["after"], "fertilize": fertilized["after"]}, ensure_ascii=False))
 
 
+async def test_p6_fertilizer_retry_after_using_the_last_item():
+    if os.environ.get("STARDEW_P6_LIVE") != "fertilizer_retry":
+        pytest.skip("需要在隔离存档中执行 p6_fixture fertilizer_retry")
+    async with _client() as client:
+        farm = FarmClient(client)
+        plot = {"map_id": "Farm", "x": 64, "y": 16}
+        other_plot = {"map_id": "Farm", "x": 63, "y": 15}
+        fertilizer = {"source_slot": 7, "item_id": "(O)368", "quality": 0}
+
+        first = await farm.action("farm_fertilize", target=plot, **fertilizer)
+        assert first["before"]["quantity"] == 1
+        assert first["after"]["quantity"] == 0
+        repeat = await farm.action("farm_fertilize", target=plot, **fertilizer)
+        assert repeat["operation_id"] != first["operation_id"]
+        assert repeat["reason"] == "already_satisfied"
+        assert repeat["after"] == first["after"]
+
+        missing = await farm.action("farm_fertilize", success=False, target=other_plot, **fertilizer)
+        assert missing["status"] == "failed"
+        assert missing["reason"] == "fertilizer_missing"
+
+
 async def test_p6_clear_only_the_requested_weed_tile():
     if os.environ.get("STARDEW_P6_LIVE") != "weeds":
         pytest.skip("需要在隔离存档中执行 p6_fixture weeds")

@@ -196,8 +196,15 @@ internal sealed partial class Control
             Finish(job, "failed", "not_tilled");
             return;
         }
-        if (!MatchSlot(player.Items, args, out int slot, out Item item) || item is not SObject fertilizer
-            || item.Category != SObject.fertilizerCategory)
+        bool stackMatches = MatchSlot(player.Items, args, out int slot, out Item item);
+        string? applied = ItemRegistry.QualifyItemId(dirt.fertilizer.Value);
+        if (ReadId(args["item_id"]) is { } requested && applied == requested)
+        {
+            job.NavigationBefore = new { fertilizer = dirt.fertilizer.Value, quantity = stackMatches ? item.Stack : 0 };
+            Finish(job, "succeeded", "already_satisfied", job.NavigationBefore);
+            return;
+        }
+        if (!stackMatches || item is not SObject fertilizer || item.Category != SObject.fertilizerCategory)
         {
             Finish(job, "failed", "fertilizer_missing");
             return;
@@ -205,11 +212,6 @@ internal sealed partial class Control
         int before = item.Stack;
         string id = item.QualifiedItemId;
         job.NavigationBefore = new { fertilizer = dirt.fertilizer.Value, quantity = before };
-        if (ItemRegistry.QualifyItemId(dirt.fertilizer.Value) == id)
-        {
-            Finish(job, "succeeded", "already_satisfied", job.NavigationBefore);
-            return;
-        }
         if (!dirt.CanApplyFertilizer(id))
         {
             Finish(job, "failed", "fertilizer_rejected", job.NavigationBefore);
