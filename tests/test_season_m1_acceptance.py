@@ -5,7 +5,7 @@ from copy import deepcopy
 
 import pytest
 
-from season_m1_acceptance import CHEST, DAY1, DAY2, SEED, WOOD, WOOD_PICKUP, validate_record
+from season_m1_acceptance import CHEST, DAY1, DAY2, SEED, WOOD, WOOD_MISSED, WOOD_PICKUP, validate_record
 from season_m1_export import export_record
 from stardew_agent.contracts import Crop, Inventory, InventoryItem, Observation, PlayerState, Tile, TileKind, TileRef
 from stardew_agent.season_loop import PlannedAction, SeasonLoop
@@ -298,6 +298,99 @@ def test_other_native_pickups_do_not_prove_selected_target(multi_guid_export):
     proof["before"]["pickups"].append(pending)
     proof["after"]["pickups"].append(pending)
     with pytest.raises(ValueError, match="未包含选中的目标"):
+        export_record(journal, capture)
+
+
+@pytest.fixture
+def incidental_move_export(multi_guid_export):
+    journal, capture, event = multi_guid_export
+    proof = event["evidence"]
+    before, after = proof["before"], proof["after"]
+    target = before["pickups"][0]["target"]
+    next_target = {**target, "x": target["x"] + 1}
+    selected = {**before["pickups"][0], "id": "uncollected"}
+    before["pickups"].append(selected)
+    after["pickups"].append({**selected, "target": next_target})
+    op = "missed-move"
+    args = {"target": target, "operation_id": op, "session_id": before["session_id"],
+            "control_epoch": before["control_epoch"]}
+    receipt = {**args, "position": target, "status": "succeeded", "reason": "arrived",
+               "after": {"pending_items": []}}
+    move = {**event, "operation_id": op, "goal_id": "m1", "metadata": {"wood_drop_id": selected["id"]}}
+    intent = {**move, "status": "intent", "evidence": {
+        "ref": "move:intent", "tool": "move_to", "arguments": args, "before": before,
+    }}
+    received = {**move, "status": "receipt", "evidence": {"ref": "move:receipt", "receipt": receipt}}
+    missed = {**move, "status": WOOD_MISSED, "evidence": {
+        "ref": "move:missed", "tool": "move_to", "drop_id": selected["id"],
+        "next_target": next_target, "receipt": receipt, "before": before, "after": after,
+    }}
+    proof.update(incidental_move_operation_id=op, drop_id=after["wood_pickups"]["events"][0]["drop_id"])
+    index = journal.index(event)
+    journal[index:index] = [intent, received, missed]
+    return journal, capture, event, missed
+
+
+def test_exports_incidental_pickup_without_success_for_missed_move(incidental_move_export):
+    journal, capture, event, missed = incidental_move_export
+    original = deepcopy((journal, capture))
+    result = export_record(journal, capture)
+    pickup, = [row for row in result["records"] if row["status"] == WOOD_PICKUP]
+    observed = pickup["evidence"]
+    assert pickup["operation_id"] is None
+    assert observed["event_ids"] == [1, 2]
+    assert observed["before"] == event["evidence"]["before"]
+    assert observed["after"] == event["evidence"]["after"]
+    assert observed["incidental_move"]["operation_id"] == missed["operation_id"]
+    assert observed["incidental_move"]["next_target"] == missed["evidence"]["next_target"]
+    assert all(row["operation_id"] != missed["operation_id"] for row in result["records"])
+    assert (journal, capture) == original
+
+
+@pytest.mark.parametrize("fault, error", [
+    ("no_intent", "缺少原移动意图"),
+    ("no_miss", "唯一的未拾终态和原移动回执"),
+    ("no_receipt", "唯一的未拾终态和原移动回执"),
+    ("duplicate_miss", "唯一的未拾终态和原移动回执"),
+    ("also_verified", "唯一的未拾终态和原移动回执"),
+    ("no_link", "缺少与未拾移动配对"),
+    ("only_pickup", "缺少与未拾移动配对"),
+    ("different_frame", "原意图或回执不一致"),
+    ("wrong_target", "未拾目标前后必须可定位"),
+    ("uncollected_accounted", "必须排除未拾目标"),
+    ("wrong_first_guid", "首条真实实收 GUID"),
+    ("unfinished", "缺少已结束的原移动回执"),
+])
+def test_rejects_invalid_incidental_pickup(incidental_move_export, fault, error):
+    journal, capture, event, missed = incidental_move_export
+    proof = event["evidence"]
+    move = missed["evidence"]
+    if fault == "no_intent":
+        proof["incidental_move_operation_id"] = "wrong-move"
+    elif fault == "no_miss":
+        journal.remove(missed)
+    elif fault == "no_receipt":
+        journal.remove(next(row for row in journal if row["status"] == "receipt"
+                            and row["operation_id"] == missed["operation_id"]))
+    elif fault == "duplicate_miss":
+        journal.append({**missed, "evidence": {**move, "ref": "move:duplicate"}})
+    elif fault == "also_verified":
+        journal.append({**missed, "status": "verified", "evidence": {**move, "ref": "move:false-success"}})
+    elif fault in {"no_link", "only_pickup"}:
+        proof.pop("incidental_move_operation_id")
+        if fault == "only_pickup":
+            journal.remove(missed)
+    elif fault == "different_frame":
+        move["after"] = {**move["after"], "seq": move["after"]["seq"] + 1}
+    elif fault == "wrong_target":
+        move["next_target"] = move["before"]["pickups"][0]["target"]
+    elif fault == "uncollected_accounted":
+        proof["drop_id"] = proof["after"]["wood_pickups"]["events"][0]["drop_id"] = move["drop_id"]
+    elif fault == "wrong_first_guid":
+        proof["drop_id"] = proof["after"]["wood_pickups"]["events"][1]["drop_id"]
+    else:
+        move["receipt"]["status"] = "running"
+    with pytest.raises(ValueError, match=error):
         export_record(journal, capture)
 
 
