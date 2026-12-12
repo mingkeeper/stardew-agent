@@ -71,7 +71,8 @@ def make_community_center_decider(farm: Decide) -> Decide:
                   and row.get("save_id") == state.get("save_key")
                   and row.get("farmer_id") == _mapping(state.get("player")).get("farmer_id")]
         harvest_requested = any(spring5_harvest_check(check) for goal in plan.goals for check in goal.success)
-        if plan.fishing_bookings:
+        scheduled_fishing = bool(plan.fishing_bookings or plan.fishing_income)
+        if scheduled_fishing:
             story_ids = {goal.id for goal in goals}
             farm_pending = not any(row["status"] == "intent" and row.get("goal_id") in story_ids for row in scoped)
         else:
@@ -96,7 +97,7 @@ def make_community_center_decider(farm: Decide) -> Decide:
         scroll = next((goal for goal in goals if any(check.metric == SCROLL_METRIC for check in goal.success)), None)
 
         if harvest_requested and spring5_harvest_evidence(scoped) is None:
-            action = None if plan.fishing_bookings else await farm(state, plan, records, read)
+            action = None if scheduled_fishing else await farm(state, plan, records, read)
             if action is None:
                 raise SeasonPaused("community_center_harvest_unverified")
             return action

@@ -22,6 +22,7 @@ EXIT = {"id": "exit:0", "kind": "exit", "destination_level": 0, "target": FLOOR1
 
 async def serve(path: Path, day: int, case: str) -> None:
     itinerary = case.startswith("itinerary")
+    income = case.startswith("income_")
     story = case == "story" or itinerary
     if story:
         EXITS["Town"] = {"map_id": "Town", "x": 0, "y": 54}
@@ -32,6 +33,13 @@ async def serve(path: Path, day: int, case: str) -> None:
     world.original.update(watered=case != "farm", crop={**world.original["crop"], "fully_grown": day == 5})
     if case == "shipping":
         world.bin_items["(O)388", 0] = 1
+    if income:
+        world.catches = [(FISH, 1, 0)] * 3
+        world.state["inventory"]["items"] = [item for item in world.state["inventory"]["items"] if item["item_id"] != FISH]
+        if case == "income_mixed":
+            world.bin_items[FISH, 1] = 1
+        if case == "income_mixed_attributed":
+            world.bin_items[FISH, 0] = 1
     if itinerary:
         EXITS.update(Mine=LOBBY, UndergroundMine1=FLOOR1)
         ROUTES.update(Mountain=(*ROUTES["Mountain"], "Mine"), Mine=("Mountain",), UndergroundMine1=())
@@ -93,6 +101,9 @@ async def serve(path: Path, day: int, case: str) -> None:
                         exit["kind"] = "warp"
         if itinerary and tool in {"fish_once", "farm_ship"}:
             world.outing_day = world.day
+        if income and tool == "farm_sleep" and world.bin_items:
+            breaks["income_items"] = [{"item_id": item, "quality": quality, "quantity": count, "amount": count * 110}
+                                      for (item, quality), count in world.bin_items.items()]
         if story and tool == "event_choose":
             world.writes.append((world.day, tool, args))
             if itinerary and args["page_id"] == "marlon":
@@ -119,6 +130,8 @@ async def serve(path: Path, day: int, case: str) -> None:
                      **{key: args[key] for key in ("operation_id", "session_id", "control_epoch")}}
         else:
             reply = await world.call(tool, args)
+        if income and tool == "farm_details" and world.state.get("menu") == "ShippingMenu" and case != "income_no_items":
+            reply["data"]["settlement_items"] = breaks["income_items"]
         if (case == "itinerary_unsettled" and tool == "farm_details" and world.day == 5
                 and world.state.get("menu") == "ShippingMenu"):
             reply["data"]["shipping_income"] = None
@@ -150,6 +163,8 @@ async def serve(path: Path, day: int, case: str) -> None:
         if itinerary and tool == "farm_harvest":
             world.state["game_time"] = 840
         if case == "shipping" and tool in {"fish_once", "farm_ship"} and tool not in breaks:
+            breaks[tool] = "pending"
+        if case == "income_recover" and tool in {"farm_ship", "farm_settle"} and tool not in breaks:
             breaks[tool] = "pending"
         if itinerary and tool == "farm_sleep" and world.day == 3 and "overnight" not in breaks:
             breaks["overnight"] = "pending"

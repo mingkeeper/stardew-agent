@@ -4,9 +4,10 @@ from typing import Any
 
 from .community_center_progress import COMMUNITY_METRICS
 from .contracts import (
+    FISH_INCOME_METRICS,
     M1_METRICS, MINE_MATERIAL_METRICS, MINE_METRIC, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC,
     SPRING_5_HARVEST_METRIC, SPRING_12, SPRING_13, SPRING_13_STRAWBERRY_METRIC, SPRING_28, SPRING_FORAGING_METRIC,
-    SUMMER_1, SUMMER_1_RELOAD_METRIC, GoalCheck, SeasonPlan, date_order, purchased_crops_check,
+    SUMMER_1, SUMMER_1_RELOAD_METRIC, GoalCheck, SeasonPlan, date_order, fishing_income_check, purchased_crops_check,
 )
 from .late_spring_host import STRAWBERRY_METRICS, strawberry_check
 from .progress import unsupported_goal_metrics
@@ -20,6 +21,7 @@ _STAGES = {
     "spring_farm": {SPRING_5_HARVEST_METRIC, PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC},
     "shopping": set(SHOPPING_METRIC_TYPES),
     "fishing": {MOUNTAIN_FISH_METRIC},
+    "fishing_income": FISH_INCOME_METRICS,
     "community_center": COMMUNITY_METRICS,
     "spring_foraging": {SPRING_FORAGING_METRIC},
     "mine": MINE_MATERIAL_METRICS | {MINE_METRIC},
@@ -32,6 +34,7 @@ _RUNTIME_READS = {
     "spring_farm": ["crop_state", "inventory", "purchase_or_planting_evidence"],
     "shopping": ["shop_quotes", "wallet", "inventory"],
     "fishing": ["reachable_fishing_tiles", "fish_catch_evidence"],
+    "fishing_income": ["reachable_fishing_tiles", "fish_catch_evidence", "saleable_surplus", "itemized_settlement_evidence"],
     "community_center": ["story_availability", "event_evidence"],
     "spring_foraging": ["scroll_deciphering", "retained_inventory", "donation_evidence"],
     "mine": ["mine_access", "stamina", "visit_and_material_evidence"],
@@ -46,6 +49,9 @@ _RUNTIME_READS = {
 def _missing_fields(plan: SeasonPlan, check: GoalCheck, deadline: str | None) -> list[str]:
     """Explain absent bookings without recasting legacy or unsupported goals."""
     metric = check.metric
+    if fishing_income_check(check):
+        return [f"fishing_income.{field}" for field in ("outing_date", "location", "start_at", "return_by", "finish_by",
+                                                       "return_reserve_minutes", "max_casts", "ship_surplus")]
     if (purchased_crops_check(check) or metric == "shopping_targets_met" and check.matches(True)) and plan.shopping is None:
         fields = ["shopping.targets"]
         return fields if deadline else [*fields, "goal.deadline"]
@@ -127,6 +133,8 @@ def preflight_season(plan: SeasonPlan, *, game_date: str | None = None) -> dict[
         fishing["outing_dates"] = [booking.outing_date for booking in plan.fishing_bookings]
         if any(booking.ship_surplus for booking in plan.fishing_bookings):
             fishing["runtime_reads"].append("settlement_evidence")
+    if plan.fishing_income:
+        stage("fishing_income")["outing_dates"] = [booking.outing_date for booking in plan.fishing_income]
     if plan.spring13_festival is not None:
         stage("spring13_festival")["through"] = SPRING_13
     if plan.late_spring_until is not None:
