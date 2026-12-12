@@ -1,7 +1,7 @@
 """Return verified Mountain Lake catches to the shipping bin, one stack at a time."""
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 from .host_economy import _bin_quantity, _inventory, _mapping, _newer, _number, shipping_surplus
 from .season_fishing import _clock_minutes, _require_fishing_control, _verified_fish
@@ -108,6 +108,24 @@ def _restore(
     return species, opening, expected, bin_counts
 
 
+def _saleable_stacks(
+    state: Data, opening: Counter[_Stack], expected: Counter[_Stack],
+) -> Iterator[tuple[_Stack, int]]:
+    for stack, caught in sorted((expected - opening).items()):
+        surplus = shipping_surplus(state, stack[0], {})
+        if surplus is None:
+            raise SeasonPaused("fishing_shipping_inventory_unknown")
+        if quantity := min(surplus, caught, 999):
+            yield stack, quantity
+
+
+def _has_saleable_catch(state: Data, records: Sequence[Data], operation_id: str) -> bool:
+    species, opening, expected, _ = _restore(state, records, operation_id)
+    if species and _stock(state, species) != expected:
+        raise SeasonPaused("fishing_shipping_inventory_changed")
+    return next(_saleable_stacks(state, opening, expected), None) is not None
+
+
 async def plan_fishing_shipping(
     state: Data, records: Sequence[Data], read: ReadTool, *, operation_id: str, finish_by: int,
     goal_id: str | None = None,
@@ -139,14 +157,7 @@ async def plan_fishing_shipping(
         return None
     if _stock(state, species) != expected:
         raise SeasonPaused("fishing_shipping_inventory_changed")
-    for (item, quality, slot), caught in sorted((expected - opening).items()):
-        surplus = shipping_surplus(state, item, {})
-        if surplus is None:
-            raise SeasonPaused("fishing_shipping_inventory_unknown")
-        quantity = min(surplus, caught, 999)
-        if not quantity:
-            continue
-
+    for (item, quality, slot), quantity in _saleable_stacks(state, opening, expected):
         details = await read("farm_details", {"section": "shipping"})
         fresh = _mapping((await read("observe", {})).get("observation"))
         if not _newer(state, fresh) or fresh.get("map_id") != "Farm":

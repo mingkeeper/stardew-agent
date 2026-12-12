@@ -1,7 +1,7 @@
 """Observed Mountain Lake fishing and return to the farm with the original Bamboo Pole."""
 
 from collections import deque
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import replace
 from math import isfinite
 
@@ -357,6 +357,17 @@ async def decide_mountain_fishing_outing(
             or not _number(return_reserve_minutes)):
         raise ValueError("钓鱼行程需要操作编号、正数鱼获目标、返场时刻和正数回程分钟")
 
+    return await _decide_mountain_fishing_outing(
+        state, records, read, operation_id=operation_id, deadline=deadline,
+        return_reserve_minutes=return_reserve_minutes, goal_id=goal_id,
+        stop=lambda _frame, caught, _casts: "target_met" if caught >= target_catches else None,
+    )
+
+
+async def _decide_mountain_fishing_outing(
+    state: Data, records: Sequence[Data], read: ReadTool, *, operation_id: str, deadline: int,
+    return_reserve_minutes: int, goal_id: str | None, stop: Callable[[Data, int, int], str | None],
+) -> PlannedAction | None:
     def remaining_minutes(frame: Data) -> int:
         clock = _clock_minutes(frame.get("game_time"))
         if clock is None:
@@ -370,9 +381,8 @@ async def decide_mountain_fishing_outing(
     returning = next((_mapping(row.get("metadata"))["return_reason"] for row in intents
                       if "return_reason" in _mapping(row.get("metadata"))), None)
 
-    if caught >= target_catches:
-        returning = "target_met"
-    elif returning is None and remaining_minutes(state) <= return_reserve_minutes:
+    returning = stop(state, caught, len(catches)) or returning
+    if returning is None and remaining_minutes(state) <= return_reserve_minutes:
         returning = "fishing_return_time_reserved"
 
     if returning is None:

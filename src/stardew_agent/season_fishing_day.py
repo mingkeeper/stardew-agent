@@ -26,16 +26,29 @@ def make_fishing_day_decider(
     With no surplus to ship, the outing can finish without settlement. Read
     booked income through reconcile_fishing_settlement with the same ID.
     """
-    day = day_index(outing_date)
-    end = _clock_minutes(finish_by)
     if (not operation_id or not _number(target_catches) or not _number(return_reserve_minutes)
-            or _clock_minutes(return_by) is None or end is None):
+            or _clock_minutes(return_by) is None or _clock_minutes(finish_by) is None):
         raise ValueError("单日钓鱼需要有效的行程编号、鱼获目标、返程余量和游戏内截止时刻")
     settings = {
         "operation_id": operation_id, "outing_date": outing_date, "target_catches": target_catches,
         "return_by": return_by, "return_reserve_minutes": return_reserve_minutes,
         "finish_by": finish_by, "goal_id": goal_id,
     }
+
+    async def outing(state: Data, _plan: SeasonPlan, records: list[Data], read: ReadTool) -> PlannedAction | None:
+        return await decide_mountain_fishing_outing(
+            state, records, read, operation_id=operation_id, target_catches=target_catches,
+            return_by=min(return_by, finish_by), return_reserve_minutes=return_reserve_minutes, goal_id=goal_id,
+        )
+
+    return _make_fishing_day_decider(settings, outing, ship_surplus=ship_surplus)
+
+
+def _make_fishing_day_decider(settings: Data, outing: Decide, *, ship_surplus: bool) -> Decide:
+    operation_id, goal_id = settings["operation_id"], settings["goal_id"]
+    day = day_index(settings["outing_date"])
+    finish_by = settings["finish_by"]
+    end = _clock_minutes(finish_by)
 
     def mark(action: PlannedAction, phase: str) -> PlannedAction:
         metadata = {**settings, "phase": phase}
@@ -61,10 +74,7 @@ def make_fishing_day_decider(
             raise SeasonPaused("fishing_day_date_changed" if intents else "fishing_day_not_scheduled")
 
         if phase == "outing":
-            action = await decide_mountain_fishing_outing(
-                state, records, read, operation_id=operation_id, target_catches=target_catches,
-                return_by=min(return_by, finish_by), return_reserve_minutes=return_reserve_minutes, goal_id=goal_id,
-            )
+            action = await outing(state, plan, records, read)
             if action is not None:
                 return mark(action, "outing")
         if not ship_surplus:
