@@ -167,6 +167,8 @@ def _game_progress(state: Data) -> Data:
 
 
 def _source_matches(action: PlannedAction, state: Data) -> bool:
+    if action.tool == "farm_water" and state["game_date"] == "Spring 2, Year 1":
+        return tile_at(state, action.arguments["target"]).get("watered") is False
     if action.tool not in {"chest_place", "chest_transfer"}:
         return True
     args = action.arguments
@@ -243,6 +245,36 @@ def _wood_pickup_origin(records: list[Data], before: Data, candidate: Data, even
     return {**source, "event_ids": sorted(event_ids)}
 
 
+def _spring2_water_action(intent: Data, after: Data, receipt: Data | None) -> bool:
+    if receipt and (receipt.get("reason") == "already_satisfied" or receipt.get("status") == "failed"):
+        return False
+    if receipt and receipt.get("status") == "succeeded":
+        return True
+    before = intent["evidence"]["before"]
+    old, new = (frame["player"].get("watering_can_water") for frame in (before, after))
+    return (all(before[key] == after[key] for key in ("session_id", "control_epoch"))
+            and type(old) is int and type(new) is int and old - new == 1)
+
+
+def spring2_watered_targets(records: list[Data]) -> set[TileRef]:
+    planted = {ref(target) for target in crop_targets(records, planted_only=True)}
+    outcomes = {row["operation_id"]: row["evidence"]["after"] for row in records
+                if row["status"] in COMPLETED_ACTION_STATUSES and row.get("game_date") == "Spring 2, Year 1"
+                and row["evidence"].get("tool") == "farm_water" and row["evidence"].get("verified_by") == "observation"}
+    receipts = {row["operation_id"]: row["evidence"]["receipt"] for row in records if row["status"] == "receipt"}
+    watered = set()
+    for row in records:
+        operation = row["operation_id"]
+        if row["status"] != "intent" or operation not in outcomes:
+            continue
+        target = row["evidence"]["arguments"]["target"]
+        after = outcomes[operation]
+        if (ref(target) in planted and _equivalent_item((tile_at(after, target).get("crop") or {}).get("crop_id"), "(O)472")
+                and _spring2_water_action(row, after, receipts.get(operation))):
+            watered.add(ref(target))
+    return watered
+
+
 def _metrics(intent: Data, state: Data, records: list[Data]) -> Data:
     metric = intent["evidence"].get("metric")
     if metric in {"spring_2_reached", "spring_2_parsnip_tiles_watered"} and (
@@ -260,7 +292,7 @@ def _metrics(intent: Data, state: Data, records: list[Data]) -> Data:
         if (intent["evidence"]["tool"] != "farm_water" or target not in crop_targets(records, planted_only=True)
                 or not _equivalent_item((tile_at(state, target).get("crop") or {}).get("crop_id"), "(O)472")):
             return {}
-        return {**prior, metric: prior.get(metric, 0) + 1}
+        return {**prior, metric: len(spring2_watered_targets(records) | {ref(target)})}
     if metric in {"parsnip_tiles_planted", "parsnip_tiles_watered"}:
         return {**prior, metric: sum(
             _equivalent_item((tile.get("crop") or {}).get("crop_id"), "(O)472")
@@ -541,9 +573,13 @@ class SeasonLoop:
         if wood is not None and wood["unaccounted_wood"] != 0:
             raise SeasonPaused("wood_accounting_unverified")
         status = ("verified" if intent["goal_id"] is not None else "observed") if progressed else "no_progress"
+        apparent_watering = (tool == "farm_water" and state["game_date"] == "Spring 2, Year 1" and proved
+                             and not _spring2_water_action(intent, state, receipt))
+        if apparent_watering:
+            status = "observed"
         self._append(records, state, status, intent=intent,
                      after=state, verified_by="observation" if proved else "receipt",
-                     metrics=_metrics(intent, state, records) if proved else {},
+                     metrics=_metrics(intent, state, records) if proved and not apparent_watering else {},
                      tool=tool, wood_accounting=wood)
         if not progressed:
             raise SeasonPaused("no_progress")
