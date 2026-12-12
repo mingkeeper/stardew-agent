@@ -197,6 +197,10 @@ def _post_gift_departure_blocked(action: PlannedAction, before: Data, after: Dat
 
 
 def _source_matches(action: PlannedAction, state: Data) -> bool:
+    if "spring_onion_search_source" in action.metadata:
+        from .season_spring_onion import spring_onion_search_source_matches
+
+        return spring_onion_search_source_matches(action, state)
     night = action.metadata.get("spring_daily_night")
     if night is not None and action.tool in {"farm_sleep", "farm_settle"}:
         if state["map_id"] != "FarmHouse":
@@ -916,7 +920,13 @@ class SeasonLoop:
                     planned_from = state
                     observed = await self._observe()
                     self._guard(state, observed)
-                    state = await self._targeted(observed, crop_targets(records) + ([target] if target else []))
+                    targets = crop_targets(records)
+                    if target:
+                        if "spring_onion_search_source" in action.metadata:
+                            targets.insert(0, target)
+                        else:
+                            targets.append(target)
+                    state = await self._targeted(observed, targets)
                     if not _post_gift_departure_blocked(action, planned_from, state, records):
                         break
                     if attempt >= 11 and not (attempt == 11 and state.get("menu_state")):
@@ -934,6 +944,8 @@ class SeasonLoop:
                             anchor = state
                             continue
                 if not _source_matches(action, state):
+                    if "spring_onion_search_source" in action.metadata:
+                        raise SeasonPaused("spring_onion_search_source_changed")
                     if action.metadata.get("spring_daily_night") and action.tool in {"farm_sleep", "farm_settle"}:
                         raise SeasonPaused("spring_daily_night_source_changed")
                     if action.tool == "farm_harvest" and "spring_crop_harvest" in action.metadata:
