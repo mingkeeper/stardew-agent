@@ -1,6 +1,6 @@
 """Read-only Farm plot preview for purchased spring seeds."""
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from typing import Any
 
 from .contracts import TileRef
@@ -44,7 +44,44 @@ def _workable(target: _Point, reachable: set[_Point]) -> bool:
     return any(neighbor in reachable for neighbor in _neighbors(target))
 
 
-def allocate_spring_seed_plots(observation: _Row, quantities: Mapping[str, int]) -> dict[str, Any]:
+def _targets(rows: Iterable[_Row]) -> set[_Point]:
+    return {point for row in rows if (point := _point(row.get("target"))) is not None}
+
+
+def _access_blockers(observation: _Row) -> set[_Point]:
+    return _targets(observation.get("exits") or ()) | _targets(
+        row for row in observation.get("interactions") or () if row.get("kind") in {"chest", "npc"}
+    )
+
+
+def _farm_reachability(observation: _Row) -> tuple[dict[_Point, _Row], set[_Point]]:
+    origin = _point(observation.get("player"))
+    tiles = {
+        point: row
+        for row in observation.get("tiles") or ()
+        if (point := _point(row)) is not None and row.get("same_frame") is True
+    }
+    walkable = {
+        point for point, row in tiles.items()
+        if row.get("in_bounds") is True and row.get("walkable") is True
+        and row.get("kind") not in {"obstacle", "water"} and not row.get("obstacle")
+        and (row.get("crop") or {}).get("crop_id") not in {"473", _BEAN}
+    } - _access_blockers(observation)
+    if observation.get("map_id") != _FARM or origin is None or origin not in walkable:
+        return tiles, set()
+    return tiles, _connected(origin, walkable)
+
+
+def _validate_quantities(quantities: Mapping[str, int]) -> None:
+    if quantities.keys() - SPRING_SHOPPING_SEEDS or any(
+        type(count) is not int or count < 0 for count in quantities.values()
+    ):
+        raise ValueError("地块分配只接受受支持的春季种子 ID 和非负整数数量")
+
+
+def allocate_spring_seed_plots(
+    observation: _Row, quantities: Mapping[str, int], *, excluded: Collection[TileRef] = (),
+) -> dict[str, Any]:
     """Preview this planting batch from one MCP observe.observation on the Farm.
 
     Quantities are the seeds to plant, not inventory targets. Each plot supplies a
@@ -52,47 +89,23 @@ def allocate_spring_seed_plots(observation: _Row, quantities: Mapping[str, int])
     count only placements supported by this frame. Route checks use sampled
     passability, and cannot replace the bridge's collision checks when acting.
     """
-    if quantities.keys() - SPRING_SHOPPING_SEEDS or any(
-        type(count) is not int or count < 0 for count in quantities.values()
-    ):
-        raise ValueError("地块分配只接受受支持的春季种子 ID 和非负整数数量")
-
+    _validate_quantities(quantities)
     plots: dict[str, list[dict[str, Any]]] = {seed: [] for seed in quantities}
     origin = _point(observation.get("player"))
-    tiles = {
-        point: row
-        for row in observation.get("tiles") or ()
-        if (point := _point(row)) is not None and row.get("same_frame") is True
-    }
-    exits = observation.get("exits") or ()
-    interactions = observation.get("interactions") or ()
-    exit_points = {point for row in exits if (point := _point(row.get("target"))) is not None}
-    chest_points = {
-        point for row in interactions if row.get("kind") == "chest"
-        and (point := _point(row.get("target"))) is not None
-    }
-    npc_points = {
-        point for row in interactions if row.get("kind") == "npc"
-        and (point := _point(row.get("target"))) is not None
-    }
-    walkable = {
-        point for point, row in tiles.items()
-        if row.get("in_bounds") is True and row.get("walkable") is True
-        and row.get("kind") not in {"obstacle", "water"} and not row.get("obstacle")
-        and (row.get("crop") or {}).get("crop_id") not in {"473", _BEAN}
-    } - exit_points - chest_points - npc_points
-    if observation.get("map_id") != _FARM or origin is None or origin not in walkable:
+    tiles, reachable = _farm_reachability(observation)
+    if origin is None or not reachable:
         return {
             "plots": plots, "shortfall": {seed: count for seed, count in quantities.items() if count},
             "reason": "farm_observation_unverified",
         }
 
     # Protect observed destinations and their reported approach squares from planting.
-    reserved = {origin}
+    exits = observation.get("exits") or ()
+    interactions = observation.get("interactions") or ()
+    reserved = {origin} | {(tile.x, tile.y) for tile in excluded if tile.map_id == _FARM}
     for row in (*exits, *interactions):
         reserved.update(point for field in ("target", "approach") if (point := _point(row.get(field))) is not None)
-    reachable = _connected(origin, walkable)
-    work_targets = exit_points | chest_points
+    work_targets = _targets(exits) | _targets(row for row in interactions if row.get("kind") == "chest")
     work_targets.update(point for point, row in tiles.items()
                         if row.get("crop") is not None or row.get("water_source") is True)
     access = {point for point in work_targets if _workable(point, reachable)}
