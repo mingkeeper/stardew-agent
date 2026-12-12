@@ -37,30 +37,35 @@ async def _wait_for_seed_shop(state: Data, read: ReadTool) -> Data:
             or not doors or any(row.get("available") is not False for row in doors)):
         raise SeasonPaused("purchase_shop_closed")
 
-    try:
-        async with asyncio.timeout(_SHOP_WAIT_SECONDS):
-            while True:
-                await asyncio.sleep(_SHOP_POLL_SECONDS)
-                reply = await read("observe", {})
-                current = reply.get("observation") if reply.get("ok") is True else None
-                if not isinstance(current, dict) or not _newer(state, current):
-                    raise SeasonPaused("purchase_shop_wait_context_changed")
-                event = _mapping(_mapping(current.get("social")).get("event_state"))
-                current_time = _number(current.get("game_time"))
-                if (current.get("map_id") != "Town" or current_time is None or current_time < time
-                        or current.get("menu") is not None or current.get("menu_state")
-                        or event.get("active") is not False or event.get("controllable") is not True
-                        or not _quantity(current.get("inventory"), _ROD)):
-                    raise SeasonPaused("purchase_shop_wait_context_changed")
-                doors = _seed_shop_doors(current)
-                if _exit({**current, "exits": doors}, "SeedShop") is not None:
-                    return current
-                if (current_time >= _SHOP_OPENS or not doors
-                        or any(row.get("available") is not False for row in doors)):
-                    raise SeasonPaused("purchase_shop_closed")
-                state, time = current, current_time
-    except TimeoutError as error:
-        raise SeasonPaused("purchase_shop_wait_timeout") from error
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + _SHOP_WAIT_SECONDS
+    while (remaining := deadline - clock()) > 0:
+        await asyncio.sleep(min(_SHOP_POLL_SECONDS, remaining))
+        if clock() >= deadline:
+            break
+        # Finish an outstanding MCP read before returning. Its reply may reach stdio
+        # during teardown if the policy cancels the call. The bridge bounds the read.
+        reply = await read("observe", {})
+        if clock() >= deadline:
+            break
+        current = reply.get("observation") if reply.get("ok") is True else None
+        if not isinstance(current, dict) or not _newer(state, current):
+            raise SeasonPaused("purchase_shop_wait_context_changed")
+        event = _mapping(_mapping(current.get("social")).get("event_state"))
+        current_time = _number(current.get("game_time"))
+        if (current.get("map_id") != "Town" or current_time is None or current_time < time
+                or current.get("menu") is not None or current.get("menu_state")
+                or event.get("active") is not False or event.get("controllable") is not True
+                or not _quantity(current.get("inventory"), _ROD)):
+            raise SeasonPaused("purchase_shop_wait_context_changed")
+        doors = _seed_shop_doors(current)
+        if _exit({**current, "exits": doors}, "SeedShop") is not None:
+            return current
+        if (current_time >= _SHOP_OPENS or not doors
+                or any(row.get("available") is not False for row in doors)):
+            raise SeasonPaused("purchase_shop_closed")
+        state, time = current, current_time
+    raise SeasonPaused("purchase_shop_wait_timeout")
 
 
 def make_m1_willy_shopping_decider(run_id: str) -> Decide:
