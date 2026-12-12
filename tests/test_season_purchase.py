@@ -53,11 +53,11 @@ class Store:
         return {"status": "succeeded", "operation_id": args["operation_id"]}
 
 
-def policy(*, budget=100, interrupt_after_verification=False):
+def policy(*, budget=100, interrupt_after_verification=False, goal_id="buy"):
     async def decide(state, goals, records, read):
         if interrupt_after_verification and any(row["status"] == "verified" for row in records):
             raise SeasonPaused("interrupted_after_verification")
-        return plan_spring_purchase(state, records, {POTATO: 3}, budget=budget, operation_id="spring2", goal_id="buy")
+        return plan_spring_purchase(state, records, {POTATO: 3}, budget=budget, operation_id="spring2", goal_id=goal_id)
     return decide
 
 
@@ -66,13 +66,13 @@ def loop(store, path, decide=None):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(("first_stock", "quantities"), [(999, [2]), (1, [1, 1])])
-async def test_reopened_journal_neither_resets_budget_nor_replays_payment(tmp_path, first_stock, quantities):
+@pytest.mark.parametrize(("first_stock", "quantities", "goal_id"), [(999, [2], "buy"), (1, [1, 1], None)])
+async def test_reopened_journal_neither_resets_budget_nor_replays_payment(tmp_path, first_stock, quantities, goal_id):
     store = Store(first_stock=first_stock)
     path = tmp_path / "season.sqlite"
-    assert (await loop(store, path).run(GOALS))["reason"] == "disconnected"
+    assert (await loop(store, path, policy(goal_id=goal_id)).run(GOALS))["reason"] == "disconnected"
 
-    restarted = loop(store, path)
+    restarted = loop(store, path, policy(goal_id=goal_id))
     before = restarted.records()
     intent = next(row for row in before if row["status"] == "intent")
     assert intent["save_id"] == "save"

@@ -39,10 +39,10 @@ def _restore_round(
     wallet = purchase_round["opening_wallet"]
     floor = max(wallet - purchase_round["budget"], purchase_round["reserve_gold"])
     _, stock = _checkpoint(intents[0]["evidence"]["before"])
-    verified = {row["operation_id"]: row for row in records if row["status"] == "verified"}
+    observed = {row["operation_id"]: row for row in records if row["status"] in {"observed", "verified"}}
     identity = (state.get("save_key"), _mapping(state.get("player")).get("farmer_id"), state.get("game_date"))
     for intent in intents:
-        after = verified.get(intent["operation_id"])
+        after = observed.get(intent["operation_id"])
         if after is None:
             raise SeasonPaused("purchase_pending")
         for row in (intent, after):
