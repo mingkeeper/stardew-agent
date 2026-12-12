@@ -98,24 +98,9 @@ def export_record(journal, capture):
             require(fact in point, f"{phase} 缺少独立采证 {fact}")
             additions[fact] = point[fact]
         if natural or native_move:
-            source_op = details.get("source_operation_id")
-            source_intent = intents.get(source_op)
-            source_results = [row for row in journal if row["operation_id"] == source_op
-                              and row["status"] in ("observed", "verified")
-                              and row["evidence"].get("tool") == "farm_clear"]
-            require(source_intent and len(source_results) == 1
-                    and source_intent["evidence"]["tool"] == "farm_clear",
-                    "自然入包缺少可定位的原清障来源")
-            source = source_intent["evidence"]
-            outcome = source_results[0]["evidence"]
-            args = source["arguments"]
-            require(source_intent["game_date"] == source_results[0]["game_date"] == result["game_date"]
-                    and args.get("control_epoch") == source["before"].get("control_epoch"),
-                    "自然入包与原清障操作的日期或控制代次不符")
-            require(details.get("origin") and point.get("origin", details["origin"]) == details["origin"],
+            source_intent, pickup = _wood_source(journal, intents, result, details)
+            require(point.get("origin", pickup["origin"]) == pickup["origin"],
                     "木材入包来源与独立采证冲突")
-            require(details.get("source_target", args["target"]) == args["target"],
-                    "木材入包来源坐标与原清障意图不一致")
             if natural:
                 require(op is None and goal in (None, source_intent["goal_id"]), "自然入包观测的操作编号或目标无效")
                 goal = source_intent["goal_id"]
@@ -138,16 +123,7 @@ def export_record(journal, capture):
                         "拾木移动结果与原意图的选中 GUID 不一致")
                 before_ref = {"journal_ref": move["ref"], "field": "before"}
                 additions.update(tool="move_to", intent_ref=move["ref"])
-            additions.update({
-                "target": args["target"], "origin": details["origin"],
-                "drop_id": details.get("drop_id"), "source_operation_id": source_op,
-                "event_ids": details.get("event_ids"),
-                "source": {
-                    "operation_id": source_op, "tool": source["tool"], "obstacle": args["obstacle"],
-                    "target": args["target"], "intent_ref": source["ref"], "ref": outcome["ref"],
-                    "before": source["before"], "after": outcome["after"],
-                },
-            })
+            additions.update(pickup)
         elif phase == "start":
             require(result is started, "开局检查点必须引用 started")
             goal = claim["goal_id"]
@@ -173,6 +149,21 @@ def export_record(journal, capture):
                 "tool": tool, "intent_ref": intent["evidence"]["ref"],
                 **{key: args[key] for key in ("target", "item_id", "quality") if key in args},
             })
+            if phase == "craft" and "craft_wood_pickup" in details:
+                proof = details["craft_wood_pickup"]
+                _, pickup = _wood_source(journal, intents, result, proof)
+                receipt = _receipt(journal, op)
+                source_receipt = _receipt(journal, pickup["source_operation_id"])
+                require(args.get("recipe") == "Chest" and args.get("cooking") is False
+                        and args.get("control_epoch") == intent["evidence"]["before"]["control_epoch"],
+                        "制箱意图的配方或控制代次不符")
+                require(proof.get("source_target") == pickup["target"], "制箱同窗实收缺少清障来源坐标")
+                additions["craft_wood_pickup"] = {
+                    **pickup, "quantity": proof["quantity"], "receipt": receipt["receipt"],
+                    "receipt_ref": receipt["ref"],
+                    "source": {**pickup["source"], "receipt": source_receipt["receipt"],
+                               "receipt_ref": source_receipt["ref"]},
+                }
             before_ref = {"journal_ref": intent["evidence"]["ref"], "field": "before"}
         require(("before" not in point or phase == "crop") and ("after" not in point or phase in ("start", "sleep")),
                 f"{phase} 必须使用该操作原始前后态，特殊采样仅适用于开局、播种前或结算后")
@@ -216,6 +207,35 @@ def export_record(journal, capture):
     previous_crop = tiles(crop["after"]).get(ref(resume["target"]))
     require(previous_crop and parsnip(previous_crop), "春2 浇水操作目标不在春1 已种田地")
     return export
+
+
+def _wood_source(journal, intents, result, details):
+    op = details.get("source_operation_id")
+    intent = intents.get(op)
+    outcomes = [row for row in journal if row["operation_id"] == op
+                and row["status"] in ("observed", "verified") and row["evidence"].get("tool") == "farm_clear"]
+    require(intent and len(outcomes) == 1 and intent["evidence"]["tool"] == "farm_clear",
+            "自然入包缺少可定位的原清障来源")
+    source, outcome = intent["evidence"], outcomes[0]["evidence"]
+    args = source["arguments"]
+    require(intent["game_date"] == outcomes[0]["game_date"] == result["game_date"]
+            and args.get("control_epoch") == source["before"].get("control_epoch"),
+            "自然入包与原清障操作的日期或控制代次不符")
+    require(details.get("origin") and details.get("source_target", args["target"]) == args["target"],
+            "木材入包来源坐标与原清障意图不一致")
+    return intent, {
+        "target": args["target"], "origin": details["origin"], "drop_id": details.get("drop_id"),
+        "source_operation_id": op, "event_ids": details.get("event_ids"),
+        "source": {"operation_id": op, "tool": source["tool"], "obstacle": args["obstacle"],
+                   "target": args["target"], "intent_ref": source["ref"], "ref": outcome["ref"],
+                   "before": source["before"], "after": outcome["after"]},
+    }
+
+
+def _receipt(journal, op):
+    receipts = [row["evidence"] for row in journal if row["operation_id"] == op and row["status"] == "receipt"]
+    require(len(receipts) == 1, "制箱同窗实收需要唯一的原始回执")
+    return receipts[0]
 
 
 def _incidental_move(journal, intents, details):
