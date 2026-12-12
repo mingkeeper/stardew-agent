@@ -55,7 +55,7 @@ def _planting_journal(
 
 def decide_spring_planting(
     state: Data, records: Sequence[Data], *, batch_id: str, quantities: Mapping[str, int],
-    goal_id: str | None = None,
+    goal_id: str | None = None, water: bool = True,
 ) -> PlannedAction | None:
     """Return one Farm action, or None once every requested crop is planted and wet.
 
@@ -100,6 +100,8 @@ def decide_spring_planting(
                 or not _equivalent_item(crop.get("crop_id"), seed) or crop.get("dead") is True
                 or point in occupied or tile.get("kind") in {"obstacle", "water"} or tile.get("obstacle")):
             raise SeasonPaused("spring_planted_plot_unverified")
+        if not water:
+            continue
         watered = tile.get("watered")
         if type(watered) is not bool:
             raise SeasonPaused("spring_plot_water_unknown")
@@ -140,7 +142,7 @@ def decide_spring_planting(
         target = ref(plot["target"])
         next_action = (action("farm_till", target) if plot["needs_till"]
                        else action("farm_plant", target, seed_id=seed))
-        needs_water = tiles[(target.x, target.y)].get("watered") is not True
+        needs_water = water and tiles[(target.x, target.y)].get("watered") is not True
 
     left = state["player"].get("watering_can_water")
     if needs_water and (type(left) is not int or left < 0):

@@ -62,7 +62,7 @@ def test_entrypoint_preserves_source_and_validates_client_output(tmp_path, plan_
     assert "不用入矿证明采到矿物" in prompt
     assert "不用剧情或解读推断献祭" in prompt
     assert "purchased_spring_crops_planted_and_watered eq true" in prompt
-    assert "仅要求达到背包库存、只提到播种或只提到浇水时，不使用该指标" in prompt
+    assert "既有作物的浇水目标不授权给新购春种浇水" in prompt
 
     client.write_text(client.read_text().replace("parsnip_tiles_planted", "unsupported_planting"), encoding="utf-8")
     result = subprocess.run(
@@ -264,7 +264,8 @@ def test_plan_entrypoint_preserves_uncertainty_or_emits_typed_shopping(tmp_path,
         targets = schema["$defs"]["SpringShopping"]["properties"]["targets"]
         assert targets["additionalProperties"] is False
         assert set(targets["required"]) == {"(O)473", "(O)474", "(O)475"}
-        assert "数量含糊" in kwargs["input"]
+        assert "仅给库存目标不授权采购" in kwargs["input"]
+        assert "数量或期限含糊" in kwargs["input"]
         Path(command[command.index("-o") + 1]).write_text(json.dumps(inferred), encoding="utf-8")
 
     monkeypatch.setattr(cli.subprocess, "run", fake_model)

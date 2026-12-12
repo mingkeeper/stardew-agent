@@ -93,7 +93,7 @@ def purchased_crop_targets(state: Data, plan: SeasonPlan, records: Sequence[Data
 
 
 def decide_purchased_spring_crops(
-    state: Data, plan: SeasonPlan, records: Sequence[Data], *, run_id: str, goal_id: str | None = None,
+    state: Data, plan: SeasonPlan, records: Sequence[Data], *, run_id: str, goal_id: str | None = None, water: bool = True,
 ) -> PlannedAction | None:
     """After the shopping policy finishes, keep calling until the purchased crops are wet.
 
@@ -154,7 +154,7 @@ def decide_purchased_spring_crops(
             raise SeasonPaused("spring_purchase_return_unavailable")
         return PlannedAction(None, "travel_to", {"target": target}, metadata={"spring_purchase_return": round_id})
 
-    action = decide_spring_planting(state, scoped, batch_id=batch_id, quantities=quantities, goal_id=goal_id)
+    action = decide_spring_planting(state, scoped, batch_id=batch_id, quantities=quantities, goal_id=goal_id, water=water)
     if action is not None and action.tool == "farm_plant":
         seed = action.arguments["seed_id"]
         inventory = _inventory(state["inventory"])

@@ -9,12 +9,12 @@ from ..season_loop import (
 )
 from ..season_purchase import _checkpoint
 from ..season_purchased_crops import net_purchased_seeds
-from .contracts import PURCHASED_CROPS_METRIC, SpringShopping
+from .contracts import PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC, SpringShopping
 from .shopping_progress import journal_snapshot
 
 
 def purchased_crop_evidence(
-    shopping: SpringShopping, checkout: Data, records: Sequence[Data], goal_id: str,
+    shopping: SpringShopping, checkout: Data, records: Sequence[Data], goal_id: str, *, water: bool = True,
 ) -> Data | None:
     proof = checkout["evidence"]
     if not proof["operation_ids"] or checkout.get("metadata", {}).get("purchase_departure") != proof["round_id"]:
@@ -86,13 +86,16 @@ def purchased_crop_evidence(
         for target, seed in plants.items():
             tile = tile_at(snapshot, target.to_dict())
             crop = tile.get("crop") or {}
-            if (tile.get("watered") is not True or crop.get("dead") is True
+            if (water and tile.get("watered") is not True or crop.get("dead") is True
                     or not _equivalent_item(crop.get("crop_id"), seed)):
                 return None
     except (StopIteration, SeasonPaused, KeyError, TypeError, ValueError, AttributeError):
         return None
+    metrics = {PURCHASED_PLANTING_METRIC: True}
+    if water:
+        metrics[PURCHASED_CROPS_METRIC] = True
     return {**final, "evidence": {
-        **final["evidence"], "metrics": {PURCHASED_CROPS_METRIC: True}, "round_id": proof["round_id"],
+        **final["evidence"], "metrics": metrics, "round_id": proof["round_id"],
         "checkout_ref": proof["ref"], "planting_quantities": wanted,
         "plots": [{**target.to_dict(), "seed_id": seed, **plant_proofs[target]} for target, seed in plants.items()],
     }}

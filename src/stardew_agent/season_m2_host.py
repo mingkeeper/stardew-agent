@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 
-from .season.contracts import SeasonPlan, purchased_crops_check, spring5_harvest_check
+from .season.contracts import PURCHASED_CROPS_METRIC, SeasonPlan, purchased_crops_check, spring5_harvest_check
 from .season_loop import COMPLETED_ACTION_STATUSES, Data, Decide, PlannedAction, ReadTool, SeasonPaused, day_index
 from .season_m1 import _travel
 from .season_m2_farm import _PHASE, _SPRING_2, decide_m2_farm
@@ -52,7 +52,8 @@ def make_m2_farm_decider(m1: Decide) -> Decide:
                 if action is not None:
                     return action
             if planting_goal is not None:
-                action = decide_purchased_spring_crops(state, plan, records, run_id=run_id, goal_id=planting_goal.id)
+                water = any(check.metric == PURCHASED_CROPS_METRIC for check in planting_goal.success)
+                action = decide_purchased_spring_crops(state, plan, records, run_id=run_id, goal_id=planting_goal.id, water=water)
                 if action is not None:
                     return action
 

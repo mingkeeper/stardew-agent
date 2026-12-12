@@ -191,6 +191,31 @@ def plan_purchase(
     return None
 
 
+def _simulate_purchase(state: dict[str, Any], offer: dict[str, Any], quantity: int, *, stack_limit: int) -> None:
+    """Reserve shared slots and charge the copied wallet for the next quote."""
+    bag = state["inventory"]
+    items = bag["items"]
+    remaining = quantity
+    for item in items:
+        if item["item_id"] == offer["item_id"] and item.get("quality") == offer["quality"]:
+            take = min(remaining, max(0, item["max_stack"] - item["quantity"]))
+            item["quantity"] += take
+            remaining -= take
+    occupied = {item["slot"] for item in items}
+    for slot in range(bag["capacity"]):
+        if not remaining:
+            break
+        if slot not in occupied:
+            take = min(remaining, stack_limit)
+            items.append({"slot": slot, "item_id": offer["item_id"], "quantity": take,
+                          "quality": offer["quality"], "max_stack": stack_limit})
+            remaining -= take
+    state["wallet"] -= quantity * offer["price"]
+    state["menu_state"]["shop"]["balance"] = state["wallet"]
+    if offer.get("infinite") is not True:
+        offer["stock"] -= quantity
+
+
 def verify_purchase(
     before: Mapping[str, Any], after: Mapping[str, Any], item_id: str, arguments: Mapping[str, Any],
 ) -> bool | None:
