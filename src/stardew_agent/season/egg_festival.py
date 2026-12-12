@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
+from re import split
 from typing import Any
 
 from ..host_economy import (
@@ -9,7 +10,7 @@ from ..host_economy import (
 )
 from ..season_fishing import _clock_minutes, _observed_route
 from ..season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, PlannedAction, SeasonPaused
-from .contracts import date_order
+from .contracts import SPRING_13, SPRING_13_STRAWBERRY_METRIC, SeasonPlan, date_order
 from .festival import _STRAWBERRY_SEED
 from .shopping_progress import journal_snapshot
 
@@ -17,6 +18,17 @@ _EVENT = "festival_spring13"
 _MARKER = "spring13_festival"
 _ROUTE = {"FarmHouse": ("Farm",), "Farm": ("BusStop",), "BusStop": ("Town",), "Town": ("BusStop",)}
 _SIDES = ((0, 1), (1, 0), (-1, 0), (0, -1))
+_CAPACITY_CLAUSE = "春13：参加彩蛋节，在当晚能播浇的范围内买尽量多的草莓种子，返回农场后当晚全部播种并浇水"
+
+
+def check_capacity_spending(plan: SeasonPlan, goal_id: str, source_clause: str) -> None:
+    clauses = [clause.strip() for clause in split(r"[。；;！？\n]", plan.source_text)
+               if any(label in clause for label in ("春13", "春十三", "彩蛋节", "草莓种子"))]
+    goals = [goal for goal in plan.goals if any(check.metric == SPRING_13_STRAWBERRY_METRIC for check in goal.success)]
+    if (source_clause != _CAPACITY_CLAUSE or clauses != [source_clause] or plan.spring13_festival is not None
+            or len(goals) != 1 or goals[0].id != goal_id or goals[0].deadline != SPRING_13
+            or len(goals[0].success) != 1 or not goals[0].success[0].matches(True)):
+        raise SeasonPaused("festival_capacity_spending_not_authorized")
 
 
 def _festival(state: Mapping) -> Mapping:
@@ -107,7 +119,9 @@ def _quote(state: Data, settings: Mapping) -> Data | None:
                    or _purchase_space(inventory, _STRAWBERRY_SEED, row["quality"], 999) is None
                    for row in strawberry)):
         raise SeasonPaused("festival_quote_unverified")
-    floor = max(settings["reserve_gold"], wallet - settings["budget"])
+    floor = settings["reserve_gold"]
+    if settings["budget"] is not None:
+        floor = max(floor, wallet - settings["budget"])
     return plan_purchase(state, _STRAWBERRY_SEED, settings["plant_capacity"], stack_limit=999, reserve_gold=floor)
 
 
@@ -216,8 +230,8 @@ async def _approach(state: Data, read, kind: str) -> tuple[Data, str, Data]:
 
 def make_spring13_festival_policy(
     call_tool: CallTool, *, round_id: str, goal_id: str, plant_capacity: int, return_entry: Mapping[str, Any],
-    budget: int, reserve_gold: int, day: str = "Spring 13, Year 1", entry_window: tuple[int, int] = (900, 1400),
-    return_by: int = 2330,
+    budget: int | None, reserve_gold: int, day: str = SPRING_13, entry_window: tuple[int, int] = (900, 1400),
+    return_by: int = 2330, capacity_spending_clause: str | None = None,
 ) -> tuple[Decide, CallTool, Callable[[Data, list[Data]], Data]]:
     """Use the prepared farm capacity, then hand the verified buy ID back on the same journal."""
     opens, closes = (_clock_minutes(time) for time in entry_window)
@@ -225,13 +239,17 @@ def make_spring13_festival_policy(
     point = _point(return_entry)
     scheduled = date_order(day)
     if (not round_id or not goal_id or scheduled[1:] != (0, 13)
-            or any(_number(value) is None for value in (plant_capacity, budget, reserve_gold))
+            or any(_number(value) is None for value in (plant_capacity, reserve_gold))
+            or (budget is not None and _number(budget) is None)
+            or (budget is None and capacity_spending_clause != _CAPACITY_CLAUSE)
             or not point or point[0] != "Farm" or opens is None or closes is None or opens >= closes
             or latest_return is None or not 22 * 60 <= latest_return < 26 * 60):
         raise ValueError("需要春十三目标、原版返场点、当晚容量及资金和时段边界")
     settings = {"round_id": round_id, "goal_id": goal_id, "day": day, "plant_capacity": plant_capacity,
                 "return_entry": {"map_id": point[0], "x": point[1], "y": point[2]}, "budget": budget,
                 "reserve_gold": reserve_gold, "return_by": return_by, "entry_window": list(entry_window)}
+    if capacity_spending_clause is not None:
+        settings["capacity_spending_clause"] = capacity_spending_clause
     latest = planned = None
 
     def emit(state: Data, tool: str, args: Data, phase: str, **extra) -> PlannedAction:
@@ -249,6 +267,8 @@ def make_spring13_festival_policy(
             raise SeasonPaused("festival_entry_not_open")
 
     async def decide(state, plan, records, read):
+        if capacity_spending_clause is not None:
+            check_capacity_spending(plan, goal_id, capacity_spending_clause)
         goal = next((goal for goal in plan.goals if goal.id == goal_id), None)
         if goal is None:
             raise SeasonPaused("festival_goal_missing")
