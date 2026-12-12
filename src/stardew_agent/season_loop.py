@@ -190,18 +190,20 @@ def _wood_pickup_events(before: Data, after: Data) -> list[Data]:
         return []
     for batch in (old, new):
         if (type(batch.get("dropped_through")) is not int or batch["dropped_through"] < 0
-                or not isinstance(batch.get("events"), list)
-                or any(not isinstance(event, dict) or type(event.get("event_id")) is not int
-                       or event["event_id"] <= batch["dropped_through"] for event in batch["events"])):
+                or not isinstance(batch.get("events"), list)):
+            return []
+        if any(not isinstance(event, dict) or type(event.get("event_id")) is not int or event["event_id"] != expected
+               for expected, event in enumerate(batch["events"], batch["dropped_through"] + 1)):
             return []
     # The preflight frames have already been checked to belong to the same session.
-    cursor = max((event["event_id"] for event in old["events"]), default=old["dropped_through"])
-    if not old["dropped_through"] <= new["dropped_through"] <= cursor:
+    old_floor, new_floor = old["dropped_through"], new["dropped_through"]
+    cursor = old_floor + len(old["events"])
+    if not old_floor <= new_floor <= cursor:
         return []
-    events = sorted((event for event in new["events"] if event["event_id"] > cursor), key=lambda e: e["event_id"])
-    if any(event["event_id"] != i for i, event in enumerate(events, cursor + 1)):
+    already_read = cursor - new_floor
+    if new["events"][:already_read] != old["events"][new_floor - old_floor:]:
         return []
-    return events
+    return new["events"][already_read:]
 
 
 def _wood_pickup_origin(records: list[Data], before: Data, candidate: Data, events: list[Data], delta: int) -> Data:
