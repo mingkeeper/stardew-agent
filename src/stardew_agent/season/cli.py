@@ -17,6 +17,7 @@ from typing import Any
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from ..season_community_center_defer import make_community_center_defer_decider
 from ..season_community_center_flow import (
     INTRO_METRIC, INTRO_OBSERVATION_ADVANCED, SCROLL_METRIC, STORY_METRICS, make_community_center_decider,
 )
@@ -31,6 +32,7 @@ from .contracts import (
 from .fishing_progress import catch_proof, fishing_operation_id
 from .progress import summarize_progress, unsupported_goal_metrics
 from .shopping_preview import preview_shopping
+from .story_permissions import can_close_day, can_wait_for_intro
 from .willy_progress import willy_check
 
 _CONTROL_OWNER_ENV = "STARDEW_MCP_CONTROL_OWNER"
@@ -222,7 +224,10 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
 
         loop.decide = decide_fishing
     if story_ids:
-        loop.decide = make_community_center_decider(loop.decide)
+        story = make_community_center_decider(loop.decide)
+        loop.decide = make_community_center_defer_decider(
+            story, can_close_day=can_close_day, can_wait_for_intro=can_wait_for_intro,
+        )
     owner = _control_owner(journal, args.run_id, fresh=fresh) if mode == "live" else None
     if mode == "live" and owner is None:
         execution = _paused("control_owner_unavailable")

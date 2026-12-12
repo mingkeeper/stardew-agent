@@ -155,7 +155,7 @@ def test_cli_composes_community_center_progress(tmp_path, capsys, host, scenario
     code = cli.main([*args, str(plan_path)])
     report = json.loads(capsys.readouterr().out)
     if scenario == "rain":
-        assert code == 3 and report["execution"]["reason"] == "community_center_defer_rain"
+        assert code == 3 and report["execution"]["reason"] == "community_center_defer_deadline_passed"
         assert {goal["id"]: goal["status"] for goal in report["progress"]["goals"]} == {
             "intro": "pending", "scroll": "pending", "donation": "unsupported",
         }
