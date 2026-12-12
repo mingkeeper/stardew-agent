@@ -301,6 +301,8 @@ def _parse_tile(raw: Mapping[str, Any]) -> Tile | None:
         crab_pot=raw["crab_pot"] if isinstance(raw.get("crab_pot"), dict) else None,
         obstacle=_as_str(raw.get("obstacle")),
         water_source=_as_bool(raw.get("water_source")),
+        route_passable=_as_bool(raw.get("route_passable")),
+        route_clearance=raw["route_clearance"] if isinstance(raw.get("route_clearance"), dict) else None,
     )
 
 

@@ -36,6 +36,59 @@ internal static class Homestead
             },
         };
 
+    internal sealed record Clearance(string kind, string item_id, float energy);
+
+    internal static Clearance? RouteClearance(GameLocation location, Farmer player, Point target,
+        SObject? obj, TerrainFeature? terrain, ResourceClump? clump)
+    {
+        var point = target.ToVector2();
+        var bounds = Control.RouteBounds(player, target);
+        if (location is not Farm || obj is null || obj.GetType() != typeof(SObject)
+            || obj.isPassable() || !obj.GetBoundingBox().Intersects(bounds)
+            || terrain is not null || clump is not null
+            || !location.isTilePassable(bounds, Game1.viewport) || Control.RoutePassable(location, player, target)
+            || location.getBuildingAt(point) is not null
+            || location.largeTerrainFeatures.Any(f => f.getBoundingBox().Intersects(bounds))
+            || location.animals.Values.Any(animal => animal.GetBoundingBox().Intersects(bounds))
+            || location.characters.Any(other => other.GetBoundingBox().Intersects(bounds))
+            || location.furniture.Any(f => f.IntersectsForCollision(bounds))
+            || location.CanRefillWateringCanOnTile(target.X, target.Y)
+            || location.doesTileHaveProperty(target.X, target.Y, "Action", "Buildings") is not null
+            || location.doesTileHaveProperty(target.X, target.Y, "TouchAction", "Back") is not null
+            || location.isCollidingWithWarpOrDoor(bounds, player) is not null)
+            return null;
+
+        // Native farm litter only. Grass is a terrain feature and keeps its normal passage.
+        string? kind = obj.ItemId switch
+        {
+            "674" or "675" or "676" or "677" or "678" or "679" or "784" or "785" or "786" when obj.IsWeeds() => "weed",
+            "343" or "450" when obj.IsBreakableStone() => "stone",
+            _ => null,
+        };
+        if (kind is null || ClearToolSlot(player, kind) is not int slot || player.Items[slot] is not Tool tool)
+            return null;
+        if (tool is Pickaxe pickaxe && obj.MinutesUntilReady > Math.Max(1, pickaxe.UpgradeLevel + 1))
+            return null;
+        // Match both the bridge's preflight and the most a native uncharged pickaxe swing can use.
+        float energy = tool is Pickaxe ? Math.Max(ClearEnergy(player, tool), 2 - player.MiningLevel * 0.1f) : 0;
+        return new Clearance(kind, tool.QualifiedItemId, energy);
+    }
+
+    internal static int? ClearToolSlot(Farmer player, string kind)
+    {
+        int slot = Enumerable.Range(0, player.Items.Count).FirstOrDefault(i => (kind, player.Items[i]) switch
+        {
+            ("weed", MeleeWeapon) => true,
+            ("tree" or "twig", Axe) => true,
+            ("stone", Pickaxe) => true,
+            _ => false,
+        }, -1);
+        return slot < 0 ? null : slot;
+    }
+
+    internal static float ClearEnergy(Farmer player, Tool tool)
+        => tool is MeleeWeapon ? 0 : Math.Max(0, 2 - player.ForagingLevel * 0.1f);
+
     public static string MachineState(SObject machine)
         => machine.heldObject.Value is null ? "idle" : machine.readyForHarvest.Value ? "ready" : "processing";
 }
@@ -134,7 +187,7 @@ internal sealed partial class Control
                 Harvest(job, location, player, terrain as HoeDirt);
                 break;
             case "farm_clear":
-                ClearTile(job, location, player, obj, terrain, (string?)args["obstacle"]);
+                ClearTile(job, location, player, obj, terrain, (string?)args["obstacle"], (string?)args["route_clearance"]);
                 break;
             case "farm_scythe":
                 BeginScythe(job, location, player);
@@ -285,15 +338,22 @@ internal sealed partial class Control
     private static int CountItem(IEnumerable<Item> inventory, string id)
         => inventory.Where(item => item?.QualifiedItemId == id).Sum(item => item.Stack);
 
-    private void ClearTile(Job job, GameLocation location, Farmer player, SObject? obj, TerrainFeature? terrain, string? obstacle)
+    private void ClearTile(Job job, GameLocation location, Farmer player, SObject? obj, TerrainFeature? terrain, string? obstacle, string? routeClearance)
     {
         var target = job.Request.Target;
         var point = target.ToVector2();
         var clump = location.resourceClumps.FirstOrDefault(candidate => candidate.occupiesTile(target.X, target.Y));
         string? actual = Homestead.ClearKind(obj, terrain, clump);
-        if (actual is null || actual != obstacle)
+        var clearance = routeClearance is null ? null : Homestead.RouteClearance(location, player, target, obj, terrain, clump);
+        if (actual is null || actual != obstacle || routeClearance is not null && clearance?.kind != routeClearance)
         {
             Finish(job, "failed", "obstacle_mismatch", new { obstacle = actual });
+            return;
+        }
+
+        if (clearance is not null && player.Stamina < clearance.energy)
+        {
+            Finish(job, "failed", "energy_low");
             return;
         }
 
@@ -313,19 +373,12 @@ internal sealed partial class Control
         }
         else
         {
-            int slot = Enumerable.Range(0, player.Items.Count).FirstOrDefault(i => (actual, At(player.Items, i)) switch
-            {
-                ("weed", MeleeWeapon) => true,
-                ("tree" or "twig", Axe) => true,
-                ("stone", Pickaxe) => true,
-                _ => false,
-            }, -1);
-            if (At(player.Items, slot) is not Tool tool)
+            if (Homestead.ClearToolSlot(player, actual) is not int slot || player.Items[slot] is not Tool tool)
             {
                 Finish(job, "failed", "tool_missing");
                 return;
             }
-            if (tool is not MeleeWeapon && player.Stamina < Math.Max(0, 2 - player.ForagingLevel * 0.1f))
+            if (tool is not MeleeWeapon && player.Stamina < Homestead.ClearEnergy(player, tool))
             {
                 Finish(job, "failed", "energy_low");
                 return;

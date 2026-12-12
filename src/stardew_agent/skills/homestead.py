@@ -28,6 +28,8 @@ HOMESTEAD_FIELDS = {
     "tool_upgrade_collect": {"item_id": _ITEM},
 }
 
+HOMESTEAD_OPTIONAL_FIELDS = {"farm_clear": {"route_clearance": {"enum": ["weed", "stone"]}}}
+
 BATCH_ACTIONS = ("farm_till", "farm_water", "farm_harvest")
 
 

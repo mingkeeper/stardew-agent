@@ -4,6 +4,7 @@ using StardewModdingAPI;
 using StardewValley;
 using StardewValley.TerrainFeatures;
 using StardewValley.Objects;
+using StardewValley.Locations;
 using StardewValley.Tools;
 
 namespace AgentControl;
@@ -43,7 +44,7 @@ internal static class Sampler
                 if (x < 0 || y < 0 || x >= maxX || y >= maxY)
                     continue;
                 seen.Add((x, y));
-                tiles.Add(DescribeTile(location, x, y, source: "radius"));
+                tiles.Add(DescribeTile(location, player, x, y, source: "radius"));
             }
         }
 
@@ -67,7 +68,7 @@ internal static class Sampler
                     });
                     continue;
                 }
-                tiles.Add(DescribeTile(location, pair.Value.x, pair.Value.y, source: "target"));
+                tiles.Add(DescribeTile(location, player, pair.Value.x, pair.Value.y, source: "target"));
             }
         }
 
@@ -164,7 +165,7 @@ internal static class Sampler
         return null;
     }
 
-    private static object DescribeTile(GameLocation location, int x, int y, string source)
+    private static object DescribeTile(GameLocation location, Farmer player, int x, int y, string source)
     {
         Vector2 tile = new(x, y);
         var terrain = location.terrainFeatures.TryGetValue(tile, out var feature) ? feature : null;
@@ -233,6 +234,9 @@ internal static class Sampler
             }
         }
 
+        var clump = location.resourceClumps.FirstOrDefault(candidate => candidate.occupiesTile(x, y));
+        Point point = new(x, y);
+        bool? routePassable = location is Farm or MineShaft ? Control.RoutePassable(location, player, point) : null;
         return new
         {
             map_id = location.NameOrUniqueName,
@@ -252,8 +256,10 @@ internal static class Sampler
             building = hasBigBuilding,
             large_terrain = hasLargeTerrain,
             terrain_type = terrain?.GetType().Name,
-            obstacle = Homestead.ClearKind(obj, terrain,
-                location.resourceClumps.FirstOrDefault(candidate => candidate.occupiesTile(x, y))),
+            obstacle = Homestead.ClearKind(obj, terrain, clump),
+            route_passable = routePassable,
+            route_clearance = routePassable == false && kind == "obstacle"
+                ? Homestead.RouteClearance(location, player, point, obj, terrain, clump) : null,
             water_source = location.CanRefillWateringCanOnTile(x, y),
         };
     }
