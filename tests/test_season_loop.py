@@ -120,8 +120,12 @@ async def test_unknown_purchase_with_only_debit_stays_paused(tmp_path, fault, re
     assert len(world.lookups) == lookups
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("natural_pickup", [False, True], ids=["delayed-pickup", "natural-pickup-before-dispatch"])
-async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natural_pickup):
+@pytest.mark.parametrize(("natural_pickup", "wrong_water_row"), [
+    pytest.param(False, False, id="delayed-pickup"),
+    pytest.param(True, False, id="natural-pickup-before-dispatch"),
+    pytest.param(True, True, id="same-column-watering-does-not-verify"),
+])
+async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natural_pickup, wrong_water_row):
     from mcp.types import CallToolResult
 
     from stardew_agent.season.contracts import SeasonPlan
@@ -160,6 +164,8 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natura
     obstacle.update(kind="obstacle", walkable=False, tillable=True, obstacle="stone")
     tree = {**farm_tiles[0], "x": 18, "walkable": False, "tillable": False, "obstacle": "tree"}
     farm_tiles.append(tree)
+    other_row = {**farm_tiles[1], "y": 3, "walkable": False, "tillable": False,
+                 "has_hoe_dirt": True, "watered": False}
     water_sources = [{**farm_tiles[0], "x": x, "y": y, "water_source": True, "tillable": False}
                      for x, y in [(0, 0), (3, 0), (0, 3), (12, 12)]]
     water_queries = []
@@ -208,6 +214,9 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natura
 
     def wood_count(snapshot):
         return sum(item["quantity"] for item in snapshot["inventory"]["items"] if item["item_id"] == wood)
+
+    def find_tile(tiles, target):
+        return next(tile for tile in tiles if all(tile[key] == target[key] for key in ("map_id", "x", "y")))
 
     async def decide(snapshot, goals, records, read):
         nonlocal natural_pickup_pending
@@ -282,7 +291,7 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natura
         elif tool in {"menu_choose", "menu_close", "farm_settle"}:
             state.update(menu=None, menu_state=None)
         elif tool in {"farm_till", "farm_plant", "farm_water"}:
-            tile = next(tile for tile in farm_tiles if tile["x"] == target["x"])
+            tile = find_tile(farm_tiles, target)
             if tool == "farm_till":
                 assert tile is not obstacle
                 if tile["x"] == 5 and not noticed_occupied:
@@ -297,7 +306,8 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natura
             else:
                 assert state["player"]["watering_can_water"] > 0
                 state["player"]["watering_can_water"] -= 1
-                tile["watered"] = True
+                watered_tile = other_row if wrong_water_row and state["game_date"] == day2 else tile
+                watered_tile["watered"] = True
         elif tool == "farm_fill":
             if target != {"map_id": "Farm", "x": 12, "y": 12}:
                 return {"status": "failed", "reason": "unreachable", "operation_id": args["operation_id"]}
@@ -358,6 +368,7 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natura
                 if tile["crop"]:
                     tile["watered"] = False
             farm_tiles[0]["watered"] = True
+            farm_tiles.insert(0, other_row)
             state.update(game_date=day2, menu="ShippingMenu", menu_state={"id": "shipping"})
         else:
             pytest.fail(f"unexpected MCP tool {tool}")
@@ -369,7 +380,27 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natura
         paused = await interrupted.run(plan)
         assert (paused["status"], paused["reason"]) == ("paused", "disconnected")
     loop = SeasonLoop(call, path, run_id="m1", mode="synthetic", decide=decide, observe_interval=0)
-    assert await loop.run(plan) == {"status": "completed", "game_date": day2}
+    result = await loop.run(plan)
+    rows = loop.records()
+    spring2_water, = (row for row in rows if row["status"] == "intent" and row["game_date"] == day2
+                      and row["evidence"]["tool"] == "farm_water")
+    watered_target = spring2_water["evidence"]["arguments"]["target"]
+    assert (other_row["map_id"], other_row["x"]) == (watered_target["map_id"], watered_target["x"])
+    assert other_row["y"] != watered_target["y"]
+    assert any(row["status"] == "intent" and row["game_date"] == day1 and row["evidence"]["tool"] == "farm_plant"
+               and row["evidence"]["arguments"]["target"] == watered_target for row in rows)
+    before_tiles = spring2_water["evidence"]["before"]["tiles"]
+    assert find_tile(before_tiles, watered_target)["watered"] is False
+    assert find_tile(before_tiles, other_row)["watered"] is False
+    if wrong_water_row:
+        assert other_row["watered"] is True and find_tile(farm_tiles, watered_target)["watered"] is False
+        assert result == {"status": "paused", "reason": "effect_unverified", "game_date": day2,
+                          "operation_id": spring2_water["operation_id"]}
+        assert not any(row["status"] == "completed"
+                       or row["status"] == "verified" and row["operation_id"] == spring2_water["operation_id"]
+                       for row in rows)
+        return
+    assert result == {"status": "completed", "game_date": day2}
     tools = [tool for tool, _ in world.writes]
     assert sum(args.get("object_id") == gift_id for _, args in world.writes) == 1
     assert tools.count("farm_till") == 16 and tools.count("farm_plant") == 15
@@ -385,7 +416,6 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natura
     assert None in snapshot_pages and "next" in snapshot_pages
     assert obstacle["obstacle"] == "stone" and not obstacle["has_hoe_dirt"]
     assert placement_attempts == 3
-    rows = loop.records()
     assert rows[-1]["status"] == "completed"
     assert sum(row["status"] == "completed" for row in rows) == 1
     assert len({args["operation_id"] for _, args in world.writes}) == len(world.writes)
@@ -406,16 +436,10 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natura
         assert rows.index(moves[0]) < rows.index(observed) < rows.index(moves[1])
         crafted, = (row for row in rows if row["status"] == "intent" and row["evidence"]["tool"] == "farm_craft")
         assert (wood_count(moves[1]["evidence"]["before"]), wood_count(crafted["evidence"]["before"])) == (39, 50)
-    spring2_water, = (row for row in rows if row["status"] == "intent" and row["game_date"] == day2
-                      and row["evidence"]["tool"] == "farm_water")
-    watered_target = spring2_water["evidence"]["arguments"]["target"]
-    assert any(row["status"] == "intent" and row["game_date"] == day1 and row["evidence"]["tool"] == "farm_plant"
-               and row["evidence"]["arguments"]["target"] == watered_target for row in rows)
     assert rows[-2]["status"] == "verified" and rows[-2]["operation_id"] == spring2_water["operation_id"]
-    before_water = spring2_water["evidence"]["before"]
-    after_water = rows[-2]["evidence"]["after"]
-    assert next(tile for tile in before_water["tiles"] if tile["x"] == watered_target["x"])["watered"] is False
-    assert next(tile for tile in after_water["tiles"] if tile["x"] == watered_target["x"])["watered"] is True
+    after_tiles = rows[-2]["evidence"]["after"]["tiles"]
+    assert find_tile(after_tiles, watered_target)["watered"] is True
+    assert find_tile(after_tiles, other_row)["watered"] is False
     plant_before = next(row["evidence"]["before"] for row in rows
                         if row["status"] == "intent" and row["evidence"]["tool"] == "farm_plant")
     assert sum(tile["has_hoe_dirt"] and tile["crop"] is None for tile in plant_before["tiles"]) == 15
