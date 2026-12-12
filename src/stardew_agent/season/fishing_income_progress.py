@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 
 from ..host_economy import _mapping
-from ..season_fishing_income import read_fishing_income_progress
+from ..season_fishing_income import _LIMITS, income_window_from_intent, read_fishing_income_progress
 from ..season_fishing_settlement import _stage
 from ..season_loop import COMPLETED_ACTION_STATUSES, Data, SeasonPaused, day_index
 from .contracts import FISH_INCOME_METRIC, MountainFishingIncome, SeasonGoal
@@ -13,7 +13,8 @@ from .shopping_progress import journal_snapshot
 
 def income_outing_settings(booking: MountainFishingIncome, goal: SeasonGoal, run_id: str) -> Data:
     check = goal.success[0]
-    return {**booking.model_dump(), "operation_id": fishing_operation_id(run_id, goal.id, booking.outing_date),
+    return {**booking.model_dump(), **{key: getattr(booking, key) for key in _LIMITS},
+            "operation_id": fishing_operation_id(run_id, goal.id, booking.outing_date),
             "minimum_gold": check.value if check.metric == FISH_INCOME_METRIC else None}
 
 
@@ -32,6 +33,9 @@ def fishing_income_progress(
     try:
         bookings = [(row, terms) for row in relevant if row.get("status") == "intent"
                     and (terms := _mapping(_mapping(row.get("metadata")).get("fishing_day"))).get("operation_id") == operation]
+        if bookings and any(settings[key] is None for key in _LIMITS):
+            settings, basis = income_window_from_intent(settings, bookings[0][0])
+            report["derived_window"] = {**basis, **{key: settings[key] for key in _LIMITS}}
         if any(any(terms.get(key) != value for key, value in settings.items())
                for _, terms in bookings):
             return {**report, "status": "unknown"}, None

@@ -74,6 +74,10 @@ def _inference_schema() -> dict[str, Any]:
     }
     schema["$defs"]["SpringShopping"]["required"].append("minimum_mode")
     schema["$defs"]["SpringShopping"]["properties"]["minimum_mode"].pop("default", None)
+    income_schema = schema["$defs"]["MountainFishingIncome"]
+    for field in ("ship_surplus", "location", "start_at", "return_by", "finish_by", "return_reserve_minutes", "max_casts"):
+        income_schema["required"].append(field)
+        income_schema["properties"][field].pop("default", None)
     return schema
 
 
@@ -135,9 +139,9 @@ fishing 填该目标的 goal_id 和确切 outing_date，只有明确要求出货
 多日数量不能拆分自累计目标、平均分配或沿用前一天。逐日日期或数量未定时，保留原文及未定参数，fishing 和 fishing_itinerary 均填 null。
 抛竿次数不等于鱼获。日期、鱼获数量未定或仅给期限时，fishing 填 null，保留原文和未定参数。禁止推断购竿、补给花费、预算或出货授权。
 原文明确要求靠钓鱼获得正收入、未指定金额时，另用 {FISH_INCOME_POSITIVE_METRIC} eq true。明示至少到账多少金时，另用 {FISH_INCOME_METRIC} gte 正整数。原文只要求钓到或留包时，沿用鱼获目标，不产生收入目标或出货授权。
-仅在明确第一年春二至春四的某个出钓日、山湖地点、开始时刻 start_at、返场截止 return_by、完成时刻 finish_by、返程预留分钟 return_reserve_minutes、最多抛竿数 max_casts，并明确允许出货余鱼与正常过夜结算时，添加对应 fishing_income 项。location 用 Mountain，时刻用游戏 HHMM，ship_surplus 填 true，goal_id 引用对应的独立收入目标。计划日期范围和明示的收入期限须涵盖次晨结算。
-缺任何条件时保留收入目标、原文和未定参数，fishing_income 填 null 或只保留其他完整日期，禁止用钱包差额、默认鱼获数量或默认出货许可补齐。不同日期的鱼获或收入各自独立，同一天有不能按单一行程表达的多个授权时保留未识别条件，不擅自拼合。
-如果额外的返程、时间或留存限制不能由此计划表达，保留在 constraints 及 unrecognized，并省略 fishing。
+在已知第一年春二至春四的出钓日时，用 fishing_income 项记录 outing_date 并关联独立收入目标。春二段的「钓鱼赚钱」给出的是出钓日，不能把它改写成春二到账期限，也不能把次晨结算当成用户要求的期限。未明示到账期限时 deadline 填 null。若明确到账期限早于次晨，保留原期限、明示许可和冲突，宿主会标为待决定。
+只有明确允许出货余鱼并正常过夜结算时 ship_surplus 才填 true。仅捕获、留存或笼统赚钱不能授权出货，未明示授权时填 null。location、start_at、return_by、finish_by、return_reserve_minutes、max_casts 沿用明确限制，未指定时填 null，宿主从实际路线、时钟、体力及库存推导。明确要求不支持的地点时保留原条款，不安排山湖替代。没有出钓日时保留目标和未定项，省略该行程。不能用钱包差额或默认鱼获数量验收收入。
+如果额外的返程、时间或留存限制不能由此计划表达，保留在 constraints 及 unrecognized，且不授权相应的鱼获或收入行程。
 日期使用 Spring 1, Year 1 格式，季节为 Spring、Summer、Fall、Winter，每季 28 天。
 用已提供的游戏日期作相对日期的上下文。无法确定的日期用 null，不猜年份、数量、价格或 ID。
 不能具体核验或无法解释的内容，将对应原文片段保存在 unrecognized，不发明证据。
@@ -259,7 +263,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     if spring5 or purchased_crops:
         loop.decide = make_m2_farm_decider(m1)
     bookings = plan.fishing_bookings
-    income_bookings = plan.fishing_income or ()
+    income_bookings = plan.authorized_fishing_income
     fishing_ids = {booking.goal_id for booking in bookings}
     if bookings or income_bookings:
         goals = {goal.id: goal for goal in plan.goals}

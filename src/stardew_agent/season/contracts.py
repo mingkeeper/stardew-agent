@@ -133,21 +133,25 @@ class MountainFishing(BaseModel):
 class MountainFishingIncome(MountainFishing):
     """Explicit terms for a bounded outing and sale of verified surplus."""
 
-    location: Literal["Mountain"]
-    start_at: Annotated[int, Field(ge=600, le=2600)]
-    return_by: Annotated[int, Field(ge=600, le=2600)]
-    finish_by: Annotated[int, Field(ge=600, le=2600)]
-    return_reserve_minutes: Annotated[int, Field(gt=0)]
-    max_casts: Annotated[int, Field(gt=0)]
+    ship_surplus: bool | None = None
+    location: Literal["Mountain"] | None = None
+    start_at: Annotated[int, Field(ge=600, le=2600)] | None = None
+    return_by: Annotated[int, Field(ge=600, le=2600)] | None = None
+    finish_by: Annotated[int, Field(ge=600, le=2600)] | None = None
+    return_reserve_minutes: Annotated[int, Field(gt=0)] | None = None
+    max_casts: Annotated[int, Field(gt=0)] | None = None
 
     @model_validator(mode="after")
     def validate_window(self) -> Self:
-        clocks = (self.start_at, self.return_by, self.finish_by)
-        if any(clock % 100 >= 60 for clock in clocks) or not self.start_at < self.return_by <= self.finish_by:
+        clocks = [clock for clock in (self.start_at, self.return_by, self.finish_by) if clock is not None]
+        if (any(clock % 100 >= 60 for clock in clocks) or clocks != sorted(clocks)
+                or self.start_at is not None and self.start_at in (self.return_by, self.finish_by)):
             raise ValueError("鱼款行程须有实际可用的开始、返场和结束时刻")
-        if not self.ship_surplus:
-            raise ValueError("鱼款行程需要明确出货许可")
         return self
+
+    @model_serializer(mode="wrap")
+    def serialize_limits(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return {key: value for key, value in handler(self).items() if value is not None}
 
 
 class MiningOuting(BaseModel):
@@ -263,6 +267,19 @@ class InferredSeasonPlan(BaseModel):
             return tuple(sorted(self.fishing_itinerary, key=lambda booking: date_order(booking.outing_date)))
         return (self.fishing,) if self.fishing is not None else ()
 
+    @property
+    def authorized_fishing_income(self) -> tuple[MountainFishingIncome, ...]:
+        deadlines = {goal.id: goal.deadline for goal in self.goals}
+        eligible = []
+        for booking in self.fishing_income or ():
+            year, season, day = date_order(booking.outing_date)
+            morning = (year, season, day + 1)
+            if booking.ship_surplus is True and all(date_order(limit) >= morning for limit in (
+                self.end_date, deadlines.get(booking.goal_id),
+            ) if limit is not None):
+                eligible.append(booking)
+        return tuple(eligible)
+
     @model_serializer(mode="wrap")
     def serialize_plan(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         document = handler(self)
@@ -355,7 +372,7 @@ class InferredSeasonPlan(BaseModel):
                     or goal.deadline and day > date_order(goal.deadline)):
                 raise ValueError("山湖单日须在第一年春二至春五，多日须在春二至春四，且符合计划范围及目标期限")
         if self.fishing_income is not None:
-            combined = (*bookings, *self.fishing_income)
+            combined = (*bookings, *self.authorized_fishing_income)
             if (len({booking.outing_date for booking in combined}) != len(combined)
                     or len({booking.goal_id for booking in combined}) != len(combined)):
                 raise ValueError("鱼获与鱼款行程的日期和目标 ID 均须各自唯一")
@@ -364,12 +381,12 @@ class InferredSeasonPlan(BaseModel):
             for booking in self.fishing_income:
                 goal = next((goal for goal in self.goals if goal.id == booking.goal_id), None)
                 date = date_order(booking.outing_date)
-                morning = (date[0], date[1], date[2] + 1)
                 if goal is None or len(goal.success) != 1 or not fishing_income_check(goal.success[0]):
                     raise ValueError("鱼款行程须引用独立的正收入或明示金额目标")
-                if (date < (1, 0, 2) or start and date < start or end and morning > end
-                        or goal.deadline and morning > date_order(goal.deadline)):
-                    raise ValueError("鱼款行程须从第一年春二至春四安排，且计划与目标期限须覆盖次晨结算")
+                if not (1, 0, 2) <= date <= (1, 0, 4) or start and date < start or end and date > end:
+                    raise ValueError("鱼款出钓须在计划内的第一年春二至春四")
+            if len({booking.goal_id for booking in self.fishing_income}) != len(self.fishing_income):
+                raise ValueError("鱼款目标仅可绑定一个行程")
         if self.mining is not None:
             entry = [goal for goal in self.goals if any(check.metric == MINE_METRIC for check in goal.success)]
             goal = next((goal for goal in self.goals if goal.id == self.mining.materials_goal_id), None)

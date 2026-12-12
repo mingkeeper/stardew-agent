@@ -37,13 +37,13 @@ class FishingIncomeOuting:
 
     operation_id: str
     outing_date: str
-    location: str
-    start_at: int
-    return_by: int
-    return_reserve_minutes: int
-    finish_by: int
-    max_casts: int
     ship_surplus: bool
+    location: str | None = None
+    start_at: int | None = None
+    return_by: int | None = None
+    return_reserve_minutes: int | None = None
+    finish_by: int | None = None
+    max_casts: int | None = None
     minimum_gold: int | None = None
     goal_id: str | None = None
 
@@ -146,7 +146,7 @@ def _make_schedule(m1: Decide, outings: Sequence[_Booking], *, last_day: int) ->
                 outing_action = await fishing(state, plan, records, read)
             except SeasonPaused as error:
                 income_budget_used = (isinstance(outing, FishingIncomeOuting)
-                                      and str(error) == "fishing_cast_budget_exhausted")
+                                      and str(error) in {"fishing_cast_budget_exhausted", "fishing_income_window_insufficient"})
                 if ((str(error) not in _TIME_PAUSES and not income_budget_used)
                         or state.get("map_id") not in {"Farm", "FarmHouse"}):
                     raise
