@@ -1,9 +1,13 @@
 """供参考宿主、执行器和验收复用的季目标契约。"""
 
 import re
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, field_validator, model_serializer, model_validator,
+)
+
+from ..host_economy import _SPRING_SEEDS as SPRING_SHOPPING_SEEDS
 
 _SEASONS = ("Spring", "Summer", "Fall", "Winter")
 _DATE = re.compile(r"(Spring|Summer|Fall|Winter) ([1-9][0-9]?), Year ([1-9][0-9]*)")
@@ -79,6 +83,24 @@ class SeasonGoal(BaseModel):
         ))
 
 
+class SpringShopping(BaseModel):
+    """一轮春种采购的背包目标与消费上限。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    targets: Annotated[dict[str, Annotated[int, Field(ge=1)]], Field(min_length=1)]
+    budget: Annotated[int, Field(ge=0)]
+    reserve_gold: Annotated[int, Field(ge=0)]
+    goal_id: Identifier
+
+    @field_validator("targets")
+    @classmethod
+    def validate_seeds(cls, targets: dict[str, int]) -> dict[str, int]:
+        if targets.keys() - SPRING_SHOPPING_SEEDS:
+            raise ValueError("采购目标须使用受支持的春季种子 ID")
+        return targets
+
+
 class InferredSeasonPlan(BaseModel):
     """客户推理返回的字段，原文由调用方附加。"""
 
@@ -89,6 +111,20 @@ class InferredSeasonPlan(BaseModel):
     goals: list[SeasonGoal]
     constraints: list[Nonempty]
     unrecognized: list[Nonempty]
+    shopping: SpringShopping | None = None
+
+    @property
+    def shopping_deadline(self) -> str | None:
+        if self.shopping is None:
+            return None
+        return next((goal.deadline for goal in self.goals if goal.id == self.shopping.goal_id), None)
+
+    @model_serializer(mode="wrap")
+    def serialize_plan(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        document = handler(self)
+        if self.shopping is None:
+            document.pop("shopping", None)  # 旧 SQLite 日志按完整计划比对。
+        return document
 
     @model_validator(mode="after")
     def validate_plan(self) -> Self:
@@ -106,6 +142,9 @@ class InferredSeasonPlan(BaseModel):
                 raise ValueError(f"目标 {goal.id} 的截止日期超出计划范围")
         if not self.goals and not self.unrecognized:
             raise ValueError("没有目标时须保留无法解析的内容")
+        deadline = self.shopping_deadline
+        if self.shopping is not None and (deadline is None or date_order(deadline)[1] != _SEASONS.index("Spring")):
+            raise ValueError("采购目标须引用具有明确春季期限的目标 ID")
         return self
 
 
