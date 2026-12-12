@@ -1,16 +1,16 @@
 """Compose an explicit Spring 6–12 schedule with the existing opening policy."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 
 from .host_economy import _mapping
 from .season.contracts import SeasonPlan
-from .season.fishing_progress import fishing_operation_id
 from .season.progress import summarize_progress
 from .season.story_permissions import _ACHIEVED, _RESOLVED
 from .season_community_center_defer import (
-    _night_checkpoint, _plan_night_settlement, _plan_night_sleep, _shipping_details,
+    _NIGHT as _INTRO_NIGHT, _night_checkpoint, _plan_night_settlement, _plan_night_sleep, _shipping_details,
 )
+from .season_community_wizard_flow import _NIGHT as _WIZARD_NIGHT
 from .season_loop import Data, Decide, PlannedAction, ReadTool, SeasonPaused, day_index
 
 
@@ -18,6 +18,7 @@ _FIRST = day_index("Spring 6, Year 1")
 _LAST = day_index("Spring 12, Year 1")
 _NIGHT = "spring_daily_night"
 _RETURN = "spring_daily_return"
+_STORY_RETURN = "spring_daily_story_return"
 
 
 def _require_due_work(state: Data, plan: SeasonPlan, records: list[Data]) -> None:
@@ -44,16 +45,21 @@ def _require_due_work(state: Data, plan: SeasonPlan, records: list[Data]) -> Non
     if any(goal["status"] not in _ACHIEVED and (goal["deadline"] is None or day_index(goal["deadline"]) <= today)
            for goal in progress["goals"]):
         raise SeasonPaused("spring_daily_work_pending")
-    if plan.fishing and day_index(plan.fishing.outing_date) <= today:
-        outing = progress["fishing"]
-        operation = fishing_operation_id(run_id, plan.fishing.goal_id)
+    outings = progress.get("fishing_itinerary", [progress["fishing"]] if "fishing" in progress else [])
+    for outing in outings:
+        if day_index(outing["outing_date"]) > today:
+            continue
+        operation = outing["operation_id"]
         shipped = any(row["status"] == "intent" and row["metadata"].get("fishing_shipping") == operation
                       for row in records)
         if outing["verified_catches"] < outing["target_catches"] or shipped and outing["settlement"] is None:
             raise SeasonPaused("spring_daily_work_pending")
 
 
-def make_spring_daily_decider(earlier: Decide, *, schedule: Mapping[str, Decide]) -> Decide:
+def make_spring_daily_decider(
+    earlier: Decide, *, schedule: Mapping[str, Decide],
+    story_pending: Callable[[Data, SeasonPlan, list[Data]], bool] | None = None,
+) -> Decide:
     """Attach before the existing log is completed and reuse the schedule on restart.
 
     Each scheduled policy returns a daytime action or confirms its day's work
@@ -68,16 +74,30 @@ def make_spring_daily_decider(earlier: Decide, *, schedule: Mapping[str, Decide]
 
     async def decide(state: Data, plan: SeasonPlan, records: list[Data], read: ReadTool) -> PlannedAction | None:
         today = day_index(state["game_date"])
-        if today < _FIRST - 1 or plan.end_date is None or day_index(plan.end_date) < _FIRST:
-            return await earlier(state, plan, records, read)
-        end = day_index(plan.end_date)
+        through = plan.spring_daily_until or plan.end_date
+        if today < _FIRST - 1 or through is None or day_index(through) < _FIRST:
+            action = await earlier(state, plan, records, read)
+            if action is None and plan.spring_daily_until is not None:
+                raise SeasonPaused("spring_daily_handoff_unreached")
+            return action
+        end = day_index(through)
         if today > end or plan.start_date is not None and today < day_index(plan.start_date):
             raise SeasonPaused("spring_daily_outside_plan")
         if today >= _FIRST:
             if today not in days:
                 raise SeasonPaused("spring_daily_unscheduled")
             night = _night_checkpoint(state, records, _NIGHT)
+            story_night = story_pending is not None and any(
+                _night_checkpoint(state, records, marker) for marker in (_INTRO_NIGHT, _WIZARD_NIGHT)
+            )
+            if plan.spring_daily_until is not None and night is None and not story_night:
+                raise SeasonPaused("spring_daily_handoff_unverified")
             if state.get("menu") == "ShippingMenu":
+                if story_night:
+                    action = await earlier(state, plan, records, read)
+                    if action is None or action.tool != "farm_settle":
+                        raise SeasonPaused("spring_daily_settlement_unverified")
+                    return action
                 if night is None or night["evidence"].get("tool") != "farm_sleep":
                     raise SeasonPaused("spring_daily_settlement_unverified")
                 return await _plan_night_settlement(state, read, night, _NIGHT)
@@ -93,8 +113,32 @@ def make_spring_daily_decider(earlier: Decide, *, schedule: Mapping[str, Decide]
 
         returning = _night_checkpoint(state, records, _RETURN)
         if returning is None:
-            daytime = earlier if today < _FIRST else days[today]
-            action = await daytime(state, plan, records, read)
+            action = None
+            if today < _FIRST or story_pending and story_pending(state, plan, records):
+                action = await earlier(state, plan, records, read)
+                if action is not None and story_pending and today < end:
+                    story_sleep = action.tool == "farm_sleep" and any(
+                        action.metadata.get(marker) == state["game_date"] for marker in (_INTRO_NIGHT, _WIZARD_NIGHT)
+                    )
+                    if story_sleep and today < _FIRST:
+                        return action
+                    story_return = (action.tool == "travel_to" and state["map_id"] == "Farm"
+                                    and _mapping(action.arguments.get("target")).get("map_id") == "FarmHouse")
+                    if today >= _FIRST and (story_sleep or story_return):
+                        cared = _night_checkpoint(state, records, _STORY_RETURN)
+                        if cared is None:
+                            care = await days[today](state, plan, records, read)
+                            if care is not None:
+                                return care
+                        elif (cared["evidence"].get("tool") != "travel_to"
+                              or cared["evidence"].get("verified_by") != "observation"
+                              or state["map_id"] != "FarmHouse"):
+                            raise SeasonPaused("spring_daily_return_unverified")
+                        if story_sleep:
+                            return action
+                        return replace(action, metadata={**action.metadata, _STORY_RETURN: state["game_date"]})
+            if action is None and today >= _FIRST:
+                action = await days[today](state, plan, records, read)
             if action is not None:
                 if action.tool == "farm_sleep" or today >= _FIRST and action.tool == "farm_settle":
                     raise SeasonPaused("spring_daily_unexpected_night_action")

@@ -161,6 +161,7 @@ class InferredSeasonPlan(BaseModel):
     fishing: MountainFishing | None = None
     fishing_itinerary: Annotated[list[MountainFishing], Field(min_length=2, max_length=3)] | None = None
     mining: MiningOuting | None = None
+    spring_daily_until: str | None = None
 
     @property
     def mining_targets(self) -> dict[str, int]:
@@ -196,6 +197,8 @@ class InferredSeasonPlan(BaseModel):
             document.pop("fishing_itinerary", None)
         if self.mining is None:
             document.pop("mining", None)
+        if self.spring_daily_until is None:
+            document.pop("spring_daily_until", None)
         return document
 
     @model_validator(mode="after")
@@ -204,6 +207,10 @@ class InferredSeasonPlan(BaseModel):
         end = date_order(self.end_date) if self.end_date is not None else None
         if start and end and start > end:
             raise ValueError("计划日期范围无效")
+        if self.spring_daily_until is not None:
+            through = date_order(self.spring_daily_until)
+            if not (1, 0, 6) <= through <= (1, 0, 12) or (start and start > (1, 0, 5)) or (end and through > end):
+                raise ValueError("春季日程须从春五交接，连续至第一年春六至春十二内的明确日期")
         if len({goal.id for goal in self.goals}) != len(self.goals):
             raise ValueError("目标 ID 必须唯一")
         for goal in self.goals:

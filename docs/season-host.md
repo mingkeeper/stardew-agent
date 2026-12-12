@@ -82,6 +82,14 @@ uv run --locked stardew-season run --journal spring.sqlite --run-id spring-01
 
 春 5 农务范围支持原格防风草。整季状态仍为 `not_evaluated`。
 
+## 春 6 至春 12 的明确日程
+
+攻略明确要求春五事项完成后继续逐日照料、收获同一批已播的新购春种时，`plan` 写入 `spring_daily_until`，最晚可到第一年春十二。正式入口在原日志里交接。计划仅有远期目标时沿用原有执行范围；开局流程未能到春五，或缺少跨日证据时，日程暂停。
+
+已核实的采木下限、农务和对应剧情照常验收。未完成的到期目标、未决动作和未核实的逐日钓鱼出货结算会阻止继续。已有剧情过夜仍按上一阶段的许可执行，次日先处理结算，才出农舍照料作物。
+
+`run` 和 `progress` 的 `spring_daily` 列出日程终日、阶段状态和按日核实入包的收获。青豆保留原株，重新成熟后可再次收获。阶段终日不再过夜，其完成仅对应此段日程，整季状态仍是 `not_evaluated`。
+
 ## 社区中心开场与卷轴
 
 明确要求完成社区中心开场并确认开放时，`plan` 使用 `community_center_intro_completed eq true`。明确要求调查首张卷轴时，另用 `community_center_scroll_completed eq true`。分别保留原攻略的期限。单独提出卷轴目标时，须已开放社区中心。两个目标与已委托的早期任务和春 5 防风草收获可使用同一日志。剧情执行范围显示为 `community_center`。
