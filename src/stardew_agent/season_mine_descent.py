@@ -1,5 +1,6 @@
 """Bounded lower-mine collection and descent over observed native MCP actions."""
 
+import asyncio
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from math import isfinite
@@ -8,7 +9,11 @@ from .host_economy import _inventory, _mapping, _newer, _number, _purchase_space
 from .route_cost import Clearance, Point, compare_route, neighbors
 from .season_fishing import _clock_minutes
 from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, PlannedAction, SeasonLoop, SeasonPaused
-from .season_mine_descent_evidence import _INTERRUPTED, _MARKER, _NO_HIT, mine_hit_cancelled, mine_interrupt_observations, scythe_proved
+from .season_mine_descent_evidence import (
+    _DEFENSE_PENDING, _DEFENSE_UNVERIFIED, _INTERRUPTED, _MARKER, _NO_HIT,
+    mine_defense_phase, mine_defense_recovered, mine_hit_cancelled, mine_interrupt_observations,
+    mine_node_before_defense, scythe_proved,
+)
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
 from .season_mine_route import _point
 
@@ -255,14 +260,15 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
     tried = set()
     actions = hits = 0
     receipts = {row["operation_id"]: row["evidence"].get("receipt") for row in records if row["status"] == "receipt"}
-    settled = {row["operation_id"]: row["evidence"]["after"] for row in records if row["status"] in COMPLETED_ACTION_STATUSES}
+    settled = {row["operation_id"]: row["evidence"] for row in records if row["status"] in COMPLETED_ACTION_STATUSES}
     no_hit = {row["operation_id"]: row["evidence"]["after"] for row in records
               if row["status"] == "deferred" and row["evidence"].get("reason") == _NO_HIT}
     for intent in records:
         if intent["status"] != "intent" or _MARKER not in intent["metadata"]:
             continue
         operation = intent["operation_id"]
-        proof, after = _mapping(receipts.get(operation)), settled.get(operation)
+        proof, outcome = _mapping(receipts.get(operation)), settled.get(operation, {})
+        after = outcome.get("after")
         if intent["metadata"][_MARKER] != terms:
             raise SeasonPaused("mine_descent_limits_changed")
         tool, args, before = (intent["evidence"][key] for key in ("tool", "arguments", "before"))
@@ -280,9 +286,18 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
         if after is None or not proof:
             raise SeasonPaused("mine_descent_operation_unverified")
         destination = _site(after)
-        if not _newer(before, after) or any(proof.get(key) != args[key] for key in ("operation_id", "session_id", "control_epoch")):
+        defense = outcome.get("defense_observed")
+        if defense is not None:
+            if tool != "mine_node" or not isinstance(defense, dict):
+                raise SeasonPaused(_DEFENSE_UNVERIFIED)
+            count = mine_node_before_defense(intent, proof, defense)
+            if not mine_defense_recovered(intent, defense, after):
+                raise SeasonPaused(_DEFENSE_UNVERIFIED)
+            hits += count
+            tried.add((origin[1], args["target_id"]))
+        elif not _newer(before, after) or any(proof.get(key) != args[key] for key in ("operation_id", "session_id", "control_epoch")):
             raise SeasonPaused("mine_descent_evidence_mismatch")
-        if tool == "mine_transition":
+        elif tool == "mine_transition":
             landed = _mapping(proof.get("after"))
             if (proof.get("status") != "succeeded" or proof.get("reason") != "mine_arrived" or proof.get("target") != args["target"]
                     or destination[0] != origin[0] + 1 or destination[0] != args.get("destination_level")
@@ -367,6 +382,40 @@ def make_mine_descent_policy(
 class MineDescentLoop(SeasonLoop):
     """Verify native mine outcomes without changing common SeasonLoop behavior."""
 
+    async def _finish_node_after_defense(self, records, intent, state, receipt):
+        before = intent["evidence"]["before"]
+        self._guard(before, state, resume=True)
+        phase = mine_defense_phase(before, state)
+        witnessed = next((row["evidence"]["observed"] for row in records
+                          if row["operation_id"] == intent["operation_id"] and row["status"] == "paused"
+                          and row["evidence"].get("reason") == _DEFENSE_PENDING), None)
+        if phase is None or (phase == "calm" and witnessed is None):
+            raise SeasonPaused(_DEFENSE_UNVERIFIED)
+        if witnessed is None:
+            witnessed = state
+            mine_node_before_defense(intent, receipt, witnessed)
+            self._append(records, before, "paused", intent=intent, reason=_DEFENSE_PENDING, observed=witnessed)
+        else:
+            mine_node_before_defense(intent, receipt, witnessed)
+        for _ in range(24):
+            if phase == "calm":
+                break
+            await asyncio.sleep(self.observe_interval)
+            observed = await self._observe()
+            self._guard(state, observed, resume=True)
+            phase = mine_defense_phase(before, observed)
+            if (phase is None or observed["seq"] <= state["seq"]
+                    or observed["mine_survival"]["remaining_ms"] > state["mine_survival"]["remaining_ms"]):
+                raise SeasonPaused(_DEFENSE_UNVERIFIED)
+            state = observed
+        if phase == "active":
+            raise SeasonPaused(_DEFENSE_PENDING)
+        if not mine_defense_recovered(intent, witnessed, state):
+            raise SeasonPaused(_DEFENSE_UNVERIFIED)
+        status = "verified" if intent["goal_id"] is not None else "observed"
+        self._append(records, state, status, intent=intent, after=state, tool="mine_node", defense_observed=witnessed)
+        return state
+
     async def _finish_intent(self, records, intent, state, receipt, *, resume):
         details = intent["evidence"]
         tool, args, before = (details[key] for key in ("tool", "arguments", "before"))
@@ -381,6 +430,9 @@ class MineDescentLoop(SeasonLoop):
                 raise SeasonPaused(_INTERRUPTED)
             self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=_NO_HIT)
             return state
+        if (tool == "mine_node" and receipt and (receipt.get("status"), receipt.get("reason")) == ("succeeded", "node_broken")
+                and before["control_epoch"] != state["control_epoch"]):
+            return await self._finish_node_after_defense(records, intent, state, receipt)
         if tool == "mine_scythe":
             self._guard(before, state, resume=resume)
             state = await self._targeted(state, [args["target"]])

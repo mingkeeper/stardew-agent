@@ -5,11 +5,14 @@ from collections.abc import Sequence
 
 from .host_economy import _context, _mapping, _newer, _number, _rows
 from .season_loop import Data, SeasonPaused, tile_at
-from .season_mine_materials import _guid, _site, _totals
+from .season_mine_materials import _guid, _reconcile, _site, _totals
 
 _MARKER = "mine_descent"
 _NO_HIT = "mine_descent_cancelled_no_hit"
 _INTERRUPTED = "mine_survival_interrupted"
+_DEFENSE_PENDING = "mine_descent_defense_pending"
+_DEFENSE_UNVERIFIED = "mine_descent_defense_unverified"
+_DEFENSE_STATES = {"blocked", "defending", "evading", "rechecking", "retreating"}
 
 
 def _source(frame: Data, field: str, args: Data) -> Data:
@@ -101,6 +104,68 @@ def _bag_gains(before: Data, after: Data) -> Counter | None:
         if count > old_count:
             delta[item, quality] += count - old_count
     return delta
+
+
+def mine_defense_phase(before: Data, frame: Data) -> str | None:
+    """Recognize the bridge's idle intervention and calm epoch increments."""
+    old, new = _context(before), _context(frame)
+    if (not all(old[:-1]) or old[:-1] != new[:-1] or _number(old[-1]) is None or _number(new[-1]) is None
+            or _number(frame.get("seq")) is None or frame["seq"] <= before["seq"]):
+        return None
+    try:
+        if _site(before) != _site(frame):
+            return None
+    except SeasonPaused:
+        return None
+    watching, sampled = (_mapping(state.get("mine_survival")) for state in (before, frame))
+    health_limit = _number(watching.get("min_health"))
+    remaining = _number(sampled.get("remaining_ms"))
+    if (watching.get("enabled") is not True or watching.get("state") != "watching" or not health_limit
+            or sampled.get("enabled") is not True or _number(sampled.get("min_health")) != health_limit
+            or sampled.get("interrupted_operation_id", False) is not None
+            or not remaining or remaining > (_number(watching.get("remaining_ms")) or 0)):
+        return None
+    if new[-1] == old[-1] + 1 and sampled.get("state") in _DEFENSE_STATES:
+        return "active"
+    event = _mapping(_mapping(frame.get("social")).get("event_state"))
+    if (new[-1] == old[-1] + 2 and _number(sampled.get("recovered_epoch")) == new[-1]
+            and sampled.get("state") == "watching" and sampled.get("reason") is None
+            and frame.get("menu") is None and not frame.get("menu_state")
+            and event.get("active") is False and event.get("controllable") is True):
+        return "calm"
+    return None
+
+
+def mine_node_before_defense(intent: Data, receipt: Data, active: Data) -> int:
+    before, args = (intent["evidence"][key] for key in ("before", "arguments"))
+    incoming, result = (_mapping(receipt.get(key)) for key in ("before", "after"))
+    if (mine_defense_phase(before, active) != "active"
+            or (receipt.get("status"), receipt.get("reason")) != ("succeeded", "node_broken")
+            or incoming.get("node_present") is not True or _number(incoming.get("hits")) != 0
+            or not _source(before, "nodes", args) or not _mine_tile_vacated(active, args)):
+        raise SeasonPaused(_DEFENSE_UNVERIFIED)
+    gains = _bag_gains(before, active)
+    if gains is None:
+        raise SeasonPaused(_DEFENSE_UNVERIFIED)
+    reported = _rows(result.get("picked_up")) or ()
+    items = frozenset(row["item_id"] for row in reported if isinstance(row.get("item_id"), str))
+    confirmed, hits = _reconcile(intent, receipt, active, items=items, defense_epoch=active["control_epoch"])
+    if gains != confirmed:
+        raise SeasonPaused(_DEFENSE_UNVERIFIED)
+    return hits
+
+
+def mine_defense_recovered(intent: Data, active: Data, current: Data) -> bool:
+    before, args = (intent["evidence"][key] for key in ("before", "arguments"))
+    return (mine_defense_phase(before, current) == "calm" and current["seq"] > active["seq"]
+            and current["mine_survival"]["remaining_ms"] <= active["mine_survival"]["remaining_ms"]
+            and _mine_tile_vacated(current, args) and _backpack(current) == _backpack(active))
+
+
+def _mine_tile_vacated(frame: Data, args: Data) -> bool:
+    nodes = _rows(_mapping(frame.get("mining")).get("nodes"))
+    return nodes is not None and not any(node.get("id") == args["target_id"] or node.get("target") == args["target"]
+                                         for node in nodes)
 
 
 def _ground_drops(state: Data, operation: str) -> dict | None:

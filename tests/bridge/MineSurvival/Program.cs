@@ -8,6 +8,11 @@ var guard = Activator.CreateInstance(type, nonPublic: true)!;
 
 object? Call(string name, params object?[] values) => type.GetMethod(name, Members)!.Invoke(guard, values);
 object? Read(string name) => type.GetProperty(name, Members)!.GetValue(guard);
+object? RecoveredEpoch()
+{
+    var snapshot = Call("Snapshot", 1L)!;
+    return snapshot.GetType().GetProperty("recovered_epoch")!.GetValue(snapshot);
+}
 string Select(int health, int distance, bool weapon = true) => Call("Select", health, distance, weapon)!.ToString()!;
 void Check(bool valid, string reason)
 {
@@ -33,7 +38,9 @@ Check(Select(0, 0) == "Watch", "No new action is allowed once incapacitated");
 Check(Equals(Call("Interrupt", "existing-operation"), true), "Initial danger must fence existing work");
 Check(Equals(Call("Interrupt", "other-operation"), false), "Repeated danger must not replay interruption");
 Check(Equals(Read("Interrupted"), "existing-operation"), "Original operation evidence must survive");
-Check(Equals(Call("Calm"), true) && Equals(Call("Calm"), false), "Only the first safe frame releases control");
+Check(RecoveredEpoch() is null, "Intervention must not claim recovery");
+Check(Equals(Call("Calm", 2), true) && Equals(Call("Calm", 3), false), "Only the first safe frame releases control");
+Check(Equals(RecoveredEpoch(), 2), "Only native recovery attests the new control epoch");
 Check(Equals(Read("Interrupted"), "existing-operation"), "Re-reading must preserve original interruption evidence");
 Check(Equals(Call("Expired", 39_999L), false) && Equals(Call("Expired", 40_000L), true),
     "Model silence must not refresh the lease");
@@ -47,8 +54,10 @@ foreach (string reason in new[] { "player_takeover", "left_mine", "mine_survival
     Check(Equals(Read("Active"), false) && Equals(Read("Intervening"), false), "Revocation must release ownership");
     Check(Select(18, 0) == "Watch", "A revoked lease cannot attack or retreat");
     Check(Equals(Read("Reason"), reason), "Revocation reason is missing");
+    Check(RecoveredEpoch() is null, "Revocation must clear the last recovery epoch");
     Call("Enable", "owner", "session", 42L, 30, 5, 50_000L);
     Check(Read("Interrupted") is null, "An explicit new lease must not inherit old interruption evidence");
+    Check(RecoveredEpoch() is null, "Re-enabling must not look like recovery from an intervention");
 }
 
 Call("Interrupt", "old-save-operation");

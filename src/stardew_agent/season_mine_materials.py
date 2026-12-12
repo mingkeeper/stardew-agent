@@ -122,13 +122,16 @@ def _totals(raw: object, *, batches: bool = False, items: frozenset[str] | tuple
 
 
 def _reconcile(intent: Data, proof: Mapping, after: Mapping, *,
-               items: frozenset[str] | tuple[str, ...] = _MATERIALS) -> tuple[Counter[_Stack], int]:
+               items: frozenset[str] | tuple[str, ...] = _MATERIALS,
+               defense_epoch: int | None = None) -> tuple[Counter[_Stack], int]:
     evidence = intent["evidence"]
     before, args, tool = evidence["before"], evidence["arguments"], evidence["tool"]
     reported = _mapping(proof.get("after"))
     native_before = _mapping(proof.get("before"))
     floor, visit = _site(before)
-    if (not _newer(before, after) or _site(after) != (floor, visit)
+    # Only the descent host calls this with a separately verified defense epoch.
+    observation_anchor = before if defense_epoch is None else {**before, "control_epoch": defense_epoch}
+    if (not _newer(observation_anchor, after) or _site(after) != (floor, visit)
             or args.get("operation_id") != intent["operation_id"]
             or any(args.get(key) != before.get(key) for key in ("session_id", "control_epoch"))
             or any(proof.get(key) != args[key] for key in ("operation_id", "session_id", "control_epoch"))
