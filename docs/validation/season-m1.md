@@ -41,6 +41,16 @@ STARDEW_M1_LIVE=starter_crops uv run --locked pytest -m live tests/live/test_sta
 
 原生专项的首份 MCP 观测为春 1 06:10，且只覆盖春 1 礼盒与播浇。木箱专项的身份属于 P6Test。两份专项日志各自保留；整合验收仍需新开一档，从 06:00 捕获开局到春 2 自动浇水后的完整同档链路。
 
+### 原版标准档建档与起始观测
+
+实机 `4dc6d48` 在 macOS、游戏 1.6.15 build 24356、SMAPI 4.5.2 和 AgentControl 0.10.0 验证了以下步骤。
+
+1. 从旧隔离归档复制游戏，以空配置启动，只加载生产 AgentControl，使用独立回环端口。核实文件沙盒允许写专用目录、拒绝目录外写入及共享游戏和真实存档读取。确认游戏 PID、唯一窗口 ID 及监听端口归属后，启动该窗口的连续录像。
+2. 记录原焦点和输入计数，确认桌面空闲。经允许后，用带该 PID、窗口 ID 和 `--restore-window` 的 Orca 点击 `NEW`。分别点击 `Name`、`Farm Name`、`Favorite Thing`，每次再用相同 PID 和窗口 ID 的 `type-text --restore-window`。曾验证 `M1Test`、`Lab`、`Rain`，HID 键入增量分别为 6、3、4。每次核对输入计数及焦点归还，以游戏窗口里读回的文字确认输入。读回失败、发现外部输入、弹窗或失焦时暂停并归还焦点。
+3. 保持标准农场，勾选 `Skip Intro`。先启动后台只读 MCP 观察器，再点击原版 `OK` 并归还焦点。保留首个可操作观测，核对农舍春 1 06:00、未开礼盒、500 金、仅起始工具及空木材事件账本。后续命令经正式宿主入口运行。
+
+本次同档运行完成礼盒恢复和 15 格浇湿，在 15 木暂停。日志 309–311 的移动回执为 `arrived`，所选 GUID 在观测 510→512 从 `(70,22)` 移到 `(69,24)`，一直留在地面至观测 536。两条同源、不同 GUID 的原生事件 14 和 15 各记 1 木，对应背包 13→15。离线对账可证明附带实收，原实机日志仍保留暂停状态。制箱、放箱、存取、过夜和春 2 浇水待实机验证。
+
 ## 导出与采证
 
 将原始材料放在工作树外。保留从创建新档到结束的连续录像、完整宿主输入与动作日志、SMAPI 加载日志、版本和整合分支 SHA。验收人员根据这些材料导出一个 UTF-8 JSON 给 [验收器](../../tests/season_m1_acceptance.py)。导出只供验收，可从现有宿主日志投影，保留日志原件。
@@ -57,6 +67,7 @@ STARDEW_M1_LIVE=starter_crops uv run --locked pytest -m live tests/live/test_sta
 - `fresh_standard_save`、`host_restarted`、`origin`、`trigger` 从下表所列独立证据核对后填入对应检查点。宿主日志无法单独证明这些事实。缺少开局观测、同帧地块读数、原操作的恢复记录、同一箱的两次库存变化或春 2 的干湿前后态时，保留原始失败材料并补测对应场景。已有两个专项档不可用于补齐同档证据。
 - 跨动作自然入包的 `wood` 检查点可引用 `status: "wood_pickup_observed"`、`operation_id: null` 的宿主行。其 `evidence` 需要原始 `before`、`after`、`ref`、所选掉落的 `drop_id`、`origin`、`source_operation_id` 及按原顺序列出的全部 `event_ids`。导出器将 `wood_pickups.events` 逐条与原 `farm_clear` 的意图和后态对账并保留引用。同一采样窗口可包含同一清障来源的多个掉落，实收事件必须包含所选掉落，帧仍使用原始一对。要求同档、同农夫、同会话、同控制代次、同日同图，且 `dropped_through` 未越过上一观测的事件游标。以事件编号去重，同一掉落可分次入账。背包净增须等于实收总量并接上制箱前余额。来源不明、混源、实收区间有缺口或重复计数时拒绝导出。
 - 引用明确选择掉落 GUID 的 `move_to` 时，导出保留移动的原操作编号，核对意图中的 GUID 与结果的 `drop_id` 一致，再用同一套原生实收规则检查。只有其他 GUID 入包时，该移动的拾取目标仍未证实。
+- 移动结束且选中的木料仍可定位时，附带实收引用单独的 `wood_pickup_observed` 行。这行的 `incidental_move_operation_id` 必须指向原移动唯一的 `wood_pickup_missed` 行，后者保留原回执、所选 `drop_id`、`next_target` 及同一对原始观测。导出把未拾移动与原意图及回执交叉核对，在实收证据附上 `incidental_move`。实收行的 `drop_id` 取原生窗口第一条实收事件，完整窗口不得含未拾的目标。木材只按原生事件入账，未拾移动不计成功。
 
 ```sh
 uv run --locked python tests/season_m1_export.py journal.json capture.json > m1-record.json
