@@ -3,14 +3,14 @@
 import asyncio
 from dataclasses import replace
 
-from ..host_economy import _mapping, _newer
+from ..host_economy import _mapping, _newer, _number
 from ..season_fishing import _clock_minutes, _observed_route
 from ..season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, ReadTool, SeasonPaused, ref
 from ..season_m2_farm import _purchased_water
 from ..season_purchased_crops import purchased_crop_targets
 from ..season_strawberry_farm import decide_strawberry_planting, prepare_strawberry_farm
 from .contracts import SPRING_13, SPRING_13_STRAWBERRY_METRIC, SeasonPlan, Spring13Festival
-from .egg_festival import make_spring13_festival_policy, spring13_festival_handoff
+from .egg_festival import _CAPACITY_CLAUSE, check_capacity_spending, make_spring13_festival_policy, spring13_festival_handoff
 from .shopping_progress import journal_snapshot
 
 SPRING13_PREPARED = "spring13_prepared"
@@ -100,7 +100,25 @@ async def _wait_until_entry(state: Data, read: ReadTool) -> Data:
 
 
 def make_spring13_host(call_tool: CallTool, booking: Spring13Festival, run_id: str) -> tuple[Decide, CallTool]:
-    round_id = spring13_round_id(run_id, booking.goal_id)
+    return _make_spring13_host(call_tool, run_id=run_id, **booking.model_dump())
+
+
+def make_capacity_based_spring13_host(
+    call_tool: CallTool, *, run_id: str, goal_id: str, source_clause: str, reserve_gold: int, budget: int | None = None,
+) -> tuple[Decide, CallTool]:
+    """Use the host's explicit capacity-spend authorization and current reserve."""
+    if (not run_id or not goal_id or source_clause != _CAPACITY_CLAUSE or _number(reserve_gold) is None
+            or (budget is not None and _number(budget) is None)):
+        raise ValueError("按当晚容量购种须明确原文授权、目标、当期留款与适用的消费上限")
+    return _make_spring13_host(call_tool, run_id=run_id, goal_id=goal_id, budget=budget, reserve_gold=reserve_gold,
+                               capacity_spending_clause=source_clause)
+
+
+def _make_spring13_host(
+    call_tool: CallTool, *, run_id: str, goal_id: str, budget: int | None, reserve_gold: int,
+    capacity_spending_clause: str | None = None,
+) -> tuple[Decide, CallTool]:
+    round_id = spring13_round_id(run_id, goal_id)
     festival_decide = None
     dispatch = call_tool
 
@@ -109,6 +127,8 @@ def make_spring13_host(call_tool: CallTool, booking: Spring13Festival, run_id: s
 
     async def decide(state, plan, records, read):
         nonlocal festival_decide, dispatch
+        if capacity_spending_clause is not None:
+            check_capacity_spending(plan, goal_id, capacity_spending_clause)
         if (recovered := spring13_farm_handoff(state, records, round_id=round_id)) is not None:
             handoff = recovered["handoff"]
             if not handoff["quantity"]:
@@ -146,7 +166,8 @@ def make_spring13_host(call_tool: CallTool, booking: Spring13Festival, run_id: s
 
         if festival_decide is None or fresh:
             festival_decide, dispatch, _ = make_spring13_festival_policy(
-                call_tool, **booking.model_dump(), round_id=round_id, plant_capacity=prepared["capacity"],
+                call_tool, goal_id=goal_id, budget=budget, reserve_gold=reserve_gold,
+                capacity_spending_clause=capacity_spending_clause, round_id=round_id, plant_capacity=prepared["capacity"],
                 return_entry=prepared["return_entry"], return_by=_RETURN_BY,
             )
         action = await festival_decide(state, plan, records, read)
