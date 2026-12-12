@@ -8,6 +8,12 @@ from .host_economy import _SPRING_SEEDS, _inventory, _mapping, _number, plan_pur
 from .season_loop import COMPLETED_ACTION_STATUSES, PlannedAction, SeasonPaused
 
 
+def _validate_purchase(targets: Mapping[str, int], budget: int, reserve_gold: int, operation_id: str) -> None:
+    if (not operation_id or _number(budget) is None or _number(reserve_gold) is None
+            or any(item not in _SPRING_SEEDS or _number(goal) is None for item, goal in targets.items())):
+        raise ValueError("采购轮次需要有效编号、预算与春季种子目标")
+
+
 def _checkpoint(state: Mapping[str, Any]) -> tuple[int, Counter[tuple[str, int]]]:
     wallet = _number(state.get("wallet"))
     inventory = _inventory(state.get("inventory"))
@@ -78,9 +84,7 @@ def plan_spring_purchase(
     同一轮只能在同一存档、农夫和游戏日内恢复。重启后 SeasonLoop 先只读查询
     shop_buy_receipt 并核对后态，确认未结交易后才再次调用 decide。
     """
-    if (not operation_id or _number(budget) is None or _number(reserve_gold) is None
-            or any(item not in _SPRING_SEEDS or _number(goal) is None for item, goal in targets.items())):
-        raise ValueError("采购轮次需要有效编号、预算与春季种子目标")
+    _validate_purchase(targets, budget, reserve_gold, operation_id)
 
     wallet, stock = _checkpoint(state)
     parameters = {"operation_id": operation_id, "budget": budget, "reserve_gold": reserve_gold,
@@ -106,3 +110,70 @@ def plan_spring_purchase(
         if quote is not None:
             return PlannedAction(goal_id, "shop_buy", quote, metadata={"purchase_round": purchase_round})
     return None
+
+
+def _observed_exit(state: Mapping[str, Any], destination: str) -> PlannedAction:
+    exits = [row for row in state.get("exits") or () if row["destination"]["map_id"] == destination]
+    for row in exits:
+        if row.get("available") is True:
+            return PlannedAction(None, "travel_to", {"target": row["destination"]})
+    if destination == "SeedShop" and exits and all(row.get("available") is False for row in exits):
+        raise SeasonPaused("purchase_shop_closed")
+    raise SeasonPaused("purchase_route_unavailable")
+
+
+def decide_spring_shopping(
+    state: Mapping[str, Any], records: Sequence[Mapping[str, Any]], targets: Mapping[str, int] | None, *,
+    budget: int, operation_id: str, reserve_gold: int = 0, goal_id: str | None = None,
+) -> PlannedAction | None:
+    """在春 2 调度中提出一笔前往皮埃尔杂货店、采购或离店的动作。
+
+    targets 是显式背包目标。调度方选择采购时段、截止日和轮次编号；关店时可在新观察后重排。
+    一轮购买结束后关闭商店菜单，离店到镇上，交回调度。
+    """
+    if not targets:
+        return None
+    _validate_purchase(targets, budget, reserve_gold, operation_id)
+    if not any(targets.values()):
+        return None
+
+    _, stock = _checkpoint(state)
+    met = all(sum(count for (item, _), count in stock.items() if item == seed) >= target
+              for seed, target in targets.items())
+    departing = any(row["status"] in COMPLETED_ACTION_STATUSES and row.get("game_date") == state.get("game_date")
+                    and row["evidence"].get("tool") == "menu_close"
+                    and _mapping(row.get("metadata")).get("purchase_departure") == operation_id for row in records)
+    location = state.get("map_id")
+    if location != "SeedShop" and (met or departing):
+        return None
+
+    menu = _mapping(state.get("menu_state"))
+    if location == "SeedShop":
+        counters = [row for row in state.get("interactions") or () if row.get("kind") == "counter"]
+        if menu:
+            if (menu.get("kind") != "shop" or not any(row.get("id") == menu.get("object_id") for row in counters)):
+                raise SeasonPaused("purchase_shop_menu_unknown")
+            if not departing:
+                purchase = plan_spring_purchase(state, records, targets, budget=budget, reserve_gold=reserve_gold,
+                                                operation_id=operation_id, goal_id=goal_id)
+                if purchase is not None:
+                    return purchase
+            if menu.get("closable") is not True or not menu.get("id"):
+                raise SeasonPaused("purchase_shop_menu_not_ready")
+            return PlannedAction(None, "menu_close", {"menu_id": menu["id"]},
+                                 metadata={"purchase_departure": operation_id})
+        if state.get("menu") is not None:
+            raise SeasonPaused("purchase_shop_menu_not_ready")
+        if met or departing:
+            return _observed_exit(state, "Town")
+        counter = next((row for row in counters if row.get("available") is True), None)
+        if counter is None:
+            raise SeasonPaused("purchase_counter_unavailable")
+        return PlannedAction(None, "interact", {"target": counter["target"], "object_id": counter["id"]})
+
+    if menu or state.get("menu") is not None:
+        raise SeasonPaused("purchase_shop_menu_unknown")
+    destination = {"FarmHouse": "Farm", "Farm": "BusStop", "BusStop": "Town", "Town": "SeedShop"}.get(location)
+    if destination is None:
+        raise SeasonPaused("purchase_route_unavailable")
+    return _observed_exit(state, destination)
