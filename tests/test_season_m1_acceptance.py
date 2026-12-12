@@ -1,8 +1,11 @@
 """M1 验收规则的合成正反例。"""
 
+from copy import deepcopy
+
 import pytest
 
 from season_m1_acceptance import CHEST, DAY1, DAY2, SEED, WOOD, validate_record
+from season_m1_export import export_record
 from stardew_agent.contracts import Crop, Inventory, InventoryItem, Observation, PlayerState, Tile, TileKind, TileRef
 
 
@@ -17,7 +20,7 @@ def run():
 
     def snapshot(*, date=DAY1, room="Farm", seeds=0, wood=0, boxes=0, field=None, chest_state=None):
         nonlocal seq
-        seq += 1
+        seq += 2
         items = tuple(
             InventoryItem(item, item, quantity, slot, 0)
             for slot, (item, quantity) in enumerate(((SEED, seeds), (WOOD, wood), (CHEST, boxes)))
@@ -80,7 +83,7 @@ def run():
     add("sleep", snapshot(room="FarmHouse", wood=1), snapshot(date=DAY2, room="FarmHouse", wood=1),
         tool="farm_sleep", target=TileRef("FarmHouse", 9, 8).to_dict())
     add("resume", snapshot(date=DAY2, wood=1, field="dry"), snapshot(date=DAY2, wood=1, field="wet"),
-        trigger="day_transition", tool="farm_water")
+        trigger="day_transition", tool="farm_water", target=plot[0].to_dict())
     return {
         "mode": "synthetic", "source_text": source_text,
         "goals": [{"id": "m1", "deadline": DAY2, "success": ["春二继续浇水"], "priority": 1}],
@@ -95,6 +98,123 @@ def evidence(run, phase):
 
 def test_accepts_native_same_save_run(run):
     validate_record(run)
+
+
+@pytest.fixture
+def host_export(run):
+    plan = {
+        "source_text": run["source_text"], "start_date": DAY1, "end_date": DAY2,
+        "goals": [{
+            **run["goals"][0], "prerequisites": [], "alternatives": [],
+            "success": [{"metric": "spring_2_parsnip_tiles_watered", "operator": "gte", "value": 1}],
+        }],
+        "constraints": [], "unrecognized": [],
+    }
+    journal = []
+    capture = {key: run[key] for key in ("ingress", "interventions")}
+    capture.update(run_id="run", checkpoints=[], observations={})
+
+    def append(row, status, **proof):
+        source = f"/test/run.sqlite#journal:{len(journal) + 1}"
+        journal.append({
+            **row, "mode": "synthetic", "status": status, "metadata": {},
+            "evidence": {"ref": source, **proof},
+        })
+        return source
+
+    for record in run["records"]:
+        row = {key: record[key] for key in ("run_id", "save_id", "farmer_id", "game_date", "goal_id", "operation_id")}
+        proof = record["evidence"]
+        phase, before, after = (proof[key] for key in ("phase", "before", "after"))
+        if phase == "start":
+            source = append({**row, "goal_id": None}, "started", goals=plan, after=after)
+        elif phase == "claim_retry":
+            source = append(row, "resumed", before=before, after=after)
+        else:
+            tool = proof.get("tool") or {"wood": "farm_clear", "place": "chest_place", "crop": "farm_water"}[phase]
+            args = {key: proof[key] for key in ("target", "item_id", "quality") if key in proof}
+            if phase == "claim":
+                args["object_id"] = "starter_gift:3:7"
+            if phase in ("deposit", "withdraw"):
+                args["direction"] = phase
+            args.update(operation_id=row["operation_id"], session_id=before["session_id"], control_epoch=0)
+            action_before = before
+            if phase == "crop":
+                action_before = deepcopy(after)
+                action_before["seq"] -= 1
+                tile = action_before["tiles"][-1]
+                tile["watered"] = False
+                args["target"] = {key: tile[key] for key in ("map_id", "x", "y")}
+            append({**row, "game_date": before["game_date"]}, "intent", before=action_before, tool=tool, arguments=args)
+            source = append(row, "verified", after=after, tool=tool, verified_by="observation",
+                            metrics={"spring_2_reached": True} if phase == "sleep" else {})
+        point = {key: proof[key] for key in ("phase", "ref", "fresh_standard_save", "host_restarted", "origin", "trigger")
+                 if key in proof}
+        if phase == "crop":
+            point["before"] = {"capture_ref": "observe.jsonl:4/observation"}
+            capture["observations"]["observe.jsonl:4/observation"] = deepcopy(before)
+        capture["checkpoints"].append({**point, "result": source})
+    return journal, capture
+
+
+def test_exports_host_records_without_rewriting_sources(host_export, run):
+    journal, capture = host_export
+    original = deepcopy((journal, capture))
+    result = export_record(journal, capture)
+    assert (journal, capture) == original
+    assert result["source_text"] == run["source_text"] and result["ingress"] == run["ingress"]
+    crop = evidence(result, "crop")
+    assert crop["ref"] == evidence(run, "crop")["ref"]
+    assert crop["before_ref"] == "observe.jsonl:4/observation"
+    assert crop["before"] == evidence(run, "crop")["before"]
+    assert crop["after"] == evidence(run, "crop")["after"]
+    assert crop["intent_ref"] != crop["journal_ref"]
+
+
+def test_export_reports_all_missing_checkpoints(host_export):
+    journal, capture = host_export
+    capture["checkpoints"] = [point for point in capture["checkpoints"] if point["phase"] not in ("claim_retry", "resume")]
+    with pytest.raises(ValueError, match="claim_retry, resume"):
+        export_record(journal, capture)
+
+
+@pytest.mark.parametrize("key", ["ingress", "interventions"])
+def test_export_requires_independent_audit_logs(host_export, key):
+    journal, capture = host_export
+    del capture[key]
+    with pytest.raises(ValueError, match=key):
+        export_record(journal, capture)
+
+
+def test_export_rejects_a_source_from_another_save(host_export):
+    journal, capture = host_export
+    next(iter(capture["observations"].values()))["save_key"] = "chest-fixture-save"
+    with pytest.raises(ValueError, match="快照身份"):
+        export_record(journal, capture)
+
+
+def test_export_rejects_journals_spliced_across_runs(host_export):
+    journal, capture = host_export
+    journal[-1]["run_id"] = "different-run"
+    with pytest.raises(ValueError, match="不同运行"):
+        export_record(journal, capture)
+
+
+def test_export_rejects_missing_spring_two_snapshot_even_with_metric(host_export):
+    journal, capture = host_export
+    result = journal[-1]
+    assert result["evidence"]["tool"] == "farm_water"
+    del result["evidence"]["after"]
+    result["evidence"]["metrics"] = {"spring_2_reached": True, "spring_2_parsnip_tiles_watered": 1}
+    with pytest.raises(ValueError, match="缺少原始快照"):
+        export_record(journal, capture)
+
+
+def test_export_requires_water_change_on_actual_spring_two_action_target(host_export):
+    journal, capture = host_export
+    journal[-2]["evidence"]["arguments"]["target"]["y"] = 30
+    with pytest.raises(ValueError, match="操作目标缺少干到湿"):
+        export_record(journal, capture)
 
 
 @pytest.mark.parametrize("item_id", [SEED, WOOD, CHEST, "(O)24"])
