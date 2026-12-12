@@ -1,4 +1,4 @@
-"""Synthetic gift-box state that survives loss of the MCP stdio process."""
+"""Synthetic opening farm that survives loss of the MCP stdio process."""
 
 import asyncio
 import json
@@ -10,42 +10,130 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import Tool
 
+DAY_ONE = "Spring 1, Year 1"
+DAY_TWO = "Spring 2, Year 1"
+GIFT = {"map_id": "FarmHouse", "x": 7, "y": 4}
+FARM = {"map_id": "Farm", "x": 1, "y": 2}
+GIFT_ID = "starter_gift:7:4"
+WOOD = "(O)388"
+CHEST = "(BC)130"
+SEED = "(O)472"
+
 
 async def serve(path: Path) -> None:
-    world = json.loads(path.read_text()) if path.exists() else {"seq": 0, "claims": []}
-    target = {"map_id": "FarmHouse", "x": 7, "y": 4}
-    gift_id = "starter_gift:7:4"
+    world = json.loads(path.read_text()) if path.exists() else {
+        "seq": 0, "claims": [], "date": DAY_ONE, "position": GIFT, "pack": {}, "menu": None,
+        "fields": [{**FARM, "x": x, "in_bounds": True, "same_frame": True, "walkable": True,
+                    "tillable": True, "has_hoe_dirt": False, "crop": None, "watered": None}
+                   for x in range(2, 19)],
+        "writes": [], "chest": None, "box": {},
+    }
+    if world["seq"] == 0:
+        world["fields"][-1].update(walkable=False, tillable=False, obstacle="tree")
+
+    def items(stock):
+        return [{"item_id": item, "name": item, "quantity": count, "slot": slot, "quality": 0}
+                for slot, (item, count) in enumerate(stock.items()) if count]
+
+    def observe():
+        position, menu, date = (world[key] for key in ("position", "menu", "date"))
+        farm = position["map_id"] == "Farm"
+        interactions = []
+        if farm and world["chest"]:
+            interactions.append({"id": "chest", "kind": "chest", "target": world["chest"], "available": True})
+        if not farm and not world["claims"]:
+            interactions.append({"id": GIFT_ID, "kind": "starter_gift", "target": GIFT, "available": True})
+        menu_states = {
+            "DialogueBox": {"id": "intro", "kind": "dialogue", "options": [{"id": "continue", "available": True}]},
+            "ItemGrabMenu": {"id": "chest", "kind": "container", "closable": True,
+                             "container": {"target": world["chest"], "items": items(world["box"])}},
+            "ShippingMenu": {"id": "shipping"},
+        }
+        return {
+            "save_key": "fixture-save", "session_id": "fixture-session", "control_epoch": 0, "seq": world["seq"],
+            "game_date": date, "game_time": 600, "map_id": position["map_id"], "menu": menu,
+            "menu_state": menu_states.get(menu), "wallet": 500,
+            "player": {**position, "farmer_id": "fixture-farmer", "watering_can_water": 40},
+            "tiles": world["fields"] if farm else [{**GIFT, "same_frame": True}],
+            "inventory": {"items": items(world["pack"])}, "interactions": interactions,
+            "exits": [{"available": True, "destination": GIFT if farm else FARM}],
+        }
+
     server = Server("stardew-mcp")
 
     @server.list_tools()
     async def list_tools():
-        return [Tool(name=name, inputSchema={"type": "object"}) for name in ("observe", "interact", "menu_choose")]
+        names = ("observe", "interact", "menu_choose", "menu_close", "travel_to", "farm_till", "farm_plant",
+                 "farm_water", "farm_clear", "farm_craft", "chest_place", "chest_transfer", "farm_details",
+                 "farm_sleep", "farm_settle")
+        return [Tool(name=name, inputSchema={"type": "object"}) for name in names]
 
     @server.call_tool()
     async def call_tool(name, arguments):
-        if name == "interact":
-            assert arguments["object_id"] == gift_id
+        if name == "observe":
+            world["seq"] += 1
+            path.write_text(json.dumps(world))
+            return {"ok": True, "backend": "fake", "observation": observe()}
+        if name == "farm_details":
+            return {"ok": True, "day": int(world["date"] == DAY_TWO), "menu_id": "shipping",
+                    "data": {"bed": GIFT, "settlement_ready": True}}
+        target, pack = arguments.get("target"), world["pack"]
+        result = {"status": "succeeded", "operation_id": arguments["operation_id"], "session_id": "fixture-session"}
+        world["writes"].append([name, world["date"]])
+        if name == "interact" and arguments["object_id"] == GIFT_ID:
             world["claims"].append(arguments["operation_id"])
+            pack[SEED] = 15
+            world["menu"] = "DialogueBox"
             path.write_text(json.dumps(world))
             os._exit(0)  # Commit the game effect, then drop the response and transport.
-        if name == "menu_choose":
-            world["menu_closed"] = True
-            path.write_text(json.dumps(world))
-            return {"status": "succeeded", "operation_id": arguments["operation_id"]}
-        world["seq"] += 1
+        if name in {"menu_choose", "menu_close", "farm_settle"}:
+            world["menu"] = None
+        elif name == "travel_to":
+            world["position"] = target
+        elif name in {"farm_till", "farm_plant", "farm_water", "farm_clear"}:
+            tile = next(tile for tile in world["fields"] if tile["x"] == target["x"] and tile["y"] == target["y"])
+            if name == "farm_till":
+                tile.update(has_hoe_dirt=True, watered=False)
+            elif name == "farm_plant":
+                assert pack[SEED] > 0 and tile["crop"] is None
+                pack[SEED] -= 1
+                tile["crop"] = {"crop_id": SEED, "dead": False}
+            elif name == "farm_water":
+                assert tile["watered"] is False
+                tile["watered"] = True
+            else:
+                assert tile["obstacle"] == "tree"
+                tile.update(obstacle=None, walkable=True)
+                pack[WOOD] = 52
+        elif name == "farm_craft":
+            assert arguments["recipe"] == "Chest" and pack[WOOD] >= 50
+            pack[WOOD] -= 50
+            pack[CHEST] = 1
+            result["after"] = {"recipe": "Chest", "cooking": False, "item_id": CHEST,
+                               "gained": 1, "consumed": {"388": 50}}
+        elif name == "chest_place":
+            assert pack[CHEST] == 1
+            pack[CHEST] = 0
+            world["chest"] = target
+        elif name == "interact":
+            assert target == world["chest"]
+            world["menu"] = "ItemGrabMenu"
+        elif name == "chest_transfer":
+            item, count = arguments["item_id"], arguments["quantity"]
+            source, destination = (pack, world["box"]) if arguments["direction"] == "deposit" else (world["box"], pack)
+            assert source[item] >= count
+            source[item] -= count
+            destination[item] = destination.get(item, 0) + count
+        elif name == "farm_sleep":
+            assert world["date"] == DAY_ONE and all(tile["watered"] for tile in world["fields"] if tile["crop"])
+            world.update(date=DAY_TWO, menu="ShippingMenu")
+            for tile in world["fields"]:
+                if tile["crop"]:
+                    tile["watered"] = False
+        else:
+            raise AssertionError(f"Unexpected tool {name}")
         path.write_text(json.dumps(world))
-        claimed = bool(world["claims"])
-        menu = claimed and not world.get("menu_closed")
-        return {"ok": True, "backend": "fake", "observation": {
-            "save_key": "fixture-save", "session_id": "fixture-session", "control_epoch": 0, "seq": world["seq"],
-            "game_date": "Spring 1, Year 1", "game_time": 600, "map_id": "FarmHouse",
-            "menu": "DialogueBox" if menu else None,
-            "menu_state": {"id": "intro", "kind": "dialogue", "options": [{"id": "continue", "available": True}]} if menu else None,
-            "player": {**target, "farmer_id": "fixture-farmer"}, "tiles": [{**target, "same_frame": True}],
-            "inventory": {"items": [{"item_id": "(O)472", "quantity": 15}] if claimed else []},
-            "interactions": [] if claimed else [{"id": gift_id, "kind": "starter_gift", "target": target,
-                                                 "available": True}],
-        }}
+        return result
 
     async with stdio_server() as (reader, writer):
         await server.run(reader, writer, server.create_initialization_options())

@@ -14,6 +14,8 @@ from stardew_agent.season_loop import PlannedAction, SeasonLoop
 
 
 DAY_ONE = "Spring 1, Year 1"
+DAY_TWO = "Spring 2, Year 1"
+SUMMER_ONE = "Summer 1, Year 1"
 
 
 def plan_for(source, metric, count):
@@ -39,7 +41,8 @@ def test_installed_run_uses_real_mcp_stdio(tmp_path):
     ], capture_output=True, text=True, check=True, timeout=30)
 
     report = json.loads(run.stdout)
-    assert report["execution"] == {"status": "completed", "game_date": DAY_ONE}
+    assert report["execution"] == {"status": "completed", "scope": "m1", "game_date": DAY_ONE}
+    assert report["season_completion"] == "not_evaluated"
     progress = report["progress"]
     assert progress["evidence_mode"] == "synthetic"
     assert progress["live_acceptance"] == "not_evaluated"
@@ -48,14 +51,43 @@ def test_installed_run_uses_real_mcp_stdio(tmp_path):
     assert progress["goals"][0]["evidence"]["evidence"]["metrics"] == {"parsnip_tiles_planted": 1}
 
 
-def test_run_resumes_durable_intent_without_second_input_or_claim(tmp_path, monkeypatch, capsys):
+def test_full_spring_plan_resumes_m1_without_losing_later_goals(tmp_path, monkeypatch, capsys):
     source = tmp_path / "strategy.txt"
-    source.write_text("春 1 只领取一次礼盒，再试着收一颗蓝莓。", encoding="utf-8")
+    source.write_text(
+        "第一年春 1 只领一次礼盒，播 15 格防风草并浇透。采木制箱、放置并存取一次，正常上床过夜。\n"
+        "春 2 给昨天的地浇一格，再读信领竹竿；春 4 之前买花椰菜、马铃薯和青豆种子。\n"
+        "春 13 买草莓，春末收两轮，夏 1 重载核对存档。每种作物留一份。\n",
+        encoding="utf-8",
+    )
     inputs = []
+    early = [
+        ("gift", DAY_ONE, "parsnip_seeds_claimed", 15),
+        ("plant", DAY_ONE, "parsnip_tiles_planted", 15),
+        ("water", DAY_ONE, "parsnip_tiles_watered", 15),
+        ("craft", DAY_ONE, "wood_chests_crafted", 1),
+        ("place", DAY_ONE, "wood_chests_placed", 1),
+        ("transfer", DAY_ONE, "chest_round_trips", 1),
+        ("sleep", DAY_TWO, "spring_2_reached", True),
+        ("next_water", DAY_TWO, "spring_2_parsnip_tiles_watered", 1),
+    ]
+    later = [
+        ("fish", DAY_TWO, "unsupported_bamboo_pole_received", True),
+        ("shop", "Spring 4, Year 1", "unsupported_spring_seed_purchase", True),
+        ("festival", "Spring 13, Year 1", "unsupported_strawberry_seeds_purchased", True),
+        ("harvest", "Spring 28, Year 1", "unsupported_strawberry_harvest_rounds", 2),
+        ("reload", SUMMER_ONE, "unsupported_summer_save_reloaded", True),
+    ]
 
     def infer(text, date):
         inputs.append(text)
-        return plan_for(text, "parsnip_seeds_claimed", 15)
+        return SeasonPlan.model_validate({
+            "source_text": text, "start_date": DAY_ONE, "end_date": SUMMER_ONE,
+            "constraints": ["每种作物留一份"], "unrecognized": [], "goals": [
+                {"id": name, "deadline": deadline, "priority": priority, "prerequisites": [], "alternatives": [],
+                 "success": [{"metric": metric, "operator": "eq", "value": value}]}
+                for priority, (name, deadline, metric, value) in enumerate(early + later, 1)
+            ],
+        })
 
     def parameters(backend, owner):
         assert backend == "fake" and owner is None
@@ -68,7 +100,9 @@ def test_run_resumes_durable_intent_without_second_input_or_claim(tmp_path, monk
     assert cli.main(["plan", str(source)]) == 0
     plan = tmp_path / "plan.json"
     plan.write_text(capsys.readouterr().out, encoding="utf-8")
-    args = ["run", "--backend", "fake", "--run-id", "gift", "--journal", str(tmp_path / "run.sqlite")]
+    document = json.loads(plan.read_text())
+    journal = tmp_path / "run.sqlite"
+    args = ["run", "--backend", "fake", "--run-id", "spring", "--journal", str(journal)]
 
     assert cli.main([*args, str(plan)]) == 3
     paused = json.loads(capsys.readouterr().out)
@@ -81,10 +115,21 @@ def test_run_resumes_durable_intent_without_second_input_or_claim(tmp_path, monk
     plan.unlink()
     assert cli.main(args) == 0
     resumed = json.loads(capsys.readouterr().out)
-    assert resumed["execution"]["status"] == "completed"
-    assert [goal["status"] for goal in resumed["progress"]["goals"]] == ["achieved", "unsupported"]
+    assert resumed["execution"] == {"status": "completed", "scope": "m1", "game_date": DAY_TWO}
+    assert resumed["season_completion"] == "not_evaluated"
+    assert resumed["progress"]["achieved"] == len(early)
+    assert [goal["status"] for goal in resumed["progress"]["goals"]] == ["achieved"] * len(early) + ["unsupported"] * len(later)
     assert resumed["progress"]["goals"][0]["evidence"]["operation_id"] == first_operation
-    assert json.loads(world.read_text())["claims"] == [first_operation]
+    assert [goal["deadline"] for goal in resumed["progress"]["goals"]] == [row[1] for row in early + later]
+    state = json.loads(world.read_text())
+    assert state["claims"] == [first_operation]
+    assert state["writes"].count(["farm_plant", DAY_ONE]) == 15
+    assert state["writes"].count(["farm_water", DAY_ONE]) == 15
+    assert state["writes"].count(["farm_water", DAY_TWO]) == 1
+    assert not any(tool == "shop_buy" for tool, _ in state["writes"])
+    rows = SeasonLoop(parameters, journal, run_id="spring").records()
+    assert rows[0]["evidence"]["goals"] == document
+    assert not any((row.get("metadata") or {}).get("purchase_round") for row in rows)
     assert inputs == [source.read_text(encoding="utf-8")]
 
 
