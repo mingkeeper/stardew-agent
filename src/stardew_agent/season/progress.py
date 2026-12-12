@@ -74,7 +74,7 @@ def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
         unsupported = [metric for metric in unsupported if metric != SPRING_FORAGING_METRIC]
     if any(goal.id == booking.goal_id for booking in plan.fishing_bookings):
         unsupported = [metric for metric in unsupported if metric != MOUNTAIN_FISH_METRIC]
-    if any(goal.id == booking.goal_id for booking in plan.fishing_income or ()):
+    if any(goal.id == booking.goal_id for booking in plan.authorized_fishing_income):
         unsupported = [metric for metric in unsupported if metric not in FISH_INCOME_METRICS]
     if plan.shopping is None or goal.id != plan.shopping.goal_id:
         return unsupported
@@ -105,7 +105,7 @@ def summarize_progress(
     story_records = []
     fishing_records = []
     bookings = plan.fishing_bookings
-    income_bookings = plan.fishing_income or ()
+    income_bookings = plan.authorized_fishing_income
     itinerary = plan.fishing_itinerary is not None
     mine_records = []
     daily_records = []
