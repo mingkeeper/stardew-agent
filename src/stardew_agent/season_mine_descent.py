@@ -7,11 +7,11 @@ from math import isfinite
 from .host_economy import _inventory, _mapping, _newer, _number, _purchase_space, _rows
 from .route_cost import Clearance, Point, compare_route, neighbors
 from .season_fishing import _clock_minutes
-from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, PlannedAction, SeasonPaused, tile_at
+from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, PlannedAction, SeasonLoop, SeasonPaused
+from .season_mine_descent_evidence import _INTERRUPTED, _MARKER, _NO_HIT, mine_hit_cancelled, scythe_proved
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
 from .season_mine_route import _point
 
-_MARKER = "mine_descent"
 _VALUABLE_NODES = _COPPER_NODES | _COAL_NODES | {
     f"(O){item}" for item in (2, 4, 6, 8, 10, 12, 14, 44, 46, 75, 76, 77, 95, 290, 764, 765)
 }
@@ -19,7 +19,7 @@ _VALUABLE_DROPS = frozenset(
     f"(O){item}" for item in (*range(60, 75, 2), 80, 82, 84, 86, 378, 380, 382, 384, 386, 535, 536, 537, 749)
 )
 _SEARCH_STONES = _MINE_STONES | {f"(O){item}" for item in (48, 50, 52, 54, 56, 58, 668, 670, 760, 762)}
-_VISIT_TOOLS = {"mine_node", "mine_pickup", "mine_reward", "mine_transition"}
+_VISIT_TOOLS = {"mine_node", "mine_pickup", "mine_reward", "mine_scythe", "mine_transition"}
 
 
 @dataclass(frozen=True)
@@ -105,9 +105,12 @@ def _choose(
                 and all(_distance(point, monster) > 2 for monster in monsters)}
     blocked = {point for point, row in tiles.items() if row.get("route_passable") is False
                and all(_distance(point, monster) > 2 for monster in monsters)}
-    wielding_blade = any(item.item_id.startswith("(W)") and item.quantity == 1 for item in inventory.items)
     weeds = {point for point in blocked if tiles[point].get("obstacle") == "weed"}
-    can_clear_weed = "farm_clear" in tools and wielding_blade
+    scythe = _mapping(mining.get("scythe"))
+    tool_id, slot, damage = scythe.get("item_id"), _number(scythe.get("slot")), _number(scythe.get("hit_damage"))
+    can_clear_weed = ("mine_scythe" in tools and slot is not None and damage
+                      and isinstance(tool_id, str) and any(item.item_id == tool_id and item.slot == slot and item.quantity == 1
+                                                            for item in inventory.items))
     pickaxe = _pickaxe(state)
     strikes, blockers = {}, {}
     for node in nodes:
@@ -120,11 +123,18 @@ def _choose(
         strikes[node["id"]] = (count, count * per_hit)
         if point in blocked and "mine_node" in tools and count <= min(hits_left, 12) and count * per_hit <= energy:
             blockers[point] = (_target_action("mine_node", node, visit, max_hits=count), Clearance(1.2 + .3 * (count - 1), count * per_hit))
-    for point in weeds:
-        target = {key: tiles[point][key] for key in ("map_id", "x", "y")}
-        blockers[point] = (PlannedAction(None, "farm_clear", {"target": target, "obstacle": "weed"}), Clearance(1.2, 0))
+    for weed in _rows(mining.get("weeds")) or ():
+        point = _point(_mapping(weed.get("target")), location)
+        if point not in blocked:
+            continue
+        weeds.add(point)
+        durability = _number(weed.get("remaining_durability"))
+        if (can_clear_weed and durability is not None and durability <= damage
+                and all(isinstance(weed.get(key), str) and weed[key] for key in ("id", "item_id"))):
+            action = _target_action("mine_scythe", weed, visit, tool_slot=slot, tool_item_id=tool_id)
+            blockers[point] = (action, Clearance(1.2, 0))
 
-    def route_for(action: PlannedAction, *, known_weeds: bool = can_clear_weed):
+    def route_for(action: PlannedAction, *, diagnostic_weeds: bool = False):
         target = _point(_mapping(action.arguments.get("target")), location)
         if target is None:
             return None
@@ -134,15 +144,16 @@ def _choose(
         elif action.tool == "mine_pickup":
             stands.add(target)
         walkable = passable if action.tool == "mine_pickup" else passable - {target}
-        clearances = {point: cost for point, (_, cost) in blockers.items()
-                      if point not in (start, target) and (known_weeds or point not in weeds)}
+        clearances = {point: cost for point, (_, cost) in blockers.items() if point not in (start, target)}
+        if diagnostic_weeds:
+            clearances.update({point: Clearance(1.2, 0) for point in weeds - {start, target}})
         comparison = compare_route(start, stands & (walkable | {start} | clearances.keys()), walkable,
                                    clearances, energy_budget=max(0, energy), allow_blocked_route=True)
         route = comparison.around or comparison.shortcut
         if route is None:
             return None
         if route.clears:
-            total_hits = sum(blockers[point][0].arguments.get("max_hits", 0) for point in route.clears)
+            total_hits = sum(blockers[point][0].arguments.get("max_hits", 0) for point in route.clears if point in blockers)
             if total_hits > hits_left or len(route.clears) >= budget:
                 return None
         return route
@@ -202,7 +213,7 @@ def _choose(
     if ladders:
         if action := select(ladders):
             return action
-        if not can_clear_weed and any(route_for(ladder, known_weeds=True) is not None for ladder in ladders):
+        if weeds - blockers.keys() and any(route_for(ladder, diagnostic_weeds=True) is not None for ladder in ladders):
             raise SeasonPaused("mine_descent_weed_clearance_unavailable")
         raise SeasonPaused("mine_descent_ladder_route_unverified")
     ordinary = [_target_action("mine_node", row, visit) for row in nodes if row.get("item_id") in _SEARCH_STONES
@@ -241,6 +252,8 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
     actions = hits = 0
     receipts = {row["operation_id"]: row["evidence"].get("receipt") for row in records if row["status"] == "receipt"}
     settled = {row["operation_id"]: row["evidence"]["after"] for row in records if row["status"] in COMPLETED_ACTION_STATUSES}
+    no_hit = {row["operation_id"]: row["evidence"]["after"] for row in records
+              if row["status"] == "deferred" and row["evidence"].get("reason") == _NO_HIT}
     for intent in records:
         if intent["status"] != "intent" or _MARKER not in intent["metadata"]:
             continue
@@ -248,14 +261,21 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
         proof, after = _mapping(receipts.get(operation)), settled.get(operation)
         if intent["metadata"][_MARKER] != terms:
             raise SeasonPaused("mine_descent_limits_changed")
-        if proof.get("reason") == "mine_survival_interrupted":
-            raise SeasonPaused("mine_survival_interrupted")
+        tool, args, before = (intent["evidence"][key] for key in ("tool", "arguments", "before"))
+        origin = _site(before)
+        if (origin != expected if expected is not None else origin[0] != terms["limits"]["start_floor"]):
+            raise SeasonPaused("mine_descent_evidence_mismatch")
+        if proof.get("reason") == _INTERRUPTED:
+            resumed = no_hit.get(operation)
+            if tool != "mine_node" or resumed is None or not mine_hit_cancelled(before, resumed, args, proof):
+                raise SeasonPaused(_INTERRUPTED)
+            actions += 1
+            expected = origin
+            continue
         if after is None or not proof:
             raise SeasonPaused("mine_descent_operation_unverified")
-        tool, args, before = (intent["evidence"][key] for key in ("tool", "arguments", "before"))
-        origin, destination = _site(before), _site(after)
-        if (not _newer(before, after) or any(proof.get(key) != args[key] for key in ("operation_id", "session_id", "control_epoch"))
-                or (origin != expected if expected is not None else origin[0] != terms["limits"]["start_floor"])):
+        destination = _site(after)
+        if not _newer(before, after) or any(proof.get(key) != args[key] for key in ("operation_id", "session_id", "control_epoch")):
             raise SeasonPaused("mine_descent_evidence_mismatch")
         if tool == "mine_transition":
             landed = _mapping(proof.get("after"))
@@ -270,10 +290,8 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
             hits += count
             if tool == "mine_node" and proof.get("status") == "succeeded":
                 tried.add((origin[1], args["target_id"]))
-        elif tool == "farm_clear":
-            if (proof.get("status") != "succeeded" or _mapping(proof.get("after")).get("cleared") is not True
-                    or tile_at(before, args["target"]).get("obstacle") != "weed"
-                    or tile_at(after, args["target"]).get("obstacle") == "weed"):
+        elif tool == "mine_scythe":
+            if not scythe_proved(before, after, args, proof):
                 raise SeasonPaused("mine_descent_clearance_unverified")
         elif tool != "mine_reward" or not _prove_reward(before, after, args, proof):
             raise SeasonPaused("mine_descent_reward_unverified")
@@ -287,7 +305,7 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
 def make_mine_descent_policy(
     call_tool: CallTool, limits: MineDescentLimits, *, tools: frozenset[str] = frozenset(_VISIT_TOOLS),
 ) -> tuple[Decide, CallTool]:
-    """Supply these callbacks to one SeasonLoop, retaining its journal across restarts."""
+    """Supply these callbacks to MineDescentLoop, retaining its journal across restarts."""
     if (not 1 <= limits.start_floor <= limits.finish_floor <= 120 or _clock_minutes(limits.finish_by) is None
             or not 1 <= limits.max_actions <= 192 or limits.max_hits < 0 or limits.min_health < 1 or limits.stamina_reserve < 0):
         raise ValueError("invalid mine descent limits")
@@ -339,3 +357,29 @@ def make_mine_descent_policy(
         return response
 
     return decide, call
+
+
+class MineDescentLoop(SeasonLoop):
+    """Verify native mine outcomes without changing common SeasonLoop behavior."""
+
+    async def _finish_intent(self, records, intent, state, receipt, *, resume):
+        details = intent["evidence"]
+        tool, args, before = (details[key] for key in ("tool", "arguments", "before"))
+        if _MARKER not in intent["metadata"]:
+            return await super()._finish_intent(records, intent, state, receipt, resume=resume)
+        if receipt and receipt.get("reason") == _INTERRUPTED:
+            if not resume or tool != "mine_node":
+                raise SeasonPaused(_INTERRUPTED)
+            self._guard(before, state, resume=True)
+            if not mine_hit_cancelled(before, state, args, receipt):
+                raise SeasonPaused(_INTERRUPTED)
+            self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=_NO_HIT)
+            return state
+        if tool == "mine_scythe":
+            self._guard(before, state, resume=resume)
+            state = await self._targeted(state, [args["target"]])
+            if receipt is None or not scythe_proved(before, state, args, receipt):
+                raise SeasonPaused("mine_descent_clearance_unverified")
+            self._append(records, state, "observed", intent=intent, after=state, tool=tool, verified_by="observation")
+            return state
+        return await super()._finish_intent(records, intent, state, receipt, resume=resume)

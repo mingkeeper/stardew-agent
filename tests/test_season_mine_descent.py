@@ -6,14 +6,14 @@ from dataclasses import replace
 import pytest
 
 from stardew_agent.route_cost import Clearance, compare_route, neighbors
-from stardew_agent.season_loop import SeasonLoop
-from stardew_agent.season_mine_descent import MineDescentLimits, make_mine_descent_policy
+from stardew_agent.season_mine_descent import MineDescentLimits, MineDescentLoop, make_mine_descent_policy
+from stardew_agent.season_mine_descent_evidence import mine_hit_cancelled
 
 from test_mcp_server import anyio_backend
 from test_season_loop import GOALS, World
 
 LIMITS = MineDescentLimits(80, 85, 2400, 26, 14, 35, 10)
-TOOLS = frozenset({"mine_node", "mine_pickup", "mine_transition", "mine_reward", "farm_clear"})
+TOOLS = frozenset({"mine_node", "mine_pickup", "mine_transition", "mine_reward", "mine_scythe"})
 
 
 # Same-frame route plane from the 20x20 floor 81 observation. No save, farmer,
@@ -71,13 +71,14 @@ class DescentWorld(World):
         super().__init__()
         self.writes = []
         self.state["player"].update(energy=270, health=100)
-        self.state["inventory"]["items"] = [stack("(T)SteelPickaxe", slot=0), stack("(W)4", slot=1)]
+        self.state["inventory"]["items"] = [stack("(T)SteelPickaxe", slot=0), stack("(W)4", slot=1), stack("(W)47", slot=2)]
         self.state["social"] = {"event_state": {"active": False, "controllable": True}}
         self.state["mine_survival"] = {"enabled": True, "state": "watching", "remaining_ms": 60000}
         self.break_on = None
         self.lose_observation = False
         self.respond_on_83 = False
         self.interrupt_hit = False
+        self.blocked_after_sweep = False
         self.omit_reward_item = False
         self.reenter(80)
 
@@ -87,7 +88,8 @@ class DescentWorld(World):
         self.state.update(map_id=origin["map_id"], pickups=[], tiles=[terrain(floor, x, 0, ".") for x in range(7)])
         self.state["mining"] = {"floor": floor, "visit_id": f"visit-{floor}", "monsters": [], "nodes": [],
                                 "pickaxe": {"slot": 0, "item_id": "(T)SteelPickaxe", "hit_damage": 3,
-                                            "stamina_per_hit_upper_bound": 2}, "transitions": [], "rewards": []}
+                                            "stamina_per_hit_upper_bound": 2}, "transitions": [], "rewards": [], "weeds": [],
+                                "scythe": {"slot": 2, "item_id": "(W)47", "hit_damage": 2}}
         if floor < 85 and floor != 82:
             self.ladder()
         if floor == 80:
@@ -100,6 +102,7 @@ class DescentWorld(World):
             self.node("unneeded", "(O)760", 5, 3)
         if floor == 81:
             self.state["tiles"][3] = terrain(floor, 3, 0, "w")
+            self.weed(3, 0)
         if floor == 82:
             self.node("nearest", "(O)762", 1, 3)
             self.node("farther", "(O)38", 4, 3)
@@ -115,6 +118,11 @@ class DescentWorld(World):
         floor = self.state["mining"]["floor"]
         self.state["mining"]["nodes"].append({"id": name, "item_id": item, "target": tile(floor, x, 1),
                                              "remaining_durability": durability})
+
+    def weed(self, x, y):
+        mine = self.state["mining"]
+        mine["weeds"].append({"id": f"weed-{x}-{y}", "item_id": "(O)674", "target": tile(mine["floor"], x, y),
+                              "remaining_durability": 1})
 
     def gain(self, item, count):
         items = self.state["inventory"]["items"]
@@ -138,13 +146,29 @@ class DescentWorld(World):
         ticket.update(status="succeeded", before=before)
         if tool == "mine_transition":
             assert args["visit_id"] == visit and args["destination_level"] == floor + 1
-            assert all(row.get("obstacle") != "weed" for row in state["tiles"])
+            if floor == 81:
+                points = {(row["x"], row["y"]) for row in state["tiles"] if row["route_passable"]}
+                player = state["player"]
+                assert compare_route((player["x"], player["y"]), set(neighbors((args["target"]["x"], args["target"]["y"]))),
+                                     points, {}, energy_budget=0).around is not None
             self.reenter(floor + 1)
             ticket.update(reason="mine_arrived", after={"floor": floor + 1, "visit_id": f"visit-{floor + 1}"})
-        elif tool == "farm_clear":
-            assert args["obstacle"] == "weed"
-            state["tiles"][3] = terrain(floor, 3, 0, ".")
-            ticket.update(reason="completed", after={"cleared": True})
+        elif tool == "mine_scythe":
+            assert args["tool_slot"] == 2 and args["tool_item_id"] == "(W)47" and args["visit_id"] == visit
+            weed = next(row for row in mine["weeds"] if row["id"] == args["target_id"] and row["target"] == args["target"])
+            x, y = weed["target"]["x"], weed["target"]["y"]
+            swept = [weed["target"], tile(floor, x + 1, y)]
+            cleared = [row for row in mine["weeds"] if row["target"] in swept]
+            mine["weeds"] = [row for row in mine["weeds"] if row not in cleared]
+            places = [row["target"] for row in cleared]
+            for row in state["tiles"]:
+                target = {axis: row[axis] for axis in ("map_id", "x", "y")}
+                if target in places:
+                    row.update(obstacle=None, route_passable=not self.blocked_after_sweep)
+            ticket.update(reason="weed_cleared", after={
+                **before, "tool_slot": 2, "tool_item_id": "(W)47", "target_cleared": True, "swings": 1, "swept_tiles": swept,
+                "cleared": places, "changed_tiles": places, "outside_target": [point for point in places if point != weed["target"]],
+            })
         elif tool == "mine_reward":
             reward = next(row for row in mine["rewards"] if row["id"] == args["target_id"] and row["state"] == "available")
             assert args["target"] == reward["target"] and args["visit_id"] == visit
@@ -158,9 +182,12 @@ class DescentWorld(World):
             rows = mine["nodes"] if tool == "mine_node" else state["pickups"]
             source = next(row for row in rows if row["id"] == args["target_id"])
             if self.interrupt_hit and tool == "mine_node":
+                status = self.interrupt_hit if isinstance(self.interrupt_hit, str) else "unknown"
+                self.interrupt_hit = False
+                proof = {**before, "hits": 0, "node_present": True, "picked_up": [], "pickup_batches": [], "inventory_gains": []}
                 state["control_epoch"] += 1
-                state["mine_survival"]["state"] = "responding"
-                return {**ticket, "status": "unknown", "reason": "mine_survival_interrupted"}
+                state["mine_survival"].update(state="responding", interrupted_operation_id=args["operation_id"])
+                return {**ticket, "status": status, "reason": "mine_survival_interrupted", "before": proof, "after": proof}
             rows.remove(source)
             gains = []
             if tool == "mine_pickup" or source["id"] == "gold":
@@ -188,7 +215,7 @@ class DescentWorld(World):
 
 def host(world, journal, limits=LIMITS, tools=TOOLS):
     decide, call = make_mine_descent_policy(world.call, limits, tools=tools)
-    return SeasonLoop(call, journal, run_id="descent", decide=decide, observe_interval=0)
+    return MineDescentLoop(call, journal, run_id="descent", decide=decide, observe_interval=0)
 
 
 @pytest.mark.anyio
@@ -202,7 +229,7 @@ async def test_80_to_85_prioritizes_loot_and_refreshes_after_every_action(tmp_pa
     assert world.state["mining"]["floor"] == 85
     assert [(floor, tool) for floor, tool, _ in world.writes] == [
         (80, "mine_reward"), (80, "mine_reward"), (80, "mine_pickup"), (80, "mine_node"),
-        (80, "mine_transition"), (81, "farm_clear"), (81, "mine_transition"), (82, "mine_node"),
+        (80, "mine_transition"), (81, "mine_scythe"), (81, "mine_transition"), (82, "mine_node"),
         (82, "mine_transition"), (83, "mine_transition"), (84, "mine_transition"),
     ]
     assert [args["target_id"] for _, tool, args in world.writes if tool == "mine_node"] == ["gold", "nearest"]
@@ -214,22 +241,75 @@ async def test_80_to_85_prioritizes_loot_and_refreshes_after_every_action(tmp_pa
 
 
 @pytest.mark.anyio
-async def test_observed_floor_81_never_sends_a_ladder_attempt_without_weed_capability(tmp_path):
+@pytest.mark.parametrize("missing", ["tool", "scythe", "same_slot", "native_source", "damage"])
+async def test_observed_floor_81_never_sends_a_ladder_attempt_without_weed_capability(tmp_path, missing):
+    world = replay_floor_81()
+    tools = TOOLS
+    if missing == "tool":
+        tools -= {"mine_scythe"}
+    elif missing == "scythe":
+        world.state["mining"].pop("scythe")
+    elif missing == "same_slot":
+        world.state["mining"]["scythe"]["slot"] = 1  # Observed sword is not the scythe.
+    elif missing == "native_source":
+        world.state["mining"].pop("weeds")
+    else:
+        for weed in world.state["mining"]["weeds"]:
+            weed.pop("remaining_durability")
+    journal, limits = tmp_path / "blocked.sqlite", replace(LIMITS, start_floor=81)
+    for _ in range(2):
+        result = await host(world, journal, limits, tools).run(GOALS)
+        assert result["reason"] == "mine_descent_weed_clearance_unavailable"
+    assert not world.writes
+
+
+def replay_floor_81():
     world = DescentWorld()
     world.reenter(81)
     world.state["player"].update(tile(81, 10, 4))
     world.state["tiles"] = [terrain(81, x, y, kind) for y, row in enumerate(FLOOR_81) for x, kind in enumerate(row)]
+    world.state["mining"]["weeds"] = []
     for y, row in enumerate(FLOOR_81):
         for x, kind in enumerate(row):
             if kind == "n":
                 world.state["mining"]["nodes"].append({"id": f"node-{x}-{y}", "item_id": "(O)760",
                                                           "target": tile(81, x, y), "remaining_durability": 4})
+            if kind == "w":
+                world.weed(x, y)
     world.state["mining"]["transitions"][0]["target"] = tile(81, 17, 14)
-    journal, limits = tmp_path / "blocked.sqlite", replace(LIMITS, start_floor=81)
+    return world
+
+
+@pytest.mark.anyio
+async def test_floor_81_rechecks_original_geometry_after_each_native_sweep(tmp_path):
+    world = replay_floor_81()
+    journal, limits = tmp_path / "clearance.sqlite", replace(LIMITS, start_floor=81, finish_floor=82)
+    assert (await host(world, journal, limits).run(GOALS))["status"] == "completed"
+    assert world.writes[-1][1] == "mine_transition"
+    assert {tool for _, tool, _ in world.writes[:-1]} == {"mine_scythe"}
+    assert len({args["target_id"] for _, _, args in world.writes}) == len(world.writes)
+    rows = host(world, journal, limits).records()
+    intents = [row for row in rows if row["status"] == "intent"]
+    for prior, later in zip(intents, intents[1:]):
+        proof = next(row for row in rows if row["status"] == "observed" and row["operation_id"] == prior["operation_id"])
+        assert proof["evidence"]["after"]["seq"] <= later["evidence"]["before"]["seq"]
+
+
+@pytest.mark.anyio
+async def test_sweep_can_clear_the_source_without_proving_the_ladder_route(tmp_path):
+    world = DescentWorld()
+    world.reenter(81)
+    world.blocked_after_sweep = True
+    world.state["tiles"][4] = terrain(81, 4, 0, "w")
+    world.weed(4, 0)
+    journal, limits = tmp_path / "blocked-after.sqlite", replace(LIMITS, start_floor=81, finish_floor=82)
     for _ in range(2):
-        result = await host(world, journal, limits, TOOLS - {"farm_clear"}).run(GOALS)
-        assert result["reason"] == "mine_descent_weed_clearance_unavailable"
-    assert not world.writes
+        result = await host(world, journal, limits).run(GOALS)
+        assert result["reason"] == "mine_descent_ladder_route_unverified"
+    assert [tool for _, tool, _ in world.writes] == ["mine_scythe"]
+    rows = host(world, journal, limits).records()
+    sweep = next(row["evidence"]["receipt"]["after"] for row in rows if row["status"] == "receipt")
+    assert sweep["outside_target"] == [tile(81, 4, 0)]
 
 
 @pytest.mark.anyio
@@ -277,6 +357,73 @@ async def test_unknown_effect_after_risk_interruption_is_never_replayed(tmp_path
     assert result["status"] == "paused" and result["operation_id"] == first["operation_id"] and len(world.writes) == count
 
 
+@pytest.mark.parametrize("change", [None, "pre_tick", "node_not_bound", "unknown", "inventory", "hit",
+                                    "durability", "epoch", "visit", "session", "target"])
+def test_floor_82_native_snapshots_distinguish_unknown_from_proven_cancellation(change):
+    # Anonymized line 109 and surrounding observations. Only the asserted fields are retained.
+    world = DescentWorld()
+    world.reenter(82)
+    world.state["mining"]["nodes"] = []
+    world.node("gold", "(O)764", 25, 8)
+    before = deepcopy(world.state)
+    target = tile(82, 25, 21)
+    before["mining"]["nodes"][0]["target"] = target
+    before["player"].update(tile(82, 12, 19), energy=246)
+    before.update(seq=98, control_epoch=3)
+    current = deepcopy(before)
+    current.update(seq=99, control_epoch=7)
+    current["player"].update(tile(82, 24, 23))
+    current["mine_survival"]["interrupted_operation_id"] = None
+    args = {"operation_id": "original", "session_id": before["session_id"], "control_epoch": 3, "visit_id": "visit-82",
+            "target_id": "gold", "target": target, "max_hits": 6}
+    native = {"floor": 82, "visit_id": "visit-82", "target_id": "gold", "node_present": True,
+              "hits": 0, "picked_up": [], "pickup_batches": [], "inventory_gains": []}
+    receipt = {**args, "status": "cancelled", "reason": "mine_survival_interrupted", "before": native, "after": dict(native)}
+    if change == "pre_tick":
+        receipt.update(before=None, after=None)
+    if change == "node_not_bound":
+        receipt["before"]["node_present"] = None
+    if change in {"unknown", "inventory"}:
+        current["inventory"]["items"].append(stack("(O)766", slot=8))
+    if change == "unknown":
+        receipt["status"] = "unknown"
+    if change == "hit":
+        receipt["after"]["hits"] = 1
+    if change == "durability":
+        current["mining"]["nodes"][0]["remaining_durability"] = 7
+    if change == "epoch":
+        current["control_epoch"] = 3
+    if change == "visit":
+        current["mining"]["visit_id"] = "later-visit"
+    if change == "session":
+        current["session_id"] = "later-session"
+    if change == "target":
+        receipt["after"]["target_id"] = "other-node"
+    assert mine_hit_cancelled(before, current, args, receipt) is (change in {None, "pre_tick", "node_not_bound"})
+
+
+@pytest.mark.anyio
+async def test_verified_no_hit_replans_after_resuming_with_new_epoch(tmp_path):
+    world = DescentWorld()
+    world.reenter(82)
+    world.interrupt_hit = "cancelled"
+    limits = replace(LIMITS, start_floor=82, finish_floor=83, max_actions=4, max_hits=1)
+    journal = tmp_path / "replan.sqlite"
+    first = await host(world, journal, limits).run(GOALS)
+    assert first["reason"] == "mine_survival_interrupted"
+    assert (await host(world, journal, limits).run(GOALS, resume_control=True))["reason"] == "mine_survival_interrupted"
+    world.state["control_epoch"] = 7
+    world.state["mine_survival"]["state"] = "watching"
+    world.state["pickups"].append(stack("(O)384", id="a" * 32, target=tile(82, 2, 1), mine_level=82, chunk_count=1))
+    assert (await host(world, journal, limits).run(GOALS, resume_control=True))["status"] == "completed"
+    assert [tool for _, tool, _ in world.writes] == ["mine_node", "mine_pickup", "mine_node", "mine_transition"]
+    assert sum(args["operation_id"] == first["operation_id"] for _, _, args in world.writes) == 1
+    assert all(args["control_epoch"] == 7 for _, _, args in world.writes[1:])
+    assert [row["status"] for row in host(world, journal, limits).records() if row["operation_id"] == first["operation_id"]] == [
+        "intent", "receipt", "paused", "paused", "deferred", "resumed",
+    ]
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(("protection", "reward", "reason"), [
     ({"enabled": False}, True, "mine_survival_required"),
@@ -297,7 +444,7 @@ async def test_live_shaped_observation_fails_closed_without_protection_or_reward
         return {**await world.call(tool, args), "backend": "live", "capabilities": {"bridge_build": "synthetic-fixture"}}
 
     decide, fence = make_mine_descent_policy(simulated_live, LIMITS, tools=TOOLS)
-    loop = SeasonLoop(fence, tmp_path / "lease.sqlite", run_id="lease", decide=decide, observe_interval=0, mode="live")
+    loop = MineDescentLoop(fence, tmp_path / "lease.sqlite", run_id="lease", decide=decide, observe_interval=0, mode="live")
     assert (await loop.run(GOALS))["reason"] == reason
     assert not world.writes
 
