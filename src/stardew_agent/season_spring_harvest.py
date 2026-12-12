@@ -4,7 +4,8 @@ from .host_economy import _mapping, _newer
 from .season_loop import Data, PlannedAction, _equivalent_item, quantity, tile_at
 
 
-_CROPS = {"(O)473": "(O)188", "(O)474": "(O)190", "(O)475": "(O)192"}
+_CROPS = {"(O)473": "(O)188", "(O)474": "(O)190", "(O)475": "(O)192", "(O)745": "(O)400"}
+_REGROWING = {"(O)473", "(O)745"}
 MARKER = "spring_crop_harvest"
 
 
@@ -35,7 +36,7 @@ def spring_crop_harvest_evidence(intent: Data, after: Data) -> Data | None:
     after_tile = tile_at(after, target)
     crop = _mapping(after_tile.get("crop"))
     harvested = (_equivalent_item(crop.get("crop_id"), seed) and crop.get("dead") is False
-                 and crop.get("fully_grown") is False) if seed == "(O)473" else (
+                 and crop.get("fully_grown") is False) if seed in _REGROWING else (
                     "crop" in after_tile and after_tile["crop"] is None
                  )
     if after_tile.get("in_bounds") is not True or not harvested:
