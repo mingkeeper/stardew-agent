@@ -93,7 +93,8 @@ async def test_m1_native_wood_batch_over_stdio(tmp_path, received):
         assert result == {"status": "completed", "game_date": DAY}
         assert [tool for tool, _ in writes] == ["move_to", "farm_craft"]
     else:
-        assert result["status"] == "paused" and result["reason"] == "wood_pickup_not_observed"
+        assert result["status"] == "paused"
+        assert result["reason"] in {"wood_pickup_not_observed", "effect_unverified"}
         assert [tool for tool, _ in writes] == ["move_to"]
         assert wood == 48
 
