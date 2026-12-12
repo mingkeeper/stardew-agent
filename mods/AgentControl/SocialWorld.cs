@@ -19,6 +19,7 @@ internal static class SocialWorld
     private const string CenterIntroEvent = "611439";
     private const string JunimoScrollSeen = "seenJunimoNote";
     private const string WizardLetter = "wizardJunimoNote";
+    private const string WizardIntroEvent = "112";
     private const string WillyIntroMail = "spring_2_1";
     private const string WillyIntroEvent = "739330";
     internal static bool Joja => Game1.MasterPlayer.hasOrWillReceiveMail("JojaMember");
@@ -202,6 +203,8 @@ internal static class SocialWorld
                 community_center_town_raining = townRaining,
                 community_center_scroll_seen = player.mailReceived.Contains(JunimoScrollSeen),
                 community_center_wizard_letter = WizardLetterStatus(player.mailReceived, player.mailbox, player.mailForTomorrow),
+                community_center_wizard_intro_seen = player.eventsSeen.Contains(WizardIntroEvent),
+                community_center_scroll_deciphered = player.hasOrWillReceiveMail("canReadJunimoText"),
                 willy_intro_mail_received = Game1.MasterPlayer.mailReceived.Contains(WillyIntroMail)
                     || player.mailReceived.Contains(WillyIntroMail),
                 willy_intro_seen = player.eventsSeen.Contains(WillyIntroEvent)
