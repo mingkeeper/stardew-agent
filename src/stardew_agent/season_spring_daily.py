@@ -4,7 +4,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 
 from .host_economy import _mapping
-from .season.contracts import SeasonPlan
+from .season.contracts import SPRING_13, SeasonPlan
 from .season.progress import summarize_progress
 from .season.story_permissions import _ACHIEVED, _RESOLVED
 from .season_community_center_defer import (
@@ -15,13 +15,13 @@ from .season_loop import Data, Decide, PlannedAction, ReadTool, SeasonPaused, da
 
 
 _FIRST = day_index("Spring 6, Year 1")
-_LAST = day_index("Spring 12, Year 1")
+_LAST = day_index(SPRING_13)
 _NIGHT = "spring_daily_night"
 _RETURN = "spring_daily_return"
 _STORY_RETURN = "spring_daily_story_return"
 
 
-def _require_due_work(state: Data, plan: SeasonPlan, records: list[Data]) -> None:
+def _require_due_work(state: Data, plan: SeasonPlan, records: list[Data], *, active_goal_id: str | None = None) -> None:
     run_id = records[0].get("run_id") if records and records[0]["status"] == "started" else None
     save_id, farmer = state["save_key"], state["player"]["farmer_id"]
     if not run_id or any((row.get("run_id"), row.get("save_id"), row.get("farmer_id")) != (run_id, save_id, farmer)
@@ -42,7 +42,8 @@ def _require_due_work(state: Data, plan: SeasonPlan, records: list[Data]) -> Non
     today = day_index(state["game_date"])
     progress = summarize_progress(plan, records, run_id=run_id, save_id=save_id, farmer_id=farmer,
                                   game_date=state["game_date"])
-    if any(goal["status"] not in _ACHIEVED and (goal["deadline"] is None or day_index(goal["deadline"]) <= today)
+    if any((active_goal_id is None or goal["id"] != active_goal_id) and goal["status"] not in _ACHIEVED
+           and (goal["deadline"] is None or day_index(goal["deadline"]) <= today)
            for goal in progress["goals"]):
         raise SeasonPaused("spring_daily_work_pending")
     outings = progress.get("fishing_itinerary", [progress["fishing"]] if "fishing" in progress else [])
@@ -70,7 +71,7 @@ def make_spring_daily_decider(
     if not days:
         return earlier
     if max(days) > _LAST or set(days) != set(range(_FIRST, max(days) + 1)):
-        raise ValueError("春季日程须从第一年春六起连续安排，最晚到春十二")
+        raise ValueError("春季日程须从第一年春六起连续安排，最晚到春十三")
 
     async def decide(state: Data, plan: SeasonPlan, records: list[Data], read: ReadTool) -> PlannedAction | None:
         today = day_index(state["game_date"])
@@ -81,10 +82,11 @@ def make_spring_daily_decider(
                 raise SeasonPaused("spring_daily_handoff_unreached")
             return action
         end = day_index(through)
-        if today > end or plan.start_date is not None and today < day_index(plan.start_date):
+        festival_today = plan.spring13_festival is not None and today == day_index(SPRING_13)
+        if today > end and not festival_today or plan.start_date is not None and today < day_index(plan.start_date):
             raise SeasonPaused("spring_daily_outside_plan")
         if today >= _FIRST:
-            if today not in days:
+            if today not in days or today == day_index(SPRING_13) and not festival_today:
                 raise SeasonPaused("spring_daily_unscheduled")
             night = _night_checkpoint(state, records, _NIGHT)
             story_night = story_pending is not None and any(
@@ -110,6 +112,12 @@ def make_spring_daily_decider(
                 shipping = await _shipping_details(state, read)
                 if _mapping(shipping.get("data")).get("pending_settlement") is not False or shipping.get("menu_id") is not None:
                     raise SeasonPaused("spring_daily_settlement_unverified")
+            if festival_today:
+                _require_due_work(state, plan, records, active_goal_id=plan.spring13_festival.goal_id)
+                action = await days[today](state, plan, records, read)
+                if action is not None and action.tool in {"farm_sleep", "farm_settle"}:
+                    raise SeasonPaused("spring_daily_unexpected_night_action")
+                return action
 
         returning = _night_checkpoint(state, records, _RETURN)
         if returning is None:
@@ -149,7 +157,8 @@ def make_spring_daily_decider(
             raise SeasonPaused("spring_daily_return_unverified")
 
         _require_due_work(state, plan, records)
-        if today == end:
+        festival_tomorrow = plan.spring13_festival is not None and today + 1 == day_index(SPRING_13)
+        if today == end and not festival_tomorrow:
             return None
         if today + 1 not in days:
             raise SeasonPaused("spring_daily_unscheduled")

@@ -34,6 +34,7 @@ class Spring5:
         self.world = world
         self.path = path
         self.daily = daily
+        self.last_day = 12
         if "elapsed" not in world:
             world.update(elapsed=0, story_seen=False, mine_seen=False, event=None)
             world["fields"].extend({**FARM, "x": x, "y": y, "in_bounds": True, "same_frame": True,
@@ -41,7 +42,7 @@ class Spring5:
                                     "crop": None, "watered": None}
                                    for y in (1, 3, 4) for x in range(1, 19))
 
-    def observe(self, state):
+    def observe(self, state, targets=()):
         world = self.world
         if world.pop("disconnect_next_observe", False):
             self.path.write_text(json.dumps(world), encoding="utf-8")
@@ -103,7 +104,7 @@ class Spring5:
         return {"status": "succeeded", "operation_id": args["operation_id"], "session_id": args["session_id"],
                 "control_epoch": args["control_epoch"], **values}
 
-    def call(self, tool, args):
+    async def call(self, tool, args):
         world = self.world
         pack = world["pack"]
         target = args.get("target")
@@ -134,7 +135,7 @@ class Spring5:
             return self.effect(tool, args, reason="arrived", target=target, position=target)
         if self.daily and day >= 5 and tool == "farm_sleep":
             assert world["position"]["map_id"] == "FarmHouse" and target == HOUSE and args["day"] == day - 1
-            assert world["menu"] is None and day < 12
+            assert world["menu"] is None and day < self.last_day
             world["writes"].append([tool, world["date"]])
             world.update(date=f"Spring {day + 1}, Year 1", menu="ShippingMenu", water=40)
             for tile in world["fields"]:

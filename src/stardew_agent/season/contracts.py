@@ -11,6 +11,9 @@ from ..host_economy import _SPRING_SEEDS as SPRING_SHOPPING_SEEDS
 
 MOUNTAIN_FISH_METRIC = "mountain_lake_fish_caught"
 SPRING_5 = "Spring 5, Year 1"
+SPRING_12 = "Spring 12, Year 1"
+SPRING_13 = "Spring 13, Year 1"
+SPRING_13_STRAWBERRY_METRIC = "spring13_strawberries_planted_and_watered"
 PURCHASED_CROPS_METRIC = "purchased_spring_crops_planted_and_watered"
 SPRING_5_HARVEST_METRIC = "spring_5_original_parsnips_harvested"
 MINE_METRIC = "mine_first_floor_entered"
@@ -147,6 +150,16 @@ class SpringShopping(BaseModel):
         return targets
 
 
+class Spring13Festival(BaseModel):
+    """Explicit authorization for one budgeted Egg Festival outing."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    goal_id: Identifier
+    budget: Annotated[int, Field(gt=0)]
+    reserve_gold: Annotated[int, Field(ge=0)]
+
+
 class InferredSeasonPlan(BaseModel):
     """客户推理返回的字段，原文由调用方附加。"""
 
@@ -162,6 +175,7 @@ class InferredSeasonPlan(BaseModel):
     fishing_itinerary: Annotated[list[MountainFishing], Field(min_length=2, max_length=3)] | None = None
     mining: MiningOuting | None = None
     spring_daily_until: str | None = None
+    spring13_festival: Spring13Festival | None = None
 
     @property
     def mining_targets(self) -> dict[str, int]:
@@ -199,6 +213,8 @@ class InferredSeasonPlan(BaseModel):
             document.pop("mining", None)
         if self.spring_daily_until is None:
             document.pop("spring_daily_until", None)
+        if self.spring13_festival is None:
+            document.pop("spring13_festival", None)
         return document
 
     @model_validator(mode="after")
@@ -221,6 +237,13 @@ class InferredSeasonPlan(BaseModel):
                 raise ValueError(f"目标 {goal.id} 的截止日期超出计划范围")
         if not self.goals and not self.unrecognized:
             raise ValueError("没有目标时须保留无法解析的内容")
+        if self.spring13_festival is not None:
+            goal = next((goal for goal in self.goals if goal.id == self.spring13_festival.goal_id), None)
+            if (self.spring_daily_until != SPRING_12 or end and end < (1, 0, 13)
+                    or goal is None or goal.deadline != SPRING_13 or len(goal.success) != 1
+                    or goal.success[0].metric != SPRING_13_STRAWBERRY_METRIC or goal.success[0].operator != "eq"
+                    or goal.success[0].value is not True):
+                raise ValueError("春十三节日须明确春十二日程、春十三独立播浇目标及资金界限")
         deadline = self.shopping_deadline
         if self.shopping is not None and (deadline is None or date_order(deadline)[1] != _SEASONS.index("Spring")):
             raise ValueError("采购目标须引用具有明确春季期限的目标 ID")

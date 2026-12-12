@@ -6,7 +6,8 @@ from typing import Any
 from ..season_mine_outing import mine_outing_progress
 from .community_center_progress import COMMUNITY_METRICS, community_center_evidence, community_center_goal
 from .contracts import (
-    MINE_MATERIAL_METRICS, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, SPRING_5_HARVEST_METRIC, SeasonGoal, SeasonPlan, date_order,
+    MINE_MATERIAL_METRICS, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, SPRING_5_HARVEST_METRIC, SPRING_13_STRAWBERRY_METRIC,
+    SeasonGoal, SeasonPlan, date_order,
     purchased_crops_check, spring5_harvest_check,
 )
 from .fishing_progress import fishing_progress
@@ -14,6 +15,7 @@ from .harvest_progress import spring5_harvest_evidence
 from .mine_progress import MINE_METRIC, first_mine_evidence, first_mine_goal
 from .purchased_crop_progress import purchased_crop_evidence
 from .shopping_progress import SHOPPING_METRIC_TYPES, shopping_evidence
+from .spring13_host import spring13_progress
 from .spring_daily_progress import spring_daily_progress
 from .willy_progress import WILLY_ROD_METRIC, willy_check, willy_evidence
 from .wood_progress import WOOD_METRIC, wood_check, wood_gathered_evidence
@@ -29,6 +31,13 @@ def _evidence_mode(record: Mapping[str, Any], evidence: Mapping[str, Any]) -> st
     if record.get("mode") == "live" and isinstance(ref, str) and ref.strip():
         return "live"
     return "unverified"
+
+
+def _in_report_window(value: object, today: tuple[int, int, int] | None) -> bool:
+    try:
+        return isinstance(value, str) and (today is None or date_order(value) <= today)
+    except ValueError:
+        return False
 
 
 def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
@@ -49,6 +58,8 @@ def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
         unsupported = [metric for metric in unsupported if metric != MINE_METRIC]
     if plan.mining is not None and goal.id == plan.mining.materials_goal_id:
         unsupported = [metric for metric in unsupported if metric not in MINE_MATERIAL_METRICS]
+    if plan.spring13_festival is not None and goal.id == plan.spring13_festival.goal_id:
+        unsupported = [metric for metric in unsupported if metric != SPRING_13_STRAWBERRY_METRIC]
     if any(goal.id == booking.goal_id for booking in plan.fishing_bookings):
         unsupported = [metric for metric in unsupported if metric != MOUNTAIN_FISH_METRIC]
     if plan.shopping is None or goal.id != plan.shopping.goal_id:
@@ -179,6 +190,14 @@ def summarize_progress(
             metrics = materials["evidence"]["metrics"]
             verified.setdefault(materials["goal_id"], []).append((date_order(materials["game_date"]), materials, metrics))
             modes.add(_evidence_mode(materials, materials["evidence"]))
+    festival = festival_proof = None
+    if plan.spring13_festival is not None:
+        relevant = [row for row in daily_records if _in_report_window(row.get("game_date"), today)]
+        festival, festival_proof = spring13_progress(plan, relevant, run_id)
+        if festival_proof is not None:
+            metrics = festival_proof["evidence"]["metrics"]
+            verified.setdefault(festival_proof["goal_id"], []).append((date_order(festival_proof["game_date"]), festival_proof, metrics))
+            modes.add(_evidence_mode(festival_proof, festival_proof["evidence"]))
     goals = []
     next_deadlines = []
     wood = wood_gathered_evidence(wood_records, start_date=plan.start_date, game_date=game_date)
@@ -233,6 +252,7 @@ def summarize_progress(
                 and (check.metric != MOUNTAIN_FISH_METRIC or entry[1] is fish_proofs.get(goal.id))
                 and (check.metric != MINE_METRIC or mine is not None and entry[1]["evidence"] is mine["evidence"])
                 and (check.metric not in MINE_MATERIAL_METRICS or entry[1] is materials)
+                and (check.metric != SPRING_13_STRAWBERRY_METRIC or entry[1] is festival_proof)
                 and (check.metric not in COMMUNITY_METRICS or entry[1] is story)
                 and (check.metric != PURCHASED_CROPS_METRIC or entry[1] is planted)
                 and (check.metric != SPRING_5_HARVEST_METRIC or harvest is not None
@@ -291,6 +311,8 @@ def summarize_progress(
         result["mining"] = mining
     if plan.spring_daily_until is not None:
         result["spring_daily"] = spring_daily_progress(plan, daily_records, game_date)
+    if festival is not None:
+        result["spring13_festival"] = festival
     if plan.shopping is not None:
         due = plan.shopping_deadline
         status = "overdue" if today is not None and due is not None and today > date_order(due) else "pending"
