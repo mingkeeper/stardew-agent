@@ -1,10 +1,11 @@
 """Compose an explicit daily schedule with the existing opening policy."""
 
 from collections.abc import Callable, Mapping
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 from .host_economy import _mapping
 from .season.contracts import SPRING_13, SeasonPlan
+from .season.mine_host import _return_from_mine
 from .season.progress import summarize_progress
 from .season.story_permissions import _ACHIEVED, _RESOLVED
 from .season_community_center_defer import (
@@ -12,6 +13,7 @@ from .season_community_center_defer import (
 )
 from .season_community_wizard_flow import _NIGHT as _WIZARD_NIGHT
 from .season_loop import Data, Decide, PlannedAction, ReadTool, SeasonPaused, day_index
+from .season_optional_mining import OptionalMineNight
 
 
 _FIRST = day_index("Spring 6, Year 1")
@@ -22,7 +24,10 @@ _RETURN = "spring_daily_return"
 _STORY_RETURN = "spring_daily_story_return"
 
 
-def _require_due_work(state: Data, plan: SeasonPlan, records: list[Data], *, active_goal_id: str | None = None) -> None:
+def _require_due_work(
+    state: Data, plan: SeasonPlan, records: list[Data], *, active_goal_id: str | None = None,
+    closed_mine_goal_id: str | None = None,
+) -> None:
     run_id = records[0].get("run_id") if records and records[0]["status"] == "started" else None
     save_id, farmer = state["save_key"], state["player"]["farmer_id"]
     if not run_id or any((row.get("run_id"), row.get("save_id"), row.get("farmer_id")) != (run_id, save_id, farmer)
@@ -43,7 +48,8 @@ def _require_due_work(state: Data, plan: SeasonPlan, records: list[Data], *, act
     today = day_index(state["game_date"])
     progress = summarize_progress(plan, records, run_id=run_id, save_id=save_id, farmer_id=farmer,
                                   game_date=state["game_date"])
-    if any((active_goal_id is None or goal["id"] != active_goal_id) and goal["status"] not in _ACHIEVED
+    exempt = {active_goal_id, closed_mine_goal_id} - {None}
+    if any(goal["status"] not in _ACHIEVED and (not exempt or goal["id"] not in exempt)
            and (goal["deadline"] is None or day_index(goal["deadline"]) <= today)
            for goal in progress["goals"]):
         raise SeasonPaused("spring_daily_work_pending")
@@ -61,6 +67,7 @@ def _require_due_work(state: Data, plan: SeasonPlan, records: list[Data], *, act
 def make_spring_daily_decider(
     earlier: Decide, *, schedule: Mapping[str, Decide],
     story_pending: Callable[[Data, SeasonPlan, list[Data]], bool] | None = None,
+    optional_mine_night: OptionalMineNight | None = None,
 ) -> Decide:
     """Attach before the existing log is completed and reuse the schedule on restart.
 
@@ -156,16 +163,26 @@ def make_spring_daily_decider(
               or returning["evidence"]["after"]["map_id"] != state["map_id"]):
             raise SeasonPaused("spring_daily_return_unverified")
 
-        _require_due_work(state, plan, records)
+        proof = None
+        if (optional_mine_night is not None and not festival_today and today < end and today + 1 in days
+                and state["game_date"] == optional_mine_night.window.game_date):
+            proof = optional_mine_night.evidence(state, plan, records)
+            if proof.get("window") != asdict(optional_mine_night.window):
+                raise SeasonPaused("mine_optional_night_context_changed")
+        _require_due_work(state, plan, records,
+                          closed_mine_goal_id=optional_mine_night.window.goal_id if proof is not None else None)
         if today == end:
             return None
         if today + 1 not in days:
             raise SeasonPaused("spring_daily_unscheduled")
         if state.get("menu") is not None or state.get("menu_state"):
             raise SeasonPaused("spring_daily_menu_open")
-        action = await _plan_night_sleep(state, read, _NIGHT)
+        mine_return = _return_from_mine(state) if proof is not None else None
+        action = mine_return or await _plan_night_sleep(state, read, _NIGHT)
         if action.tool == "travel_to":
-            return replace(action, metadata={**action.metadata, _RETURN: state["game_date"]})
+            action = replace(action, metadata={**action.metadata, _RETURN: state["game_date"]})
+        if proof is not None:
+            return optional_mine_night.protect(state, action, proof)
         return action
 
     return decide
