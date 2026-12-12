@@ -16,9 +16,7 @@ from .quests import QUEST_FIELDS
 from .social import SOCIAL_FIELDS
 
 
-async def run_action(
-    backend: ActionBackend, command: str, arguments: dict[str, Any]
-) -> dict[str, Any]:
+def action_request(command: str, arguments: dict[str, Any]) -> ActionRequest:
     raw = arguments.get("target")
     fields = (FISHING_FIELDS | ECONOMY_FIELDS | HOMESTEAD_FIELDS | STORAGE_FIELDS | MINING_FIELDS | SOCIAL_FIELDS | QUEST_FIELDS | SPECIAL_FIELDS).get(command)
     normalized_fields = SOCIAL_FIELDS.get(command, QUEST_FIELDS.get(command, {}))
@@ -29,7 +27,7 @@ async def run_action(
             if isinstance(value := arguments.get(key), float) and value.is_integer()
         }
     optional = ECONOMY_OPTIONAL_FIELDS.get(command, PICKUP_OPTIONAL_FIELDS.get(command, {}))
-    request = ActionRequest(
+    return ActionRequest(
         command,
         arguments["session_id"],
         int(arguments["control_epoch"]),
@@ -43,6 +41,12 @@ async def run_action(
              for key in fields or ()}, **{key: arguments[key] for key in optional if key in arguments}}
          if fields is not None or any(key in arguments for key in optional) else None),
     )
+
+
+async def run_action(
+    backend: ActionBackend, command: str, arguments: dict[str, Any]
+) -> dict[str, Any]:
+    request = action_request(command, arguments)
     long_action = command in {"travel_to", "fish_once", "island_depart", "special_choose"}
     poll = False
     last_reason = "action_timeout"
