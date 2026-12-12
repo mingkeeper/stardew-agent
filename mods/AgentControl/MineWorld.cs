@@ -13,7 +13,7 @@ namespace AgentControl;
 
 internal static class MineWorld
 {
-    internal static readonly string[] Commands = ["mine_node", "mine_pickup", "mine_engage", "mine_transition", "mine_scythe"];
+    internal static readonly string[] Commands = ["mine_node", "mine_pickup", "mine_engage", "mine_transition", "mine_scythe", "mine_reward"];
     private static GameLocation? lastLocation;
     private static int? lastFloor;
     private static string? visit;
@@ -41,9 +41,11 @@ internal static class MineWorld
 
     internal static void Install(string modId)
     {
-        new Harmony(modId).Patch(AccessTools.DeclaredMethod(typeof(Debris), nameof(Debris.collect)),
+        var harmony = new Harmony(modId);
+        harmony.Patch(AccessTools.DeclaredMethod(typeof(Debris), nameof(Debris.collect)),
             prefix: new HarmonyMethod(typeof(MineWorld), nameof(BeforePickup)),
             postfix: new HarmonyMethod(typeof(MineWorld), nameof(AfterPickup)));
+        MineRewards.Install(harmony);
     }
 
     private static int Count(Farmer farmer, string id, int quality)
@@ -211,6 +213,7 @@ internal static class MineWorld
         return new
         {
             floor, visit_id = visitId,
+            rewards = MineRewards.Observe(location, player, visitId),
             pickaxe = floor > 0 ? PickaxeEvidence(player) : null,
             scythe = floor > 0 ? ScytheEvidence(player) : null,
             elevator_floors = Enumerable.Range(0, Math.Min(120, MineShaft.lowestLevelReached) / 5 + 1).Select(index => index * 5).ToArray(),

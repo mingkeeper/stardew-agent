@@ -233,6 +233,7 @@ SPECIAL_TOOLS = tuple(_action_tool(name, SPECIAL_DESCRIPTIONS[name]) for name in
 MINING_TOOLS = (
     _action_tool("mine_node", "走到当前矿层的指定节点旁，用镐有限次敲击并核对资源"),
     _action_tool("mine_pickup", "领取当前矿层由原版标识指认的地面掉落物"),
+    _action_tool("mine_reward", "接近并领取当前普通矿层已观测的原版宝箱或煤炭包，核对消费与实得"),
     _action_tool("mine_engage", "用近战武器应对当前矿层指定怪物，达到生命值下限或超时即停止"),
     _action_tool("mine_transition", "通过当前观察到的原版矿井入口、梯子或电梯到达指定楼层，入口层为 0"),
     _action_tool("mine_scythe", "用当前矿层观察到的镰刀挥击一处已识别杂草。原版扫掠可影响邻格，回执列出实测范围与变化"),

@@ -471,11 +471,15 @@ async def test_stdio_mine_scythe_reconnect_returns_interrupted_receipt_without_a
     target = {"map_id": "UndergroundMine81", "x": 14, "y": 6}
     scythe = {"slot": 4, "item_id": "(W)47", "hit_damage": 1, "stamina_per_hit_upper_bound": 0}
     weed = {"id": "purple-weed", "item_id": "(O)316", "target": target, "remaining_durability": 0}
+    reward = {"id": "coal_bag:16:6", "kind": "coal_bag", "state": "available",
+              "target": {**target, "x": 16}, "approach": {**target, "x": 15}}
+    protection = {"state": "watching", "min_health": 30}
     arguments = {"session_id": "mine-session", "control_epoch": 3, "operation_id": "swing-once",
                  "target": target, "visit_id": "visit-81", "target_id": weed["id"],
                  "tool_slot": 4, "tool_item_id": scythe["item_id"]}
     original = None
     submitted = []
+    claims = []
     owner = "defdc5ab02cc4cbca724051a32dc409c"
     receipt = {"schema": 1, "status": "unknown", "reason": "mine_survival_interrupted",
                "operation_id": "swing-once", "control_epoch": 3,
@@ -487,11 +491,17 @@ async def test_stdio_mine_scythe_reconnect_returns_interrupted_receipt_without_a
         try:
             request = json.loads(await reader.readline())
             if request["op"] == "observe":
-                payload = {"schema": 1, "ok": True, "action_protocol": 1, "extra_actions": ["mine_scythe"],
+                payload = {"schema": 1, "ok": True, "action_protocol": 1,
+                           "extra_actions": ["mine_scythe", "mine_reward", "mine_survival"],
                            "session_id": "mine-session", "control_epoch": 3 if original is None else 5,
                            "player": {"map_id": "UndergroundMine81", "farmer_id": "Test", "x": 13, "y": 5},
                            "mining": {"visit_id": "visit-81", "weeds": [weed] if original is None else [],
-                                      "scythe": scythe}}
+                                      "scythe": scythe, "rewards": [reward]}, "mine_survival": protection}
+            elif request["op"] == "mine_reward":
+                claims.append(request)
+                payload = {"schema": 1, "status": "succeeded", "reason": "mine_reward_collected",
+                           "operation_id": request["operation_id"], "after": {"reward_state": "consumed",
+                           "picked_up": [{"item_id": "(O)382", "quality": 0, "quantity": 6}]}}
             else:
                 submitted.append(request)
                 if original is None:
@@ -507,8 +517,12 @@ async def test_stdio_mine_scythe_reconnect_returns_interrupted_receipt_without_a
     async with await asyncio.start_server(game_bridge, "127.0.0.1", 0) as listener:
         env = {"STARDEW_BRIDGE_PORT": str(listener.sockets[0].getsockname()[1]), "STARDEW_MCP_CONTROL_OWNER": owner}
         async with connect(env=env) as client:
-            initial = (await client.call_tool("observe", {})).structuredContent["observation"]
-            assert initial["mining"] == {"visit_id": "visit-81", "weeds": [weed], "scythe": scythe}
+            observed = (await client.call_tool("observe", {})).structuredContent
+            assert all(observed["capabilities"]["commands"][name] == "available"
+                       for name in ("mine_scythe", "mine_reward", "mine_survival"))
+            initial = observed["observation"]
+            assert initial["mining"] == {"visit_id": "visit-81", "weeds": [weed], "scythe": scythe, "rewards": [reward]}
+            assert initial["mine_survival"] == protection
             reply = await client.call_tool("mine_scythe", arguments)
             assert reply.structuredContent["reason"] == "mine_survival_interrupted"
         async with connect(env=env) as client:
@@ -518,8 +532,17 @@ async def test_stdio_mine_scythe_reconnect_returns_interrupted_receipt_without_a
             assert recovered.structuredContent == reply.structuredContent
             conflict = await client.call_tool("mine_scythe", {**arguments, "tool_slot": 5})
             assert conflict.structuredContent["reason"] == "operation_conflict"
+            claim = await client.call_tool("mine_reward", {
+                "session_id": "mine-session", "control_epoch": fresh["control_epoch"], "operation_id": "claim-once",
+                "visit_id": "visit-81", "target": reward["target"], "target_id": reward["id"],
+            })
+            assert claim.structuredContent["after"] == {
+                "reward_state": "consumed", "picked_up": [{"item_id": "(O)382", "quality": 0, "quantity": 6}],
+            }
     assert len(submitted) == 4 and submitted[:3] == [original] * 3
     assert submitted[0]["owner"] == owner
+    assert len(claims) == 1 and claims[0]["owner"] == owner
+    assert claims[0]["action_args"] == {"visit_id": "visit-81", "target_id": reward["id"]}
 
 
 async def test_exit_to_title_requires_confirmation_and_uses_original_receipt_across_connections():

@@ -4,6 +4,7 @@ import pytest
 from jsonschema import ValidationError, validate
 
 from stardew_agent.backends.agentcontrol import _build_observation
+from stardew_agent.contracts import BackendError, DoctorStatus
 from stardew_agent.mcp_server import MINING_TOOLS
 from stardew_agent.skills.farming import run_action
 
@@ -41,7 +42,7 @@ def test_mining_snapshot_preserves_optional_clearance_evidence(pickaxe):
 
 def test_all_mining_tools_bind_actions_to_an_observed_visit():
     tools = {tool.name: tool.inputSchema for tool in MINING_TOOLS}
-    assert set(tools) == {"mine_node", "mine_pickup", "mine_engage", "mine_transition", "mine_scythe"}
+    assert set(tools) == {"mine_node", "mine_pickup", "mine_engage", "mine_transition", "mine_scythe", "mine_reward"}
     for tool in tools.values():
         assert {"target", "visit_id", "target_id", "control_epoch", "operation_id"} <= set(tool["required"])
     assert tools["mine_engage"]["properties"]["timeout_seconds"]["maximum"] == 25
@@ -98,6 +99,38 @@ def test_mine_retry_keeps_visit_target_and_explicit_hit_limit():
     (submitted, first_poll), (retried, second_poll) = bridge.requests
     assert submitted == retried and (first_poll, second_poll) == (False, True)
     assert submitted.to_dict()["action_args"] == {"visit_id": "old-floor", "target_id": "stone", "max_hits": 3}
+
+
+@pytest.mark.parametrize("kind,item,quantity", [("chest", "(B)506", 1), ("coal_bag", "(O)382", 6)])
+def test_mine_reward_preserves_snapshot_and_reuses_operation_after_lost_reply(kind, item, quantity):
+    target = {"map_id": "UndergroundMine10", "x": 8, "y": 7}
+    approach = {**target, "x": 7}
+    candidate = {"id": f"{kind}:8:7", "kind": kind, "target": target, "approach": approach, "state": "available"}
+    mining = {"floor": 10, "visit_id": "visit", "rewards": [candidate]}
+    payload = {"player": {**approach, "farmer_id": "miner"}, "mining": mining, "session_id": "save", "seq": 12}
+    assert _build_observation(payload).to_dict()["mining"] == mining
+    args = {"session_id": "save", "control_epoch": 2, "operation_id": "claim", "visit_id": "visit",
+            "target_id": candidate["id"], "target": target}
+    validate(args, next(tool.inputSchema for tool in MINING_TOOLS if tool.name == "mine_reward"))
+    after = {"reward_state": "consumed", "picked_up": [{"item_id": item, "quality": 0, "quantity": quantity}]}
+
+    class Bridge:
+        submitted = None
+        native_clicks = 0
+
+        def action(self, request, *, poll=False):
+            if self.submitted is None:
+                assert not poll
+                self.submitted = request
+                self.native_clicks += 1
+                raise BackendError(DoctorStatus.BRIDGE_ERROR, "disconnected", "lost submission response")
+            assert request == self.submitted
+            assert request.to_dict()["action_args"] == {"visit_id": "visit", "target_id": candidate["id"]}
+            return {"status": "succeeded", "operation_id": "claim", "target": target, "after": after}
+
+    bridge = Bridge()
+    assert asyncio.run(run_action(bridge, "mine_reward", args))["after"] == after
+    assert bridge.native_clicks == 1
 
 
 @pytest.mark.parametrize("destination, valid", [(0, True), (0.0, True), (0.5, False), (False, False)])
