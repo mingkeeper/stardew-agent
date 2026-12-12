@@ -23,6 +23,13 @@ NOTE = {"map_id": "CommunityCenter", "x": 14, "y": 23}
 FOREST = {"map_id": "Forest", "x": 80, "y": 16}
 TOWER = {"map_id": "WizardHouse", "x": 8, "y": 24}
 MAIL = "wizardJunimoNote"
+BACKWOODS = {"map_id": "Backwoods", "x": 26, "y": 18}
+MOUNTAIN = {"map_id": "Mountain", "x": 51, "y": 10}
+LOBBY = {"map_id": "Mine", "x": 18, "y": 13}
+LEVEL1 = {"map_id": "UndergroundMine1", "x": 9, "y": 6}
+MINE_IN = {"id": "entrance:1", "kind": "entrance", "destination_level": 1, "target": {**LOBBY, "y": 14}}
+MINE_OUT = {"id": "exit:0", "kind": "exit", "destination_level": 0, "target": LEVEL1}
+PARSNIP = {**FARM, "x": 3}
 ROUTES = {"Farm": [HOUSE, BUS], "FarmHouse": [FARM], "BusStop": [TOWN], "Town": []}
 
 
@@ -42,11 +49,21 @@ async def serve(path: Path, case: str) -> None:
             },
         }}
     state = world["state"]
-    wizard = case.startswith("wizard_")
+    mine = case.startswith("mine_")
+    wizard = case.startswith("wizard_") or case in {"mine_rain", "mine_invitation"}
     routes = ROUTES if not wizard else {
         **ROUTES, "Farm": [HOUSE, BUS, FOREST], "BusStop": [TOWN, FARM], "Town": [CENTER, BUS],
         "CommunityCenter": [TOWN], "Forest": [TOWER], "WizardHouse": [FOREST],
     }
+    if mine:
+        routes = {**routes, "Farm": [*routes["Farm"], BACKWOODS], "Backwoods": [MOUNTAIN, FARM],
+                  "Mountain": [LOBBY, BACKWOODS], "Mine": [MOUNTAIN], "UndergroundMine1": [], "UndergroundMine2": []}
+        flags = state["social"]["progression"]
+        flags.setdefault("mine_entrance_open", True)
+        flags.setdefault("mine_intro_seen", False)
+        if not path.exists() and case == "mine_rain":
+            state["tiles"] = [{**PARSNIP, "in_bounds": True, "same_frame": True,
+                               "crop": {"crop_id": "(O)472", "fully_grown": True, "dead": False}}]
     if wizard:
         state.setdefault("special", {})
         flags = state["social"]["progression"]
@@ -54,8 +71,8 @@ async def serve(path: Path, case: str) -> None:
         flags.setdefault("community_center_wizard_letter", "none")
         flags.setdefault("community_center_wizard_intro_seen", False)
         flags.setdefault("community_center_scroll_deciphered", False)
-        if case == "wizard_only" and not path.exists():
-            state.update(game_date=DAY6, game_time=1100)
+        if case in {"wizard_only", "mine_invitation"} and not path.exists():
+            state.update(game_date=DAY6 if case == "wizard_only" else DAY5, game_time=1100)
             flags.update(community_center_available=True, community_center_intro_seen=True,
                          community_center_scroll_seen=True, community_center_wizard_letter="scheduled")
     event = state["social"]["event_state"]
@@ -70,7 +87,7 @@ async def serve(path: Path, case: str) -> None:
     async def list_tools():
         return [Tool(name=name, inputSchema={"type": "object"}) for name in (
             "observe", "travel_to", "farm_details", "farm_sleep", "farm_settle", "event_choose",
-            "interact", "menu_close", "special_open", "letter_page", "special_close",
+            "interact", "menu_close", "special_open", "letter_page", "special_close", "mine_transition", "farm_harvest",
         )]
 
     @server.call_tool()
@@ -90,7 +107,7 @@ async def serve(path: Path, case: str) -> None:
                                           else 700 if world["morning_reads"] == 2 else 600)
             source = {**state["player"], "x": 0}
             state["exits"] = [{"target": source, "destination": destination, "available": True,
-                               "kind": "warp" if destination == TOWN else "door"} for destination in routes[location]]
+                               "kind": "warp" if destination in (TOWN, LOBBY) else "door"} for destination in routes[location]]
             if wizard and location == "CommunityCenter":
                 state["interactions"] = [{"id": "bundle_note:14:23", "kind": "bundle_note",
                                           "target": NOTE, "available": True}]
@@ -107,29 +124,64 @@ async def serve(path: Path, case: str) -> None:
                     "data": {"bed": BED, "pending_settlement": shipping, "settlement_ready": shipping}}
 
         world["writes"].append([tool, state["game_date"], state["game_time"]])
+        receipt = {"status": "succeeded", "operation_id": args["operation_id"]}
         if tool == "travel_to":
             target = args["target"]
             assert target in routes[location]
             opening = target == TOWN and location == "BusStop" and not flags["community_center_intro_seen"]
             state.update(map_id=target["map_id"])
             state["player"].update(target)
+            if target == LOBBY:
+                state["mining"] = {"floor": 0, "visit_id": "lobby-first", "transitions": [MINE_IN]}
+                event.update(active=True, controllable=False, event_id="100162", page_id="marlon",
+                             options=[{"id": "continue", "available": True}])
+                state.update(menu="DialogueBox", menu_state={"id": "marlon", "kind": "dialogue"})
+            elif location == "Mine" and target == MOUNTAIN:
+                state.pop("mining")
             if opening:
                 assert morning and state["game_time"] >= 800
                 event.update(active=True, controllable=False, event_id="611439", page_id="opening",
                              options=[{"id": "continue", "available": True}])
                 state.update(menu="DialogueBox", menu_state={"id": "opening", "kind": "dialogue"})
             elif target == TOWER:
-                assert state["game_date"] == DAY7 and flags["community_center_wizard_letter"] == "read"
+                assert state["game_date"] == (DAY6 if case == "mine_invitation" else DAY7)
+                assert flags["community_center_wizard_letter"] == "read"
                 event.update(active=True, controllable=False, event_id="112", page_id="wizard",
                              options=[{"id": "continue", "available": True}])
                 state.update(menu="DialogueBox", menu_state={"id": "wizard", "kind": "dialogue"})
+        elif tool == "farm_harvest":
+            tile, = state["tiles"]
+            assert state["game_date"] == DAY5 and args["target"] == PARSNIP and tile["crop"]["fully_grown"]
+            tile["crop"] = None
+            state["inventory"]["items"].append({"item_id": "(O)24", "slot": 0, "quantity": 1, "quality": 0})
+        elif tool == "mine_transition":
+            assert args["visit_id"] == state["mining"]["visit_id"]
+            first = args["destination_level"] == 1
+            assert args["target_id"] == (MINE_IN if first else MINE_OUT)["id"]
+            target = LEVEL1 if first else LOBBY
+            wrong_floor = first and case == "mine_wrong_floor"
+            if wrong_floor:
+                target = {**LEVEL1, "map_id": "UndergroundMine2"}
+            state.update(map_id=target["map_id"], mining={
+                "floor": 2 if wrong_floor else 1 if first else 0,
+                "visit_id": args["visit_id"] if first and case == "mine_stale_visit" else "floor1" if first else "lobby-return",
+                "transitions": [MINE_OUT if first else MINE_IN],
+            })
+            state["player"].update(target)
+            receipt.update(reason="mine_arrived", session_id=args["session_id"], control_epoch=args["control_epoch"],
+                           after={"floor": args["destination_level"], "visit_id": state["mining"]["visit_id"]})
+            if first and case == "mine_restart":
+                world["drop_mail_observation"] = True
+            if first and case == "mine_lost_receipt":
+                save()
+                os._exit(0)
         elif tool == "farm_sleep":
             assert location == "FarmHouse" and args["target"] == BED
             assert args["day"] == (5 if morning else 4)
             state.update(game_date=DAY7 if morning else DAY6, game_time=600,
                          menu="ShippingMenu", menu_state={"id": "ship"})
             flags["community_center_town_raining"] = False
-            if morning:
+            if morning or case == "mine_invitation":
                 assert wizard and flags["community_center_wizard_letter"] == "scheduled"
                 flags["community_center_wizard_letter"] = "mailbox"
                 state["special"]["next_mail_id"] = "earlierMail" if case == "wizard_nonfirst" else MAIL
@@ -175,13 +227,17 @@ async def serve(path: Path, case: str) -> None:
             assert tool == "event_choose"
             if args["page_id"] == "opening":
                 flags.update(community_center_available=True, community_center_intro_seen=True)
+            elif args["page_id"] == "marlon":
+                assert event["event_id"] == "100162"
+                flags["mine_intro_seen"] = True
+                state["inventory"]["items"].append({"item_id": "(W)0", "quantity": 1, "quality": 0, "slot": 6})
             else:
                 assert args["page_id"] == "wizard" and event["event_id"] == "112"
                 flags.update(community_center_wizard_intro_seen=True, community_center_scroll_deciphered=True)
             event.update(active=False, controllable=True, event_id=None, page_id=None, options=[])
             state.update(menu=None, menu_state=None)
         save()
-        return {"status": "succeeded", "operation_id": args["operation_id"]}
+        return receipt
 
     async with stdio_server() as (reader, writer):
         await server.run(reader, writer, server.create_initialization_options())
