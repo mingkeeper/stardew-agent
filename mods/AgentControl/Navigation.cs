@@ -32,6 +32,8 @@ internal static class Navigation
                 }
                 if (Action == "WarpCommunityCenter")
                     return SocialWorld.CenterDoorOpen;
+                if (Action == "WarpBoatTunnel")
+                    return Game1.player.mailReceived.Contains("willyBackRoomInvitation");
                 if (Opens is null)
                     return true;
 
@@ -140,6 +142,11 @@ internal static class Navigation
                 yield return new Exit(location, point, "CommunityCenter", new Point(32, 23), "WarpCommunityCenter");
                 continue;
             }
+            if (action[0] == "WarpBoatTunnel" && location is StardewValley.Locations.FishShop)
+            {
+                yield return new Exit(location, point, "BoatTunnel", new Point(6, 12), "WarpBoatTunnel");
+                continue;
+            }
             if (action.Length < 4 || action[0] is not ("Warp" or "LockedDoorWarp")
                 || !int.TryParse(action[1], out int x) || !int.TryParse(action[2], out int y))
                 continue;
@@ -164,7 +171,10 @@ internal static class Navigation
                 yield return new Interaction($"npc:{npc.Name}", "npc", npc.TilePoint, npc);
 
         foreach (var exit in Exits(location))
-            if (exit.IsDoor)
+            if (exit.Action == "WarpBoatTunnel")
+                yield return new Interaction($"site:{exit.Tile.X}:{exit.Tile.Y}", "WarpBoatTunnel", exit.Tile,
+                    Available: exit.Available, NativeAction: exit.Action, Destination: exit.Destination);
+            else if (exit.IsDoor)
                 yield return new Interaction(exit.Id, "door", exit.Tile, Available: exit.Available,
                     NativeAction: exit.Action, Destination: exit.Destination, Building: exit.Building);
 
@@ -182,10 +192,9 @@ internal static class Navigation
             if (action[0] is "Buy" or "Shop" or "OpenShop")
                 yield return new Interaction($"counter:{point.X}:{point.Y}", "counter", point,
                     NativeAction: string.Join(' ', action));
-            if (action[0] is "Billboard" or "Mailbox" or "WarpBoatTunnel" or "JoinJoja")
+            if (action[0] is "Billboard" or "Mailbox" or "JoinJoja")
                 yield return new Interaction($"site:{point.X}:{point.Y}", action[0], point,
-                    Available: action[0] != "WarpBoatTunnel" || Game1.player.mailReceived.Contains("willyBackRoomInvitation"),
-                    NativeAction: string.Join(' ', action), Destination: action[0] == "WarpBoatTunnel" ? "BoatTunnel" : null);
+                    NativeAction: string.Join(' ', action));
             if (action[0] == "BuyBackpack")
                 yield return new Interaction($"prompt:{point.X}:{point.Y}", "prompt", point,
                     NativeAction: string.Join(' ', action));
