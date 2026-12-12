@@ -714,6 +714,21 @@ class SeasonLoop:
                      target=target, **origin)
         return True
 
+    async def _recover_mine_shortcut(self, records: list[Data], stopped: Data, current: Data) -> None:
+        from .season_mine_materials import mine_shortcut_proved
+
+        if "mine_shortcut" not in stopped["metadata"]:
+            raise SeasonPaused("no_progress")
+        operation = stopped["operation_id"]
+        intent = next((row for row in records if row["operation_id"] == operation and row["status"] == "intent"), None)
+        receipts = [row["evidence"]["receipt"] for row in records
+                    if row["operation_id"] == operation and row["status"] == "receipt"]
+        historical = stopped["evidence"]["after"]
+        if (intent is None or len(receipts) != 1 or not mine_shortcut_proved(intent, receipts[0], historical)
+                or not mine_shortcut_proved(intent, receipts[0], current)):
+            raise SeasonPaused("no_progress")
+        await self._finish_intent(records, intent, historical, receipts[0], resume=False)
+
     async def _finish_intent(self, records: list[Data], intent: Data, state: Data, receipt: Data | None,
                              *, resume: bool) -> Data:
         details = intent["evidence"]
@@ -745,7 +760,13 @@ class SeasonLoop:
                 state = observed
         target = details["arguments"].get("target")
         chest_craft = tool == "farm_craft" and details["arguments"]["recipe"] == "Chest" and not details["arguments"]["cooking"]
-        if chest_craft:
+        mine_shortcut = tool == "mine_node" and "mine_shortcut" in intent["metadata"]
+        if mine_shortcut:
+            from .season_mine_materials import mine_shortcut_proved
+
+            effect_evidence = None
+            proved = mine_shortcut_proved(intent, receipt, state)
+        elif chest_craft:
             # Use the first inventory observation before any unrelated tile refresh can widen the event window.
             effect_evidence = _chest_craft_evidence(records, intent, state, receipt)
             proved = effect_evidence is not None
@@ -783,12 +804,13 @@ class SeasonLoop:
                 self._append(records, state, WOOD_PICKUP_MISSED, intent=intent,
                              companion=("wood_pickup_observed", pickup), **missed)
                 return state
-        requires_postcondition = (gift or parsnip_harvest or tracked_wood_move or bool(details["arguments"].get("pickup"))
+        requires_postcondition = (gift or parsnip_harvest or tracked_wood_move or mine_shortcut or bool(details["arguments"].get("pickup"))
                                   or tool in {"farm_till", "farm_plant", "farm_water", "farm_sleep",
                                               "farm_craft", "chest_place", "chest_transfer", "shop_buy"})
         progressed = proved or _game_progress(before) != _game_progress(state)
         if not proved and (not same_control or requires_postcondition or (not receipted and not partial_clear)):
-            if receipted and not progressed and not (overnight or gift or tracked_wood_move or parsnip_harvest or chest_craft):
+            if receipted and not progressed and not (overnight or gift or tracked_wood_move or parsnip_harvest
+                                                     or chest_craft or mine_shortcut):
                 self._append(records, state, "no_progress", intent=intent, after=state)
                 raise SeasonPaused("no_progress")
             raise SeasonPaused("effect_unverified")
@@ -851,7 +873,7 @@ class SeasonLoop:
                     if last["status"] == "completed":
                         return {"status": "completed", "game_date": state["game_date"]}
                     if last["status"] == "no_progress":
-                        raise SeasonPaused("no_progress")
+                        await self._recover_mine_shortcut(records, last, state)
                     self._append(records, state, "resumed", before=previous, after=state)
             anchor = state
             for _ in range(192):

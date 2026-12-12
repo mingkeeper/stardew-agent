@@ -128,6 +128,8 @@ def _reconcile(intent: Data, proof: Mapping, after: Mapping) -> tuple[Counter[_S
     native_before = _mapping(proof.get("before"))
     floor, visit = _site(before)
     if (not _newer(before, after) or _site(after) != (floor, visit)
+            or args.get("operation_id") != intent["operation_id"]
+            or any(args.get(key) != before.get(key) for key in ("session_id", "control_epoch"))
             or any(proof.get(key) != args[key] for key in ("operation_id", "session_id", "control_epoch"))
             or proof.get("target") != args["target"] or args["visit_id"] != visit
             or any(row.get("visit_id") != visit or row.get("floor") != floor or row.get("target_id") != args["target_id"]
@@ -142,8 +144,9 @@ def _reconcile(intent: Data, proof: Mapping, after: Mapping) -> tuple[Counter[_S
         raise SeasonPaused("mine_materials_gain_unverified")
 
     status = (proof.get("status"), proof.get("reason"))
-    target = next((row for row in _targets(before, tool) if row.get("id") == args["target_id"]), None)
-    remains = any(row.get("id") == args["target_id"] for row in _targets(after, tool))
+    old_targets, new_targets = _targets(before, tool), _targets(after, tool)
+    target = next((row for row in old_targets if row.get("id") == args["target_id"]), None)
+    remains = any(row.get("id") == args["target_id"] for row in new_targets)
     if target is None or target.get("target") != args["target"]:
         raise SeasonPaused("mine_materials_source_changed")
     if tool == "mine_pickup":
@@ -163,7 +166,24 @@ def _reconcile(intent: Data, proof: Mapping, after: Mapping) -> tuple[Counter[_S
                     or status == ("partial", "hit_limit") and hits == args["max_hits"]
                     and remains and reported.get("node_present") is True)):
         raise SeasonPaused("mine_materials_node_unverified")
+    if "mine_shortcut" in intent["metadata"] and status == ("succeeded", "node_broken"):
+        matching = [node for node in old_targets if node.get("id") == args["target_id"] or node.get("target") == args["target"]]
+        if len(matching) != 1 or any(node.get("target") == args["target"] for node in new_targets):
+            raise SeasonPaused("mine_materials_source_changed")
     return confirmed, hits
+
+
+def mine_shortcut_proved(intent: Data, receipt: Data | None, after: Data) -> bool:
+    """Prove a shortcut opened its original node tile, even without a stamina or inventory change."""
+    details = intent["evidence"]
+    if (details["tool"] != "mine_node" or "mine_shortcut" not in intent["metadata"]
+            or not receipt or (receipt.get("status"), receipt.get("reason")) != ("succeeded", "node_broken")):
+        return False
+    try:
+        _reconcile(intent, receipt, after)
+    except SeasonPaused:
+        return False
+    return True
 
 
 def _restore(records: list[Data], goal_id: str, settings: Data, latest: Data | None = None) -> _Ledger:
