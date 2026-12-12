@@ -442,6 +442,53 @@ async def test_mcp_exposes_starter_gift_interaction_and_claim_evidence():
     assert (action["op"], action["target"], action["object_id"]) == ("interact", target, gift["id"])
 
 
+async def test_chest_place_uses_the_selected_wooden_chest_slot():
+    requests = []
+
+    async def game_bridge(reader, writer):
+        try:
+            request = json.loads(await reader.readline())
+            requests.append(request)
+            if len(requests) == 1:
+                return
+            row = {"item_id": "(BC)130", "source_slot": 7, "quantity": 2}
+            result = {
+                "schema": 1, "operation_id": "place-once", "status": "succeeded",
+                "reason": "chest_placed", "target": request["target"],
+                "before": row, "after": {**row, "quantity": 1, "object_id": "chest:65:16"},
+            }
+            writer.write(json.dumps(result).encode() + b"\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(game_bridge, "127.0.0.1", 0) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        async with connect("--bridge", "agentcontrol", env={"STARDEW_BRIDGE_PORT": str(port)}) as client:
+            tools = (await client.list_tools()).tools
+            assert "chest_place" in {tool.name for tool in tools}
+            args = {
+                "session_id": "test-session", "control_epoch": 0, "operation_id": "place-once",
+                "target": {"map_id": "Farm", "x": 65, "y": 16},
+                "source_slot": 7.0, "item_id": "(BC)130", "quality": 0.0,
+            }
+            assert (await client.call_tool("chest_place", {**args, "item_id": "(BC)BigChest"})).isError
+            assert not requests
+            reply = await client.call_tool("chest_place", args)
+            assert not reply.isError, reply.structuredContent
+            receipt = reply.structuredContent
+            assert receipt["before"]["quantity"] - receipt["after"]["quantity"] == 1
+            assert receipt["after"]["object_id"] == "chest:65:16"
+
+    first, retry = requests
+    assert first == retry and first["op"] == "chest_place" and first["target"] == args["target"]
+    assert first["operation_id"] == args["operation_id"] and first["poll"] is False
+    stack = first["action_args"]
+    assert stack == {"source_slot": 7, "item_id": "(BC)130", "quality": 0}
+    assert type(stack["source_slot"]) is type(stack["quality"]) is int
+
+
 @pytest.mark.live
 async def test_live_control_ownership_and_disconnected_writer():
     if os.environ.get("STARDEW_MVP_LIVE") != "1":
