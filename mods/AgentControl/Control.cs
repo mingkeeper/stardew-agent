@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Microsoft.Xna.Framework;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using StardewModdingAPI;
 using StardewValley;
@@ -23,6 +24,7 @@ internal sealed partial class Control
     private readonly Dictionary<(string Owner, string Id), (Request Request, Receipt Receipt)> receipts = new();
     private Job? active;
     private bool pickupUncertain;
+    internal IMonitor? Monitor { get; set; }
     internal MenuState Menus { get; } = new();
     public int Epoch { get; private set; }
     internal object? FishingActivity => active?.Fishing?.Evidence();
@@ -314,6 +316,7 @@ internal sealed partial class Control
                 Finish(job, "failed", "unexpected_destination");
                 return;
             }
+            LogExit(job, previous, location, player, "destination_observed");
             ReleaseRoute(job);
             job.Traversed.Add(previous.Snapshot());
             job.Itinerary!.Dequeue();
@@ -351,7 +354,10 @@ internal sealed partial class Control
             if (Game1.activeClickableMenu is DialogueBox && job.Exit.IsDoor)
                 Finish(job, "failed", "exit_closed", job.Exit.Snapshot());
             else if (Environment.TickCount64 >= transitionDeadline)
+            {
+                LogExit(job, job.Exit, location, player, "transition_timeout");
                 Finish(job, "failed", "exit_blocked", job.Exit.Snapshot());
+            }
             return;
         }
 
@@ -447,6 +453,8 @@ internal sealed partial class Control
             if (job.Exit is { } blocked && TryAlternateExit(job, location, player, blocked))
                 return;
         }
+        if (job.Exit is { } unreached)
+            LogExit(job, unreached, location, player, "approach_unreachable");
         Finish(job, "failed", job.Exit is null ? "unreachable" : "exit_blocked", job.Exit?.Snapshot());
     }
 
@@ -477,6 +485,7 @@ internal sealed partial class Control
             return;
         }
 
+        LogExit(job, exit, location, player, "before_exit", direction);
         job.NavigationInvoked = true;
         if (exit.IsDoor)
         {
@@ -489,11 +498,44 @@ internal sealed partial class Control
         else if (!Navigation.EnterWarp(location, player, exit, direction))
         {
             job.NavigationInvoked = false;
+            LogExit(job, exit, location, player, "warp_collision_rejected", direction);
             if (!TryAlternateExit(job, location, player, exit))
                 Finish(job, "failed", "exit_blocked", exit.Snapshot());
             return;
         }
         job.WaitUntil = Environment.TickCount64 + 6000;
+        LogExit(job, exit, location, player, "exit_invoked", direction);
+    }
+
+    private void LogExit(Job job, Navigation.Exit exit, GameLocation location, Farmer player, string stage,
+                         int? direction = null)
+    {
+        var pending = Game1.locationRequest;
+        Monitor?.Log("Travel exit " + JsonConvert.SerializeObject(new
+        {
+            stage,
+            session_id = job.Request.Session,
+            operation_id = job.Request.Id,
+            control_epoch = Epoch,
+            position = Navigation.Reference(location.NameOrUniqueName, player.TilePoint),
+            exit = Navigation.Reference(exit.Location.NameOrUniqueName, exit.Tile),
+            destination = Navigation.Reference(exit.Destination, exit.Entry),
+            kind = exit.IsDoor ? "door" : "warp",
+            facing = player.FacingDirection,
+            exit_direction = direction,
+            game_time = Game1.timeOfDay,
+            active_no_overlay = Game1.game1?.IsActiveNoOverlay,
+            paused = Game1.paused,
+            pause_when_out_of_focus = Game1.options?.pauseWhenOutOfFocus,
+            multiplayer_mode = Game1.multiplayerMode,
+            fade_to_black = Game1.fadeToBlack,
+            fade_alpha = Game1.fadeToBlackAlpha,
+            is_warping = Game1.isWarping,
+            location_request = pending?.Name,
+            request_has_location = pending?.Location is not null,
+            game_mode = Game1.gameMode,
+            loader_present = Game1.currentLoader is not null,
+        }), LogLevel.Trace);
     }
 
     private void InvokeInteraction(Job job, GameLocation location, Farmer player, Navigation.Interaction planned)

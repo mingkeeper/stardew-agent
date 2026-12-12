@@ -27,6 +27,7 @@ public sealed class ModEntry : Mod
     /// <inheritdoc />
     public override void Entry(IModHelper helper)
     {
+        this.control.Monitor = this.Monitor;
         FishingController.Install(this.ModManifest.UniqueID);
         MineWorld.Install(this.ModManifest.UniqueID);
         WoodProvenance.Install(this.ModManifest.UniqueID);
