@@ -7,7 +7,7 @@ import pytest
 from stardew_agent import season_fishing_shipping
 from stardew_agent.contracts import InventoryItem, TileRef
 from stardew_agent.season_fishing import decide_mountain_fishing_outing
-from stardew_agent.season_loop import COMPLETED_ACTION_STATUSES, SeasonLoop
+from stardew_agent.season_loop import COMPLETED_ACTION_STATUSES, SeasonLoop, day_index
 
 from test_season_fishing import FISH, WATER
 from test_season_fishing_outing import OutingLake, PLAN
@@ -60,14 +60,15 @@ class ShippingFarm(OutingLake):
             assert self.state["map_id"] == "Farm" and args == {"section": "shipping"}
             if self.late_read:
                 self.state["game_time"] = 2330
-            return {"ok": True, "section": "shipping", "map_id": "Farm", "day": 1, "data": {
+            return {"ok": True, "section": "shipping", "map_id": "Farm", "day": day_index(self.state["game_date"]) - 1, "data": {
                 "shipping_bin": BIN, "pending_settlement": False,
                 "items": [{"item_id": item_id, "quality": quality, "quantity": count}
                           for (item_id, quality), count in self.bin_items.items()],
             }}
         if tool == "farm_ship":
             self.actions.append((tool, args))
-            assert args["target"] == BIN and args["day"] == 1 and self.state["map_id"] == "Farm"
+            assert args["target"] == BIN and self.state["map_id"] == "Farm"
+            assert args["day"] == day_index(self.state["game_date"]) - 1
             item_id, quality = args["item_id"], args["quality"]
             quantity = args["quantity"]
             key = (item_id, quality)
