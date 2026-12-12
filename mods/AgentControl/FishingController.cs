@@ -42,6 +42,9 @@ internal sealed class FishingController(Farmer player, FishingRod rod, int power
     private static readonly Func<FishingRod, Vector2> BobberTile =
         AccessTools.MethodDelegate<Func<FishingRod, Vector2>>(
             AccessTools.DeclaredMethod(typeof(FishingRod), "calculateBobberTile"));
+    private static readonly Lazy<Func<FishingRod, Farmer, int>> AddedCastDistance = new(() =>
+        AccessTools.MethodDelegate<Func<FishingRod, Farmer, int>>(
+            AccessTools.DeclaredMethod(typeof(FishingRod), "getAddedDistance")));
 
     private static readonly Func<FishingRod, StardewValley.Object, int, bool> CanAttach =
         AccessTools.MethodDelegate<Func<FishingRod, StardewValley.Object, int, bool>>(
@@ -286,6 +289,7 @@ internal sealed class FishingController(Farmer player, FishingRod rod, int power
 
     public static object DescribeRod(FishingRod tool) => new
     {
+        full_cast = Context.IsWorldReady ? DescribeFullCast(tool, Game1.player) : null,
         attachments = Enumerable.Range(0, tool.AttachmentSlotsCount).Select(slot => new
         {
             slot,
@@ -293,6 +297,23 @@ internal sealed class FishingController(Farmer player, FishingRod rod, int power
             item = DescribeItem(tool.attachments[slot]),
         }).ToArray(),
     };
+
+    private static object? DescribeFullCast(FishingRod tool, Farmer farmer)
+    {
+        // A dirty buff read would refresh HUD and stamina state, which sampling must not do.
+        if (typeof(FishingRod).Assembly.GetName().Version?.ToString() != "1.6.15.24356"
+            || tool.QualifiedItemId != "(T)BambooPole" || farmer.buffs.Dirty)
+            return null;
+
+        var standing = farmer.StandingPixel;
+        int extra = AddedCastDistance.Value(tool, farmer);
+        // Vanilla tickUpdate's straight throw at castingPower == 1, before airborne adjustments.
+        return new
+        {
+            game_version = Game1.version, standing_x = standing.X, standing_y = standing.Y,
+            horizontal_pixels = (extra + 4) * 64 - 8, vertical_pixels = (extra + 3) * 64,
+        };
+    }
 
     public static object DescribePot(CrabPot pot) => new
     {
