@@ -123,11 +123,16 @@ def make_spring_daily_decider(
                 if _mapping(shipping.get("data")).get("pending_settlement") is not False or shipping.get("menu_id") is not None:
                     raise SeasonPaused("spring_daily_settlement_unverified")
 
+        closure = optional_mine_night.closed(state, plan, records) if optional_mine_night is not None else None
+        if closure is not None and closure.get("window") != asdict(optional_mine_night.window):
+            raise SeasonPaused("mine_optional_night_context_changed")
+        closed_goal = optional_mine_night.window.goal_id if closure is not None else None
         returning = _night_checkpoint(state, records, _RETURN)
         if returning is None:
             action = None
             if festival_today:
-                _require_due_work(state, plan, records, active_goal_id=plan.spring13_festival.goal_id)
+                _require_due_work(state, plan, records, active_goal_id=plan.spring13_festival.goal_id,
+                                  closed_mine_goal_id=closed_goal)
                 action = await days[today](state, plan, records, read)
             elif today < _FIRST or today < _FESTIVAL_DAY and story_pending and story_pending(state, plan, records):
                 action = await earlier(state, plan, records, read)
@@ -170,7 +175,8 @@ def make_spring_daily_decider(
             if proof.get("window") != asdict(optional_mine_night.window):
                 raise SeasonPaused("mine_optional_night_context_changed")
         _require_due_work(state, plan, records,
-                          closed_mine_goal_id=optional_mine_night.window.goal_id if proof is not None else None)
+                          closed_mine_goal_id=optional_mine_night.window.goal_id
+                          if proof is not None else closed_goal)
         if today == end:
             return None
         if today + 1 not in days:
@@ -183,6 +189,8 @@ def make_spring_daily_decider(
             action = replace(action, metadata={**action.metadata, _RETURN: state["game_date"]})
         if proof is not None:
             return optional_mine_night.protect(state, action, proof)
+        if closure is not None:
+            return replace(action, metadata={**action.metadata, "optional_mine_closure": closure})
         return action
 
     return decide

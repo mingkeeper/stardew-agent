@@ -12,13 +12,16 @@ from .season.mine_progress import first_mine_evidence
 from .season.shopping_progress import journal_snapshot
 from .season_first_mine import _EVENT, _FIRST_FLOOR, _LOBBY, _ROUTE
 from .season_fishing import _clock_minutes
-from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, PlannedAction, SeasonPaused
+from .season_loop import (
+    COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, PlannedAction, SeasonPaused, _observed_effect, day_index,
+)
 from .season_mine_materials import _ACTION_MINUTES, _MARKER, _MATERIALS
 from .season_mine_outing import make_mine_outing_policy
 
 OPTIONAL_MINE_METRICS = {"unsupported_conditional_copper_coal", "unsupported_mine_copper_and_coal"}
 _WINDOW = "optional_mine_window"
 _NIGHT_PROOF = "optional_mine_night"
+_DAILY_NIGHT = "spring_daily_night"
 _PICKAXES = {f"(T){metal}Pickaxe" for metal in ("", "Copper", "Steel", "Gold", "Iridium")}
 
 
@@ -39,6 +42,7 @@ class OptionalMineNight:
     window: OptionalMineWindow
     evidence: Callable[[Data, SeasonPlan, list[Data]], Data]
     protect: Callable[[Data, PlannedAction, Data], PlannedAction]
+    closed: Callable[[Data, SeasonPlan, list[Data]], Data | None]
 
 
 def _check_source_binding(plan: SeasonPlan, window: OptionalMineWindow) -> None:
@@ -91,14 +95,79 @@ def _native_pickaxe(state: Mapping, items: list[Mapping]) -> bool:
                 and _number(pickaxe.get("stamina_per_hit_upper_bound")) in (0, 1, 2))
 
 
+def _night_action(records: list[Data], tool: str, date: str, night: str) -> tuple[int, int] | None:
+    intents = [(index, row) for index, row in enumerate(records)
+               if row["status"] == "intent" and row["game_date"] == date
+               and row["metadata"].get(_DAILY_NIGHT) == night and row["evidence"].get("tool") == tool]
+    if len(intents) != 1:
+        return None
+    index, intent = intents[0]
+    done = [later for later, row in enumerate(records) if later > index and row["operation_id"] == intent["operation_id"]
+            and row["mode"] == intent["mode"] == records[0]["mode"] and row["status"] in COMPLETED_ACTION_STATUSES
+            and row["evidence"].get("tool") == tool and row["evidence"].get("verified_by") == "observation"]
+    return (index, done[0]) if len(done) == 1 else None
+
+
+def _closed_night(
+    records: list[Data], today: str, window: OptionalMineWindow, binding: Data,
+    night_evidence: Callable[[Data, SeasonPlan, list[Data]], Data], plan: SeasonPlan,
+) -> Data | None:
+    sleep = _night_action(records, "farm_sleep", window.game_date, window.game_date)
+    if sleep is None:
+        return None
+    intent, slept = (records[index] for index in sleep)
+    evidence = _mapping(intent["metadata"].get(_NIGHT_PROOF))
+    if any(evidence.get(key) != value for key, value in binding.items()):
+        return None
+    before, morning = journal_snapshot(intent, "before"), journal_snapshot(slept, "after")
+    args = intent["evidence"]["arguments"]
+    if (before["map_id"] != morning["map_id"] or before["map_id"] != "FarmHouse"
+            or _mapping(args.get("target")).get("map_id") != "FarmHouse"
+            or args.get("operation_id") != intent["operation_id"]
+            or args.get("day") != day_index(window.game_date) - 1
+            or not _observed_effect(intent, morning) or day_index(morning["game_date"]) > day_index(today)
+            or night_evidence(dict(before), plan, records[:sleep[0]]) != dict(evidence)):
+        return None
+    settled = slept
+    settlement = "not_needed"
+    if morning["menu"] == "ShippingMenu":
+        settle = _night_action(records, "farm_settle", morning["game_date"], window.game_date)
+        if settle is None or settle[0] <= sleep[1]:
+            return None
+        settle_intent, settled = (records[index] for index in settle)
+        shipping, cleared = journal_snapshot(settle_intent, "before"), journal_snapshot(settled, "after")
+        args = settle_intent["evidence"]["arguments"]
+        if (shipping["game_date"] != morning["game_date"] or shipping["map_id"] != "FarmHouse"
+                or cleared["map_id"] != "FarmHouse" or shipping["menu"] != "ShippingMenu"
+                or args.get("day") != day_index(morning["game_date"]) - 1
+                or args.get("operation_id") != settle_intent["operation_id"]
+                or not _newer(shipping, cleared) or not _observed_effect(settle_intent, cleared)):
+            return None
+        morning = cleared
+        settlement = "observed"
+    event = _mapping(_mapping(morning.get("social")).get("event_state"))
+    if (morning["menu"] is not None or morning.get("menu_state") or event.get("active") is not False
+            or event.get("controllable") is not True):
+        return None
+    collected = evidence.get("collected", {item: 0 for item in _MATERIALS})
+    attempt_status = "conditions_not_met"
+    if "return_ref" in evidence:
+        attempt_status = "collected" if any(collected.values()) else "attempted"
+    return {"status": "handled", "window": binding["window"], "mine_evidence": dict(evidence),
+            "sleep_ref": slept["evidence"]["ref"], "settlement_ref": settled["evidence"]["ref"],
+            "settlement": settlement, "settled_date": morning["game_date"],
+            "attempt_status": attempt_status, "collected": collected}
+
+
 def make_optional_mine_handoff(
-    call_tool: CallTool, plan: SeasonPlan, *, run_id: str, window: OptionalMineWindow,
+    call_tool: CallTool, plan: SeasonPlan, *, run_id: str, window: OptionalMineWindow, single_day_only: bool = False,
 ) -> tuple[Decide, CallTool, Callable[[Data, list[Data]], Data], OptionalMineNight]:
     """Return decision, fenced tools, and window report for the same SeasonLoop log.
 
     The host explicitly selects a source goal and a single date/window after reserving
     time for prior obligations and travel beyond the mine lobby. Its source_clause
     quotes the whole permission from the original plan. No goal metrics are emitted.
+    Set single_day_only only when the host has scheduled no later window for this goal.
     """
     date = date_order(window.game_date)
     opens, closes, returns = map(_clock_minutes, (window.opens_at, window.closes_at, window.return_by))
@@ -115,6 +184,7 @@ def make_optional_mine_handoff(
     _check_source_binding(plan, window)
 
     binding = asdict(window)
+    night_binding = {"window": binding, **({"single_day_only": True} if single_day_only is True else {})}
     goal_document = plan.model_dump(mode="json")
     latest = planned = judgement = pending_night = None
     outing, fenced, summarize = make_mine_outing_policy(
@@ -171,15 +241,19 @@ def make_optional_mine_handoff(
             raise SeasonPaused("mine_optional_night_context_changed")
         require_night_control(state)
         relevant = scope(state, records)
+        departures = [row for row in relevant if row["status"] == "intent" and _NIGHT_PROOF in row["metadata"]]
+        if any(any(_mapping(row["metadata"][_NIGHT_PROOF]).get(key) != value for key, value in night_binding.items())
+               or (_mapping(row["metadata"][_NIGHT_PROOF]).get("single_day_only") is True) != (single_day_only is True)
+               for row in departures):
+            raise SeasonPaused("mine_optional_night_context_changed")
         progress = summarize({"status": "paused"}, relevant)
         if progress.get("returned_on_time") and not progress.get("reason"):
-            return {"window": binding, "return_ref": progress["return_ref"]}
+            return {**night_binding, "return_ref": progress["return_ref"],
+                    **({"collected": progress["collected"]} if single_day_only is True else {})}
         if first_mine_evidence(relevant, {window.goal_id}) is not None:
             raise SeasonPaused("mine_optional_night_unverified")
 
-        for row in relevant:
-            if row["status"] != "intent" or _NIGHT_PROOF not in row["metadata"]:
-                continue
+        for row in departures:
             proof = _mapping(row["metadata"][_NIGHT_PROOF])
             if (proof.get("window") != binding
                     or row["evidence"].get("tool") not in {"travel_to", "farm_sleep"}):
@@ -199,7 +273,18 @@ def make_optional_mine_handoff(
         reason = entry_reason(state)
         if reason is None:
             raise SeasonPaused("mine_optional_night_unverified")
-        return {"window": binding, "condition": reason}
+        return {**night_binding, "condition": reason}
+
+    def closed_window(state: Data, supplied: SeasonPlan, records: list[Data]) -> Data | None:
+        night_day = day_index(window.game_date)
+        if (single_day_only is not True or day_index(state["game_date"]) <= night_day
+                or supplied.model_dump(mode="json") != goal_document or not records):
+            return None
+        try:
+            scope(state, records)
+            return _closed_night(records, state["game_date"], window, night_binding, night_evidence, supplied)
+        except (KeyError, TypeError, ValueError, SeasonPaused):
+            return None
 
     def require_night_control(state: Data) -> None:
         event = _mapping(_mapping(state.get("social")).get("event_state"))
@@ -281,7 +366,7 @@ def make_optional_mine_handoff(
             latest = payload.get("observation") if isinstance(payload, dict) and payload.get("ok") is True else None
         return response
 
-    def report(result, records):
+    def report_outing(result, records):
         base = {"window": binding, "status": "unknown", "reason": result.get("reason"),
                 "collected": {item: 0 for item in _MATERIALS}, "hits_confirmed": 0,
                 "attempted": None, "returned_to_lobby": False}
@@ -320,7 +405,15 @@ def make_optional_mine_handoff(
         return {**phase, "reason": progress.get("return_reason") or progress.get("reason") or base["reason"]
                 or "mine_optional_result_unknown"}
 
-    return decide, call, report, OptionalMineNight(window, night_evidence, protect_night)
+    def report(result, records):
+        phase = report_outing(result, records)
+        if latest is not None and result.get("reason") not in {"run_mismatch", "mode_mismatch", "goals_mismatch", "save_mismatch"}:
+            closure = closed_window(latest, plan, records)
+            if closure is not None:
+                phase["closure"] = closure
+        return phase
+
+    return decide, call, report, OptionalMineNight(window, night_evidence, protect_night, closed_window)
 
 
 def make_optional_mine_policy(
