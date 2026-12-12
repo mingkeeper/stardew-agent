@@ -5,7 +5,7 @@ import json
 import sqlite3
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -35,6 +35,7 @@ class PlannedAction:
     tool: str
     arguments: Data
     metric: str | None = None
+    metadata: Data = field(default_factory=dict)
 
 
 Decide = Callable[[Data, SeasonPlan, list[Data], ReadTool], Awaitable[PlannedAction | None]]
@@ -246,12 +247,15 @@ class SeasonLoop:
             "farmer_id": state["player"]["farmer_id"],
             "game_date": state["game_date"], "goal_id": intent["goal_id"] if intent else None,
             "operation_id": intent["operation_id"] if intent else None, "status": status, "evidence": evidence,
+            "metadata": intent.get("metadata", {}) if intent else {},
         }
+        raw = json.dumps(record, ensure_ascii=False)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT COALESCE(MAX(seq), 0) FROM journal").fetchone()[0] != len(records):
                 raise _JournalChanged
-            db.execute("INSERT INTO journal(record) VALUES (?)", (json.dumps(record, ensure_ascii=False),))
+            db.execute("INSERT INTO journal(record) VALUES (?)", (raw,))
+        record = json.loads(raw)
         records.append(record)
         return record
 
@@ -443,7 +447,8 @@ class SeasonLoop:
                         "session_id": state["session_id"], "control_epoch": state["control_epoch"]}
                 anchor = state
                 pending = self._append(records, state, "intent",
-                                       intent={"goal_id": action.goal_id, "operation_id": args["operation_id"]},
+                                       intent={"goal_id": action.goal_id, "operation_id": args["operation_id"],
+                                               "metadata": action.metadata},
                                        before=state, tool=action.tool, arguments=args, metric=action.metric)
                 receipt = await self._call(action.tool, args)
                 if receipt.get("operation_id") != args["operation_id"]:

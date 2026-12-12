@@ -41,16 +41,22 @@ async def test_reconnect_reconciles_purchase_without_replay(tmp_path):
         "currency": 0, "entries": [{"id": "offer:0", "item_id": "(O)472", "price": 20}],
     }}
     path = tmp_path / "run.sqlite"
+    metadata = {"purchase_round": {"id": "first", "budget": 40, "opening_wallet": 500}}
 
     async def decide(state, goals, records, read):
         if not state["inventory"]["items"]:
             return PlannedAction("buy", "shop_buy", {
                 "menu_id": "shop", "offer_id": "offer:0", "quantity": 2, "expected_unit_price": 20,
-            })
+            }, metadata=metadata)
+        intent = next(row for row in records if row["status"] == "intent")
+        assert intent["metadata"] == metadata
         return None
 
     def disconnect(tool, args):
-        assert SeasonLoop(world.call, path, run_id="run").records()[-1]["status"] == "intent"
+        saved = SeasonLoop(world.call, path, run_id="run").records()[-1]
+        assert saved["status"] == "intent"
+        assert saved["metadata"] == metadata
+        assert "metadata" not in args and "purchase_round" not in args
         world.state["wallet"] -= 40
         world.state["inventory"]["items"] = [{"item_id": "(O)472", "slot": 0, "quantity": 2}]
         raise ConnectionError("lost after debit")
@@ -62,6 +68,7 @@ async def test_reconnect_reconciles_purchase_without_replay(tmp_path):
     assert len(world.writes) == 1
     applied = next(row for row in resumed.records() if row["status"] == "verified")
     assert applied["operation_id"] == world.writes[0][1]["operation_id"]
+    assert applied["metadata"] == metadata
     assert applied["evidence"]["after"]["wallet"] == 460
 
 
