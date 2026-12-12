@@ -25,9 +25,14 @@ class WizardToCraftsRoom(CraftsRoom):
         self.unknown_note = False
         self.disconnect_close = False
         self.moved = False
+        self.completion_reads = 0
 
     async def call(self, tool, args):
         if tool == "observe":
+            if all(self.flags) and self.detail:
+                self.completion_reads += 1
+                if self.completion_reads == 3:
+                    self.detail = False
             reply = await super().call(tool, args)
             state = reply["observation"]
             social = state["social"]
@@ -40,7 +45,7 @@ class WizardToCraftsRoom(CraftsRoom):
                                              options=[{"id": "continue", "available": True}])
                 state.update(menu="DialogueBox", menu_state={"id": page, "kind": "dialogue"})
             if self.menu:
-                state["menu_state"]["closable"] = True
+                state["menu_state"]["closable"] = not (all(self.flags) and self.detail)
                 if self.unknown_note:
                     state["menu_state"]["object_id"] = "unknown-note"
             if self.moved:
@@ -59,14 +64,11 @@ class WizardToCraftsRoom(CraftsRoom):
                 else:
                     self.wizard, self.event_page, self.place = True, 0, "Forest"
             elif tool == "menu_close":
-                assert self.menu and args["menu_id"] == self.page_id
-                if self.detail:
-                    self.detail, reason = False, "menu_changed"
-                else:
-                    self.menu, reason = False, "menu_closed"
-                    if self.disconnect_close:
-                        self.disconnect_close = False
-                        raise ConnectionError("lost response after the completed note closed")
+                assert self.menu and not self.detail and args["menu_id"] == self.page_id
+                self.menu, reason = False, "menu_closed"
+                if self.disconnect_close:
+                    self.disconnect_close = False
+                    raise ConnectionError("lost response after the completed note closed")
             else:
                 assert not self.menu and args["target"]["map_id"] == CENTER
                 self.moved = True
@@ -135,7 +137,8 @@ async def test_wizard_donation_and_following_schedule_share_one_journal(tmp_path
     assert len({row["operation_id"] for row in proof["donations"]}) == 4
     assert len(donations(world)) == 4 and all(world.bag[i]["quantity"] == 1 for i in range(4))
     tools = [tool for tool, _ in world.writes]
-    assert tools.count("event_choose") == 2 and tools[-3:] == ["menu_close", "menu_close", "move_to"]
+    assert tools.count("event_choose") == 2 and tools[-2:] == ["menu_close", "move_to"]
+    assert tools.count("menu_close") == 1 and world.completion_reads == 3
     assert not set(tools) & {"farm_sleep", "bundle_claim"}
     assert not any(row["status"] == "completed" for row in loop.records())
     evidence, = [row for row in loop.records() if row["evidence"]["ref"] == proof["completion_ref"]]

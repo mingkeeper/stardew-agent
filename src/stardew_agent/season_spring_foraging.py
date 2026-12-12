@@ -234,7 +234,9 @@ def make_spring_foraging_policy(
             raise SeasonPaused("spring_foraging_completion_unverified")
         if _mapping(_mapping(state.get("social")).get("event_state")).get("active") is not False:
             raise SeasonPaused("spring_foraging_control_unavailable")
-        if _mapping(state.get("menu_state")).get("closable") is not True:
+        # The native completion animation automatically returns from detail to overview.
+        if (_mapping(_progress(state).get("bundle_page")).get("bundle_id") is not None
+                or _mapping(state.get("menu_state")).get("closable") is not True):
             raise SeasonPaused("menu_not_ready")
         return page, bundle
 
