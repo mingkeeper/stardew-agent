@@ -1,0 +1,157 @@
+"""使用 AgentControl 经 MCP 返回的字段验证宿主对账。"""
+
+import pytest
+
+from stardew_agent.contracts import Inventory, InventoryItem, TileRef
+from stardew_agent.host_economy import (
+    plan_purchase,
+    reconcile_wood,
+    shipping_surplus,
+    verify_purchase,
+)
+
+
+CHEST = TileRef("Farm", 65, 15)
+OTHER_CHEST = TileRef("Farm", 68, 18)
+WOOD = "(O)388"
+SEED = "(O)472"
+FISH = "(O)145"
+
+
+def stack(item_id, quantity, *, slot=0, quality=0, max_stack=999):
+    return InventoryItem(item_id, "", quantity, slot, quality, max_stack)
+
+
+def snapshot(seq, *items, **fields):
+    return {
+        "save_key": "isolated-save", "player": {"farmer_id": "farmer"},
+        "session_id": "loaded-save", "seq": seq, "control_epoch": 1,
+        "game_date": "Spring 1, Year 1", "wallet": 500, "pickups": [],
+        "inventory": Inventory(items, capacity=12).to_dict(), **fields,
+    }
+
+
+def box(target, *items):
+    return {"id": "chest-menu", "container": {
+        "target": target.to_dict(), "items": [item.to_dict() for item in items],
+    }}
+
+
+def drop(drop_id, quantity):
+    return {"id": drop_id, "item_id": WOOD, "quantity": quantity}
+
+
+def craft_receipt(**fields):
+    return {
+        "operation_id": "craft:chest", "session_id": "loaded-save", "status": "succeeded",
+        "after": {"recipe": "Chest", "cooking": False, "item_id": "(BC)130", "gained": 1,
+                  "consumed": {"388": 50}}, **fields,
+    }
+
+
+def test_wood_tracks_visible_drop_ids_net_pickup_recipe_and_new_chest():
+    start = snapshot(1, stack(WOOD, 3))
+    first = snapshot(2, stack(WOOD, 37), pickups=[drop("seen-twice", 8)])
+    last = snapshot(3, stack(WOOD, 40), stack(WOOD, 17, slot=4),
+                    pickups=[drop("seen-twice", 8), drop("still-on-ground", 4)])
+    final = snapshot(5, stack(WOOD, 2), menu_state=box(CHEST, stack(WOOD, 5)))
+
+    result = reconcile_wood([start, first, first, last, last], final, CHEST, craft_receipt())
+
+    assert result == {
+        "save_id": "isolated-save", "farmer_id": "farmer", "game_date": "Spring 1, Year 1",
+        "operation_id": "craft:chest",
+        "evidence": {"session_id": "loaded-save", "gathering_seqs": [1, 2, 3], "final_seq": 5,
+                     "chest": CHEST.to_dict(), "wood_at_start": 3, "wood_drops_seen": 12,
+                     "wood_picked_up": 54, "wood_spent_on_chest": 50, "wood_in_backpack": 2,
+                     "wood_in_chest": 5, "unaccounted_wood": 0},
+    }
+
+
+def test_wood_incomplete_snapshots_do_not_turn_into_zero_or_craft_proof():
+    start = snapshot(1, stack(WOOD, 0))
+    end = snapshot(3, stack(WOOD, None), pickups=None)
+    wrong_box = snapshot(4, inventory=None, menu_state=box(OTHER_CHEST))
+
+    result = reconcile_wood([start, end], wrong_box, CHEST, craft_receipt(status="unknown"))
+
+    for field in ("wood_drops_seen", "wood_picked_up", "wood_spent_on_chest",
+                  "wood_in_backpack", "wood_in_chest", "unaccounted_wood"):
+        assert result["evidence"][field] is None
+    assert result["operation_id"] == "craft:chest"
+
+
+def test_empty_chest_and_drops_are_known_zero_but_a_single_frame_is_no_pickup_proof():
+    frame = snapshot(1, menu_state=box(CHEST))
+    evidence = reconcile_wood([frame, frame], frame, CHEST)["evidence"]
+
+    assert evidence["wood_in_backpack"] == evidence["wood_in_chest"] == evidence["wood_drops_seen"] == 0
+    assert evidence["wood_picked_up"] is None
+    assert evidence["wood_spent_on_chest"] is None
+
+
+def test_wood_rejects_cross_session_gathering_evidence_and_receipts():
+    before = snapshot(1)
+    after = snapshot(2, stack(WOOD, 50), session_id="reloaded")
+    final = snapshot(3, session_id="reloaded", menu_state=box(CHEST))
+    result = reconcile_wood([before, after], final, CHEST, craft_receipt())
+
+    assert result["evidence"]["wood_picked_up"] is None
+    assert result["evidence"]["wood_spent_on_chest"] is None
+
+
+def shop(**fields):
+    return {"id": "current-menu", "kind": "shop", "shop": {
+        "currency": 0, "balance": 500, "entries": [{
+            "id": "offer:2", "item_id": SEED, "price": 20, "stock": 8, "infinite": False,
+            "supported": True, "available": True, "quality": 0, "trade_item": None, **fields,
+        }],
+    }}
+
+
+@pytest.mark.parametrize(("shop_fields", "reserve", "expected"), [
+    ({}, 400, 5),
+    ({}, 0, 8),
+    ({"stock": None, "infinite": True}, 0, 20),
+    ({"stock": None}, 0, None),
+    ({"price": None}, 0, None),
+    ({"supported": False}, 0, None),
+    ({}, 490, None),
+])
+def test_purchase_uses_live_quote_wallet_stock_and_reserve(shop_fields, reserve, expected):
+    frame = snapshot(1, game_date="Spring 2, Year 1", menu_state=shop(**shop_fields))
+
+    args = plan_purchase(frame, SEED, 20, stack_limit=999, reserve_gold=reserve)
+
+    if expected is None:
+        assert args is None
+    else:
+        assert args == {"menu_id": "current-menu", "offer_id": "offer:2",
+                        "quantity": expected, "expected_unit_price": 20}
+
+
+def test_purchase_caps_quantity_to_matching_stack_space_and_checks_both_deltas():
+    full = [stack("(T)Hoe", 1, slot=slot) for slot in range(1, 12)]
+    before = snapshot(1, stack(SEED, 998), *full, menu_state=shop())
+    args = plan_purchase(before, SEED, 10, stack_limit=999)
+    assert args["quantity"] == 1
+    assert plan_purchase(snapshot(1, stack(SEED, 999), *full, menu_state=shop()),
+                         SEED, 10, stack_limit=999) is None
+
+    assert verify_purchase(before, snapshot(2, stack(SEED, 999), wallet=480), SEED, args) is True
+    assert verify_purchase(before, snapshot(2, stack(SEED, 998), wallet=480), SEED, args) is False
+    assert verify_purchase(before, snapshot(2, stack(SEED, 999), wallet=None), SEED, args) is None
+    assert verify_purchase(before, {**snapshot(2, stack(SEED, 999), wallet=480), "seq": None}, SEED, args) is None
+
+
+def test_shipping_keeps_one_across_qualities_and_observed_chests():
+    backpack = snapshot(6, stack(FISH, 1, quality=2))
+    empty = snapshot(4, menu_state=box(CHEST))
+    stored = snapshot(5, menu_state=box(OTHER_CHEST, stack(FISH, 1)))
+
+    assert shipping_surplus(backpack, FISH, {CHEST: empty}) == 0
+    assert shipping_surplus(backpack, FISH, {CHEST: empty, OTHER_CHEST: stored}) == 1
+    assert shipping_surplus(snapshot(6, stack(FISH, 3), stack(FISH, 2, slot=1, quality=2)), FISH, {}) == 4
+    assert shipping_surplus(backpack, FISH, {CHEST: stored}) is None
+    assert shipping_surplus(backpack, FISH, {CHEST: None}) is None
+    assert shipping_surplus(backpack, FISH, {OTHER_CHEST: {**stored, "control_epoch": 0}}) is None
