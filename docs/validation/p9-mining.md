@@ -30,6 +30,10 @@
 
 采集优先捡拾当前层可见的目标资源，再按预算敲击可识别的铜矿、煤矿或可能掉煤的普通矿石。每步将 `pickup_batches`、`picked_up`、`inventory_gains` 与同一次动作前后的背包净增对照，旧库存不计。敲击数用原版回执核对。手上证据不足、目标改变或到达时间与体力边界时返回短缺。部分回执只报告可验证的实际入包，并保持暂停。重启仍需同一上下文的新背包观测才能核对部分回执；丢失回执时暂停检查，原动作不会重发。
 
+首次入矿、铜煤采集和返回大厅可以通过 `season_mine_outing.run_mine_outing` 共用一份日志。从首次入矿前调用，传入进入与采集目标 ID，以及最迟返回大厅的 `return_by`（HHMM）。采集为出口保留 40 游戏分钟。已确认的预算、时间或体力短缺会使用本层观测到的出口。回执与新观测共同确认大厅到达后，结果给出 `returned_to_lobby`、实收、缺额及暂停原因。未结写操作会保持暂停，等候核实。已经单独完成并封存的首层日志不能作为采集起点。
+
+已有 SeasonLoop 的宿主可调用 `make_mine_outing_policy`，把返回的决策和工具调用一起接入，并在大厅交接时用同一日志生成报告。
+
 ## 复跑
 
 以 Release 构建 `mods/AgentControl/AgentControl.csproj` 和 `tests/live/fixtures/p9/P9Fixture.csproj`。在隔离游戏副本加载两个模组。在标题画面的 SMAPI 控制台执行 `p9_fixture_create`，创建名为 `P9Test` 的专用档。启动游戏时设置 `STARDEW_P9_FIXTURE_REQUEST`，让实机测试可准备确定的节点、怪物和背包状态。原版交互和入包由 AgentControl 执行。
