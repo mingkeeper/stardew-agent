@@ -157,7 +157,7 @@ ACTION_TOOLS = (
     _action_tool("farm_plant", "在已耕空地播一粒原版作物种子，seed_id 使用稳定物品 ID"),
     _action_tool("farm_water", "用基础水壶浇一格，已湿润时直接返回"),
     _action_tool("travel_to", "经过游戏出口走到指定地图和格子"),
-    _action_tool("interact", "走近并交互，使用 observe 中对象的 target 和 id"),
+    _action_tool("interact", "走近并交互，使用 observe 中对象的 target 和 id。starter_gift 可领取农舍开局礼盒中的防风草种子"),
     _action_tool("menu_choose", "用 observe 中当前菜单与选项的 ID 选择对话选项"),
     _action_tool("menu_close", "关闭 observe 中指定的当前菜单"),
     _action_tool("inventory_move", "移动或拆分背包中的指定物品堆叠"),

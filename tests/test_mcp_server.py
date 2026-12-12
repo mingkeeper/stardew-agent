@@ -396,6 +396,52 @@ async def test_mcp_retries_same_operation_after_lost_reply():
     assert len(requests) == 2 and requests[0] == requests[1]
 
 
+async def test_mcp_exposes_starter_gift_interaction_and_claim_evidence():
+    target = {"map_id": "FarmHouse", "x": 3, "y": 7}
+    gift = {"id": "starter_gift:3:7", "kind": "starter_gift", "target": target, "available": True}
+    before = {"item_id": "(O)472", "quantity": 0, "gift_present": True}
+    after = {**before, "quantity": 15, "gift_present": False}
+    requests = []
+
+    async def game_bridge(reader, writer):
+        try:
+            request = json.loads(await reader.readline())
+            requests.append(request)
+            if request["op"] == "observe":
+                payload = {
+                    "schema": 1, "ok": True, "bridge": "AgentControl 0.10.0", "save_key": "test-save",
+                    "session_id": "test-session", "seq": 1, "control_epoch": 0,
+                    "player": {**target, "x": 4, "farmer_id": "Test"}, "inventory": [], "tiles": [],
+                    "interactions": [gift],
+                }
+            else:
+                payload = {"schema": 1, "operation_id": "claim", "status": "succeeded",
+                           "reason": "starter_gift_claimed", "before": before, "after": after}
+            writer.write(json.dumps(payload).encode() + b"\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(game_bridge, "127.0.0.1", 0) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        async with connect("--bridge", "agentcontrol", env={"STARDEW_BRIDGE_PORT": str(port)}) as client:
+            observed = await client.call_tool("observe", {})
+            assert not observed.isError, observed.structuredContent
+            state = observed.structuredContent["observation"]
+            assert state["interactions"] == [gift]
+            claimed = await client.call_tool("interact", {
+                "session_id": state["session_id"], "control_epoch": state["control_epoch"],
+                "operation_id": "claim", "target": gift["target"], "object_id": gift["id"],
+            })
+            assert not claimed.isError, claimed.structuredContent
+            assert claimed.structuredContent["before"] == before
+            assert claimed.structuredContent["after"] == after
+    read, action = requests
+    assert read["op"] == "observe"
+    assert (action["op"], action["target"], action["object_id"]) == ("interact", target, gift["id"])
+
+
 @pytest.mark.live
 async def test_live_control_ownership_and_disconnected_writer():
     if os.environ.get("STARDEW_MVP_LIVE") != "1":
