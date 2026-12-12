@@ -248,6 +248,16 @@ public sealed class Fixture : Mod
                 farm.Objects[twig] = (StardewValley.Object)ItemRegistry.Create("(O)294");
                 farm.Objects[twig].TileLocation = twig;
                 break;
+            case "fertilizer_retry":
+                Game1.exitActiveMenu();
+                Game1.warpFarmer("Farm", 64, 15, false);
+                foreach (var tile in new[] { new Vector2(64, 16), new Vector2(63, 15) })
+                {
+                    farm.Objects.Remove(tile);
+                    farm.terrainFeatures[tile] = new HoeDirt(0, farm);
+                }
+                player.Items[7] = ItemRegistry.Create("(O)368");
+                break;
             case "weeds":
                 Game1.exitActiveMenu();
                 Game1.warpFarmer("Farm", 64, 15, false);

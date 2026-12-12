@@ -26,6 +26,7 @@ AgentControl 与 P6Fixture 的 Release 构建均为 0 警告、0 错误。回归
 | 木箱 | `p6_fixture setup` | `STARDEW_P6_LIVE=craft` |
 | 煎蛋 | `p6_fixture kitchen`，加载升级后的地图后再次执行 | `STARDEW_P6_LIVE=cooking` |
 | 清枝和施肥 | `p6_fixture setup`、`p6_fixture clear` | `STARDEW_P6_LIVE=field` |
+| 用尽肥料后复核 | `p6_fixture create`、`p6_fixture fertilizer_retry` | `STARDEW_P6_LIVE=fertilizer_retry` |
 | 单格除草 | `p6_fixture create`、`p6_fixture weeds` | `STARDEW_P6_LIVE=weeds` |
 | 原版镰刀挥砍 | `p6_fixture create`、`p6_fixture scythe_sweep` | `STARDEW_P6_LIVE=scythe_sweep` |
 | 全农区分页 | `p6_fixture regions` | `STARDEW_P6_LIVE=regions` |
@@ -44,6 +45,8 @@ AgentControl 与 P6Fixture 的 Release 构建均为 0 警告、0 错误。回归
 | 铜斧领取 | 到期后执行 `p6_fixture blacksmith_collect` | `STARDEW_P6_LIVE=upgrade_collect` |
 
 在 macOS 的 Stardew Valley 1.6.15 build 24356、SMAPI 4.5.2 隔离农场中，旧版对普通杂草返回 `obstacle_remains`。修复后 `farm_clear` 用普通镰刀清掉指定的普通杂草和单株草丛，相邻杂草保留，重复提交同号请求返回原回执。树枝清理和施肥用例也通过。
+
+同一环境使用 AgentControl 0.10.0 复跑施肥。首次调用将普通肥料 `(O)368` 从 1 份减到 0 份。用新操作编号复核 `Farm (64,16)` 时，修复前返回 `fertilizer_missing`，修复后返回 `already_satisfied`，回执数量仍为 0。用空格位尝试给未施肥的 `Farm (63,15)` 施肥仍返回 `fertilizer_missing`。该场景和原有清枝、施肥场景各通过 1 项。
 
 `farm_scythe` 接收一个农场目标格，农夫走到相邻格并朝目标挥一次镰刀。`swept_tiles` 记录这刀各帧的原版扫掠范围，`cleared` 记录移除的物件和草丛，`outside_target` 记录目标格外发生变化的格子。原版镰刀也可能影响扫掠范围里的可收割作物。
 
