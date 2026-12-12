@@ -1,5 +1,6 @@
 """M1 验收规则的合成正反例。"""
 
+import asyncio
 from copy import deepcopy
 
 import pytest
@@ -7,6 +8,7 @@ import pytest
 from season_m1_acceptance import CHEST, DAY1, DAY2, SEED, WOOD, WOOD_PICKUP, validate_record
 from season_m1_export import export_record
 from stardew_agent.contracts import Crop, Inventory, InventoryItem, Observation, PlayerState, Tile, TileKind, TileRef
+from stardew_agent.season_loop import PlannedAction, SeasonLoop
 
 
 @pytest.fixture
@@ -20,7 +22,7 @@ def run():
 
     def snapshot(*, date=DAY1, room="Farm", seeds=0, wood=0, boxes=0, field=None, chest_state=None):
         nonlocal seq
-        seq += 2
+        seq += 4  # Leave room for newly sampled frames in the actual-journal test.
         items = tuple(
             InventoryItem(item, item, quantity, slot, 0)
             for slot, (item, quantity) in enumerate(((SEED, seeds), (WOOD, wood), (CHEST, boxes)))
@@ -322,6 +324,98 @@ def test_rejects_native_event_without_source(natural_export):
     row["evidence"]["after"]["wood_pickups"]["events"][0]["source_operation_id"] = None
     with pytest.raises(ValueError, match="实收的木材 GUID"):
         export_record(journal, capture)
+
+
+@pytest.mark.parametrize(("floor", "retained", "receipts", "rewrite", "accepted"), [
+    pytest.param(0, None, ((1, 5), (2, 7)), False, True, id="same-guid-two-receipts"),
+    pytest.param(0, 2, ((3, 12),), False, False, id="retained-window-gap"),
+    pytest.param(0, 1, ((3, 12),), False, False, id="new-window-gap"),
+    pytest.param(0, 1, ((2, 12),), True, False, id="rewritten-overlap"),
+    pytest.param(1, 2, ((3, 12),), False, True, id="continuous-after-eviction"),
+])
+def test_acceptance_uses_actual_wood_pickup_journal(host_export, tmp_path, floor, retained, receipts, rewrite, accepted):
+    journal, capture = host_export
+    checkpoint = next(point for point in capture["checkpoints"] if point["phase"] == "wood")
+    index = next(i for i, row in enumerate(journal) if row["evidence"]["ref"] == checkpoint["result"])
+    original = journal[index - 1]["evidence"]
+    target = original["arguments"]["target"]
+    frame = deepcopy(original["before"])
+    frame["seq"] -= 2
+    frame["tiles"] = [Tile(TileRef(**target), TileKind.OBSTACLE, False, False, None, obstacle="tree").to_dict()]
+    ledger = {"dropped_through": floor, "events": []}
+    frame.update(pickups=[], wood_pickups=ledger)
+    pending = False
+    writes = []
+    arrivals = iter(receipts)
+
+    async def decide(state, plan, records, read):
+        nonlocal pending
+        if not writes:
+            return PlannedAction("m1", "farm_clear", {"target": target, "obstacle": "tree"})
+        if state["pickups"]:
+            pending = True
+            return PlannedAction("m1", "move_to", {"target": target}, metadata={"wood_drop_id": "native-guid"})
+        return None
+
+    async def call(tool, args):
+        nonlocal pending
+        if tool == "observe":
+            if pending:
+                pending = False
+                drop, = frame["pickups"]
+                event_id, amount = next(arrivals)
+                remaining = drop["quantity"] - amount
+                frame["inventory"]["items"] = [
+                    row for row in frame["inventory"]["items"] if row["item_id"] != WOOD
+                ] + [InventoryItem(WOOD, WOOD, 12 - remaining, 6, 0).to_dict()]
+                frame["pickups"] = [{**drop, "quantity": remaining, "chunk_count": remaining}] if remaining else []
+                if rewrite:
+                    ledger["events"][0]["quantity"] = 2
+                ledger["events"].append(receipt(event_id, amount))
+            frame["seq"] += 1
+            return {"ok": True, "observation": deepcopy(frame)}
+        assert tool == "farm_clear", "自然入包后不应向陈旧目标发送移动"
+        writes.append(args)
+        frame["tiles"][0].update(obstacle=None, kind="soil")
+        frame["pickups"] = [{"id": "native-guid", "target": target, "item_id": WOOD, "quality": 0,
+                             "quantity": 12, "chunk_count": 12, **source()}]
+        if retained is not None:
+            ledger["events"].append({**receipt(retained, 1), "drop_id": "other-drop"})
+        return {"operation_id": args["operation_id"], "session_id": args["session_id"],
+                "control_epoch": args["control_epoch"], "status": "succeeded", "reason": "completed"}
+
+    def source():
+        return {"source_operation_id": writes[0]["operation_id"], "source_target": target, "origin": "tree"}
+
+    def receipt(event_id, amount):
+        return {"event_id": event_id, "drop_id": "native-guid", "farmer_id": "farmer",
+                "item_id": WOOD, "quality": 0, "quantity": amount, **source()}
+
+    loop = SeasonLoop(call, tmp_path / "wood.sqlite", run_id="run", decide=decide, observe_interval=0)
+    assert asyncio.run(loop.run(journal[0]["evidence"]["goals"]))["status"] == "completed"
+    actual = loop.records()
+    pickups = [row for row in actual if row["status"] == WOOD_PICKUP]
+    assert len(pickups) == len(receipts)
+    assert all(row["operation_id"] is None and row["evidence"]["drop_id"] == "native-guid" for row in pickups)
+
+    # The surrounding M1 steps are the independent fixture's. The wood segment is unmodified SQLite readback.
+    records = journal[:index - 1] + actual[1:-1] + journal[index + 1:]
+    capture["checkpoints"].remove(checkpoint)
+    for row in pickups:
+        capture["checkpoints"].append({
+            "phase": "wood", "ref": "synthetic MCP arrival", "result": row["evidence"]["ref"],
+        })
+    if not accepted:
+        proof = pickups[0]["evidence"]
+        assert proof["origin"] is None and proof["source_operation_id"] is None and "event_ids" not in proof
+        with pytest.raises(ValueError, match="原清障来源"):
+            export_record(records, capture)
+    else:
+        assert [row["evidence"]["event_ids"] for row in pickups] == [[event_id] for event_id, _ in receipts]
+        projected = [row for row in export_record(records, capture)["records"] if row["status"] == WOOD_PICKUP]
+        assert [row["evidence"]["drop_id"] for row in projected] == ["native-guid"] * len(receipts)
+        assert [row["evidence"]["after"]["wood_pickups"]["events"][-1]["quantity"]
+                for row in projected] == [amount for _, amount in receipts]
 
 
 def test_export_reports_all_missing_checkpoints(host_export):
