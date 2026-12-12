@@ -719,6 +719,18 @@ internal sealed partial class Control
                 pathfinding: false, projectile: false, ignoreCharacterRequirement: false, skipCollisionEffects: true);
     }
 
+    internal static bool? ObserveRoutePassable(GameLocation location, Farmer player, Point tile, StardewValley.Object? obj)
+    {
+        // Native collision squeezes mounted horses at fences and repairs stale object bounds.
+        // Leave those cells unknown while sampling.
+        if (Game1.eventUp || location.currentEvent is not null || player.isRidingHorse())
+            return null;
+        if (obj is not null && (obj.TileLocation != tile.ToVector2()
+            || obj.boundingBox.Value.Location != new Point(tile.X * 64, tile.Y * 64)))
+            return null;
+        return RoutePassable(location, player, tile);
+    }
+
     private bool CheckFarming(Job job, GameLocation location, Farmer player, out int slot)
     {
         slot = -1;

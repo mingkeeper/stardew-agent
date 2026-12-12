@@ -39,15 +39,18 @@ internal static class Homestead
     internal sealed record Clearance(string kind, string item_id, float energy);
 
     internal static Clearance? RouteClearance(GameLocation location, Farmer player, Point target,
-        SObject? obj, TerrainFeature? terrain, ResourceClump? clump)
+        SObject? obj, TerrainFeature? terrain, ResourceClump? clump, bool? routePassable = null)
     {
         var point = target.ToVector2();
         var bounds = Control.RouteBounds(player, target);
         if (location is not Farm || player.isRidingHorse() || Game1.eventUp
             || obj is null || obj.GetType() != typeof(SObject)
-            || obj.isPassable() || !obj.GetBoundingBox().Intersects(bounds)
+            || obj.isPassable() || !obj.boundingBox.Value.Intersects(bounds)
             || terrain is not null || clump is not null
-            || !location.isTilePassable(bounds, Game1.viewport) || Control.RoutePassable(location, player, target)
+            || !location.isTilePassable(bounds, Game1.viewport)
+            || location.doesTileHaveProperty(target.X, target.Y, "TemporaryBarrier", "Back") is not null
+            || location.doesTileHaveProperty(target.X, target.Y, "Passable", "Back") is not null
+            || (routePassable ?? Control.ObserveRoutePassable(location, player, target, obj)) != false
             || location.getBuildingAt(point) is not null
             || location.largeTerrainFeatures.Any(f => f.getBoundingBox().Intersects(bounds))
             || location.animals.Values.Any(animal => animal.GetBoundingBox().Intersects(bounds))

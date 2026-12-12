@@ -74,3 +74,14 @@ dotnet build tests/live/fixtures/p6/P6Fixture.csproj -c Release -p:GamePath="$ST
 ```sh
 STARDEW_M1_LIVE=chest_place uv run --locked pytest -m live tests/live/test_homestead.py -k wooden_chest
 ```
+
+
+## 采木通路的无界面回归
+
+使用与隔离引用程序集架构一致的 .NET 6 运行时。测试在内存构造原版农场、工具和物件，校验原版角色碰撞、清障前物件与工具复核，以及半径 16 的地块采样耗时。计时覆盖地块部分，不含整帧观测和实际移动。
+
+```sh
+dotnet build mods/AgentControl/AgentControl.csproj -c Release -p:GamePath="$STARDEW_GAME_DIR" -p:EnableModDeploy=false -p:EnableModZip=false
+dotnet build tests/bridge/FarmRoute/FarmRoute.csproj -c Release -p:GamePath="$STARDEW_GAME_DIR"
+dotnet tests/bridge/FarmRoute/bin/Release/net6.0/FarmRoute.dll "$STARDEW_GAME_DIR" mods/AgentControl/bin/Release/net6.0/AgentControl.dll
+```

@@ -26,7 +26,7 @@ internal static class Sampler
 {
     private static readonly string[] FacingNames = ["up", "right", "down", "left"];
 
-    public static object Sample(GameLocation location, Farmer player, JObject request, string bridgeBuild, string sessionId, int seq, int controlEpoch, MenuState menus, object? fishing, SpecialWorld special)
+    private static List<object> SampleTiles(GameLocation location, Farmer player, Point origin, JObject request)
     {
         int radius = ClampRadius(request.Value<int?>("radius") ?? 2);
         int maxX = location.Map.Layers[0].LayerWidth;
@@ -35,8 +35,8 @@ internal static class Sampler
         var tiles = new List<object>();
         var seen = new HashSet<(int X, int Y)>();
 
-        int px = player.TilePoint.X;
-        int py = player.TilePoint.Y;
+        int px = origin.X;
+        int py = origin.Y;
         for (int y = py - radius; y <= py + radius; y++)
         {
             for (int x = px - radius; x <= px + radius; x++)
@@ -71,6 +71,14 @@ internal static class Sampler
                 tiles.Add(DescribeTile(location, player, pair.Value.x, pair.Value.y, source: "target"));
             }
         }
+
+        return tiles;
+    }
+
+    public static object Sample(GameLocation location, Farmer player, JObject request, string bridgeBuild, string sessionId, int seq, int controlEpoch, MenuState menus, object? fishing, SpecialWorld special)
+    {
+        Point origin = player.TilePoint;
+        var tiles = SampleTiles(location, player, origin, request);
 
         var inventory = new List<object>();
         var items = player.Items;
@@ -115,8 +123,8 @@ internal static class Sampler
                 unique_multiplayer_id = player.UniqueMultiplayerID.ToString(),
                 map_id = location.NameOrUniqueName,
                 location_name = location.Name,
-                x = px,
-                y = py,
+                x = origin.X,
+                y = origin.Y,
                 pixel_x = (int)player.Position.X,
                 pixel_y = (int)player.Position.Y,
                 facing = player.FacingDirection is >= 0 and < 4 ? FacingNames[player.FacingDirection] : null,
@@ -236,9 +244,8 @@ internal static class Sampler
 
         var clump = location.resourceClumps.FirstOrDefault(candidate => candidate.occupiesTile(x, y));
         Point point = new(x, y);
-        // The native collision predicate can squeeze a mounted horse at a fence.
-        bool? routePassable = location is (Farm or MineShaft) && !player.isRidingHorse() && !Game1.eventUp
-            ? Control.RoutePassable(location, player, point) : null;
+        bool? routePassable = location is Farm or MineShaft
+            ? Control.ObserveRoutePassable(location, player, point, obj) : null;
         return new
         {
             map_id = location.NameOrUniqueName,
@@ -261,7 +268,7 @@ internal static class Sampler
             obstacle = Homestead.ClearKind(obj, terrain, clump),
             route_passable = routePassable,
             route_clearance = routePassable == false && kind == "obstacle"
-                ? Homestead.RouteClearance(location, player, point, obj, terrain, clump) : null,
+                ? Homestead.RouteClearance(location, player, point, obj, terrain, clump, routePassable) : null,
             water_source = location.CanRefillWateringCanOnTile(x, y),
         };
     }
