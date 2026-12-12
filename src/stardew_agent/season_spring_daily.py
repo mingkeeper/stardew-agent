@@ -81,12 +81,13 @@ def make_spring_daily_decider(
             if action is None and plan.spring_daily_until is not None:
                 raise SeasonPaused("spring_daily_handoff_unreached")
             return action
-        end = day_index(through)
-        festival_today = plan.spring13_festival is not None and today == day_index(SPRING_13)
-        if today > end and not festival_today or plan.start_date is not None and today < day_index(plan.start_date):
+        festival_date = day_index(SPRING_13) if plan.spring13_festival is not None else None
+        end = max(day_index(through), festival_date or 0)
+        festival_today = today == festival_date
+        if today > end or plan.start_date is not None and today < day_index(plan.start_date):
             raise SeasonPaused("spring_daily_outside_plan")
         if today >= _FIRST:
-            if today not in days or today == day_index(SPRING_13) and not festival_today:
+            if today not in days:
                 raise SeasonPaused("spring_daily_unscheduled")
             night = _night_checkpoint(state, records, _NIGHT)
             story_night = story_pending is not None and any(
@@ -112,17 +113,14 @@ def make_spring_daily_decider(
                 shipping = await _shipping_details(state, read)
                 if _mapping(shipping.get("data")).get("pending_settlement") is not False or shipping.get("menu_id") is not None:
                     raise SeasonPaused("spring_daily_settlement_unverified")
-            if festival_today:
-                _require_due_work(state, plan, records, active_goal_id=plan.spring13_festival.goal_id)
-                action = await days[today](state, plan, records, read)
-                if action is not None and action.tool in {"farm_sleep", "farm_settle"}:
-                    raise SeasonPaused("spring_daily_unexpected_night_action")
-                return action
 
         returning = _night_checkpoint(state, records, _RETURN)
         if returning is None:
             action = None
-            if today < _FIRST or story_pending and story_pending(state, plan, records):
+            if festival_today:
+                _require_due_work(state, plan, records, active_goal_id=plan.spring13_festival.goal_id)
+                action = await days[today](state, plan, records, read)
+            elif today < _FIRST or story_pending and story_pending(state, plan, records):
                 action = await earlier(state, plan, records, read)
                 if action is not None and story_pending and today < end:
                     story_sleep = action.tool == "farm_sleep" and any(
@@ -145,7 +143,7 @@ def make_spring_daily_decider(
                         if story_sleep:
                             return action
                         return replace(action, metadata={**action.metadata, _STORY_RETURN: state["game_date"]})
-            if action is None and today >= _FIRST:
+            if action is None and today >= _FIRST and not festival_today:
                 action = await days[today](state, plan, records, read)
             if action is not None:
                 if action.tool == "farm_sleep" or today >= _FIRST and action.tool == "farm_settle":
@@ -157,8 +155,7 @@ def make_spring_daily_decider(
             raise SeasonPaused("spring_daily_return_unverified")
 
         _require_due_work(state, plan, records)
-        festival_tomorrow = plan.spring13_festival is not None and today + 1 == day_index(SPRING_13)
-        if today == end and not festival_tomorrow:
+        if today == end:
             return None
         if today + 1 not in days:
             raise SeasonPaused("spring_daily_unscheduled")

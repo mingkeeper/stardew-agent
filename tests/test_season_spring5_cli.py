@@ -267,6 +267,13 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
             assert writes.count(["farm_plant", SPRING_13]) == 2
             assert sum(tile.get("crop") == {"crop_id": "(O)745", "dead": False} and tile["watered"] is True
                        for tile in state["fields"]) == 2
+            first_plant = next(i for i, row in enumerate(rows) if row["status"] == "observed"
+                               and row["game_date"] == SPRING_13 and row["evidence"].get("tool") == "farm_plant")
+            for checkpoint, status in ((rows[:first_plant + 1], "pending"), (rows[:-1], "completed")):
+                export.write_text("".join(json.dumps(row) + "\n" for row in checkpoint), encoding="utf-8")
+                assert cli.main(["progress", str(plan_path), "--records", str(export), "--run-id", "spring5",
+                                 "--save-id", "fixture-save", "--farmer-id", "fixture-farmer", "--game-date", SPRING_13]) == 0
+                assert json.loads(capsys.readouterr().out)["spring13_festival"]["status"] == status
     assert [row["game_date"] for row in rows if row["status"] == "completed"] == (
         [] if blocked or festival_failed else [last_day]
     )

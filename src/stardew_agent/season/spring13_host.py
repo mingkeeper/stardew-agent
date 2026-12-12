@@ -171,11 +171,20 @@ def spring13_progress(plan: SeasonPlan, records: list[Data], run_id: str | None)
         summary.update(purchased=handoff["quantity"], returned_at=handoff["returned_at"])
         if not handoff["quantity"]:
             return summary, None
+        batch = f"{round_id}:strawberries:{handoff['purchase_operation_id']}"
         for row in reversed(records):
-            if row.get("status") != "completed" or row.get("game_date") != SPRING_13:
+            if row.get("game_date") != SPRING_13:
+                continue
+            if row.get("status") != "completed" and not (
+                row.get("status") in COMPLETED_ACTION_STATUSES
+                and _mapping(row.get("metadata")).get("spring_planting_batch") == batch
+                and row["evidence"].get("tool") in {"farm_plant", "farm_water"}
+                and row["evidence"].get("verified_by") == "observation"
+            ):
                 continue
             state = dict(journal_snapshot(row, "after"))
-            if decide_strawberry_planting(state, records, prepared=prepared,
+            history = records[:records.index(row) + 1]
+            if decide_strawberry_planting(state, history, prepared=prepared,
                                           purchase_operation_id=handoff["purchase_operation_id"]) is None:
                 summary["status"] = "completed"
                 return summary, {**row, "goal_id": booking.goal_id, "evidence": {
