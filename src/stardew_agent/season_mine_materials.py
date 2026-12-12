@@ -1,0 +1,322 @@
+"""Collect verified copper and coal on an observed ordinary mine floor."""
+
+from collections import Counter
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from math import isfinite
+from pathlib import Path
+from typing import Literal
+from uuid import UUID
+
+from .host_economy import _inventory, _mapping, _newer, _number, _rows
+from .season.contracts import SeasonPlan, date_order
+from .season_fishing import _clock_minutes
+from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, PlannedAction, SeasonLoop, SeasonPaused
+
+_COPPER = "(O)378"
+_COAL = "(O)382"
+_MATERIALS = (_COPPER, _COAL)
+_TOOLS = {"mine_node", "mine_pickup"}
+_MARKER = "mine_materials"
+# The vanilla bridge allows 25 real seconds per action. Reserve four base-clock ticks.
+_ACTION_MINUTES = 40
+_COPPER_NODES = {"(O)751", "(O)849"}
+_COAL_NODES = {"(O)BasicCoalNode0", "(O)BasicCoalNode1"}
+_MINE_STONES = {"(O)32", "(O)34", "(O)36", "(O)38", "(O)40", "(O)42"}
+_COAL_STONES = {"(O)668", "(O)670"}
+_Stack = tuple[str, int]
+
+
+@dataclass
+class _Ledger:
+    expected: Counter[_Stack] | None = None
+    collected: Counter[str] = field(default_factory=Counter)
+    tried: set[tuple[str, str]] = field(default_factory=set)
+    hits: int = 0
+    pause: str | None = None
+
+
+def _stock(state: Mapping) -> Counter[_Stack]:
+    inventory = _inventory(state.get("inventory"))
+    if inventory is None:
+        raise SeasonPaused("mine_materials_inventory_unknown")
+    stock: Counter[_Stack] = Counter()
+    for item in inventory.items:
+        if item.item_id in _MATERIALS:
+            if item.quantity is None or item.quality is None:
+                raise SeasonPaused("mine_materials_inventory_unknown")
+            if item.quantity:
+                stock[item.item_id, item.quality] += item.quantity
+    return stock
+
+
+def _site(state: Mapping) -> tuple[int, str]:
+    mining = _mapping(state.get("mining"))
+    player = _mapping(state.get("player"))
+    floor, visit = _number(mining.get("floor")), mining.get("visit_id")
+    if (floor is None or not 1 <= floor <= 120 or not isinstance(visit, str) or not visit
+            or state.get("map_id") != player.get("map_id") or state.get("map_id") != f"UndergroundMine{floor}"):
+        raise SeasonPaused("mine_materials_floor_unknown")
+    return floor, visit
+
+
+def _ready(state: Data, deadline: int, reserve: int, hits: int = 0) -> None:
+    _site(state)
+    social = _mapping(state.get("social"))
+    event = _mapping(social.get("event_state"))
+    if (_mapping(social.get("progression")).get("mine_intro_seen") is not True
+            or event.get("active") is not False or event.get("controllable") is not True
+            or state.get("menu") is not None or state.get("menu_state")):
+        raise SeasonPaused("mine_materials_control_unavailable")
+    clock = _clock_minutes(state.get("game_time"))
+    if clock is None or clock + _ACTION_MINUTES > deadline:
+        raise SeasonPaused("mine_materials_time_limit")
+    energy = _mapping(state.get("player")).get("energy")
+    if type(energy) not in (float, int) or not isfinite(energy) or energy < reserve + 2 * hits:
+        raise SeasonPaused("mine_materials_energy_limit")
+
+
+def _targets(state: Mapping, tool: str) -> list[Mapping]:
+    if tool == "mine_pickup":
+        rows = _rows(state.get("pickups"))
+    else:
+        rows = _rows(_mapping(state.get("mining")).get("nodes"))
+    if rows is None:
+        raise SeasonPaused("mine_materials_targets_unknown")
+    return list(rows)
+
+
+def _guid(value: object) -> bool:
+    if not isinstance(value, str) or len(value) != 32:
+        return False
+    try:
+        return UUID(hex=value).hex == value
+    except ValueError:
+        return False
+
+
+def _valid_target(row: Mapping, state: Mapping) -> bool:
+    target = _mapping(row.get("target"))
+    return (isinstance(row.get("id"), str) and bool(row["id"])
+            and target.get("map_id") == state.get("map_id")
+            and all(_number(target.get(axis)) is not None for axis in ("x", "y")))
+
+
+def _totals(raw: object, *, batches: bool = False) -> Counter[_Stack] | None:
+    rows = _rows(raw)
+    if rows is None:
+        return None
+    totals: Counter[_Stack] = Counter()
+    seen = set()
+    for row in rows:
+        item, qty, quality = row.get("item_id"), _number(row.get("quantity")), _number(row.get("quality"))
+        key = row.get("drop_id") if batches else (item, quality)
+        if (not isinstance(item, str) or not item or not qty or quality is None
+                or (batches and not _guid(key)) or key in seen):
+            return None
+        seen.add(key)
+        if item in _MATERIALS:
+            totals[item, quality] += qty
+    return totals
+
+
+def _reconcile(intent: Data, proof: Mapping, after: Mapping) -> tuple[Counter[_Stack], int]:
+    evidence = intent["evidence"]
+    before, args, tool = evidence["before"], evidence["arguments"], evidence["tool"]
+    reported = _mapping(proof.get("after"))
+    native_before = _mapping(proof.get("before"))
+    floor, visit = _site(before)
+    if (not _newer(before, after) or _site(after) != (floor, visit)
+            or any(proof.get(key) != args[key] for key in ("operation_id", "session_id", "control_epoch"))
+            or proof.get("target") != args["target"] or args["visit_id"] != visit
+            or any(row.get("visit_id") != visit or row.get("floor") != floor or row.get("target_id") != args["target_id"]
+                   for row in (native_before, reported))):
+        raise SeasonPaused("mine_materials_receipt_mismatch")
+    batches = reported.get("pickup_batches")
+    confirmed = _totals(batches, batches=True)
+    stock_before, stock_after = _stock(before), _stock(after)
+    if (confirmed is None or confirmed != _totals(reported.get("picked_up"))
+            or confirmed != _totals(reported.get("inventory_gains"))
+            or stock_before - stock_after or confirmed != stock_after - stock_before):
+        raise SeasonPaused("mine_materials_gain_unverified")
+
+    status = (proof.get("status"), proof.get("reason"))
+    target = next((row for row in _targets(before, tool) if row.get("id") == args["target_id"]), None)
+    remains = any(row.get("id") == args["target_id"] for row in _targets(after, tool))
+    if target is None or target.get("target") != args["target"]:
+        raise SeasonPaused("mine_materials_source_changed")
+    if tool == "mine_pickup":
+        item = (target.get("item_id"), target.get("quality"))
+        qty, expected = confirmed.get(item, 0), _number(target.get("quantity"))
+        if (any(row.get("drop_id") != args["target_id"] for row in batches) or not expected
+                or qty <= 0 or qty != sum(confirmed.values())
+                or not (status == ("succeeded", "picked_up") and qty == expected and not remains
+                        and reported.get("drop_present") is False
+                        or status == ("partial", "pickup_partial") and qty < expected)):
+            raise SeasonPaused("mine_materials_source_changed")
+        return confirmed, 0
+
+    hits = _number(reported.get("hits"))
+    if (not hits or hits > args["max_hits"]
+            or not (status == ("succeeded", "node_broken") and not remains and reported.get("node_present") is False
+                    or status == ("partial", "hit_limit") and hits == args["max_hits"]
+                    and remains and reported.get("node_present") is True)):
+        raise SeasonPaused("mine_materials_node_unverified")
+    return confirmed, hits
+
+
+def _restore(records: list[Data], goal_id: str, settings: Data, latest: Data | None = None) -> _Ledger:
+    ledger = _Ledger()
+    if not records:
+        return ledger
+    receipts = {row["operation_id"]: row for row in records if row["status"] == "receipt"}
+    completed = {row["operation_id"]: row for row in records if row["status"] in COMPLETED_ACTION_STATUSES}
+    for intent in records:
+        if intent["status"] != "intent" or _MARKER not in intent["metadata"]:
+            continue
+        key = intent["operation_id"]
+        if intent["goal_id"] != goal_id or intent["metadata"][_MARKER] != settings:
+            ledger.pause = "mine_materials_settings_changed"
+            break
+        proof = _mapping(_mapping(receipts.get(key, {}).get("evidence")).get("receipt"))
+        if not proof:
+            ledger.pause = "mine_materials_receipt_missing"
+            break
+        if proof.get("source") == "mine_materials_preflight":
+            ledger.pause = proof["reason"]
+            break
+        partial = proof.get("status") == "partial"
+        # SeasonLoop stops on a partial receipt. Independently check the fresh read,
+        # including after restart, while leaving the durable intent pending.
+        after = completed[key]["evidence"]["after"] if key in completed else latest if partial else None
+        if not isinstance(after, Mapping):
+            ledger.pause = "mine_materials_receipt_unverified"
+            break
+        try:
+            before = intent["evidence"]["before"]
+            if ledger.expected is not None and _stock(before) != ledger.expected:
+                raise SeasonPaused("mine_materials_inventory_changed")
+            confirmed, hits = _reconcile(intent, proof, after)
+            ledger.expected = _stock(after)
+        except SeasonPaused as error:
+            ledger.pause = str(error)
+            break
+        for (item, _), count in confirmed.items():
+            ledger.collected[item] += count
+        ledger.hits += hits
+        if hits:
+            args = intent["evidence"]["arguments"]
+            ledger.tried.add((args["visit_id"], args["target_id"]))
+        if partial:
+            ledger.pause = "mine_materials_partial_pickup" if not hits else "mine_materials_partial_node"
+            break
+    return ledger
+
+
+async def run_mine_materials(
+    call_tool: CallTool, journal_path: Path, goals: SeasonPlan | Mapping, *, run_id: str, goal_id: str,
+    copper: int, coal: int, max_hits: int, finish_by: int, stamina_reserve: int = 10,
+    mode: Literal["live", "synthetic"] = "synthetic", resume_control: bool = False,
+) -> Data:
+    """Run one explicit collection goal using its own SeasonLoop journal.
+
+    Reuse the same journal, run ID and limits when restarting. `finish_by` is the
+    latest HHMM to finish work on this floor. Returning and storing belong to the
+    caller. A verified partial result reports its gain and leaves the loop paused.
+    """
+    required = {_COPPER: copper, _COAL: coal}
+    deadline = _clock_minutes(finish_by)
+    if (any(_number(count) is None for count in required.values()) or not any(required.values()) or _number(max_hits) is None
+            or _number(stamina_reserve) is None or deadline is None):
+        raise ValueError("矿井目标需要有效的铜煤数量、敲击预算、截止时刻和体力保留量")
+    plan = goals if isinstance(goals, SeasonPlan) else SeasonPlan.model_validate(goals)
+    goal = next((goal for goal in plan.goals if goal.id == goal_id), None)
+    if goal is None:
+        raise ValueError("采集目标必须由宿主明确指定")
+    last_day = goal.deadline or plan.end_date
+    settings = {"required": required, "max_hits": max_hits, "finish_by": finish_by, "stamina_reserve": stamina_reserve}
+    latest = None
+    planned = None
+
+    async def decide(state, _plan, records, _read):
+        nonlocal planned
+        ledger = _restore(records, goal_id, settings)
+        if ledger.pause:
+            raise SeasonPaused(ledger.pause)
+        stock = _stock(state)
+        if ledger.expected is not None and stock != ledger.expected:
+            raise SeasonPaused("mine_materials_inventory_changed")
+        missing = Counter(required) - ledger.collected
+        if not missing:
+            return None
+        if last_day is not None and date_order(state["game_date"]) > date_order(last_day):
+            raise SeasonPaused("mine_materials_deadline_passed")
+        _ready(state, deadline, stamina_reserve)
+        floor, visit = _site(state)
+        drop = next((row for row in _targets(state, "mine_pickup") if _valid_target(row, state)
+                     and row.get("item_id") in missing and row.get("mine_level") == floor and _guid(row["id"])
+                     and _number(row.get("quantity")) and _number(row.get("chunk_count"))
+                     and _number(row.get("quality")) is not None), None)
+        extra = {}
+        tool, target = "mine_pickup", drop
+        if target is None:
+            tool = "mine_node"
+            budget = max_hits - ledger.hits
+            if budget <= 0:
+                raise SeasonPaused("mine_materials_hit_budget")
+            affordable = int((_mapping(state["player"])["energy"] - stamina_reserve) // 2)
+            if not affordable:
+                raise SeasonPaused("mine_materials_energy_limit")
+            choices = [(ids, limit) for item, ids, limit in
+                       ((_COPPER, _COPPER_NODES, 3), (_COAL, _COAL_NODES, 5)) if item in missing]
+            choices.append((_MINE_STONES | _COAL_STONES if _COAL in missing else _MINE_STONES, 2))
+            nodes = _targets(state, tool)
+            candidate = next(((row, limit) for ids, limit in choices for row in nodes if row.get("item_id") in ids
+                              and _valid_target(row, state) and (visit, row["id"]) not in ledger.tried), None)
+            if candidate is None:
+                raise SeasonPaused("mine_materials_no_source")
+            target, limit = candidate
+            extra["max_hits"] = min(budget, affordable, limit)
+        planned = (state, target, stock)
+        return PlannedAction(goal_id, tool, {"visit_id": visit, "target_id": target["id"],
+                             "target": dict(target["target"]), **extra}, metadata={_MARKER: settings})
+
+    async def fenced_call(tool: str, args: Data):
+        nonlocal latest
+        if tool in _TOOLS:
+            try:
+                frame, target, stock = planned
+                if (latest is None or not _newer(frame, latest) or _site(frame) != _site(latest)
+                        or any(latest.get(key) != args[key] for key in ("session_id", "control_epoch"))):
+                    raise SeasonPaused("mine_materials_context_changed")
+                _ready(latest, deadline, stamina_reserve, args.get("max_hits", 0))
+                if _stock(latest) != stock:
+                    raise SeasonPaused("mine_materials_inventory_changed")
+                if target not in _targets(latest, tool):
+                    raise SeasonPaused("mine_materials_source_changed")
+            except SeasonPaused as error:
+                return {"status": "failed", "reason": str(error), "source": "mine_materials_preflight", **{
+                    key: args[key] for key in ("operation_id", "session_id", "control_epoch")
+                }}
+        response = await call_tool(tool, args)
+        if tool == "observe":
+            payload = response if isinstance(response, dict) else response.structuredContent
+            latest = payload.get("observation") if isinstance(payload, dict) and payload.get("ok") is True else None
+        return response
+
+    loop = SeasonLoop(fenced_call, journal_path, run_id=run_id, mode=mode, decide=decide)
+    result = await loop.run(plan, resume_control=resume_control)
+    ledger = _Ledger()
+    if result.get("reason") not in {"run_mismatch", "mode_mismatch", "goals_mismatch", "save_mismatch"}:
+        ledger = _restore(loop.records(), goal_id, settings, latest)
+    if ledger.pause and result.get("reason") in {None, "effect_unverified", "no_progress"}:
+        result = {**result, "status": "paused", "reason": ledger.pause}
+    missing = {item: max(0, qty - ledger.collected[item]) for item, qty in required.items()}
+    if result["status"] == "completed":
+        try:
+            if any(missing.values()) or latest is None or _stock(latest) != ledger.expected:
+                raise SeasonPaused("mine_materials_completion_unverified")
+        except SeasonPaused as error:
+            result = {**result, "status": "paused", "reason": str(error)}
+    return {**result, "collected": {item: ledger.collected[item] for item in required}, "missing": missing,
+            "hits_confirmed": ledger.hits, "hit_budget": max_hits}

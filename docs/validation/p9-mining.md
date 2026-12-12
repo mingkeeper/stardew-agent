@@ -24,6 +24,12 @@
 
 无界面专项沿用 [GroundDrops 复跑命令](storage-backpack.md#批量资源掉落观测)，由原版程序集执行实际 `Debris.collect`，验证铜、煤批次及单块、满包部分领取、错批、矿层访问隔离和租约过期后的同号回执。该专项模拟原版收集后的移除与桥处理时序。游戏内地面移动和自然拾取过程待实机复验。
 
+## 宿主的铜煤采集
+
+完成首次入矿后，宿主可调用 `season_mine_materials.run_mine_materials`，传入显式目标 ID、铜煤数量、敲击总预算、矿层作业截止 HHMM 和体力保留量。采集使用独立 SeasonLoop 日志。重启时沿用日志、运行 ID 和参数。宿主另外安排撤离与入库。
+
+采集优先捡拾当前层可见的目标资源，再按预算敲击可识别的铜矿、煤矿或可能掉煤的普通矿石。每步将 `pickup_batches`、`picked_up`、`inventory_gains` 与同一次动作前后的背包净增对照，旧库存不计。敲击数用原版回执核对。手上证据不足、目标改变或到达时间与体力边界时返回短缺。部分回执只报告可验证的实际入包，并保持暂停。重启仍需同一上下文的新背包观测才能核对部分回执；丢失回执时暂停检查，原动作不会重发。
+
 ## 复跑
 
 以 Release 构建 `mods/AgentControl/AgentControl.csproj` 和 `tests/live/fixtures/p9/P9Fixture.csproj`。在隔离游戏副本加载两个模组。在标题画面的 SMAPI 控制台执行 `p9_fixture_create`，创建名为 `P9Test` 的专用档。启动游戏时设置 `STARDEW_P9_FIXTURE_REQUEST`，让实机测试可准备确定的节点、怪物和背包状态。原版交互和入包由 AgentControl 执行。
