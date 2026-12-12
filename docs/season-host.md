@@ -49,9 +49,11 @@ uv run --locked stardew-season run --journal spring.sqlite --run-id spring-01
 
 `run` 默认使用 `live`，离线演示可指定 `--backend fake`。内置假农场适合单日播种，状态随 MCP 进程退出而清除。恢复同一日志时保持后端一致。报告的 `execution` 显示执行器状态，`progress` 显示已核实目标、未支持目标和记录来源。退出码 `0` 表示执行轮结束，`3` 表示暂停并保留断点，`2` 表示输入或本地配置错误。
 
-带 `shopping` 的计划会在春 2 的农务结束后按已观测的报价和计划预算采购，执行范围显示为 `m1_shopping`。离店时背包仍有缺额，执行以 `purchase_targets_unmet` 暂停并保留已核实的交易。没有 `shopping` 的计划沿用 `m1`。两种范围的整季状态均为 `not_evaluated`。
+带 `shopping` 的计划会在春 2 的农务结束后按已观测的报价和计划预算采购，执行范围显示为 `m1_shopping`。离店时背包仍有缺额，执行以 `purchase_targets_unmet` 暂停并保留已核实的交易。只包含开局农务的旧计划沿用 `m1`。整季状态继续显示 `not_evaluated`。
 
-`run` 和 `progress` 共用 `shopping` 核验结果。它从同一运行的完成快照和去重后的已核实交易核对目标背包量、预算、保留金与期限。已有库存达标时，需要起点和完成快照支持零支出。`shopping_targets_met` 只表达这些采购条件，目标的额外条件继续独立核验。
+计划明确要求从威利处领取竹竿时，入口把 `bamboo_pole_received eq true` 交给春 2 组合策略。该范围显示为 `m1_willy`，计划同时含有采购时显示为 `m1_willy_shopping`。进度核对同档的威利事件动作、竹竿入包和可操控的后态。已有竹竿会显示 `already_owned`，仅读信或看过剧情会保留待验状态。
+
+`run` 和 `progress` 共用 `shopping` 核验结果。它从同一运行的结账快照与去重后的已核实交易核对目标背包量、预算、保留金与期限。结账之后的独立动作不会改变已经核实的采购结果。旧日志可用完成快照，已有库存达标时需要起点与完成快照支持零支出。`shopping_targets_met` 只表达这些采购条件，目标的额外条件继续独立核验。
 
 ## 执行证据与进度
 

@@ -17,6 +17,7 @@ FARM = {"map_id": "Farm", "x": 1, "y": 2}
 BUS = {"map_id": "BusStop", "x": 1, "y": 2}
 TOWN = {"map_id": "Town", "x": 1, "y": 2}
 SHOP = {"map_id": "SeedShop", "x": 1, "y": 2}
+BEACH = {"map_id": "Beach", "x": 1, "y": 2}
 COUNTER = {**SHOP, "x": 4}
 GIFT_ID = "starter_gift:7:4"
 WOOD = "(O)388"
@@ -32,7 +33,7 @@ async def serve(path: Path) -> None:
         "fields": [{**FARM, "x": x, "in_bounds": True, "same_frame": True, "walkable": True,
                     "tillable": True, "has_hoe_dirt": False, "crop": None, "watered": None}
                    for x in range(2, 19)],
-        "writes": [], "chest": None, "box": {}, "wallet": 500, "purchases": [], "receipt_queries": [],
+        "writes": [], "chest": None, "box": {}, "wallet": 500, "purchases": [], "receipt_queries": [], "willy_page": 0,
     }
     if world["seq"] == 0:
         world["fields"][-1].update(walkable=False, tillable=False, obstacle="tree")
@@ -52,9 +53,12 @@ async def serve(path: Path) -> None:
             interactions.append({"id": GIFT_ID, "kind": "starter_gift", "target": GIFT, "available": True})
         if location == "SeedShop":
             interactions.append({"id": "counter", "kind": "counter", "target": COUNTER, "available": True})
-        exits = {"FarmHouse": [FARM], "Farm": [GIFT, BUS], "BusStop": [TOWN], "Town": [SHOP], "SeedShop": [TOWN]}
+        exits = {"FarmHouse": [FARM], "Farm": [GIFT, BUS], "BusStop": [TOWN], "Town": [SHOP, BEACH],
+                 "SeedShop": [TOWN], "Beach": [TOWN]}
+        active = world["willy_page"] == 1
         menu_states = {
-            "DialogueBox": {"id": "intro", "kind": "dialogue", "options": [{"id": "continue", "available": True}]},
+            "DialogueBox": {"id": "willy" if active else "intro", "kind": "dialogue",
+                            "options": [{"id": "continue", "available": True}]},
             "ItemGrabMenu": {"id": "chest", "kind": "container", "closable": True,
                              "container": {"target": world["chest"], "items": items(world["box"])}},
             "ShippingMenu": {"id": "shipping"},
@@ -71,7 +75,11 @@ async def serve(path: Path) -> None:
             "player": {**position, "farmer_id": "fixture-farmer", "watering_can_water": 40},
             "tiles": world["fields"] if farm else [{**GIFT, "same_frame": True}],
             "inventory": {"items": items(world["pack"]), "capacity": 12}, "interactions": interactions,
-            "exits": [{"available": True, "destination": target} for target in exits[location]],
+            "exits": [{"available": True, "target": position, "destination": target} for target in exits[location]],
+            "social": {"event_state": {"active": active, "controllable": not active,
+                                        "event_id": "739330" if active else None, "page_id": "willy" if active else None,
+                                        "options": [{"id": "continue", "available": True}] if active else []},
+                       "progression": {"willy_intro_seen": world["willy_page"] == 2, "willy_intro_mail_received": True}},
         }
 
     server = Server("stardew-mcp")
@@ -80,7 +88,7 @@ async def serve(path: Path) -> None:
     async def list_tools():
         names = ("observe", "interact", "menu_choose", "menu_close", "travel_to", "farm_till", "farm_plant",
                  "farm_water", "farm_clear", "farm_craft", "chest_place", "chest_transfer", "farm_details",
-                 "farm_sleep", "farm_settle", "shop_buy", "shop_buy_receipt")
+                 "farm_sleep", "farm_settle", "shop_buy", "shop_buy_receipt", "event_choose")
         return [Tool(name=name, inputSchema={"type": "object"}) for name in names]
 
     @server.call_tool()
@@ -110,6 +118,12 @@ async def serve(path: Path) -> None:
             world["menu"] = None
         elif name == "travel_to":
             world["position"] = target
+            if target == BEACH and world["willy_page"] == 0:
+                world.update(willy_page=1, menu="DialogueBox")
+        elif name == "event_choose":
+            assert world["willy_page"] == 1 and arguments["page_id"] == "willy" and arguments["choice_id"] == "continue"
+            pack["(T)BambooPole"] = 1
+            world.update(willy_page=2, menu=None)
         elif name in {"farm_till", "farm_plant", "farm_water", "farm_clear"}:
             tile = next(tile for tile in world["fields"] if tile["x"] == target["x"] and tile["y"] == target["y"])
             if name == "farm_till":

@@ -51,6 +51,7 @@ def test_entrypoint_preserves_source_and_validates_client_output(tmp_path, plan_
     assert "parsnip_tiles_planted (int)" in prompt
     assert "spring_2_reached (bool)" in prompt
     assert "春 2 继续浇水单列目标，用 spring_2_parsnip_tiles_watered" in prompt
+    assert "bamboo_pole_received eq true" in prompt
 
     client.write_text(client.read_text().replace("parsnip_tiles_planted", "unsupported_planting"), encoding="utf-8")
     result = subprocess.run(

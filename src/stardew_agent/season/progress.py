@@ -5,6 +5,7 @@ from typing import Any
 
 from .contracts import SeasonGoal, SeasonPlan, date_order
 from .shopping_progress import SHOPPING_METRIC_TYPES, shopping_evidence
+from .willy_progress import WILLY_ROD_METRIC, willy_check, willy_evidence
 
 _SPRING_2 = "Spring 2, Year 1"
 _SPRING_2_METRICS = {"spring_2_reached", "spring_2_parsnip_tiles_watered"}
@@ -21,6 +22,8 @@ def _evidence_mode(record: Mapping[str, Any], evidence: Mapping[str, Any]) -> st
 
 def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
     unsupported = goal.unsupported_metrics
+    if all(willy_check(check) for check in goal.success if check.metric == WILLY_ROD_METRIC):
+        unsupported = [metric for metric in unsupported if metric != WILLY_ROD_METRIC]
     if plan.shopping is None or goal.id != plan.shopping.goal_id:
         return unsupported
     return [metric for metric in unsupported if any(
@@ -43,6 +46,8 @@ def summarize_progress(
     verified = {}
     modes: set[str] = set()
     shopping_records = []
+    willy_records = []
+    willy_goals = {goal.id for goal in plan.goals if any(map(willy_check, goal.success))}
     for record in records:
         if not all(scope.values()):
             raise ValueError("读取执行记录需要运行、存档和农夫标识")
@@ -51,7 +56,7 @@ def summarize_progress(
         if plan.shopping is not None:
             shopping_records.append(record)
         status = record.get("status")
-        if status not in ("observed", "verified"):
+        if status not in ("observed", "verified") and not willy_goals:
             continue
         record_date = record.get("game_date")
         operation_id = record.get("operation_id")
@@ -66,6 +71,10 @@ def summarize_progress(
             modes.add("unverified")
             continue
         if (start is not None and date < start) or (today is not None and date > today):
+            continue
+        if willy_goals:
+            willy_records.append(record)
+        if status not in ("observed", "verified"):
             continue
         evidence = record.get("evidence")
         if not isinstance(evidence, Mapping):
@@ -92,11 +101,17 @@ def summarize_progress(
     for goal in sorted(plan.goals, key=lambda goal: goal.priority):
         deadline = date_order(goal.deadline) if goal.deadline is not None else None
         unsupported = unsupported_goal_metrics(plan, goal)
+        willy = willy_evidence(goal.id, willy_records) if goal.id in willy_goals else None
+        received = willy[1] if willy is not None and willy[0] else None
+        if received is not None:
+            verified.setdefault(goal.id, []).append((date_order(received["game_date"]), received, received["evidence"]["metrics"]))
+            modes.add(_evidence_mode(received, received["evidence"]))
         # 同一条后态记录必须满足全部条件，避免跨日拼接成虚假的成功。
         matches = [
             entry for entry in verified.get(goal.id, ())
             if all(
                 (check.metric not in SHOPPING_METRIC_TYPES or entry[1] is shopping)
+                and (check.metric != WILLY_ROD_METRIC or entry[1] is received)
                 and (check.metric not in _SPRING_2_METRICS or entry[1]["game_date"] == _SPRING_2)
                 and check.matches(entry[2].get(check.metric)) for check in goal.success
             )
@@ -107,6 +122,9 @@ def summarize_progress(
         elif matches:
             date, evidence, _ = min(matches, key=lambda entry: entry[0])
             status = "achieved_late" if deadline is not None and date > deadline else "achieved"
+        elif willy is not None and not willy[0]:
+            status, evidence = "already_owned", willy[1]
+            modes.add(_evidence_mode(evidence, evidence["evidence"]))
         elif today is not None and deadline is not None and today > deadline:
             status = "overdue"
         else:
