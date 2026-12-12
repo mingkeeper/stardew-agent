@@ -5,6 +5,7 @@ using StardewModdingAPI;
 using StardewValley;
 using StardewValley.Locations;
 using StardewValley.Monsters;
+using StardewValley.Tools;
 using SObject = StardewValley.Object;
 
 namespace AgentControl;
@@ -129,6 +130,30 @@ internal static class MineWorld
 
     internal static string Id(object entity) => targets.GetValue(entity, static _ => new TargetIdentity()).Id;
 
+    internal static (int Slot, Pickaxe Tool)? FirstPickaxe(Farmer player)
+    {
+        for (int slot = 0; slot < player.Items.Count; slot++)
+            if (player.Items[slot] is Pickaxe pickaxe)
+                return (slot, pickaxe);
+        return null;
+    }
+
+    private static object? PickaxeEvidence(Farmer player)
+    {
+        if (FirstPickaxe(player) is not { } selected)
+            return null;
+        var (slot, pickaxe) = selected;
+        // Only the vanilla implementation has this damage formula and uncharged stamina cost.
+        bool vanilla = pickaxe.GetType() == typeof(Pickaxe) && pickaxe.UpgradeLevel is >= 0 and <= 4;
+        long damage = Math.Max(1L, (long)pickaxe.UpgradeLevel + 1) + (long)pickaxe.additionalPower.Value;
+        return new
+        {
+            slot, item_id = pickaxe.QualifiedItemId, upgrade_level = pickaxe.UpgradeLevel,
+            hit_damage = vanilla && damage is > 0 and <= int.MaxValue ? (int?)damage : null,
+            stamina_per_hit_upper_bound = vanilla ? (pickaxe.isEfficient.Value ? 0 : 2) : (int?)null,
+        };
+    }
+
     internal static IEnumerable<Transition> Transitions(GameLocation location)
     {
         if (Floor(location) is not { } floor || location.Map.GetLayer("Buildings") is not { } buildings)
@@ -160,6 +185,7 @@ internal static class MineWorld
         return new
         {
             floor, visit_id = visitId,
+            pickaxe = floor > 0 ? PickaxeEvidence(player) : null,
             elevator_floors = Enumerable.Range(0, Math.Min(120, MineShaft.lowestLevelReached) / 5 + 1).Select(index => index * 5).ToArray(),
             transitions = Transitions(location).Select(entry => new
             {
@@ -171,6 +197,7 @@ internal static class MineWorld
             {
                 id = Id(pair.Value), item_id = pair.Value.QualifiedItemId, name = pair.Value.DisplayName,
                 target = Navigation.Reference(location.NameOrUniqueName, pair.Key.ToPoint()),
+                remaining_durability = Math.Max(0, pair.Value.MinutesUntilReady),
             }).ToArray(),
             monsters = location.characters.OfType<Monster>().Where(monster => monster.Health > 0).Select(monster => new
             {
