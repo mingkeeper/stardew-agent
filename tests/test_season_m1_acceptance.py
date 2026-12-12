@@ -207,7 +207,8 @@ def natural_export(host_export):
         **result, "status": WOOD_PICKUP, "operation_id": None, "goal_id": None,
         "evidence": {
             "ref": "/test/run.sqlite#journal:900", "origin": "tree", "drop_id": "native-wood-guid",
-            "source_operation_id": intent["operation_id"], "before": before, "after": after,
+            "event_ids": [1], "source_operation_id": intent["operation_id"], "source_target": target,
+            "before": before, "after": after,
         },
     }
     journal.insert(source_index + 1, event)
@@ -229,10 +230,121 @@ def test_exports_natural_pickup_with_its_actual_clear_source(natural_export):
     assert (journal, capture) == original
 
 
+@pytest.fixture
+def multi_guid_export(natural_export):
+    journal, capture, event = natural_export
+    proof = event["evidence"]
+    first, = proof["after"]["wood_pickups"]["events"]
+    first["quantity"] = 5
+    other_guid = "second-native-wood-guid"
+    ground = proof["before"]["pickups"]
+    ground[0]["quantity"] = 5
+    ground.append({**ground[0], "id": other_guid, "quantity": 7})
+    proof["after"]["wood_pickups"]["events"].append({
+        **first, "event_id": 2, "drop_id": other_guid, "quantity": 7,
+    })
+    proof["drop_id"] = other_guid  # The selected target need not be first.
+    proof["event_ids"] = [1, 2]
+    return journal, capture, event
+
+
+def test_exports_two_guids_from_one_source_without_splitting_frames(multi_guid_export):
+    journal, capture, event = multi_guid_export
+    original = deepcopy((journal, capture))
+    rows = [row for row in export_record(journal, capture)["records"] if row["status"] == WOOD_PICKUP]
+    proof = event["evidence"]
+    projected, = rows
+    assert projected["evidence"]["drop_id"] == proof["drop_id"]
+    assert projected["evidence"]["event_ids"] == [1, 2]
+    assert projected["evidence"]["before"] == proof["before"]
+    assert projected["evidence"]["after"] == proof["after"]
+    assert (journal, capture) == original
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("source_operation_id", "other-clear"),
+    ("source_target", TileRef("Farm", 1, 2).to_dict()),
+    ("origin", "branch"),
+    ("farmer_id", "other-farmer"),
+    ("drop_id", None),
+])
+def test_rejects_mixed_or_unknown_native_pickup_events(multi_guid_export, key, value):
+    journal, capture, event = multi_guid_export
+    event["evidence"]["after"]["wood_pickups"]["events"][0][key] = value
+    with pytest.raises(ValueError, match="实收的木材 GUID.*清障来源不符"):
+        export_record(journal, capture)
+
+
+@pytest.mark.parametrize("event_ids", [None, [1], [2, 1], [1, 1], [True, 2]])
+def test_rejects_incomplete_or_reordered_pickup_event_ids(multi_guid_export, event_ids):
+    journal, capture, event = multi_guid_export
+    event["evidence"]["event_ids"] = event_ids
+    with pytest.raises(ValueError, match="事件编号必须完整并保持原始顺序"):
+        export_record(journal, capture)
+
+
+def test_rejects_duplicate_native_events_in_one_window(multi_guid_export):
+    journal, capture, event = multi_guid_export
+    event["evidence"]["after"]["wood_pickups"]["events"][1]["event_id"] = 1
+    with pytest.raises(ValueError, match="事件序列有缺口或重复"):
+        export_record(journal, capture)
+
+
+def test_other_native_pickups_do_not_prove_selected_target(multi_guid_export):
+    journal, capture, event = multi_guid_export
+    proof = event["evidence"]
+    proof["drop_id"] = "still-on-ground"
+    pending = {**proof["before"]["pickups"][0], "id": proof["drop_id"]}
+    proof["before"]["pickups"].append(pending)
+    proof["after"]["pickups"].append(pending)
+    with pytest.raises(ValueError, match="未包含选中的目标"):
+        export_record(journal, capture)
+
+
+@pytest.fixture
+def native_move_export(multi_guid_export):
+    journal, capture, event = multi_guid_export
+    evidence = event["evidence"]
+    before = evidence.pop("before")
+    event.update(status="verified", operation_id="pickup-move", goal_id="m1",
+                 metadata={"native_wood_drop": evidence["drop_id"]})
+    evidence["tool"] = "move_to"
+    intent = {**event, "status": "intent", "evidence": {
+        "ref": "/test/run.sqlite#journal:899", "before": before, "tool": "move_to", "arguments": {
+            "target": before["pickups"][1]["target"], "operation_id": event["operation_id"],
+            "session_id": before["session_id"], "control_epoch": before["control_epoch"],
+        },
+    }}
+    journal.insert(journal.index(event), intent)
+    return journal, capture, intent, event
+
+
+def test_exports_native_move_with_same_window_and_operation_id(native_move_export):
+    journal, capture, intent, event = native_move_export
+    projected = next(row for row in export_record(journal, capture)["records"]
+                     if row["operation_id"] == event["operation_id"])
+    assert projected["status"] == "observed"
+    proof = projected["evidence"]
+    assert proof["tool"] == "move_to" and proof["event_ids"] == [1, 2]
+    assert proof["before"] == intent["evidence"]["before"]
+    assert proof["after"] == event["evidence"]["after"]
+
+
+@pytest.mark.parametrize("also_forge_result", [False, True], ids=["wrong-result", "other-guids-only"])
+def test_rejects_native_move_that_does_not_prove_its_target(native_move_export, also_forge_result):
+    journal, capture, intent, event = native_move_export
+    intent["metadata"] = {"native_wood_drop": "uncollected"}
+    if also_forge_result:
+        event["evidence"]["drop_id"] = "uncollected"
+    with pytest.raises(ValueError, match="未包含选中的目标" if also_forge_result else "选中 GUID 不一致"):
+        export_record(journal, capture)
+
+
 @pytest.mark.parametrize(("field", "value", "message"), [
     ("drop_id", "other-guid", "实收的木材 GUID"),
     ("source_operation_id", None, "原清障来源"),
     ("origin", "branch", "原清障来源"),
+    ("source_target", TileRef("Farm", 1, 2).to_dict(), "来源坐标与原清障意图不一致"),
 ])
 def test_rejects_unknown_or_unrelated_drop_sources(natural_export, field, value, message):
     journal, capture, event = natural_export
@@ -292,7 +404,8 @@ def test_accepts_two_native_events_from_the_same_drop(natural_export):
         first["wood_pickups"]["events"][0], {**final["wood_pickups"]["events"][0], "event_id": 2, "quantity": 7},
     ]
     proof["after"] = first
-    second = {**row, "evidence": {**proof, "ref": "/test/run.sqlite#journal:901", "before": first, "after": final}}
+    second = {**row, "evidence": {**proof, "ref": "/test/run.sqlite#journal:901", "event_ids": [2],
+                                  "before": first, "after": final}}
     journal.insert(journal.index(row) + 1, second)
     point = next(point for point in capture["checkpoints"] if point["result"] == proof["ref"])
     capture["checkpoints"].append({**point, "result": second["evidence"]["ref"]})

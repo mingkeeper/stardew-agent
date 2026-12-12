@@ -112,8 +112,6 @@ def validate_wood_pickup(evidence, identity):
             "自然入包与清障观测的地图、控制代次或采样次序不符")
     source_tile = tiles(source_before).get(ref(source["target"]))
     require(source_tile and source_tile.get("obstacle") == source["obstacle"], "原清障目标缺少树或树枝前态")
-    require(all(item.get("id") != drop_id for item in source_before.get("pickups") or ()),
-            "原清障前已可见相同木材 GUID")
     old_floor, previous = wood_receipts(before)
     new_floor, current = wood_receipts(after)
     cursor = max(previous, default=old_floor)
@@ -121,17 +119,25 @@ def validate_wood_pickup(evidence, identity):
             and all(previous[key] == current[key] for key in previous.keys() & current.keys()),
             "自然入包的原生实收区间缺失、回滚或内容不一致")
     arrivals = [event for key, event in current.items() if key > cursor]
+    event_ids = [event["event_id"] for event in arrivals]
+    declared = evidence.get("event_ids")
+    require(isinstance(declared, list) and all(type(event_id) is int for event_id in declared)
+            and declared == event_ids, "木材实收事件编号必须完整并保持原始顺序")
     quality = arrivals[0].get("quality")
     require(type(quality) is int and quality >= 0 and all(
-        event.get("drop_id") == drop_id and event.get("farmer_id") == identity[1]
+        text(event.get("drop_id")) and event.get("farmer_id") == identity[1]
         and event.get("item_id") == WOOD and type(event.get("quality")) is int and event["quality"] == quality
         and event.get("source_operation_id") == source_op and event.get("source_target") == source["target"]
         and event.get("origin") == evidence["origin"] and type(event.get("quantity")) is int and event["quantity"] > 0
         for event in arrivals
     ), "原生实收的木材 GUID、农夫、数量或清障来源不符")
+    drop_ids = {event["drop_id"] for event in arrivals}
+    require(drop_id in drop_ids, "原生实收的木材 GUID 未包含选中的目标")
+    require(all(item.get("id") not in drop_ids for item in source_before.get("pickups") or ()),
+            "原清障前已可见相同木材 GUID")
     for frame in (before, after):
         for item in frame.get("pickups") or ():
-            if item.get("id") == drop_id:
+            if item.get("id") in drop_ids:
                 require(all(item.get(key) in (None, arrivals[0][key])
                             for key in ("source_operation_id", "source_target", "origin")),
                         "原生掉落观测与实收事件的清障来源冲突")
@@ -139,7 +145,7 @@ def validate_wood_pickup(evidence, identity):
     old, new = quantity(before, WOOD, quality), quantity(after, WOOD, quality)
     require(old is not None and new == old + amount and quantity(after, WOOD) == quantity(before, WOOD) + amount,
             "自然入包掉落与背包增量不守恒")
-    return (source_before, source_after), {event["event_id"] for event in arrivals}
+    return (source_before, source_after), set(event_ids)
 
 
 def index_evidence(run):
@@ -190,7 +196,7 @@ def index_evidence(run):
         date = DAY2 if phase in ("sleep", "resume") else DAY1
         after_seq = snapshot_key(after, identity, date)
         snapshots = (after,) if before is None else (before, after)
-        if natural:
+        if natural or (phase == "wood" and "drop_id" in evidence):
             source_frames, event_ids = validate_wood_pickup(evidence, identity)
             require(not wood_event_ids.intersection(event_ids), "原生木材实收事件重复计数")
             wood_event_ids.update(event_ids)
