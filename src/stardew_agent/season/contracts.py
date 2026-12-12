@@ -14,6 +14,8 @@ SPRING_5 = "Spring 5, Year 1"
 SPRING_12 = "Spring 12, Year 1"
 SPRING_13 = "Spring 13, Year 1"
 SPRING_28 = "Spring 28, Year 1"
+SUMMER_1 = "Summer 1, Year 1"
+SUMMER_1_RELOAD_METRIC = "summer1_reload_verified"
 SPRING_13_STRAWBERRY_METRIC = "spring13_strawberries_planted_and_watered"
 STRAWBERRY_ROUNDS_METRIC = "strawberry_harvest_rounds"
 STRAWBERRY_QUANTITY_METRIC = "strawberry_harvest_quantity"
@@ -181,6 +183,7 @@ class InferredSeasonPlan(BaseModel):
     spring13_festival: Spring13Festival | None = None
     late_spring_until: str | None = None
     summer_seed_reserve_gold: Annotated[int, Field(ge=0)] | None = None
+    summer1_reload_goal_id: Identifier | None = None
 
     @property
     def mining_targets(self) -> dict[str, int]:
@@ -224,6 +227,8 @@ class InferredSeasonPlan(BaseModel):
             document.pop("late_spring_until", None)
         if self.summer_seed_reserve_gold is None:
             document.pop("summer_seed_reserve_gold", None)
+        if self.summer1_reload_goal_id is None:
+            document.pop("summer1_reload_goal_id", None)
         return document
 
     @model_validator(mode="after")
@@ -260,6 +265,13 @@ class InferredSeasonPlan(BaseModel):
                 raise ValueError("晚春日程需要同运行的明确彩蛋节计划及第一年春十四至春二十八内的明确终日")
         if self.summer_seed_reserve_gold is not None and self.late_spring_until != SPRING_28:
             raise ValueError("夏种留款盘点需要明确安排至春二十八")
+        if self.summer1_reload_goal_id is not None:
+            goal = next((goal for goal in self.goals if goal.id == self.summer1_reload_goal_id), None)
+            if (self.late_spring_until != SPRING_28 or end is None or end < date_order(SUMMER_1)
+                    or goal is None or goal.deadline != SUMMER_1 or len(goal.success) != 1
+                    or goal.success[0].metric != SUMMER_1_RELOAD_METRIC or goal.success[0].operator != "eq"
+                    or goal.success[0].value is not True):
+                raise ValueError("夏一重载核验需要明确春二十八日程、覆盖夏一的计划范围及夏一独立目标")
         deadline = self.shopping_deadline
         if self.shopping is not None and (deadline is None or date_order(deadline)[1] != _SEASONS.index("Spring")):
             raise ValueError("采购目标须引用具有明确春季期限的目标 ID")

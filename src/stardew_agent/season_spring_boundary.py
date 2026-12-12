@@ -1,18 +1,18 @@
 """Host-only Spring 28 close and optional read-only Summer 1 reload verification."""
 
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 
 from .host_economy import _context, _mapping, _number
-from .season.contracts import SeasonPlan
+from .season.contracts import SPRING_28 as SPRING_END, SUMMER_1 as SUMMER_START, SeasonPlan
 from .season.shopping_progress import journal_snapshot
 from .season_community_center_defer import _night_checkpoint, _plan_night_settlement, _plan_night_sleep, _shipping_details
 from .season_loop import COMPLETED_ACTION_STATUSES, Data, Decide, PlannedAction, ReadTool, SeasonPaused, _observed_effect, day_index
 from .season_spring_daily import _NIGHT, _require_due_work
 
-SPRING_END = "Spring 28, Year 1"
-SUMMER_START = "Summer 1, Year 1"
 _MARKER = "spring_boundary"
 _RETURN = "spring_boundary_return"
+SPRING_CLOSEOUT = "spring_closeout"
 
 
 def _sleep_intents(records: list[Data]) -> list[Data]:
@@ -96,7 +96,10 @@ def spring_boundary_evidence(records: list[Data], observation: Data | None = Non
     return report
 
 
-def make_spring_boundary_decider(spring: Decide, *, final_day: Decide, overnight_to_summer: bool = False) -> Decide:
+def make_spring_boundary_decider(
+    spring: Decide, *, final_day: Decide, overnight_to_summer: bool = False,
+    read_closeout: Callable[[SeasonPlan, list[Data], ReadTool], Awaitable[Data]] | None = None,
+) -> Decide:
     """Install before the spring journal completes. Only an explicit host opt-in sleeps past Spring 28."""
     if type(overnight_to_summer) is not bool:
         raise ValueError("春末过夜授权应为布尔值")
@@ -162,6 +165,13 @@ def make_spring_boundary_decider(spring: Decide, *, final_day: Decide, overnight
         metadata = {**action.metadata, _MARKER: "sleep"} if action.tool == "farm_sleep" else {
             **action.metadata, _RETURN: SPRING_END,
         }
+        if action.tool == "farm_sleep" and read_closeout is not None:
+            closeout = await read_closeout(plan, records, read)
+            if ((closeout["session_id"], closeout["control_epoch"]) != (state["session_id"], state["control_epoch"])
+                    or closeout["shipping"]["pending_settlement"] is not False
+                    or closeout["seq"] <= state["seq"]):
+                raise SeasonPaused("spring_boundary_closeout_unverified")
+            metadata[SPRING_CLOSEOUT] = closeout
         return replace(action, metadata=metadata)
 
     return decide

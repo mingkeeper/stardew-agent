@@ -28,12 +28,13 @@ from ..season_m1_willy import make_m1_willy_shopping_decider
 from ..season_m2_fishing import FishingOuting, make_m2_fishing_decider, make_m2_fishing_itinerary_decider
 from ..season_m2_host import make_m2_farm_decider
 from ..season_mine_outing import make_mine_outing_policy, mine_outing_progress
+from ..season_spring_boundary import _sleep_intents, make_spring_boundary_decider
 from ..season_spring_care import decide_spring_crop_day
 from ..season_spring_daily import make_spring_daily_decider
 from .contracts import (
     M1_METRICS, MINE_COAL_METRIC, MINE_COPPER_METRIC, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC,
     SPRING_5, SPRING_5_HARVEST_METRIC, SPRING_13, SPRING_13_STRAWBERRY_METRIC, SPRING_28, SPRING_SHOPPING_SEEDS,
-    STRAWBERRY_QUANTITY_METRIC, STRAWBERRY_ROUNDS_METRIC,
+    STRAWBERRY_QUANTITY_METRIC, STRAWBERRY_ROUNDS_METRIC, SUMMER_1, SUMMER_1_RELOAD_METRIC,
     InferredSeasonPlan, SeasonPlan, date_order, purchased_crops_check, spring5_harvest_check,
 )
 from .fishing_progress import catch_proof, fishing_operation_id
@@ -44,6 +45,7 @@ from .progress import summarize_progress, unsupported_goal_metrics
 from .shopping_preview import preview_shopping
 from .spring13_host import make_spring13_host
 from .story_permissions import can_close_day, can_close_day_for_wizard, can_wait_for_intro
+from .summer1_host import resume_summer1
 from .willy_progress import willy_check
 from .wood_progress import WOOD_METRIC
 
@@ -55,7 +57,7 @@ def _inference_schema() -> dict[str, Any]:
     # 结构化推理使用封闭对象。未指定的种子键由推理返回 null，落盘时省略。
     seeds = sorted(SPRING_SHOPPING_SEEDS)
     for field in ("shopping", "fishing", "fishing_itinerary", "mining", "spring_daily_until", "spring13_festival",
-                  "late_spring_until", "summer_seed_reserve_gold"):
+                  "late_spring_until", "summer_seed_reserve_gold", "summer1_reload_goal_id"):
         schema["required"].append(field)
         schema["properties"][field].pop("default", None)
     schema["$defs"]["SpringShopping"]["properties"]["targets"] = {
@@ -113,6 +115,8 @@ spring13_festival 的 goal_id 引用期限为第一年春十三的独立 {SPRING
 仅在明确春十三播浇后继续逐日照料到第一年春十四至春二十八某一明确终日时填 late_spring_until。单独收获愿望和计划总截止日期不授权晚春过夜。
 明确要求这批草莓原格收一轮或两轮时用 {STRAWBERRY_ROUNDS_METRIC} gte 1 或 2；若有明确实收数量下限，使用 {STRAWBERRY_QUANTITY_METRIC} gte 正整数。轮数与实收数量分别保留，不推断数量。
 晚春明确到春二十八时，只读盘点已验证收获、箱位及实际余额。summer_seed_reserve_gold 仅填写原文明示的夏种留款金额，否则填 null。春末盘点不授权跨季。
+仅当原文明确授权春二十八完成当日事项后正常睡到第一年夏一，并要求玩家手动重载后只读核验，且计划明确包含春二十八日程并覆盖夏一时，填 summer1_reload_goal_id。
+该字段引用截止第一年夏一的独立 {SUMMER_1_RELOAD_METRIC} eq true 目标。只提夏一目标、计划截止或留夏种资金时填 null，保留未定项，不推断跨季，不要求程序重载或在夏一执行游戏动作。
 仅要求达到背包库存、只提到播种或只提到浇水时，不使用该指标。保留目标原有期限；不能推断需要续跑到春 5。
 种子、数量含糊或预算、保留金、期限任一未定时，shopping 填 null，并在 unrecognized 保留对应原文片段和未定项。
 只在攻略明确指定第一年春 2 至春 5 的某天去山湖，并说明要钓到多少条鱼时，建立独立 {MOUNTAIN_FISH_METRIC} gte 正整数目标。
@@ -220,14 +224,15 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
 
     m1 = make_m1_willy_shopping_decider(args.run_id)
     loop = SeasonLoop(call_tool, journal, run_id=args.run_id, mode=mode, decide=m1)
+    existing = loop.records()
     if plan is None:
-        existing = loop.records()
         if not existing:
             raise ValueError("运行日志尚无计划，请传入原计划文件")
         plan = SeasonPlan.model_validate(existing[0]["evidence"]["goals"])
     spring5 = any(spring5_harvest_check(check) for goal in plan.goals for check in goal.success)
     daily_until = plan.spring_daily_until
     late_until = plan.late_spring_until
+    summer = plan.summer1_reload_goal_id is not None
     closeout = None
     purchased_crops = plan.shopping is not None and any(
         purchased_crops_check(check) for goal in plan.goals for check in goal.success
@@ -337,8 +342,18 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
 
             schedule.update({f"Spring {day}, Year 1": late_day for day in range(14, date_order(late_until)[2] + 1)})
         loop.decide = make_spring_daily_decider(loop.decide, schedule=schedule, story_pending=story_pending)
+    if summer:
+        async def read_closeout(plan, records, read):
+            return await spring28_inventory(plan, records, read, run_id=args.run_id)
+
+        loop.decide = make_spring_boundary_decider(
+            loop.decide, final_day=loop.decide, overnight_to_summer=True, read_closeout=read_closeout,
+        )
     owner = _control_owner(journal, args.run_id, fresh=fresh) if mode == "live" else None
-    if mode == "live" and owner is None:
+    read_only = (summer and bool(_sleep_intents(existing))
+                 and (existing[0]["mode"], existing[0]["run_id"], existing[0]["evidence"]["goals"])
+                 == (mode, args.run_id, plan.model_dump(mode="json")))
+    if mode == "live" and owner is None and not read_only:
         execution = _paused("control_owner_unavailable")
     else:
         async with stdio_client(_mcp_parameters(args.backend, owner)) as (reader, writer):
@@ -348,7 +363,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                 except TRANSPORT_ERRORS:
                     execution = _paused("disconnected")
                 else:
-                    execution = await loop.run(plan, resume_control=args.resume_control)
+                    runner = resume_summer1 if summer else SeasonLoop.run
+                    execution = await runner(loop, plan, resume_control=args.resume_control)
                     rechecks = set()
                     if story_ids:
                         rechecks.add(INTRO_OBSERVATION_ADVANCED)
@@ -358,7 +374,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                         rechecks.add("mine_intro_observation_advanced")
                     while (reason := execution.get("reason")) in rechecks:
                         rechecks.remove(reason)
-                        execution = await loop.run(plan, resume_control=args.resume_control)
+                        execution = await runner(loop, plan, resume_control=args.resume_control)
                     if (closeout is None and late_until == SPRING_28 and execution["status"] == "completed"
                             and execution["game_date"] == SPRING_28):
                         try:
@@ -376,8 +392,13 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         plan, records, run_id=args.run_id, save_id=first.get("save_id"), farmer_id=first.get("farmer_id"),
         game_date=execution["game_date"],
     )
+    if summer:
+        closeout = progress["spring_boundary"].get("spring_closeout", closeout)
     if execution["status"] == "completed":
-        if late_until and (execution["game_date"] != late_until or progress["late_spring"]["status"] != "completed"):
+        if summer and (execution["game_date"] != SUMMER_1 or progress["spring_boundary"]["reload"]["status"] != "verified"):
+            execution = {**execution, "status": "paused", "reason": "spring_boundary_reload_unverified", "operation_id": None}
+        elif late_until and (not summer and execution["game_date"] != late_until
+                             or progress["late_spring"]["status"] != "completed"):
             execution = {**execution, "status": "paused", "reason": "late_spring_completion_unverified", "operation_id": None}
         elif plan.spring13_festival is not None and (not late_until and execution["game_date"] != SPRING_13
                 or progress["spring13_festival"]["status"] != "completed"):
@@ -406,7 +427,9 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     scope = "m1_willy" if any(willy_check(check) for goal in plan.goals for check in goal.success) else "m1"
     if plan.shopping is not None:
         scope += "_shopping"
-    if late_until:
+    if summer:
+        scope = "spring_boundary"
+    elif late_until:
         scope = "late_spring"
     elif plan.spring13_festival is not None:
         scope = "spring13_festival"
