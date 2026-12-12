@@ -247,15 +247,18 @@ def _action_args(observation: Mapping[str, Any], operation_id: str) -> dict[str,
 
 async def purchase_spring_seeds(
     read: _ToolCall, execute: _ToolCall, targets: Mapping[str, int], *,
-    budget: int, operation_id: str, reserve_gold: int = 0,
+    budget: int, operation_id: str, reserve_gold: int = 0, opening_wallet: int | None = None,
 ) -> dict[str, Any]:
     """在已打开的商店里按调用方顺序补足土豆、花椰菜和青豆种子目标库存。
 
     read 返回 MCP 结构化读数。execute 沿用宿主的单笔写入与持久回执记录，
     回执丢失时可返回 None，MCP 或通信异常也会触发对账。调用方应串行执行，先处理未结操作再重启流程。
-    budget 限制本轮总支出，已有背包库存计入 targets，参数 operation_id 标识本轮。
+    首笔写入前由调用方持久记录 opening_wallet、budget、reserve_gold 和 operation_id，
+    恢复时使用同一组值。同一轮的钱包变化须来自该轮采购。已有背包库存计入 targets，
+    verified_spent 只统计本次调用已核实的支出。
     """
     if (not operation_id or _number(budget) is None or _number(reserve_gold) is None
+            or (opening_wallet is not None and _number(opening_wallet) is None)
             or any(item not in _SPRING_SEEDS or _number(goal) is None for item, goal in targets.items())):
         raise ValueError("采购目标须为支持的种子 ID 和非负数量，且需要有效预算与操作编号")
 
@@ -271,9 +274,11 @@ async def purchase_spring_seeds(
         return {"status": status, "reason": reason, "operation_id": operation_id, "verified_spent": spent,
                 "remaining": remaining, "evidence": evidence}
 
+    if opening_wallet is None:
+        return result("blocked", "opening_wallet_unknown")
     if wallet is None or not _same_context(state, state) or _number(state.get("seq")) is None:
         return result("blocked", "observation_unavailable")
-    floor = max(wallet - budget, reserve_gold)
+    floor = max(opening_wallet - budget, reserve_gold)
     for item, goal in targets.items():
         count = _quantity(state.get("inventory"), item)
         if count is None:

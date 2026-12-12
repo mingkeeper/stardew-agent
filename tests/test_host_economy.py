@@ -1,5 +1,7 @@
 """使用 AgentControl 经 MCP 返回的字段验证宿主对账。"""
 
+from asyncio import CancelledError
+
 import pytest
 from mcp.shared.exceptions import McpError
 from mcp.types import ErrorData
@@ -213,7 +215,7 @@ async def test_spring_purchase_requotes_after_every_purchase_and_reconciles_lost
                  {"status": "succeeded"}, {"status": "succeeded"}])
 
     result = await purchase_spring_seeds(client.read, client.execute, {POTATO: 2, CAULIFLOWER: 2, BEAN: 1},
-                                         budget=285, operation_id="spring-two")
+                                         budget=285, operation_id="spring-two", opening_wallet=500)
 
     assert result["status"] == "succeeded"
     assert result["remaining"] == {POTATO: 0, CAULIFLOWER: 0, BEAN: 0}
@@ -226,7 +228,7 @@ async def test_spring_purchase_requotes_after_every_purchase_and_reconciles_lost
     assert len({args["operation_id"] for _, args in client.calls}) == 3
 
     resumed = await purchase_spring_seeds(client.read, client.execute, {POTATO: 2, CAULIFLOWER: 2, BEAN: 1},
-                                          budget=285, operation_id="spring-two")
+                                          budget=285, operation_id="spring-two", opening_wallet=500)
     assert resumed["status"] == "succeeded"
     assert resumed["evidence"] == []
     assert len(client.calls) == 3
@@ -238,7 +240,7 @@ async def test_unknown_purchase_stops_before_any_further_payment():
                             store(2, 450, **{CAULIFLOWER: 80})], receipts=[None])
 
     result = await purchase_spring_seeds(client.read, client.execute, {POTATO: 1, CAULIFLOWER: 1},
-                                         budget=500, operation_id="lost")
+                                         budget=500, operation_id="lost", opening_wallet=500)
 
     assert result["status"] == "unknown"
     assert len(client.calls) == 1
@@ -252,7 +254,7 @@ async def test_purchase_partial_budget_never_spends_the_reserve():
                            receipts=[{"status": "succeeded"}])
 
     result = await purchase_spring_seeds(client.read, client.execute, {POTATO: 3, CAULIFLOWER: 1},
-                                         budget=150, reserve_gold=380, operation_id="partial")
+                                         budget=150, reserve_gold=380, operation_id="partial", opening_wallet=500)
 
     assert result["status"] == "partial"
     assert result["remaining"] == {POTATO: 1, CAULIFLOWER: 1}
@@ -261,12 +263,62 @@ async def test_purchase_partial_budget_never_spends_the_reserve():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("interrupted", [False, True], ids=["partial-result", "after-first-trade"])
+async def test_resuming_purchase_preserves_round_budget(interrupted):
+    two, three = stack(POTATO, 2), stack(POTATO, 3)
+    observations = [store(1, 500, **{POTATO: 50}), store(2, 400, two, **{POTATO: 50})]
+    if not interrupted:
+        observations.append(store(3, 400, two, **{POTATO: 50}))
+    observations.extend([store(4, 400, two, **{POTATO: 50}), store(5, 350, three)])
+    client = EconomyClient(observations, receipts=[{"status": "succeeded"}, {"status": "succeeded"}])
+
+    async def read_before_interruption(name, args):
+        if client.calls:
+            raise CancelledError
+        return await client.read(name, args)
+
+    kwargs = {"budget": 100, "reserve_gold": 0, "operation_id": "same-round", "opening_wallet": 500}
+    if interrupted:
+        with pytest.raises(CancelledError):
+            await purchase_spring_seeds(read_before_interruption, client.execute, {POTATO: 3}, **kwargs)
+    else:
+        first = await purchase_spring_seeds(client.read, client.execute, {POTATO: 3}, **kwargs)
+        assert first["status"] == "partial"
+        assert first["verified_spent"] == 100
+
+    resumed = await purchase_spring_seeds(client.read, client.execute, {POTATO: 3}, **kwargs)
+
+    assert resumed["status"] == "blocked"
+    assert resumed["remaining"] == {POTATO: 1}
+    assert [args["quantity"] for _, args in client.calls] == [2]
+
+    new_round = await purchase_spring_seeds(client.read, client.execute, {POTATO: 3},
+                                            budget=50, operation_id="new-round", opening_wallet=400)
+    assert new_round["status"] == "succeeded"
+    assert new_round["verified_spent"] == 50
+    assert [args["quantity"] for _, args in client.calls] == [2, 1]
+
+
+@pytest.mark.anyio
+async def test_purchase_without_persisted_opening_wallet_stops_before_writing():
+    client = EconomyClient([store(1, 400, stack(POTATO, 2), **{POTATO: 50})])
+
+    result = await purchase_spring_seeds(client.read, client.execute, {POTATO: 3},
+                                         budget=100, operation_id="same-round")
+
+    assert result["status"] == "blocked"
+    assert result["reason"] == "opening_wallet_unknown"
+    assert result["remaining"] == {POTATO: 1}
+    assert client.calls == []
+
+
+@pytest.mark.anyio
 async def test_spring_purchase_does_not_send_writes_with_a_full_backpack():
     full = [stack("(T)Hoe", 1, slot=slot) for slot in range(12)]
     client = EconomyClient([store(1, 500, *full, **{POTATO: 50, BEAN: 60})])
 
     result = await purchase_spring_seeds(client.read, client.execute, {POTATO: 2, BEAN: 1},
-                                         budget=500, operation_id="full")
+                                         budget=500, operation_id="full", opening_wallet=500)
 
     assert result["status"] == "blocked"
     assert result["remaining"] == {POTATO: 2, BEAN: 1}
