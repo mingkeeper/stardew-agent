@@ -1,8 +1,11 @@
 """The mine descent journal accepts only verified sweeps and proven no-hit interruptions."""
 
+from collections import Counter
+from collections.abc import Sequence
+
 from .host_economy import _context, _mapping, _newer, _number, _rows
 from .season_loop import Data, SeasonPaused, tile_at
-from .season_mine_materials import _site
+from .season_mine_materials import _guid, _site, _totals
 
 _MARKER = "mine_descent"
 _NO_HIT = "mine_descent_cancelled_no_hit"
@@ -72,9 +75,104 @@ def _backpack(frame: Data) -> tuple[int, dict] | None:
     return capacity, result
 
 
-def mine_hit_cancelled(before: Data, current: Data, args: Data, receipt: Data) -> bool:
-    """A cancelled native receipt can attest no invocation; unknown cannot."""
-    if (receipt.get("status") != "cancelled" or receipt.get("reason") != _INTERRUPTED
+def mine_interrupt_observations(records: Sequence[Data], operation: str) -> list[Data]:
+    samples = []
+    for row in records:
+        if row["operation_id"] != operation:
+            continue
+        if row["status"] == "deferred" and row["evidence"].get("reason") == _NO_HIT:
+            break
+        if row["status"] == "paused" and row["evidence"].get("reason") == _INTERRUPTED:
+            if isinstance(frame := row["evidence"].get("observed"), dict):
+                samples.append(frame)
+    return samples
+
+
+def _bag_gains(before: Data, after: Data) -> Counter | None:
+    first, last = _backpack(before), _backpack(after)
+    if first is None or last is None or first[0] != last[0]:
+        return None
+    delta = Counter()
+    for slot in first[1].keys() | last[1].keys():
+        item, count, quality = last[1].get(slot, (None, 0, None))
+        old_item, old_count, old_quality = first[1].get(slot, (item, 0, quality))
+        if (item, quality) != (old_item, old_quality) or count < old_count:
+            return None
+        if count > old_count:
+            delta[item, quality] += count - old_count
+    return delta
+
+
+def _ground_drops(state: Data, operation: str) -> dict | None:
+    floor, _ = _site(state)
+    rows = _rows(state.get("pickups"))
+    if rows is None:
+        return None
+    drops = {}
+    for row in rows:
+        drop_id, item = row.get("id"), row.get("item_id")
+        quality, quantity = map(_number, (row.get("quality"), row.get("quantity")))
+        if (not _guid(drop_id) or drop_id in drops or not isinstance(item, str) or not item
+                or quality is None or not quantity or row.get("mine_level") != floor
+                or _mapping(row.get("target")).get("map_id") != state["map_id"]):
+            return None
+        drops[drop_id] = ((item, quality), quantity, row.get("source_operation_id") == operation)
+    return drops
+
+
+def _observed_other_pickups(
+    before: Data, current: Data, samples: Sequence[Data], operation: str, native_gains: Counter,
+) -> bool:
+    context = _context(current)
+    site = _site(current)
+    previous = before
+    remaining_native = native_gains.copy()
+    for frame in (*samples, current):
+        sample_context = _context(frame)
+        # Stale frames may be written by the pause before a fresh read completed.
+        seq = _number(frame.get("seq"))
+        if seq is not None and seq <= previous["seq"]:
+            continue
+        try:
+            sample_site = _site(frame)
+        except SeasonPaused:
+            return False
+        if (seq is None or seq > current["seq"] or sample_context[:-1] != context[:-1] or sample_site != site
+                or _number(sample_context[-1]) is None or not previous["control_epoch"] <= sample_context[-1] <= context[-1]):
+            return False
+        increase = _bag_gains(previous, frame)
+        if increase is None:
+            return False
+        # A no-strike receipt can document incidental inventory gains up to
+        # the interruption. They must already exist at the first newer epoch.
+        witnessed_native = remaining_native & increase
+        remaining_native -= witnessed_native
+        if sample_context[-1] > before["control_epoch"] and remaining_native:
+            return False
+        other = increase - witnessed_native
+        if other:
+            old, new = _ground_drops(previous, operation), _ground_drops(frame, operation)
+            if old is None or new is None:
+                return False
+            reduced = Counter()
+            for drop_id, (stack, amount, attributed) in old.items():
+                if stack not in other:
+                    continue
+                remaining, count, now_attributed = new.get(drop_id, (stack, 0, False))
+                if attributed or now_attributed or remaining != stack or count > amount:
+                    return False
+                if count < amount:
+                    reduced[stack] += amount - count
+            if other != reduced:
+                return False
+        previous = frame
+    return previous is current and not remaining_native
+
+
+def mine_hit_cancelled(before: Data, current: Data, args: Data, receipt: Data, *, samples: Sequence[Data] = ()) -> bool:
+    """Check an original cancellation or explicit native proof that no strike ran."""
+    attested = receipt.get("status") == "unknown" and _mapping(receipt.get("after")).get("node_strike") == "not_invoked"
+    if (not attested and receipt.get("status") != "cancelled" or receipt.get("reason") != _INTERRUPTED
             or not _receipt_identity(args, receipt)):
         return False
     old_context, new_context = _context(before), _context(current)
@@ -99,18 +197,27 @@ def mine_hit_cancelled(before: Data, current: Data, args: Data, receipt: Data) -
         return False
     # The bridge can interrupt before constructing a MiningJob. In that case
     # cancelled attests no invocation and there is no native mining snapshot.
-    for frame in (receipt.get("before"), receipt.get("after")):
-        if frame is None:
+    for index, frame in enumerate((receipt.get("before"), receipt.get("after"))):
+        if frame is None and not attested:
             continue
         native = _mapping(frame)
         if (native.get("floor") != floor or native.get("visit_id") != visit or native.get("target_id") != args["target_id"]
                 or native.get("node_present") is False or _number(native.get("hits")) != 0
-                or any(native.get(field) != [] for field in ("picked_up", "pickup_batches", "inventory_gains"))):
+                or any(native.get(field) != [] for field in ("picked_up", "pickup_batches"))
+                or (not attested or index == 0) and native.get("inventory_gains") != []):
             return False
     source = _source(before, "nodes", args)
     refreshed = _source(current, "nodes", args)
     bag = _backpack(before)
     durability = _number(source.get("remaining_durability"))
-    return (durability is not None and durability == _number(refreshed.get("remaining_durability"))
-            and bool(source.get("item_id")) and source["item_id"] == refreshed.get("item_id")
-            and bag is not None and bag == _backpack(current))
+    if (durability is None or durability != _number(refreshed.get("remaining_durability"))
+            or not source.get("item_id") or source["item_id"] != refreshed.get("item_id") or bag is None):
+        return False
+    if not attested:
+        return bag == _backpack(current)
+    after = _mapping(receipt.get("after"))
+    native_gains = _rows(after.get("inventory_gains"))
+    if after.get("node_present") is not True or native_gains is None:
+        return False
+    listed = _totals(native_gains, items=frozenset(row["item_id"] for row in native_gains if isinstance(row.get("item_id"), str)))
+    return listed is not None and _observed_other_pickups(before, current, samples, args["operation_id"], listed)
