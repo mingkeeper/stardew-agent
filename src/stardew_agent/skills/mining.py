@@ -9,4 +9,5 @@ MINING_FIELDS = {
     "mine_engage": {**_TARGET, "min_health": {"type": "integer", "minimum": 1, "maximum": 999},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 25}},
     "mine_transition": {**_TARGET, "destination_level": {"type": "integer", "minimum": 0, "maximum": 120}},
+    "mine_scythe": {**_TARGET, "tool_slot": {"type": "integer", "minimum": 0}, "tool_item_id": _ID},
 }

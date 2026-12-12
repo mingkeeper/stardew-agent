@@ -41,10 +41,43 @@ def test_mining_snapshot_preserves_optional_clearance_evidence(pickaxe):
 
 def test_all_mining_tools_bind_actions_to_an_observed_visit():
     tools = {tool.name: tool.inputSchema for tool in MINING_TOOLS}
-    assert set(tools) == {"mine_node", "mine_pickup", "mine_engage", "mine_transition"}
+    assert set(tools) == {"mine_node", "mine_pickup", "mine_engage", "mine_transition", "mine_scythe"}
     for tool in tools.values():
         assert {"target", "visit_id", "target_id", "control_epoch", "operation_id"} <= set(tool["required"])
     assert tools["mine_engage"]["properties"]["timeout_seconds"]["maximum"] == 25
+    assert {"tool_slot", "tool_item_id"} <= set(tools["mine_scythe"]["required"])
+
+
+@pytest.mark.parametrize("status,reason", [
+    ("succeeded", "weed_cleared"), ("partial", "weed_damaged"),
+    ("unknown", "mine_survival_interrupted"), ("failed", "stale_mine_visit"),
+])
+def test_mine_scythe_keeps_original_visit_tool_and_receipt(status, reason):
+    class Bridge:
+        def __init__(self):
+            self.requests = []
+
+        def action(self, request, *, poll=False):
+            self.requests.append((request, poll))
+            return {"status": status, "reason": reason} if poll else {"status": "running"}
+
+    arguments = {
+        "session_id": "save", "control_epoch": 2, "operation_id": "swing-once", "visit_id": "floor-81",
+        "target_id": "purple-weed", "tool_slot": 4.0, "tool_item_id": "(W)47",
+        "target": {"map_id": "UndergroundMine81", "x": 14, "y": 6},
+    }
+    schema = next(tool.inputSchema for tool in MINING_TOOLS if tool.name == "mine_scythe")
+    validate(arguments, schema)
+    with pytest.raises(ValidationError):
+        validate({key: value for key, value in arguments.items() if key != "target_id"}, schema)
+    bridge = Bridge()
+    assert asyncio.run(run_action(bridge, "mine_scythe", arguments)) == {"status": status, "reason": reason}
+    (submitted, first_poll), (retried, second_poll) = bridge.requests
+    assert submitted == retried and (first_poll, second_poll) == (False, True)
+    assert submitted.to_dict()["action_args"] == {
+        "visit_id": "floor-81", "target_id": "purple-weed", "tool_slot": 4, "tool_item_id": "(W)47",
+    }
+    assert type(submitted.to_dict()["action_args"]["tool_slot"]) is int
 
 
 def test_mine_retry_keeps_visit_target_and_explicit_hit_limit():

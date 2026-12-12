@@ -467,6 +467,61 @@ async def test_exit_to_title_is_agentcontrol_only(arguments):
         assert {"exit_to_title", "mine_survival"}.isdisjoint(tools)
 
 
+async def test_stdio_mine_scythe_reconnect_returns_interrupted_receipt_without_another_swing():
+    target = {"map_id": "UndergroundMine81", "x": 14, "y": 6}
+    scythe = {"slot": 4, "item_id": "(W)47", "hit_damage": 1, "stamina_per_hit_upper_bound": 0}
+    weed = {"id": "purple-weed", "item_id": "(O)316", "target": target, "remaining_durability": 0}
+    arguments = {"session_id": "mine-session", "control_epoch": 3, "operation_id": "swing-once",
+                 "target": target, "visit_id": "visit-81", "target_id": weed["id"],
+                 "tool_slot": 4, "tool_item_id": scythe["item_id"]}
+    original = None
+    submitted = []
+    owner = "defdc5ab02cc4cbca724051a32dc409c"
+    receipt = {"schema": 1, "status": "unknown", "reason": "mine_survival_interrupted",
+               "operation_id": "swing-once", "control_epoch": 3,
+               "after": {"visit_id": "visit-81", "target_id": weed["id"], "tool_slot": 4,
+                         "tool_item_id": scythe["item_id"], "swings": 1, "swept_tiles": [target]}}
+
+    async def game_bridge(reader, writer):
+        nonlocal original
+        try:
+            request = json.loads(await reader.readline())
+            if request["op"] == "observe":
+                payload = {"schema": 1, "ok": True, "action_protocol": 1, "extra_actions": ["mine_scythe"],
+                           "session_id": "mine-session", "control_epoch": 3 if original is None else 5,
+                           "player": {"map_id": "UndergroundMine81", "farmer_id": "Test", "x": 13, "y": 5},
+                           "mining": {"visit_id": "visit-81", "weeds": [weed] if original is None else [],
+                                      "scythe": scythe}}
+            else:
+                submitted.append(request)
+                if original is None:
+                    original = request
+                    return  # The original request reached the bridge but its reply did not.
+                payload = receipt if original == request else {"schema": 1, "status": "failed", "reason": "operation_conflict"}
+            writer.write(json.dumps(payload).encode() + b"\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(game_bridge, "127.0.0.1", 0) as listener:
+        env = {"STARDEW_BRIDGE_PORT": str(listener.sockets[0].getsockname()[1]), "STARDEW_MCP_CONTROL_OWNER": owner}
+        async with connect(env=env) as client:
+            initial = (await client.call_tool("observe", {})).structuredContent["observation"]
+            assert initial["mining"] == {"visit_id": "visit-81", "weeds": [weed], "scythe": scythe}
+            reply = await client.call_tool("mine_scythe", arguments)
+            assert reply.structuredContent["reason"] == "mine_survival_interrupted"
+        async with connect(env=env) as client:
+            fresh = (await client.call_tool("observe", {})).structuredContent["observation"]
+            assert fresh["control_epoch"] == 5 and fresh["mining"]["weeds"] == []
+            recovered = await client.call_tool("mine_scythe", arguments)
+            assert recovered.structuredContent == reply.structuredContent
+            conflict = await client.call_tool("mine_scythe", {**arguments, "tool_slot": 5})
+            assert conflict.structuredContent["reason"] == "operation_conflict"
+    assert len(submitted) == 4 and submitted[:3] == [original] * 3
+    assert submitted[0]["owner"] == owner
+
+
 async def test_exit_to_title_requires_confirmation_and_uses_original_receipt_across_connections():
     identity = {"save_key": "isolated-save", "farmer_id": "Lab", "map_id": "Farm"}
     action = {

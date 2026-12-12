@@ -235,6 +235,7 @@ MINING_TOOLS = (
     _action_tool("mine_pickup", "领取当前矿层由原版标识指认的地面掉落物"),
     _action_tool("mine_engage", "用近战武器应对当前矿层指定怪物，达到生命值下限或超时即停止"),
     _action_tool("mine_transition", "通过当前观察到的原版矿井入口、梯子或电梯到达指定楼层，入口层为 0"),
+    _action_tool("mine_scythe", "用当前矿层观察到的镰刀挥击一处已识别杂草。原版扫掠可影响邻格，回执列出实测范围与变化"),
 )
 
 MINE_SURVIVAL_TOOL = types.Tool(

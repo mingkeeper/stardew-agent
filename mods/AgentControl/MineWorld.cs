@@ -5,6 +5,7 @@ using StardewModdingAPI;
 using StardewValley;
 using StardewValley.Locations;
 using StardewValley.Monsters;
+using StardewValley.Objects;
 using StardewValley.Tools;
 using SObject = StardewValley.Object;
 
@@ -12,7 +13,7 @@ namespace AgentControl;
 
 internal static class MineWorld
 {
-    internal static readonly string[] Commands = ["mine_node", "mine_pickup", "mine_engage", "mine_transition"];
+    internal static readonly string[] Commands = ["mine_node", "mine_pickup", "mine_engage", "mine_transition", "mine_scythe"];
     private static GameLocation? lastLocation;
     private static int? lastFloor;
     private static string? visit;
@@ -154,6 +155,31 @@ internal static class MineWorld
         };
     }
 
+    internal static bool IsNativeScythe(MeleeWeapon weapon)
+        => weapon.GetType() == typeof(MeleeWeapon) && MeleeWeapon.IsScythe(weapon.QualifiedItemId);
+
+    private static object? ScytheEvidence(Farmer player)
+    {
+        // Only one slot is advertised so callers can bind a swing to that exact item and cost.
+        int slot = Enumerable.Range(0, player.Items.Count).FirstOrDefault(
+            i => player.Items[i] is MeleeWeapon weapon && IsNativeScythe(weapon), -1);
+        if (slot < 0 || player.Items[slot] is not MeleeWeapon scythe)
+            return null;
+        string item_id = scythe.QualifiedItemId;
+        return new { slot, item_id, hit_damage = item_id == "(W)47" ? 1 : 2, stamina_per_hit_upper_bound = 0 };
+    }
+
+    private static bool IsMineWeed(SObject item)
+        // MineShaft.tryToAddAreaUniques and populateLevel generate these variants.
+        => (item.GetType() == typeof(SObject) || item.GetType() == typeof(ColoredObject))
+            && (item.QualifiedItemId is "(O)313" or "(O)314" or "(O)315" or "(O)316" or "(O)317" or "(O)318"
+                or "(O)319" or "(O)320" or "(O)321" or "(O)674" or "(O)675" or "(O)676" or "(O)882" or "(O)883" or "(O)884")
+            && item.IsWeeds() && !item.isTemporarilyInvisible;
+
+    internal static SObject? Weed(GameLocation location, Point target)
+        => Floor(location) is > 0 && location.Objects.TryGetValue(target.ToVector2(), out var item)
+            && IsMineWeed(item) ? item : null;
+
     internal static IEnumerable<Transition> Transitions(GameLocation location)
     {
         if (Floor(location) is not { } floor || location.Map.GetLayer("Buildings") is not { } buildings)
@@ -186,6 +212,7 @@ internal static class MineWorld
         {
             floor, visit_id = visitId,
             pickaxe = floor > 0 ? PickaxeEvidence(player) : null,
+            scythe = floor > 0 ? ScytheEvidence(player) : null,
             elevator_floors = Enumerable.Range(0, Math.Min(120, MineShaft.lowestLevelReached) / 5 + 1).Select(index => index * 5).ToArray(),
             transitions = Transitions(location).Select(entry => new
             {
@@ -196,6 +223,12 @@ internal static class MineWorld
             nodes = floor == 0 ? [] : location.Objects.Pairs.Where(pair => pair.Value.IsBreakableStone()).Select(pair => new
             {
                 id = Id(pair.Value), item_id = pair.Value.QualifiedItemId, name = pair.Value.DisplayName,
+                target = Navigation.Reference(location.NameOrUniqueName, pair.Key.ToPoint()),
+                remaining_durability = Math.Max(0, pair.Value.MinutesUntilReady),
+            }).ToArray(),
+            weeds = floor == 0 ? [] : location.Objects.Pairs.Where(pair => IsMineWeed(pair.Value)).Select(pair => new
+            {
+                id = Id(pair.Value), item_id = pair.Value.QualifiedItemId,
                 target = Navigation.Reference(location.NameOrUniqueName, pair.Key.ToPoint()),
                 remaining_durability = Math.Max(0, pair.Value.MinutesUntilReady),
             }).ToArray(),
