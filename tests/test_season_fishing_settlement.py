@@ -6,8 +6,7 @@ import pytest
 
 from stardew_agent import season_fishing_settlement
 from stardew_agent.contracts import TileRef
-from stardew_agent.season_fishing import decide_mountain_fishing_outing
-from stardew_agent.season_fishing_shipping import plan_fishing_shipping
+from stardew_agent.season_fishing_day import make_fishing_day_decider
 from stardew_agent.season_loop import COMPLETED_ACTION_STATUSES, SeasonLoop, SeasonPaused
 
 from test_season_fishing_outing import BACKWOODS, FARM, PLAN, exit_to
@@ -53,7 +52,7 @@ class SettlementFarm(ShippingFarm):
                              "items": [{"item_id": item, "quality": quality, "quantity": count}
                                        for (item, quality), count in self.bin_items.items()]}}
         if tool == "travel_to" and args["target"] == HOUSE.to_dict():
-            assert self.state["map_id"] == "Farm" and [exit_to("Farm", HOUSE)] == self.state["exits"]
+            assert self.state["map_id"] == "Farm" and exit_to("Farm", HOUSE) in self.state["exits"]
             self.actions.append((tool, args))
             self.state.update(map_id="FarmHouse", exits=[], tiles=[])
             self.state["player"].update(HOUSE.to_dict())
@@ -84,26 +83,21 @@ class SettlementFarm(ShippingFarm):
                     **{key: args[key] for key in ("operation_id", "control_epoch", "session_id")}}
         response = await super().call(tool, args)
         if tool == "travel_to" and self.state["map_id"] == "Farm":
-            self.state["exits"] = [exit_to("Farm", HOUSE)]
+            self.state["exits"] = [exit_to("Farm", BACKWOODS), exit_to("Farm", HOUSE)]
         return response
 
 
-def overnight(farm, path, *, target=3, interrupt_after=None):
+def overnight(farm, path, *, target=3, interrupt_after=None, outing_date="Spring 2, Year 1"):
+    production = make_fishing_day_decider(
+        operation_id=OUTING, outing_date=outing_date, target_catches=target,
+        return_by=2400, return_reserve_minutes=240, finish_by=2400,
+    )
+
     async def policy(state, plan, records, read):
         if interrupt_after and any(row["status"] in COMPLETED_ACTION_STATUSES
                                    and row["evidence"].get("tool") == interrupt_after for row in records):
             raise ConnectionError(f"host stopped after {interrupt_after}")
-        if state["map_id"] != "FarmHouse":
-            outing = await decide_mountain_fishing_outing(
-                state, records, read, operation_id=OUTING, target_catches=target,
-                return_by=2400, return_reserve_minutes=240,
-            )
-            if outing is not None:
-                return outing
-            shipping = await plan_fishing_shipping(state, records, read, operation_id=OUTING, finish_by=2400)
-            if shipping is not None:
-                return shipping
-        return await season_fishing_settlement.plan_fishing_settlement(state, records, read, operation_id=OUTING)
+        return await production(state, plan, records, read)
 
     return SeasonLoop(farm.call, path, run_id="fish-settlement", decide=policy, observe_interval=0)
 
@@ -267,3 +261,59 @@ async def test_farm_round_trip_stays_home_with_insufficient_return_time(tmp_path
     assert result["status"] == "paused" and result["reason"] == "fishing_return_time_reserved"
     assert not farm.actions and farm.state["map_id"] == "Farm" and farm.state["wallet"] == 500
     assert season_fishing_settlement.reconcile_fishing_settlement(loop.records(), operation_id=OUTING) is None
+
+
+@pytest.mark.anyio
+async def test_house_start_follows_outing_and_respects_single_catch_target(tmp_path):
+    farm = SettlementFarm()
+    farm.state.update(map_id="FarmHouse", tiles=[], exits=[exit_to("FarmHouse", FARM)])
+    farm.state["player"].update(HOUSE.to_dict())
+    farm.catches = [(FISH, 1, 0)]
+    farm.total = farm.actual_income = 110
+    loop = overnight(farm, tmp_path / "house.sqlite", target=1)
+    assert (await loop.run(PLAN))["status"] == "completed"
+    assert [args["target"]["map_id"] for tool, args in farm.actions if tool == "travel_to"] == [
+        "Farm", "Backwoods", "Mountain", "Backwoods", "Farm", "FarmHouse",
+    ]
+    assert [tool for tool, _ in farm.actions].count("fish_once") == 1
+    assert len(shipments(farm)) == 1
+    assert farm.state["wallet"] == 610
+
+
+@pytest.mark.anyio
+async def test_shipping_time_expiring_between_lots_yields_without_sleeping(tmp_path):
+    farm = SettlementFarm(mixed=True)
+    start_on_farm(farm)
+    farm.catches = [(FISH, 1, 0), (FISH, 1, 2)]
+    path = tmp_path / "eve.sqlite"
+    first = overnight(farm, path, target=2, interrupt_after="farm_ship")
+    assert (await first.run(PLAN))["reason"] == "disconnected"
+    farm.late_read = True
+    loop = overnight(farm, path, target=2)
+    outcome = await loop.run(PLAN)
+    assert outcome["status"] == "paused" and outcome["reason"] == "fishing_day_time_reserved"
+    assert farm.state["map_id"] == "Farm" and farm.state["wallet"] == 500
+    assert len(shipments(farm)) == 1 and len(farm.actions) == 7
+    assert season_fishing_settlement.reconcile_fishing_settlement(loop.records(), operation_id=OUTING) is None
+
+
+@pytest.mark.anyio
+async def test_resume_refuses_to_change_committed_catch_target(tmp_path):
+    farm = SettlementFarm()
+    start_on_farm(farm)
+    path = tmp_path / "changed-target.sqlite"
+    first = overnight(farm, path, target=2, interrupt_after="fish_once")
+    assert (await first.run(PLAN))["reason"] == "disconnected"
+    result = await overnight(farm, path, target=3).run(PLAN)
+    assert result["status"] == "paused" and result["reason"] == "fishing_day_changed"
+    assert [tool for tool, _ in farm.actions] == ["travel_to", "travel_to", "fish_once"]
+
+
+@pytest.mark.anyio
+async def test_does_not_start_outing_before_caller_date(tmp_path):
+    farm = SettlementFarm()
+    start_on_farm(farm)
+    loop = overnight(farm, tmp_path / "future.sqlite", target=2, outing_date="Spring 3, Year 1")
+    result = await loop.run(PLAN)
+    assert result["status"] == "paused" and result["reason"] == "fishing_day_not_scheduled"
+    assert not farm.actions and farm.state["wallet"] == 500
