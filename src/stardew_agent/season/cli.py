@@ -31,6 +31,8 @@ from .contracts import (
     InferredSeasonPlan, SeasonPlan, date_order, purchased_crops_check, spring5_harvest_check,
 )
 from .fishing_progress import catch_proof, fishing_operation_id
+from .mine_host import make_first_mine_decider
+from .mine_progress import MINE_METRIC
 from .progress import summarize_progress, unsupported_goal_metrics
 from .shopping_preview import preview_shopping
 from .story_permissions import can_close_day, can_close_day_for_wizard, can_wait_for_intro
@@ -77,6 +79,8 @@ def _infer(source_text: str, game_date: str | None) -> SeasonPlan:
 分别建立目标并保留原文各自的期限；只要求调查卷轴时不增列开场目标。
 明确要求应邀见巫师完成原版剧情并解读卷轴时，另建 {WIZARD_METRIC} eq true 目标并保留自身期限。
 开场、看卷轴和收到邀请只能证明各自的进度。献祭另列未支持目标，不用剧情或解读推断献祭。
+明确要求到达矿井首层时，单列 {MINE_METRIC} eq true，保留原期限。执行时核对原版初次剧情。
+只要求铜、煤或开采时，不推断首层目标；明确同时要求入矿与铜煤时，将铜煤另列未支持目标，不用入矿证明采到矿物。
 无法用上面指标完整表达的条件保留为独立的未支持目标，使用以 unsupported_ 开头的指标。
 不能把其他年份、季节、作物或不同操作的目标映射为这些 M1 指标。
 同一目标的所有条件必须同时成立，优先级从 1 起，1 最高。
@@ -227,6 +231,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
             return action
 
         loop.decide = decide_fishing
+    farm = loop.decide
     if story_ids:
         story = make_community_center_decider(loop.decide)
         loop.decide = make_community_center_defer_decider(
@@ -243,6 +248,9 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
             return None
 
         loop.decide = make_community_center_wizard_decider(before_wizard, can_close_day=can_close_day_for_wizard)
+    mine_ids = {goal.id for goal in plan.goals if any(check.metric == MINE_METRIC for check in goal.success)}
+    if mine_ids:
+        loop.decide = make_first_mine_decider(farm, loop.decide if story_ids or wizard_ids else None, harvest=spring5)
     owner = _control_owner(journal, args.run_id, fresh=fresh) if mode == "live" else None
     if mode == "live" and owner is None:
         execution = _paused("control_owner_unavailable")
@@ -260,6 +268,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                         rechecks.add(INTRO_OBSERVATION_ADVANCED)
                     if wizard_ids:
                         rechecks.add("wizard_intro_observation_advanced")
+                    if mine_ids:
+                        rechecks.add("mine_intro_observation_advanced")
                     while (reason := execution.get("reason")) in rechecks:
                         rechecks.remove(reason)
                         execution = await loop.run(plan, resume_control=args.resume_control)
@@ -278,6 +288,9 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         elif fishing_goal is not None and any(goal["id"] == fishing_goal.id and goal["evidence"] is None
                                                for goal in progress["goals"]):
             execution = {**execution, "status": "paused", "reason": "m2_fishing_target_unmet", "operation_id": None}
+        elif mine_ids and any(goal["id"] in mine_ids and goal["evidence"] is None for goal in progress["goals"]):
+            execution = {**execution, "status": "paused", "reason": "mine_completion_unverified",
+                         "operation_id": None}
         elif story_ids and any(goal["id"] in story_ids and goal["evidence"] is None for goal in progress["goals"]):
             execution = {**execution, "status": "paused", "reason": "community_center_completion_unverified",
                          "operation_id": None}
@@ -291,6 +304,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         scope = "community_center_wizard"
     elif story_ids:
         scope = "community_center"
+    elif mine_ids:
+        scope = "first_mine"
     elif booking is not None:
         scope = "mountain_fishing"
     elif spring5 and execution.get("reason") != "legacy_m1_completed":

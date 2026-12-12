@@ -58,6 +58,8 @@ def test_entrypoint_preserves_source_and_validates_client_output(tmp_path, plan_
     assert "抛竿次数不等于鱼获" in prompt
     assert "明确要求出货多余鱼获才将 ship_surplus 设为 true" in prompt
     assert "community_center_wizard_intro_completed eq true" in prompt
+    assert "mine_first_floor_entered eq true" in prompt
+    assert "不用入矿证明采到矿物" in prompt
     assert "不用剧情或解读推断献祭" in prompt
     assert "purchased_spring_crops_planted_and_watered eq true" in prompt
     assert "仅要求达到背包库存、只提到播种或只提到浇水时，不使用该指标" in prompt
