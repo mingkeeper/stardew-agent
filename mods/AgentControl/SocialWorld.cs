@@ -17,6 +17,8 @@ internal static class SocialWorld
 
     internal static readonly string[] Projects = ["Vault", "BoilerRoom", "CraftsRoom", "Pantry", "FishTank"];
     private const string CenterIntroEvent = "611439";
+    private const string WillyIntroMail = "spring_2_1";
+    private const string WillyIntroEvent = "739330";
     internal static bool Joja => Game1.MasterPlayer.hasOrWillReceiveMail("JojaMember");
     internal static bool CenterDoorOpen => Game1.MasterPlayer.mailReceived.Contains("ccDoorUnlock")
         || Game1.MasterPlayer.mailReceived.Contains("JojaMember");
@@ -183,6 +185,10 @@ internal static class SocialWorld
                 community_center_complete = CenterComplete, joja_member = Joja,
                 community_center_intro_seen = player.eventsSeen.Contains(CenterIntroEvent),
                 community_center_town_raining = townRaining,
+                willy_intro_mail_received = Game1.MasterPlayer.mailReceived.Contains(WillyIntroMail)
+                    || player.mailReceived.Contains(WillyIntroMail),
+                willy_intro_seen = player.eventsSeen.Contains(WillyIntroEvent)
+                    || Game1.eventsSeenSinceLastLocationChange.Contains(WillyIntroEvent),
                 projects = Projects.Select((id, index) => new
                 {
                     project_id = id, complete = Game1.MasterPlayer.hasOrWillReceiveMail($"cc{id}"),
