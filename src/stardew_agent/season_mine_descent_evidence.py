@@ -1,4 +1,4 @@
-"""The mine descent journal accepts only verified sweeps and proven no-hit interruptions."""
+"""Native action evidence and recovery checks for the mine descent journal."""
 
 from collections import Counter
 from collections.abc import Sequence
@@ -10,6 +10,8 @@ from .season_mine_materials import _guid, _reconcile, _site, _totals
 _MARKER = "mine_descent"
 _NO_HIT = "mine_descent_cancelled_no_hit"
 _INTERRUPTED = "mine_survival_interrupted"
+_INTERRUPTED_BROKEN = "mine_descent_interrupted_node_broken"
+_INTERRUPTED_UNVERIFIED = "mine_descent_interrupted_node_unverified"
 _DEFENSE_PENDING = "mine_descent_defense_pending"
 _DEFENSE_UNVERIFIED = "mine_descent_defense_unverified"
 _DEFENSE_STATES = {"blocked", "defending", "evading", "rechecking", "retreating"}
@@ -83,9 +85,9 @@ def mine_interrupt_observations(records: Sequence[Data], operation: str) -> list
     for row in records:
         if row["operation_id"] != operation:
             continue
-        if row["status"] == "deferred" and row["evidence"].get("reason") == _NO_HIT:
+        if row["status"] == "deferred" and row["evidence"].get("reason") in {_NO_HIT, _INTERRUPTED_BROKEN}:
             break
-        if row["status"] == "paused" and row["evidence"].get("reason") == _INTERRUPTED:
+        if row["status"] == "paused" and row["evidence"].get("reason") in {_INTERRUPTED, _INTERRUPTED_UNVERIFIED}:
             if isinstance(frame := row["evidence"].get("observed"), dict):
                 samples.append(frame)
     return samples
@@ -166,6 +168,80 @@ def _mine_tile_vacated(frame: Data, args: Data) -> bool:
     nodes = _rows(_mapping(frame.get("mining")).get("nodes"))
     return nodes is not None and not any(node.get("id") == args["target_id"] or node.get("target") == args["target"]
                                          for node in nodes)
+
+
+def _interrupted_control_recovered(before: Data, current: Data, args: Data, samples: Sequence[Data]) -> bool:
+    context = _context(before)
+    scope, epoch = context[:-1], _number(context[-1])
+    latest = _mapping(current.get("mine_survival"))
+    event = _mapping(_mapping(current.get("social")).get("event_state"))
+    initial = _mapping(before.get("mine_survival"))
+    remaining, minimum = (_number(initial.get(key)) for key in ("remaining_ms", "min_health"))
+    if (epoch is None or not all(scope) or not remaining or not minimum
+            or initial.get("enabled") is not True or initial.get("state") != "watching"
+            or latest.get("state") != "watching" or latest.get("reason") is not None
+            or _number(latest.get("recovered_epoch")) != _number(current.get("control_epoch"))
+            or current.get("menu") is not None or current.get("menu_state")
+            or event.get("controllable") is not True or event.get("active") is not False):
+        return False
+    site = _site(before)
+    seq, trusted_epoch, recovered = before["seq"], epoch, epoch
+    for frame in (*samples, current):
+        next_seq = _number(frame.get("seq"))
+        if next_seq is not None and next_seq <= before["seq"] and frame is not current:
+            continue  # The first pause may still contain the intent frame.
+        watch = _mapping(frame.get("mine_survival"))
+        observed_epoch, marker, lease = (_number(frame.get("control_epoch")), _number(watch.get("recovered_epoch")),
+                                         _number(watch.get("remaining_ms")))
+        if (next_seq is None or next_seq <= seq or next_seq > current["seq"]
+                or _context(frame)[:-1] != scope or _site(frame) != site or not _mine_tile_vacated(frame, args)
+                or observed_epoch is None or observed_epoch < trusted_epoch
+                or watch.get("enabled") is not True or _number(watch.get("min_health")) != minimum
+                or not lease or lease > remaining or "interrupted_operation_id" not in watch
+                or watch["interrupted_operation_id"] not in (None, args["operation_id"])
+                or watch.get("state") not in _DEFENSE_STATES | {"watching"}):
+            return False
+        if observed_epoch == epoch + 1 and recovered == epoch:
+            if (watch.get("state") not in _DEFENSE_STATES or watch["interrupted_operation_id"] != args["operation_id"]
+                    or watch.get("recovered_epoch") != initial.get("recovered_epoch")):
+                return False
+        else:
+            # A takeover clears the marker. Even after re-enabling, a new
+            # intervention and recovery require two further epoch increments.
+            if marker is None or not max(epoch + 2, recovered) <= marker <= min(trusted_epoch + 2, observed_epoch):
+                return False
+            if recovered == epoch and marker != epoch + 2:
+                return False
+            if observed_epoch == epoch + 2 and watch["interrupted_operation_id"] != args["operation_id"]:
+                return False
+            recovered = marker
+        seq, trusted_epoch, remaining = next_seq, observed_epoch, lease
+    return recovered >= epoch + 2
+
+
+def mine_interrupted_break(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> int:
+    """Verify only the strike and removed node; ground evidence is not a pickup."""
+    before, args = (intent["evidence"][key] for key in ("before", "arguments"))
+    incoming, result = (_mapping(receipt.get(key)) for key in ("before", "after"))
+    floor, visit = _site(before)
+    hits, limit = _number(result.get("hits")), _number(args.get("max_hits"))
+    operation = intent["operation_id"]
+    if ((receipt.get("status"), receipt.get("reason")) != ("unknown", _INTERRUPTED)
+            or not _receipt_identity(args, receipt) or args.get("operation_id") != operation
+            or any(args.get(key) != before.get(key) for key in ("control_epoch", "session_id"))
+            or args.get("visit_id") != visit or not _source(before, "nodes", args)
+            or any(frame.get("floor") != floor or frame.get("visit_id") != visit
+                   or frame.get("target_id") != args["target_id"]
+                   or any(frame.get(key) != [] for key in ("picked_up", "pickup_batches", "inventory_gains"))
+                   for frame in (incoming, result))
+            or incoming.get("node_present") is not True or _number(incoming.get("hits")) != 0
+            or result.get("node_present") is not False or result.get("node_strike") == "not_invoked"
+            or not hits or limit is None or hits > limit):
+        raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
+    ground = _ground_drops({**before, "pickups": result.get("ground")}, operation)
+    if not ground or not _interrupted_control_recovered(before, current, args, samples):
+        raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
+    return hits
 
 
 def _ground_drops(state: Data, operation: str) -> dict | None:

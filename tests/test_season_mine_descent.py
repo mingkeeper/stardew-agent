@@ -451,6 +451,89 @@ async def test_unknown_effect_after_risk_interruption_is_never_replayed(tmp_path
     assert result["status"] == "paused" and result["operation_id"] == first["operation_id"] and len(world.writes) == count
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("change", [None, "one_recovery", "hit_budget", "missing_marker", "takeover",
+                                    "later_lease_after_takeover", "wrong_visit", "different_session",
+                                    "reappeared_node", "bad_batch", "unverified_gain", "excess_hits"])
+async def test_floor_83_interrupted_broken_node_settles_hits_without_crediting_stone(tmp_path, change):
+    world = DescentWorld()
+    world.reenter(83)
+    world.ladder()
+    world.node("route-stone", "(O)38", 4, 4)
+    world.state["mining"]["transitions"].clear()
+    watch = world.state["mine_survival"]
+    watch.update(min_health=40, interrupted_operation_id=None, recovered_epoch=8)
+    world.state["control_epoch"] = 8
+    limits = replace(LIMITS, start_floor=83, max_hits=2)
+    journal = tmp_path / "broken.sqlite"
+    native = world.call
+    reads = 0
+    stone = stack("(O)390", id="f" * 32, mine_level=83, target=tile(83, 4, 0))
+
+    async def call(tool, args):
+        nonlocal reads
+        reads += tool == "observe"
+        result = await native(tool, args)
+        if tool == "mine_node":
+            world.ladder()
+            world.state["control_epoch"] = 9
+            watch.update(state="defending", interrupted_operation_id=args["operation_id"], remaining_ms=59000)
+            result.update(status="unknown", reason="mine_survival_interrupted")
+            result["before"].update(hits=0, node_present=True, ground=[], picked_up=[], pickup_batches=[],
+                                    inventory_gains=[])
+            result["after"].update(ground=[stone])
+            if change == "bad_batch":
+                result["after"]["ground"] = [{**stone, "id": "invalid"}]
+            if change == "unverified_gain":
+                result["after"]["inventory_gains"] = [stone]
+            if change == "excess_hits":
+                result["after"]["hits"] = 3
+        return result
+
+    world.call = call
+    loop = host(world, journal, limits)
+    first = await loop.run(GOALS)
+    operation = first["operation_id"]
+    if change == "hit_budget":
+        world.node("second-ore", "(O)764", 5, 2)
+    world.gain("(O)390", 1)
+    if change == "one_recovery":
+        world.state["control_epoch"] = 10
+        watch.update(state="watching", recovered_epoch=10, remaining_ms=57000)
+    else:
+        world.state["control_epoch"] = 11
+        watch.update(state="defending", interrupted_operation_id=None,
+                     recovered_epoch=None if change == "missing_marker" else 10, remaining_ms=58000)
+        assert (await loop.run(GOALS, resume_control=True))["status"] == "paused"
+        world.state["control_epoch"] = 14 if change == "later_lease_after_takeover" else 12
+        watch.update(state="watching", recovered_epoch=None if change == "takeover" else world.state["control_epoch"],
+                     remaining_ms=57000)
+    if change == "wrong_visit":
+        world.state["mining"]["visit_id"] = "new-visit"
+    if change == "different_session":
+        world.state["session_id"] = "new-session"
+    if change == "reappeared_node":
+        world.node("replacement", "(O)38", 4, 4)
+    before_reads = reads
+    result = await host(world, journal, limits).run(GOALS, resume_control=True)
+    rows = [row for row in loop.records() if row["operation_id"] == operation]
+    assert [row["evidence"]["receipt"]["status"] for row in rows if row["status"] == "receipt"] == ["unknown"]
+    resolved = [row["evidence"] for row in rows if row["status"] == "deferred"]
+    if change in (None, "one_recovery", "hit_budget"):
+        outcome, = resolved
+        assert outcome["hits"] == 2 and outcome["pickup_status"] == "unknown"
+        if change == "hit_budget":
+            assert result["reason"] == "mine_descent_hit_budget" and len(world.writes) == 1
+        else:
+            assert result["status"] == "completed", result
+            assert [tool for _, tool, _ in world.writes] == ["mine_node", "mine_transition", "mine_transition"]
+    else:
+        assert not resolved and result["reason"] == "mine_descent_interrupted_node_unverified"
+        assert result["operation_id"] == operation and len(world.writes) == 1 and reads == before_reads + 1
+        assert (await host(world, journal, limits).run(GOALS, resume_control=True))["reason"] == result["reason"]
+        assert len(world.writes) == 1 and reads == before_reads + 2
+
+
 @pytest.mark.parametrize("change", [None, "pre_tick", "node_not_bound", "unknown", "inventory", "hit",
                                     "durability", "epoch", "visit", "session", "target"])
 def test_floor_82_native_snapshots_distinguish_unknown_from_proven_cancellation(change):

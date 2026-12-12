@@ -10,9 +10,10 @@ from .route_cost import Clearance, Point, compare_route, neighbors
 from .season_fishing import _clock_minutes
 from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, PlannedAction, SeasonLoop, SeasonPaused
 from .season_mine_descent_evidence import (
-    _DEFENSE_PENDING, _DEFENSE_UNVERIFIED, _INTERRUPTED, _MARKER, _NO_HIT,
+    _DEFENSE_PENDING, _DEFENSE_STATES, _DEFENSE_UNVERIFIED, _INTERRUPTED,
+    _INTERRUPTED_BROKEN, _INTERRUPTED_UNVERIFIED, _MARKER, _NO_HIT,
     mine_defense_phase, mine_defense_recovered, mine_hit_cancelled, mine_interrupt_observations,
-    mine_node_before_defense, scythe_proved,
+    mine_interrupted_break, mine_node_before_defense, scythe_proved,
 )
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
 from .season_mine_route import _point
@@ -261,8 +262,8 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
     actions = hits = 0
     receipts = {row["operation_id"]: row["evidence"].get("receipt") for row in records if row["status"] == "receipt"}
     settled = {row["operation_id"]: row["evidence"] for row in records if row["status"] in COMPLETED_ACTION_STATUSES}
-    no_hit = {row["operation_id"]: row["evidence"]["after"] for row in records
-              if row["status"] == "deferred" and row["evidence"].get("reason") == _NO_HIT}
+    interruptions = {row["operation_id"]: row["evidence"] for row in records if row["status"] == "deferred"
+                     and row["evidence"].get("reason") in {_NO_HIT, _INTERRUPTED_BROKEN}}
     for intent in records:
         if intent["status"] != "intent" or _MARKER not in intent["metadata"]:
             continue
@@ -276,9 +277,18 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
         if (origin != expected if expected is not None else origin[0] != terms["limits"]["start_floor"]):
             raise SeasonPaused("mine_descent_evidence_mismatch")
         if proof.get("reason") == _INTERRUPTED:
-            resumed = no_hit.get(operation)
-            if (tool != "mine_node" or resumed is None
-                    or not mine_hit_cancelled(before, resumed, args, proof, samples=mine_interrupt_observations(records, operation))):
+            resolution = interruptions.get(operation)
+            if tool != "mine_node" or resolution is None:
+                raise SeasonPaused(_INTERRUPTED)
+            resumed = resolution["after"]
+            samples = mine_interrupt_observations(records, operation)
+            if resolution["reason"] == _INTERRUPTED_BROKEN:
+                count = mine_interrupted_break(intent, proof, resumed, samples)
+                if resolution.get("hits") != count or resolution.get("pickup_status") != "unknown":
+                    raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
+                hits += count
+                tried.add((origin[1], args["target_id"]))
+            elif not mine_hit_cancelled(before, resumed, args, proof, samples=samples):
                 raise SeasonPaused(_INTERRUPTED)
             actions += 1
             expected = origin
@@ -425,8 +435,16 @@ class MineDescentLoop(SeasonLoop):
             if not resume or tool != "mine_node":
                 raise SeasonPaused(_INTERRUPTED)
             self._guard(before, state, resume=True)
-            if not mine_hit_cancelled(before, state, args, receipt,
-                                     samples=mine_interrupt_observations(records, intent["operation_id"])):
+            samples = mine_interrupt_observations(records, intent["operation_id"])
+            if receipt.get("status") == "unknown" and _number(_mapping(receipt.get("after")).get("hits")):
+                watch = _mapping(state.get("mine_survival"))
+                if _site(before) == _site(state) and watch.get("enabled") is True and watch.get("state") in _DEFENSE_STATES:
+                    raise SeasonPaused(_INTERRUPTED)
+                hits = mine_interrupted_break(intent, receipt, state, samples)
+                self._append(records, state, "deferred", intent=intent, after=state, tool=tool,
+                             reason=_INTERRUPTED_BROKEN, hits=hits, pickup_status="unknown")
+                return state
+            if not mine_hit_cancelled(before, state, args, receipt, samples=samples):
                 raise SeasonPaused(_INTERRUPTED)
             self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=_NO_HIT)
             return state
