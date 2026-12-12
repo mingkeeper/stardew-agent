@@ -37,13 +37,13 @@ class _Ledger:
     pause: str | None = None
 
 
-def _stock(state: Mapping) -> Counter[_Stack]:
+def _stock(state: Mapping, *, items: frozenset[str] | tuple[str, ...] = _MATERIALS) -> Counter[_Stack]:
     inventory = _inventory(state.get("inventory"))
     if inventory is None:
         raise SeasonPaused("mine_materials_inventory_unknown")
     stock: Counter[_Stack] = Counter()
     for item in inventory.items:
-        if item.item_id in _MATERIALS:
+        if item.item_id in items:
             if item.quantity is None or item.quality is None:
                 raise SeasonPaused("mine_materials_inventory_unknown")
             if item.quantity:
@@ -103,7 +103,7 @@ def _valid_target(row: Mapping, state: Mapping) -> bool:
             and all(_number(target.get(axis)) is not None for axis in ("x", "y")))
 
 
-def _totals(raw: object, *, batches: bool = False) -> Counter[_Stack] | None:
+def _totals(raw: object, *, batches: bool = False, items: frozenset[str] | tuple[str, ...] = _MATERIALS) -> Counter[_Stack] | None:
     rows = _rows(raw)
     if rows is None:
         return None
@@ -116,12 +116,13 @@ def _totals(raw: object, *, batches: bool = False) -> Counter[_Stack] | None:
                 or (batches and not _guid(key)) or key in seen):
             return None
         seen.add(key)
-        if item in _MATERIALS:
+        if item in items:
             totals[item, quality] += qty
     return totals
 
 
-def _reconcile(intent: Data, proof: Mapping, after: Mapping) -> tuple[Counter[_Stack], int]:
+def _reconcile(intent: Data, proof: Mapping, after: Mapping, *,
+               items: frozenset[str] | tuple[str, ...] = _MATERIALS) -> tuple[Counter[_Stack], int]:
     evidence = intent["evidence"]
     before, args, tool = evidence["before"], evidence["arguments"], evidence["tool"]
     reported = _mapping(proof.get("after"))
@@ -136,10 +137,10 @@ def _reconcile(intent: Data, proof: Mapping, after: Mapping) -> tuple[Counter[_S
                    for row in (native_before, reported))):
         raise SeasonPaused("mine_materials_receipt_mismatch")
     batches = reported.get("pickup_batches")
-    confirmed = _totals(batches, batches=True)
-    stock_before, stock_after = _stock(before), _stock(after)
-    if (confirmed is None or confirmed != _totals(reported.get("picked_up"))
-            or confirmed != _totals(reported.get("inventory_gains"))
+    confirmed = _totals(batches, batches=True, items=items)
+    stock_before, stock_after = _stock(before, items=items), _stock(after, items=items)
+    if (confirmed is None or confirmed != _totals(reported.get("picked_up"), items=items)
+            or confirmed != _totals(reported.get("inventory_gains"), items=items)
             or stock_before - stock_after or confirmed != stock_after - stock_before):
         raise SeasonPaused("mine_materials_gain_unverified")
 

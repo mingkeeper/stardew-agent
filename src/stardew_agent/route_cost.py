@@ -33,8 +33,9 @@ def neighbors(point: Point) -> tuple[Point, ...]:
 
 
 def compare_route(start: Point, stands: Set[Point], passable: Set[Point],
-                  clearances: Mapping[Point, Clearance], *, energy_budget: float) -> RouteComparison:
-    """Use the observed graph only. Never recommend a shortcut against an unknown baseline."""
+                  clearances: Mapping[Point, Clearance], *, energy_budget: float,
+                  allow_blocked_route: bool = False) -> RouteComparison:
+    """Compare observed paths, optionally permitting a route through known blockers only."""
     def search(options: Mapping[Point, Clearance], limit: float = float("inf")) -> Route | None:
         queue = [(0.0, 0.0, start, 0, ())]
         # At a point, discard any visit costing at least as much time and stamina.
@@ -59,5 +60,6 @@ def compare_route(start: Point, stands: Set[Point], passable: Set[Point],
         return None
 
     around = search({})
-    shortcut = search(clearances, around.seconds) if around and clearances else None
+    shortcut = (search(clearances, around.seconds if around else float("inf"))
+                if clearances and (around is not None or allow_blocked_route) else None)
     return RouteComparison(around, shortcut)
