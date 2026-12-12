@@ -27,7 +27,7 @@ POTATO = "(O)475"
 PRICE = 60
 
 
-async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = False) -> None:
+async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = False, spring5: bool = False) -> None:
     world = json.loads(path.read_text()) if path.exists() else {
         "seq": 0, "claims": [], "date": DAY_ONE, "position": GIFT, "pack": {POTATO: starting_potatoes} if starting_potatoes else {}, "menu": None,
         "fields": [{**FARM, "x": x, "in_bounds": True, "same_frame": True, "walkable": True,
@@ -39,6 +39,12 @@ async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = 
         world["fields"][-1].update(walkable=False, tillable=False, obstacle="tree")
         world["fields"].insert(0, {**FARM, "in_bounds": True, "same_frame": True, "walkable": True,
                                    "tillable": False, "has_hoe_dirt": False, "crop": None, "watered": None})
+
+    if spring5:
+        from spring5_scenario import Spring5
+        scenario = Spring5(world, path)
+    else:
+        scenario = None
 
     def items(stock):
         return [{"item_id": item, "name": item, "quantity": count, "slot": slot, "quality": 0, "max_stack": 999}
@@ -57,6 +63,8 @@ async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = 
             interactions.append({"id": "counter", "kind": "counter", "target": COUNTER, "available": True})
         exits = {"FarmHouse": [FARM], "Farm": [GIFT, BUS], "BusStop": [TOWN, FARM], "Town": [SHOP, BEACH, BUS],
                  "SeedShop": [TOWN], "Beach": [TOWN]}
+        if scenario:
+            exits.update(scenario.exits)
         active = world["willy_page"] == 1
         menu_states = {
             "DialogueBox": {"id": "willy" if active else "intro", "kind": "dialogue",
@@ -92,6 +100,8 @@ async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = 
         names = ("observe", "interact", "menu_choose", "menu_close", "travel_to", "farm_till", "farm_plant",
                  "farm_water", "farm_clear", "farm_craft", "chest_place", "chest_transfer", "farm_details",
                  "farm_sleep", "farm_settle", "farm_harvest", "shop_buy", "shop_buy_receipt", "event_choose")
+        if scenario:
+            names += ("mine_transition", "fish_once", "special_open", "special_close")
         return [Tool(name=name, inputSchema={"type": "object"}) for name in names]
 
     @server.call_tool()
@@ -99,7 +109,10 @@ async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = 
         if name == "observe":
             world["seq"] += 1
             path.write_text(json.dumps(world))
-            return {"ok": True, "backend": "fake", "observation": observe()}
+            snapshot = observe()
+            return {"ok": True, "backend": "fake", "observation": scenario.observe(snapshot) if scenario else snapshot}
+        if scenario and (result := scenario.call(name, arguments)) is not None:
+            return result
         if name == "farm_details":
             return {"ok": True, "day": int(world["date"].split()[1].rstrip(",")) - 1, "menu_id": "shipping",
                     "data": {"bed": GIFT, "settlement_ready": True}}
@@ -210,5 +223,5 @@ async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = 
 
 
 if __name__ == "__main__":
-    opening, interrupt = map(int, sys.argv[2:]) if len(sys.argv) > 2 else (0, 0)
-    asyncio.run(serve(Path(sys.argv[1]), opening, bool(interrupt)))
+    opening, interrupt = map(int, sys.argv[2:4]) if len(sys.argv) > 2 else (0, 0)
+    asyncio.run(serve(Path(sys.argv[1]), opening, bool(interrupt), "spring5" in sys.argv[4:]))
