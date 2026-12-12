@@ -160,7 +160,11 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         plan, records, run_id=args.run_id, save_id=first.get("save_id"), farmer_id=first.get("farmer_id"),
         game_date=execution["game_date"],
     )
-    return {"execution": execution, "progress": progress}
+    return {
+        "execution": {**execution, "scope": "m1"},
+        "season_completion": "not_evaluated",
+        "progress": progress,
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -169,7 +173,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     compile_plan = commands.add_parser("plan", help="用当前已登录的 Codex CLI 解析攻略")
     compile_plan.add_argument("source", help="UTF-8 攻略文件，- 从标准输入读取")
     compile_plan.add_argument("--game-date", help="日期上下文，例如 Spring 1, Year 1")
-    run = commands.add_parser("run", help="通过 MCP stdio 执行已保存的计划，或从已有日志恢复")
+    run = commands.add_parser("run", help="通过 MCP stdio 执行计划的 M1 开局，或从已有日志恢复")
     run.add_argument("plan", nargs="?", type=Path, help="首次运行使用计划 JSON；恢复时从日志读取")
     run.add_argument("--journal", required=True, type=Path, help="本次运行的 SQLite 日志")
     run.add_argument("--run-id", required=True, help="本次运行的标识，恢复时使用同一值")
