@@ -87,8 +87,7 @@ class StorageWorkflow:
             raise StorageInterrupted("failed", "storage_not_configured")
         if state.storage["area"]["map_id"] != state.map_id:
             raise StorageInterrupted("failed", "outside_storage")
-        if not self.chests:
-            self.chests = state.storage.get("chests") or []
+        self.chests = state.storage.get("chests") or []
         for chest in self.chests:
             await self.open(chest)
             await self.close()

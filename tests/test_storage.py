@@ -91,6 +91,46 @@ def test_backpack_workflow_replays_and_takes_only_the_deficit():
     asyncio.run(verify())
 
 
+@pytest.mark.parametrize("stored_bait", [0, 22])
+def test_sort_recounts_after_another_farmer_removes_a_chest(stored_bait):
+    class RemovedChestStorage(BaitStorage):
+        closes = 0
+
+        def observe(self, targets=()):
+            state = super().observe(targets)
+            state.storage["keep"] = ["(O)685"]
+            if self.closes >= 2:
+                state.storage["chests"] = []
+            return state
+
+        def _interactions(self, map_id):
+            return () if self.closes >= 2 else super()._interactions(map_id)
+
+        def _apply(self, request):
+            result = super()._apply(request)
+            if request.command == "menu_close" and result["status"] == "succeeded":
+                self.closes += 1
+                if self.closes == 2:
+                    self.chest_items = ()
+            return result
+
+    backend = RemovedChestStorage()
+    if not stored_bait:
+        backend.chest_items = ()
+    snapshot = backend.observe()
+    arguments = {"session_id": snapshot.session_id, "control_epoch": snapshot.control_epoch,
+                 "operation_id": "sort-removed-chest"}
+
+    result = asyncio.run(run_storage(backend, "storage_sort", arguments, {}))
+
+    if stored_bait:
+        assert (result["status"], result["reason"]) == ("unknown", "totals_changed")
+        assert result["differences"] == [dict(item_id="(O)685", quality=0, before=29, after=7)]
+    else:
+        assert (result["status"], result["reason"]) == ("succeeded", "completed")
+        assert result["differences"] == []
+
+
 def test_cancelling_the_last_workflow_caller_stops_new_chest_actions():
     class PausingStorage(BaitStorage):
         entered = Event()
