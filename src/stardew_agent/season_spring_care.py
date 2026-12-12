@@ -2,6 +2,7 @@
 
 from .contracts import TileRef
 from .season.contracts import SeasonPlan, date_order
+from .season_fishing import _observed_route
 from .season_loop import COMPLETED_ACTION_STATUSES, Data, PlannedAction, ReadTool, SeasonPaused, _equivalent_item, ref
 from .season_m2_farm import _purchased_approach, _purchased_tiles, _purchased_water
 from .season_purchased_crops import purchased_crop_targets
@@ -64,10 +65,12 @@ async def decide_spring_crop_day(
     if not targets:
         return None
     harvested = _harvested_today(state, records, targets)
-    if state["map_id"] != "Farm":
-        raise SeasonPaused("spring_crop_farm_required")
     if state.get("menu") is not None or state.get("menu_state") or state.get("fishing"):
         raise SeasonPaused("spring_planting_player_busy")
+    if state["map_id"] == "FarmHouse":
+        return _observed_route(state, {"FarmHouse": ("Farm",)}, reason="spring_crop_farm_exit_unavailable")
+    if state["map_id"] != "Farm":
+        raise SeasonPaused("spring_crop_farm_required")
 
     initial_tiles = {ref(tile) for tile in state["tiles"] if tile.get("same_frame") is True}
     async for sampled, target, tile in _purchased_tiles(state, targets, read):
