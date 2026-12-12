@@ -550,42 +550,80 @@ async def test_replans_when_wood_drop_changes_before_dispatch(tmp_path, change):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("obstacle", ["tree", "twig"])
-async def test_natural_wood_does_not_infer_source_from_matching_counts(tmp_path, obstacle):
+@pytest.mark.parametrize(("obstacle", "case", "verified"), [
+    ("tree", "no_events", False), ("twig", "complete", True), ("tree", "partial", True),
+    ("tree", "gap", False), ("tree", "wrong_farmer", False), ("tree", "wrong_amount", False),
+    ("tree", "wrong_source", False), ("tree", "duplicated_id", False),
+])
+async def test_natural_wood_requires_native_receipt_and_conserved_delta(tmp_path, obstacle, case, verified):
     world = World()
     world.state["tiles"][0]["obstacle"] = obstacle
     world.state["pickups"] = []
     drop = {"id": "from-clearance", "item_id": "(O)388", "target": TILE, "quality": 0, "quantity": 1}
+    origin = "tree" if obstacle == "tree" else "branch"
+    native = {"events": [], "dropped_through": 0}
+    if case != "no_events":
+        world.state["wood_pickups"] = native
+    if case == "partial":
+        drop["quantity"] = 2
 
     def clear(tool, args):
         world.state["tiles"][0]["obstacle"] = None
+        if case != "no_events":
+            drop.update(origin=origin, source_operation_id=args["operation_id"], source_target=TILE)
         world.state["pickups"] = [drop]
 
     world.apply = clear
 
     async def call(tool, args):
-        if tool == "observe" and world.state["seq"] == 3:
-            world.state["pickups"] = []
-            world.state["inventory"]["items"] = [{"item_id": "(O)388", "quantity": 1}]
+        if tool == "observe" and (world.state["seq"] == 3 or case == "partial" and world.state["seq"] == 4):
+            first = world.state["seq"] == 3
+            world.state["pickups"] = [{**drop, "quantity": 1}] if case == "partial" and first else []
+            world.state["inventory"]["items"] = [{"item_id": "(O)388", "quantity": 1 if first else 2}]
+            event = {"event_id": 1 if first else 2, "drop_id": drop["id"], "farmer_id": "farmer",
+                     "item_id": "(O)388", "quantity": 1, "quality": 0,
+                     "origin": origin, "source_operation_id": world.writes[0][1]["operation_id"],
+                     "source_target": TILE}
+            if case == "gap":
+                native["dropped_through"] = 1
+                event["event_id"] = 2
+            if case == "wrong_farmer":
+                event["farmer_id"] = "another-farmer"
+            if case == "wrong_amount":
+                event["quantity"] = 2
+            if case == "wrong_source":
+                event["source_operation_id"] = "unrelated-clearance"
+            native["events"].append(event)
+            if case == "duplicated_id":
+                native["events"].append(event.copy())
         result = await world.call(tool, args)
         if tool == "farm_clear":
+            result.update(session_id=args["session_id"], control_epoch=args["control_epoch"])
             result["after"] = {"cleared": True, "new_debris": 1}
         return result
 
     async def decide(state, goals, records, read):
         if state["seq"] == 1:
             return PlannedAction("wood", "farm_clear", {"target": TILE, "obstacle": obstacle})
-        if state["seq"] == 3:
+        if state["seq"] == 3 or case == "partial" and state["seq"] == 4:
             return PlannedAction("wood", "move_to", {"target": TILE}, metadata={"wood_drop_id": drop["id"]})
         return None
 
     loop = SeasonLoop(call, tmp_path / "run.sqlite", run_id="run", decide=decide, observe_interval=0)
     assert (await loop.run(GOALS))["status"] == "completed"
-    [(tool, _)] = world.writes
+    [(tool, args)] = world.writes
     assert tool == "farm_clear"
-    [observed] = [row for row in loop.records() if row["status"] == "wood_pickup_observed"]
-    assert observed["operation_id"] is None
-    evidence = observed["evidence"]
-    assert evidence["drop_id"] == drop["id"]
-    assert evidence["origin"] is evidence["source_operation_id"] is None
-    assert evidence["before"]["seq"] == 3 and evidence["after"]["seq"] == 4
+    observed = [row for row in loop.records() if row["status"] == "wood_pickup_observed"]
+    assert len(observed) == (2 if case == "partial" else 1)
+    for event_id, row in enumerate(observed, 1):
+        assert row["operation_id"] is None
+        evidence = row["evidence"]
+        assert evidence["drop_id"] == drop["id"]
+        assert evidence["origin"] == (origin if verified else None)
+        assert evidence["source_operation_id"] == (args["operation_id"] if verified else None)
+        assert evidence["before"]["seq"] == event_id + 2 and evidence["after"]["seq"] == event_id + 3
+        if verified:
+            assert evidence["source_target"] == TILE
+            assert evidence["event_ids"] == [event_id]
+        else:
+            assert "event_ids" not in evidence
