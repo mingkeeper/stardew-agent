@@ -154,17 +154,21 @@ def mine_outing_progress(plan: SeasonPlan, records: list[Data], entry: Data | No
 def make_mine_outing_policy(
     call_tool: CallTool, plan: SeasonPlan, *, run_id: str,
     entry_goal_id: str, materials_goal_id: str, copper: int, coal: int, max_hits: int, return_by: int,
-    stamina_reserve: int = 10,
+    stamina_reserve: int = 10, _optional_window: Data | None = None,
 ) -> tuple[Decide, CallTool, Callable[[Data, list[Data]], Data]]:
     """Return the decision, guarded tool call and lobby-handoff report for one SeasonLoop."""
-    entry = next((goal for goal in plan.goals if goal.id == entry_goal_id and first_mine_goal(goal)), None)
+    entry = next((goal for goal in plan.goals if goal.id == entry_goal_id
+                  and (_optional_window is not None or first_mine_goal(goal))), None)
     deadline = _clock_minutes(return_by)
-    if entry is None or entry_goal_id == materials_goal_id or deadline is None or deadline < 360 + _ACTION_MINUTES:
+    if (entry is None or (entry_goal_id == materials_goal_id) != (_optional_window is not None)
+            or deadline is None or deadline < 360 + _ACTION_MINUTES):
         raise ValueError("需指定独立的矿井进入及采集目标，并为返回大厅保留时间")
     latest_work = deadline - _ACTION_MINUTES
     finish_by = _work_clock(deadline)
     settings = {"entry_goal_id": entry_goal_id, "materials_goal_id": materials_goal_id, "copper": copper,
                 "coal": coal, "max_hits": max_hits, "return_by": return_by, "stamina_reserve": stamina_reserve}
+    if _optional_window is not None:
+        settings["optional_window"] = _optional_window
     latest = None
 
     def entry_limits(state: Data) -> None:
@@ -189,7 +193,7 @@ def make_mine_outing_policy(
 
     collect, fenced_call, material_report = _mine_materials_policy(
         observe_call, plan, goal_id=materials_goal_id, copper=copper, coal=coal, max_hits=max_hits,
-        finish_by=finish_by, stamina_reserve=stamina_reserve,
+        finish_by=finish_by, stamina_reserve=stamina_reserve, optional_window=_optional_window,
     )
 
     def scoped(records: list[Data], state: Data) -> list[Data]:
@@ -197,13 +201,14 @@ def make_mine_outing_policy(
                 == (run_id, state["save_key"], state["player"]["farmer_id"])]
 
     def return_intent(records: list[Data]) -> Data | None:
-        return next((row for row in records if row["status"] == "intent" and _RETURN in row["metadata"]), None)
+        return next((row for row in records if row["status"] == "intent" and row["goal_id"] == materials_goal_id
+                     and _RETURN in row["metadata"]), None)
 
     async def decide(state, plan, records, read):
         relevant = scoped(records, state)
         previous_exit = return_intent(relevant)
         if previous_exit:
-            if _return_frame(relevant, previous_exit, settings, state) is not None:
+            if _return_frame(relevant, previous_exit, settings, state if _optional_window is None else None) is not None:
                 return None
             raise SeasonPaused("mine_outing_return_unverified")
 
@@ -242,10 +247,26 @@ def make_mine_outing_policy(
 
     def report(result: Data, records: list[Data]) -> Data:
         progress = material_report(result, records, allow_shortfall=True)
-        if result["status"] != "completed":
-            return {**progress, "returned_to_lobby": False}
         relevant = scoped(records, latest) if latest is not None else []
         exit_row = return_intent(relevant)
+        if _optional_window is not None:
+            arrived = _return_frame(relevant, exit_row, settings) if exit_row else None
+            if arrived is None:
+                return {**progress, "returned_to_lobby": False}
+            arrived_at = _clock_minutes(arrived.get("game_time"))
+            reason = "mine_outing_return_time_unverified" if arrived_at is None else (
+                "mine_outing_return_late" if arrived_at > deadline else None)
+            try:
+                if _stock(journal_snapshot(exit_row, "before")) != _stock(arrived):
+                    raise SeasonPaused("mine_materials_inventory_changed")
+            except SeasonPaused as error:
+                reason = reason or str(error)
+            return {**progress, "returned_to_lobby": True, "returned_on_time": reason is None,
+                    "return_ref": next(row["evidence"]["ref"] for row in relevant
+                                       if row["operation_id"] == exit_row["operation_id"] and row["status"] in COMPLETED_ACTION_STATUSES),
+                    "stop_reason": exit_row["metadata"][_RETURN]["shortfall"], "return_reason": reason}
+        if result["status"] != "completed":
+            return {**progress, "returned_to_lobby": False}
         arrived = _return_frame(relevant, exit_row, settings, latest) if exit_row and latest else None
         if arrived is None:
             return {**progress, "status": "paused", "reason": "mine_outing_return_unverified", "returned_to_lobby": False}
