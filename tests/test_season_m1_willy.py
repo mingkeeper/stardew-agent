@@ -28,13 +28,13 @@ COUNTER = {"id": "counter:8:17", "kind": "counter", "available": True,
 
 
 @pytest.mark.parametrize("scenario", [
-    "opens_at_nine", "closed_shop_restart", "clock_frozen", "too_early", "expired", "reward_restart",
+    "opens_at_nine", "closed_shop_restart", "clock_frozen", "late_gate_reply", "missing_gate_reply", "too_early", "expired", "reward_restart",
     "late", "legacy", "full", "seen_without_rod", "preclaimed", "control_changed",
 ])
 async def test_composed_spring2_policy_over_stdio(tmp_path, scenario, monkeypatch):
     monkeypatch.setattr(season_willy, "_PAGE_POLL_SECONDS", 0)
     monkeypatch.setattr(season_m1_willy, "_SHOP_POLL_SECONDS", 0.01)
-    if scenario == "clock_frozen":
+    if scenario in {"clock_frozen", "late_gate_reply", "missing_gate_reply"}:
         monkeypatch.setattr(season_m1_willy, "_SHOP_WAIT_SECONDS", 0.5)
     deadline = "Spring 1, Year 1" if scenario == "expired" else SPRING_2
     plan = make_plan(targets={POTATO: 2}, deadline=deadline)
@@ -54,8 +54,10 @@ async def test_composed_spring2_policy_over_stdio(tmp_path, scenario, monkeypatc
     closed = scenario == "closed_shop_restart"
     lose_reward_sample = scenario == "reward_restart"
     game_time = {"late": 1720, "too_early": 830, "opens_at_nine": 840, "clock_frozen": 850, "control_changed": 850,
-                 "closed_shop_restart": 850, "expired": 850}.get(scenario, 900)
+                 "closed_shop_restart": 850, "expired": 850, "late_gate_reply": 850, "missing_gate_reply": 850}.get(scenario, 900)
     gate_samples = []
+    late_gate_reply_sent = asyncio.Event()
+    unanswered_connection_closed = asyncio.Event()
     actions = []
     errors = []
     page_samples = 0
@@ -66,6 +68,7 @@ async def test_composed_spring2_policy_over_stdio(tmp_path, scenario, monkeypatc
             request = json.loads(await reader.readline())
             tool = request["op"]
             seq += 1
+            late_gate_reply = False
             if tool == "observe":
                 if has_rod and lose_reward_sample:
                     writer.write(b'{"schema": 1, "ok": false, "error": "sample_timeout"}\n')
@@ -75,6 +78,17 @@ async def test_composed_spring2_policy_over_stdio(tmp_path, scenario, monkeypatc
                     if scenario == "opens_at_nine" and len(gate_samples) in {4, 5}:
                         game_time = 850 if len(gate_samples) == 4 else 900
                     if scenario == "closed_shop_restart" and len(gate_samples) == 4:
+                        game_time = 900
+                    if scenario == "missing_gate_reply" and len(gate_samples) == 3:
+                        gate_samples.append(game_time)
+                        # Send no bytes. The actual AgentControl adapter must expire this socket.
+                        assert await reader.read() == b""
+                        unanswered_connection_closed.set()
+                        return
+                    late_gate_reply = scenario == "late_gate_reply" and len(gate_samples) == 3
+                    if late_gate_reply:
+                        # Answer an outstanding observe after the planner's deadline, with an open door.
+                        await asyncio.sleep(0.55)
                         game_time = 900
                     gate_samples.append(game_time)
                 page_samples += int(page == 1)
@@ -178,6 +192,8 @@ async def test_composed_spring2_policy_over_stdio(tmp_path, scenario, monkeypatc
                          "reason": reason, "operation_id": request["operation_id"], "position": POSITIONS[location]}
             writer.write(json.dumps(reply).encode() + b"\n")
             await writer.drain()
+            if late_gate_reply:
+                late_gate_reply_sent.set()
         except Exception as error:
             errors.append(error)
             writer.write(b'{"schema": 1, "ok": false, "error": "fixture_failure"}\n')
@@ -202,7 +218,9 @@ async def test_composed_spring2_policy_over_stdio(tmp_path, scenario, monkeypatc
                                    tool="farm_plant", arguments={"target": FARM})
             loop._append(records, spring1, "verified", intent=planted, tool="farm_plant")
             loop._append(records, snapshot, "resumed", after=snapshot)
-            result = await loop.run(plan)
+            async with asyncio.timeout(15 if scenario == "missing_gate_reply" else None):
+                result = await loop.run(plan)
+            reply_drained_at_pause = late_gate_reply_sent.is_set()
 
         if scenario in {"closed_shop_restart", "reward_restart"}:
             assert not errors, errors
@@ -240,13 +258,19 @@ async def test_composed_spring2_policy_over_stdio(tmp_path, scenario, monkeypatc
     blocked = {"late": "willy_beach_time_unavailable", "full": "willy_inventory_full",
                "seen_without_rod": "willy_rod_missing_after_event"}
     shopping_blocked = {"too_early": "purchase_shop_closed", "clock_frozen": "purchase_shop_wait_timeout",
-                        "expired": "purchase_deadline_passed", "control_changed": "purchase_shop_wait_context_changed"}
+                        "late_gate_reply": "purchase_shop_wait_timeout", "missing_gate_reply": "read_timeout",
+                        "expired": "purchase_deadline_passed",
+                        "control_changed": "purchase_shop_wait_context_changed"}
     if scenario in shopping_blocked:
         assert result["reason"] == shopping_blocked[scenario]
         assert has_rod and wallet == 500 and seeds == 0
         assert all(target != "SeedShop" for _, target in actions)
         if scenario == "clock_frozen":
             assert gate_samples == [850] * len(gate_samples) and len(gate_samples) > 3
+        elif scenario == "late_gate_reply":
+            assert reply_drained_at_pause and gate_samples == [850, 850, 850, 900]
+        elif scenario == "missing_gate_reply":
+            assert unanswered_connection_closed.is_set() and gate_samples == [850] * 4
         elif scenario == "expired":
             assert not gate_samples
         elif scenario == "too_early":

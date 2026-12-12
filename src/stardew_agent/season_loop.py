@@ -28,6 +28,7 @@ BLOCKED_TILE_REASONS = {"unreachable", "out_of_bounds", "obstacle_mismatch", "to
                         "not_tillable", "placement_blocked", "not_water_source"}
 SAVING_REASONS = {"save_not_loaded", "sample_timeout", "player_unavailable"}
 COMPLETED_ACTION_STATUSES = {"observed", "verified"}
+WOOD_PICKUP_MISSED = "wood_pickup_missed"
 
 
 @dataclass(frozen=True)
@@ -310,6 +311,67 @@ def _wood_pickup_origin(records: list[Data], before: Data, after: Data, candidat
     return {**source, "event_ids": [event["event_id"] for event in events]}
 
 
+def _incidental_wood_evidence(records: list[Data], intent: Data, after: Data,
+                              receipt: Data | None) -> tuple[Data, Data] | None:
+    before, args = (intent["evidence"][key] for key in ("before", "arguments"))
+    requested = args["target"]
+    drop_id = _wood_drop_id(intent)
+    if not drop_id or not receipt or any(receipt.get(key) != value for key, value in {
+        "status": "succeeded", "reason": "arrived", "operation_id": intent["operation_id"],
+        "target": requested, "position": requested,
+        "session_id": before["session_id"], "control_epoch": before["control_epoch"],
+    }.items()):
+        return None
+    details = receipt.get("after")
+    if details is not None and (not isinstance(details, dict) or details.get("pending_items") not in (None, [])):
+        return None
+    matches = [[drop for drop in frame.get("pickups") or () if drop.get("id") == drop_id] for frame in (before, after)]
+    if any(len(drops) != 1 for drops in matches):
+        return None
+    [candidate], [remaining] = matches
+    if (candidate.get("target") != requested or any(drop.get("item_id") != "(O)388" for drop in (candidate, remaining))
+            or type(candidate.get("quantity")) is not int or candidate["quantity"] <= 0
+            or any(candidate.get(key) != remaining.get(key) for key in ("quantity", "quality", "chunk_count"))):
+        return None
+    next_target = remaining.get("target")
+    if (not isinstance(next_target, dict) or next_target.get("map_id") != after["map_id"]
+            or any(type(next_target.get(axis)) is not int or next_target[axis] < 0 for axis in ("x", "y"))):
+        return None
+    if any(before[key] != after[key] for key in ("session_id", "control_epoch")):
+        return None
+    events = _wood_pickup_events(before, after)
+    delta = _wood_delta(before, after)
+    quality = candidate.get("quality")
+    if (not events or delta <= 0 or type(quality) is not int or quality < 0
+            or any(event.get("drop_id") == drop_id or event.get("farmer_id") != before["player"]["farmer_id"]
+                   for event in events) or not _inventory_change(before, after, "(O)388", delta, quality)):
+        return None
+    first_drop = {"id": events[0].get("drop_id"), "quality": quality}
+    source = _wood_pickup_origin(records, before, after, first_drop, events, delta)
+    if (not source.get("source_operation_id") or any(frame.get(key) != source[key]
+            for frame in (candidate, remaining) for key in ("source_operation_id", "source_target", "origin"))):
+        return None
+    source_rows = [row for row in records if row["operation_id"] == source["source_operation_id"]]
+    clearance = next(row["evidence"] for row in source_rows if row["status"] == "intent")
+    outcomes = [row["evidence"]["after"] for row in source_rows if row["status"] in COMPLETED_ACTION_STATUSES
+                and row["evidence"].get("tool") == "farm_clear"]
+    if len(outcomes) != 1:
+        return None
+    cleared = outcomes[0]
+    drop_ids = {event["drop_id"] for event in events}
+    if (not clearance["before"]["seq"] < cleared["seq"] <= before["seq"]
+            or any(cleared[key] != before[key] for key in ("save_key", "session_id", "control_epoch", "game_date", "map_id"))
+            or cleared["player"]["farmer_id"] != before["player"]["farmer_id"]
+            or tile_at(clearance["before"], source["source_target"]).get("obstacle") != clearance["arguments"]["obstacle"]
+            or any(drop.get("id") in drop_ids for drop in clearance["before"].get("pickups") or ())):
+        return None
+    frames = {"before": before, "after": after}
+    missed = {**frames, "tool": "move_to", "drop_id": drop_id, "next_target": next_target, "receipt": receipt}
+    incidental = {**frames, **source, "drop_id": first_drop["id"], "target": source["source_target"],
+                  "incidental_move_operation_id": intent["operation_id"]}
+    return missed, incidental
+
+
 def _spring2_water_action(intent: Data, after: Data, receipt: Data | None) -> bool:
     if receipt and (receipt.get("reason") == "already_satisfied" or receipt.get("status") == "failed"):
         return False
@@ -433,7 +495,7 @@ class SeasonLoop:
             return [json.loads(row[0]) for row in db.execute("SELECT record FROM journal ORDER BY seq")]
 
     def _append(self, records: list[Data], state: Data, status: str, *, intent: Data | None = None,
-                **evidence: Any) -> Data:
+                companion: tuple[str, Data] | None = None, **evidence: Any) -> Data:
         evidence["ref"] = f"{self.path}#journal:{len(records) + 1}"
         record = {
             "mode": self.mode, "run_id": self.run_id, "save_id": state["save_key"],
@@ -442,15 +504,20 @@ class SeasonLoop:
             "operation_id": intent["operation_id"] if intent else None, "status": status, "evidence": evidence,
             "metadata": intent.get("metadata", {}) if intent else {},
         }
-        raw = json.dumps(record, ensure_ascii=False)
+        additions = [record]
+        if companion is not None:
+            companion_status, details = companion
+            additions.append({**record, "status": companion_status, "operation_id": None, "goal_id": None,
+                              "metadata": {}, "evidence": {**details, "ref": f"{self.path}#journal:{len(records) + 2}"}})
+        raw = [json.dumps(row, ensure_ascii=False) for row in additions]
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT COALESCE(MAX(seq), 0) FROM journal").fetchone()[0] != len(records):
                 raise _JournalChanged
-            db.execute("INSERT INTO journal(record) VALUES (?)", (raw,))
-        record = json.loads(raw)
-        records.append(record)
-        return record
+            db.executemany("INSERT INTO journal(record) VALUES (?)", [(row,) for row in raw])
+        saved = [json.loads(row) for row in raw]
+        records.extend(saved)
+        return saved[0]
 
     async def _call(self, tool: str, args: Data) -> Data:
         response = await self.call_tool(tool, args)
@@ -624,6 +691,13 @@ class SeasonLoop:
                          tool=tool, target=target)
             return state
         partial_clear = tool == "farm_clear" and receipt and receipt.get("status") == "partial" and reason == "obstacle_remains"
+        if tracked_wood_move and not proved:
+            incidental = _incidental_wood_evidence(records, intent, state, receipt)
+            if incidental is not None:
+                missed, pickup = incidental
+                self._append(records, state, WOOD_PICKUP_MISSED, intent=intent,
+                             companion=("wood_pickup_observed", pickup), **missed)
+                return state
         requires_postcondition = (gift or parsnip_harvest or tracked_wood_move or bool(details["arguments"].get("pickup"))
                                   or tool in {"farm_till", "farm_plant", "farm_water", "farm_sleep",
                                               "farm_craft", "chest_place", "chest_transfer", "shop_buy"})
