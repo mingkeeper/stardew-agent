@@ -213,23 +213,15 @@ def _restore(records: list[Data], goal_id: str, settings: Data, latest: Data | N
     return ledger
 
 
-async def run_mine_materials(
-    call_tool: CallTool, journal_path: Path, goals: SeasonPlan | Mapping, *, run_id: str, goal_id: str,
-    copper: int, coal: int, max_hits: int, finish_by: int, stamina_reserve: int = 10,
-    mode: Literal["live", "synthetic"] = "synthetic", resume_control: bool = False,
-) -> Data:
-    """Run one explicit collection goal using its own SeasonLoop journal.
-
-    Reuse the same journal, run ID and limits when restarting. `finish_by` is the
-    latest HHMM to finish work on this floor. Returning and storing belong to the
-    caller. A verified partial result reports its gain and leaves the loop paused.
-    """
+def _mine_materials_policy(
+    call_tool: CallTool, plan: SeasonPlan, *, goal_id: str, copper: int, coal: int,
+    max_hits: int, finish_by: int, stamina_reserve: int,
+):
     required = {_COPPER: copper, _COAL: coal}
     deadline = _clock_minutes(finish_by)
     if (any(_number(count) is None for count in required.values()) or not any(required.values()) or _number(max_hits) is None
             or _number(stamina_reserve) is None or deadline is None):
         raise ValueError("矿井目标需要有效的铜煤数量、敲击预算、截止时刻和体力保留量")
-    plan = goals if isinstance(goals, SeasonPlan) else SeasonPlan.model_validate(goals)
     goal = next((goal for goal in plan.goals if goal.id == goal_id), None)
     if goal is None:
         raise ValueError("采集目标必须由宿主明确指定")
@@ -304,19 +296,42 @@ async def run_mine_materials(
             latest = payload.get("observation") if isinstance(payload, dict) and payload.get("ok") is True else None
         return response
 
+    def report(result: Data, records: list[Data], *, allow_shortfall: bool = False) -> Data:
+        ledger = _Ledger()
+        if result.get("reason") not in {"run_mismatch", "mode_mismatch", "goals_mismatch", "save_mismatch"}:
+            ledger = _restore(records, goal_id, settings, latest)
+        if ledger.pause and result.get("reason") in {None, "effect_unverified", "no_progress"}:
+            result = {**result, "status": "paused", "reason": ledger.pause}
+        missing = {item: max(0, qty - ledger.collected[item]) for item, qty in required.items()}
+        if result["status"] == "completed":
+            try:
+                if (not allow_shortfall and any(missing.values()) or latest is None
+                        or (ledger.expected is not None and _stock(latest) != ledger.expected)):
+                    raise SeasonPaused("mine_materials_completion_unverified")
+            except SeasonPaused as error:
+                result = {**result, "status": "paused", "reason": str(error)}
+        return {**result, "collected": {item: ledger.collected[item] for item in required}, "missing": missing,
+                "hits_confirmed": ledger.hits, "hit_budget": max_hits}
+
+    return decide, fenced_call, report
+
+
+async def run_mine_materials(
+    call_tool: CallTool, journal_path: Path, goals: SeasonPlan | Mapping, *, run_id: str, goal_id: str,
+    copper: int, coal: int, max_hits: int, finish_by: int, stamina_reserve: int = 10,
+    mode: Literal["live", "synthetic"] = "synthetic", resume_control: bool = False,
+) -> Data:
+    """Run one explicit collection goal using its own SeasonLoop journal.
+
+    Reuse the same journal, run ID and limits when restarting. `finish_by` is the
+    latest HHMM to finish work on this floor. Returning and storing belong to the
+    caller. A verified partial result reports its gain and leaves the loop paused.
+    """
+    plan = goals if isinstance(goals, SeasonPlan) else SeasonPlan.model_validate(goals)
+    decide, fenced_call, report = _mine_materials_policy(
+        call_tool, plan, goal_id=goal_id, copper=copper, coal=coal, max_hits=max_hits,
+        finish_by=finish_by, stamina_reserve=stamina_reserve,
+    )
     loop = SeasonLoop(fenced_call, journal_path, run_id=run_id, mode=mode, decide=decide)
     result = await loop.run(plan, resume_control=resume_control)
-    ledger = _Ledger()
-    if result.get("reason") not in {"run_mismatch", "mode_mismatch", "goals_mismatch", "save_mismatch"}:
-        ledger = _restore(loop.records(), goal_id, settings, latest)
-    if ledger.pause and result.get("reason") in {None, "effect_unverified", "no_progress"}:
-        result = {**result, "status": "paused", "reason": ledger.pause}
-    missing = {item: max(0, qty - ledger.collected[item]) for item, qty in required.items()}
-    if result["status"] == "completed":
-        try:
-            if any(missing.values()) or latest is None or _stock(latest) != ledger.expected:
-                raise SeasonPaused("mine_materials_completion_unverified")
-        except SeasonPaused as error:
-            result = {**result, "status": "paused", "reason": str(error)}
-    return {**result, "collected": {item: ledger.collected[item] for item in required}, "missing": missing,
-            "hits_confirmed": ledger.hits, "hit_budget": max_hits}
+    return report(result, loop.records())
