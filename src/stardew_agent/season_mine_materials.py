@@ -238,11 +238,12 @@ def _restore(records: list[Data], goal_id: str, settings: Data, latest: Data | N
 
 def _mine_materials_policy(
     call_tool: CallTool, plan: SeasonPlan, *, goal_id: str, copper: int, coal: int,
-    max_hits: int, finish_by: int, stamina_reserve: int,
+    max_hits: int, finish_by: int, stamina_reserve: int, optional_window: Data | None = None,
 ):
     required = {_COPPER: copper, _COAL: coal}
     deadline = _clock_minutes(finish_by)
-    if (any(_number(count) is None for count in required.values()) or not any(required.values()) or _number(max_hits) is None
+    if (any(_number(count) is None for count in required.values())
+            or bool(any(required.values())) == (optional_window is not None) or _number(max_hits) is None
             or _number(stamina_reserve) is None or deadline is None):
         raise ValueError("矿井目标需要有效的铜煤数量、敲击预算、截止时刻和体力保留量")
     goal = next((goal for goal in plan.goals if goal.id == goal_id), None)
@@ -250,6 +251,8 @@ def _mine_materials_policy(
         raise ValueError("采集目标必须由宿主明确指定")
     last_day = goal.deadline or plan.end_date
     settings = {"required": required, "max_hits": max_hits, "finish_by": finish_by, "stamina_reserve": stamina_reserve}
+    if optional_window is not None:
+        settings["optional_window"] = optional_window
     latest = None
     planned = None
     planned_shortcut = None
@@ -270,17 +273,21 @@ def _mine_materials_policy(
         stock = _stock(state)
         if ledger.expected is not None and stock != ledger.expected:
             raise SeasonPaused("mine_materials_inventory_changed")
-        missing = Counter(required) - ledger.collected
+        missing = _MATERIALS if optional_window is not None else Counter(required) - ledger.collected
         if not missing:
             return None
         if last_day is not None and date_order(state["game_date"]) > date_order(last_day):
             raise SeasonPaused("mine_materials_deadline_passed")
         _ready(state, deadline, stamina_reserve)
         floor, visit = _site(state)
-        drop = next((row for row in _targets(state, "mine_pickup") if _valid_target(row, state)
-                     and row.get("item_id") in missing and row.get("mine_level") == floor and _guid(row["id"])
-                     and _number(row.get("quantity")) and _number(row.get("chunk_count"))
-                     and _number(row.get("quality")) is not None), None)
+        drops = [row for row in _targets(state, "mine_pickup") if row.get("item_id") in missing]
+        valid_drops = [row for row in drops if _valid_target(row, state)
+                       and row.get("mine_level") == floor and _guid(row["id"])
+                       and _number(row.get("quantity")) and _number(row.get("chunk_count"))
+                       and _number(row.get("quality")) is not None]
+        if optional_window is not None and len(valid_drops) != len(drops):
+            raise SeasonPaused("mine_materials_targets_unknown")
+        drop = next(iter(valid_drops), None)
         extra = {}
         metadata = {_MARKER: settings}
         planned_shortcut = None
@@ -297,12 +304,27 @@ def _mine_materials_policy(
                        ((_COPPER, _COPPER_NODES, 3), (_COAL, _COAL_NODES, 5)) if item in missing]
             choices.append((_MINE_STONES | _COAL_STONES if _COAL in missing else _MINE_STONES, 2))
             nodes = _targets(state, tool)
-            candidate = next(((row, limit) for ids, limit in choices for row in nodes if row.get("item_id") in ids
-                              and _valid_target(row, state) and (visit, row["id"]) not in ledger.tried), None)
-            if candidate is None:
+            candidates = [(row, limit) for ids, limit in choices for row in nodes if row.get("item_id") in ids
+                          and _valid_target(row, state) and (visit, row["id"]) not in ledger.tried]
+            if optional_window is not None and any(
+                not isinstance(row.get("item_id"), str) or not _valid_target(row, state) for row in nodes
+            ):
+                raise SeasonPaused("mine_materials_targets_unknown")
+            if not candidates:
                 raise SeasonPaused("mine_materials_no_source")
-            target, limit = candidate
+            target, limit = candidates[0]
             reserved_hits = min(budget, affordable, limit)
+            if optional_window is not None:
+                damage = _number(_mapping(_mapping(state.get("mining")).get("pickaxe")).get("hit_damage"))
+                costs = [(row, _number(row.get("remaining_durability"))) for row, _ in candidates]
+                if not damage or any(durability is None for _, durability in costs):
+                    raise SeasonPaused("mine_optional_pickaxe_unverified" if not damage else "mine_materials_targets_unknown")
+                costs = [(row, max(1, (durability + damage - 1) // damage)) for row, durability in costs]
+                fitted = next(((row, hits) for row, hits in costs if hits <= min(budget, affordable, 12)), None)
+                if fitted is None:
+                    raise SeasonPaused("mine_materials_energy_limit" if affordable < min(budget, 12)
+                                       else "mine_materials_hit_budget")
+                target, reserved_hits = fitted
             extra["max_hits"] = reserved_hits
             candidate = shortcut(state, target, reserved_hits, ledger)
             if candidate is not None:
