@@ -15,6 +15,7 @@ from .mine_progress import MINE_METRIC, first_mine_evidence, first_mine_goal
 from .purchased_crop_progress import purchased_crop_evidence
 from .shopping_progress import SHOPPING_METRIC_TYPES, shopping_evidence
 from .willy_progress import WILLY_ROD_METRIC, willy_check, willy_evidence
+from .wood_progress import WOOD_METRIC, wood_check, wood_gathered_evidence
 
 _SPRING_2 = "Spring 2, Year 1"
 _SPRING_2_METRICS = {"spring_2_reached", "spring_2_parsnip_tiles_watered"}
@@ -31,6 +32,8 @@ def _evidence_mode(record: Mapping[str, Any], evidence: Mapping[str, Any]) -> st
 
 def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
     unsupported = goal.unsupported_metrics
+    if all(wood_check(check) for check in goal.success if check.metric == WOOD_METRIC):
+        unsupported = [metric for metric in unsupported if metric != WOOD_METRIC]
     if all(willy_check(check) for check in goal.success if check.metric == WILLY_ROD_METRIC):
         unsupported = [metric for metric in unsupported if metric != WILLY_ROD_METRIC]
     if all(spring5_harvest_check(check) for check in goal.success if check.metric == SPRING_5_HARVEST_METRIC):
@@ -77,6 +80,8 @@ def summarize_progress(
     itinerary = plan.fishing_itinerary is not None
     mine_records = []
     mine_goals = {goal.id for goal in plan.goals if first_mine_goal(goal)}
+    wood_requested = any(wood_check(check) for goal in plan.goals for check in goal.success)
+    wood_records = []
     story_goals = {goal.id for goal in plan.goals if community_center_goal(goal)}
     harvest_goals = {goal.id for goal in plan.goals if any(map(spring5_harvest_check, goal.success))}
     willy_goals = {goal.id for goal in plan.goals if any(map(willy_check, goal.success))}
@@ -85,6 +90,8 @@ def summarize_progress(
             raise ValueError("读取执行记录需要运行、存档和农夫标识")
         if any(record.get(key) != value for key, value in scope.items()):
             continue
+        if wood_requested:
+            wood_records.append(record)
         if plan.shopping is not None:
             shopping_records.append(record)
         status = record.get("status")
@@ -170,10 +177,25 @@ def summarize_progress(
             modes.add(_evidence_mode(materials, materials["evidence"]))
     goals = []
     next_deadlines = []
+    wood = wood_gathered_evidence(wood_records, start_date=plan.start_date, game_date=game_date)
+    if wood:
+        modes.add(_evidence_mode(wood[-1], wood[-1]["evidence"]))
+    wood_by_sample = {(row["evidence"]["after"]["session_id"], row["evidence"]["after"]["seq"]): row for row in wood}
+
+    def wood_at(row: Mapping[str, Any]) -> Mapping[str, Any]:
+        after = row["evidence"].get("after") or {}
+        if not isinstance(after, Mapping) or not isinstance(after.get("session_id"), str) or type(after.get("seq")) is not int:
+            return {}
+        proof = wood_by_sample.get((after["session_id"], after["seq"]))
+        if proof and row["game_date"] == proof["game_date"] and after == proof["evidence"]["after"]:
+            return proof["evidence"]
+        return {}
+
     for goal in sorted(plan.goals, key=lambda goal: goal.priority):
         due = fishing_dates[goal.id] if itinerary and goal.id in fishing_dates else goal.deadline
         deadline = date_order(due) if due is not None else None
         unsupported = unsupported_goal_metrics(plan, goal)
+        checks_wood = any(wood_check(check) for check in goal.success)
         willy = willy_evidence(goal.id, willy_records) if goal.id in willy_goals else None
         received = willy[1] if willy is not None and willy[0] else None
         if received is not None:
@@ -193,9 +215,14 @@ def summarize_progress(
             metrics = story["evidence"]["metrics"]
             verified.setdefault(goal.id, []).append((date_order(story["game_date"]), story, metrics))
             modes.add(_evidence_mode(story, story["evidence"]))
+        candidates = verified.get(goal.id, ())
+        if checks_wood and all(wood_check(check) for check in goal.success):
+            candidates = [
+                (date_order(row["game_date"]), {**row, "goal_id": goal.id}, row["evidence"]["metrics"]) for row in wood
+            ]
         # 同一条后态记录必须满足全部条件，避免跨日拼接成虚假的成功。
         matches = [
-            entry for entry in verified.get(goal.id, ())
+            entry for entry in candidates
             if all(
                 (check.metric not in SHOPPING_METRIC_TYPES or entry[1] is shopping)
                 and (check.metric != WILLY_ROD_METRIC or entry[1] is received)
@@ -207,7 +234,9 @@ def summarize_progress(
                 and (check.metric != SPRING_5_HARVEST_METRIC or harvest is not None
                      and entry[1]["evidence"] is harvest["evidence"])
                 and (check.metric not in _SPRING_2_METRICS or entry[1]["game_date"] == _SPRING_2)
-                and check.matches(entry[2].get(check.metric)) for check in goal.success
+                and check.matches(wood_at(entry[1]).get("metrics", {}).get(WOOD_METRIC)
+                                  if check.metric == WOOD_METRIC else entry[2].get(check.metric))
+                for check in goal.success
             )
         ]
         evidence = None
@@ -216,6 +245,13 @@ def summarize_progress(
         elif matches:
             date, evidence, _ = min(matches, key=lambda entry: entry[0])
             status = "achieved_late" if deadline is not None and date > deadline else "achieved"
+            if checks_wood:
+                proof = wood_at(evidence)
+                detail = evidence["evidence"]
+                evidence = {**evidence, "evidence": {
+                    **detail, "metrics": {**detail["metrics"], **proof["metrics"]},
+                    "wood_pickup_windows": proof["wood_pickup_windows"],
+                }}
         elif willy is not None and not willy[0]:
             status, evidence = "already_owned", willy[1]
             modes.add(_evidence_mode(evidence, evidence["evidence"]))
@@ -243,6 +279,10 @@ def summarize_progress(
         result["fishing_itinerary"] = fishing
     elif fishing:
         result["fishing"] = fishing[0]
+    if wood_requested:
+        last = wood[-1]["evidence"] if wood else {}
+        result["wood_gathering"] = {"verified_quantity": last.get("metrics", {}).get(WOOD_METRIC, 0),
+                                    "pickup_windows": last.get("wood_pickup_windows", [])}
     if mining is not None:
         result["mining"] = mining
     if plan.shopping is not None:
