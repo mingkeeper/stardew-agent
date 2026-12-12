@@ -2,7 +2,7 @@
 
 目标版本为 Windows 和 macOS 的原版 1.6.15 build 24356。已盘点条目按「地图或界面、手势、预期效果」计数。同一原版机制仅换物品 ID、格位、目的地或难度参数时合并。即使由同一个 MCP 工具执行，点按、蓄力、持续输入和多格扫掠也分别登记。观察、资料查询、批量编排和协议重试列为辅助能力，统计分母只计算玩家动作。
 
-基线为包含 P7 的 `main` 提交 `adb3105`。表内的「实机通过」表示该行存在原版游戏断言记录，各证据页注明平台和桥版本。P7 和 P10 的证据来自合并前各自的 macOS 单人实测，合并版本及 Windows 待实机复跑。StarDojo 保留只读，假后端覆盖早期农场、导航及部分 P7 场景，P10 假后端的能力仍标为缺失。原版操作与界面分类参考 [桌面操作](https://stardewvalleywiki.com/Controls)、[节日](https://stardewvalleywiki.com/Festivals)、[家具](https://stardewvalleywiki.com/Furniture)、[矿车](https://stardewvalleywiki.com/Minecart) 和 [1.6 版本记录](https://stardewvalleywiki.com/Version_history)。
+基线为包含 P7 的 `main` 提交 `b3e2bb7`。表内的「实机通过」表示该行存在原版游戏断言记录，各证据页注明平台和桥版本。P7 和 P10 的证据来自合并前各自的 macOS 单人实测，合并版本及 Windows 待实机复跑。StarDojo 保留只读，假后端覆盖早期农场、导航及部分 P7 场景，P10 假后端的能力仍标为缺失。原版操作与界面分类参考 [桌面操作](https://stardewvalleywiki.com/Controls)、[节日](https://stardewvalleywiki.com/Festivals)、[家具](https://stardewvalleywiki.com/Furniture)、[矿车](https://stardewvalleywiki.com/Minecart) 和 [1.6 版本记录](https://stardewvalleywiki.com/Version_history)。
 
 ## 计数
 
