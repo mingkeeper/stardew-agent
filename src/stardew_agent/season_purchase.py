@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .host_economy import _SPRING_SEEDS, _inventory, _mapping, _number, plan_purchase
-from .season_loop import PlannedAction, SeasonPaused
+from .season_loop import COMPLETED_ACTION_STATUSES, PlannedAction, SeasonPaused
 
 
 def _checkpoint(state: Mapping[str, Any]) -> tuple[int, Counter[tuple[str, int]]]:
@@ -39,7 +39,7 @@ def _restore_round(
     wallet = purchase_round["opening_wallet"]
     floor = max(wallet - purchase_round["budget"], purchase_round["reserve_gold"])
     _, stock = _checkpoint(intents[0]["evidence"]["before"])
-    observed = {row["operation_id"]: row for row in records if row["status"] in {"observed", "verified"}}
+    observed = {row["operation_id"]: row for row in records if row["status"] in COMPLETED_ACTION_STATUSES}
     identity = (state.get("save_key"), _mapping(state.get("player")).get("farmer_id"), state.get("game_date"))
     for intent in intents:
         after = observed.get(intent["operation_id"])
@@ -75,8 +75,8 @@ def plan_spring_purchase(
     """供 SeasonLoop 的 decide 使用，按当前报价提出一笔春种采购。
 
     operation_id 是调用方为轮次指定的稳定 ID，SeasonLoop 为每笔交易生成独立 ID。
-    同一轮只能在同一存档、农夫和游戏日内恢复。未结交易由 SeasonLoop 先行对账。
-    只读 shop_buy_receipt 可在 SeasonLoop.run 恢复未结意图、调用 decide 之前接入。
+    同一轮只能在同一存档、农夫和游戏日内恢复。重启后 SeasonLoop 先只读查询
+    shop_buy_receipt 并核对后态，确认未结交易后才再次调用 decide。
     """
     if (not operation_id or _number(budget) is None or _number(reserve_gold) is None
             or any(item not in _SPRING_SEEDS or _number(goal) is None for item, goal in targets.items())):

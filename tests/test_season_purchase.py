@@ -22,6 +22,8 @@ def anyio_backend():
 class Store:
     def __init__(self, *, first_stock=999, include_delivery=True):
         self.writes = []
+        self.lookups = []
+        self.receipt = {}
         self.include_delivery = include_delivery
         self.offer = {"id": "potato", "item_id": POTATO, "price": 50, "quality": 0,
                       "available": True, "supported": True, "stock": first_stock}
@@ -38,17 +40,28 @@ class Store:
         if tool == "observe":
             self.state["seq"] += 1
             return {"ok": True, "observation": deepcopy(self.state)}
+        if tool == "shop_buy_receipt":
+            self.lookups.append(args)
+            assert args == self.writes[0]
+            return deepcopy(self.receipt)
         assert tool == "shop_buy"
         assert "metadata" not in args
         self.writes.append(args)
-        self.state["wallet"] -= args["quantity"] * args["expected_unit_price"]
+        wallet = self.state["wallet"]
+        quantity, unit_price = args["quantity"], args["expected_unit_price"]
+        total = quantity * unit_price
+        self.state["wallet"] -= total
         self.shop["balance"] = self.state["wallet"]
         self.offer["stock"] = 999
+        items = self.state["inventory"]["items"]
+        count = items[0]["quantity"] if items else 0
         if self.include_delivery:
-            items = self.state["inventory"]["items"]
-            count = items[0]["quantity"] if items else 0
-            items[:] = [InventoryItem(POTATO, "Potato Seeds", count + args["quantity"], 0, 0, 999).to_dict()]
+            items[:] = [InventoryItem(POTATO, "Potato Seeds", count + quantity, 0, 0, 999).to_dict()]
         if len(self.writes) == 1:
+            self.receipt = {key: args[key] for key in ("operation_id", "session_id", "control_epoch")}
+            self.receipt.update(status="succeeded", before={"wallet": wallet, "inventory": count},
+                                after={"wallet": self.state["wallet"], "inventory": count + quantity,
+                                       "quantity": quantity, "unit_price": unit_price, "total": total})
             raise ConnectionError("connection lost after the first attempted purchase")
         return {"status": "succeeded", "operation_id": args["operation_id"]}
 
@@ -86,8 +99,12 @@ async def test_reopened_journal_neither_resets_budget_nor_replays_payment(tmp_pa
     assert store.state["wallet"] == 400
     assert [args["quantity"] for args in store.writes] == quantities
     assert len({args["operation_id"] for args in store.writes}) == len(quantities)
+    assert store.lookups == [store.writes[0]]
+    restored = restarted.records()
+    assert any(row["status"] == "receipt" and row["operation_id"] == intent["operation_id"]
+               and row["evidence"].get("source") == "shop_buy_receipt" for row in restored)
     assert all(row["metadata"]["purchase_round"] == intent["metadata"]["purchase_round"]
-               for row in restarted.records() if row["status"] == "intent")
+               for row in restored if row["status"] == "intent")
 
 
 @pytest.mark.anyio
@@ -100,6 +117,39 @@ async def test_reopened_journal_leaves_an_ambiguous_payment_pending(tmp_path):
 
     assert result["reason"] == "effect_unverified"
     assert len(store.writes) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("fault", "reason", "queries"), [
+    ("receipt_missing", "effect_unverified", 1),
+    ("receipt_id", "receipt_mismatch", 1),
+    ("save", "save_mismatch", 0),
+    ("farmer", "save_mismatch", 0),
+    ("session", "session_changed", 0),
+    ("control", "control_changed", 0),
+])
+async def test_pending_payment_is_never_replayed_when_receipt_or_identity_is_invalid(tmp_path, fault, reason, queries):
+    store = Store(first_stock=1)
+    path = tmp_path / "season.sqlite"
+    assert (await loop(store, path).run(GOALS))["reason"] == "disconnected"
+    if fault == "receipt_missing":
+        store.receipt.update(status="unknown", reason="operation_missing")
+        del store.receipt["before"], store.receipt["after"]
+    elif fault == "receipt_id":
+        store.receipt["operation_id"] = "wrong-operation"
+    elif fault == "farmer":
+        store.state["player"]["farmer_id"] = "other-farmer"
+    else:
+        key, value = {"save": ("save_key", "other-save"), "session": ("session_id", "other-session"),
+                      "control": ("control_epoch", 1)}[fault]
+        store.state[key] = value
+
+    for _ in range(2):
+        assert (await loop(store, path).run(GOALS, resume_control=True))["reason"] == reason
+    assert len(store.lookups) == queries * 2
+    assert len(store.writes) == 1
+    assert store.state["wallet"] == 450
+    assert store.state["inventory"]["items"][0]["quantity"] == 1
 
 
 @pytest.mark.anyio
