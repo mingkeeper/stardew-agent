@@ -5,7 +5,7 @@ from copy import deepcopy
 
 import pytest
 
-from stardew_agent import season_community_center
+from stardew_agent import season_community_center, season_community_center_defer
 from stardew_agent.season.contracts import SPRING_5_HARVEST_METRIC, SeasonPlan
 from stardew_agent.season.harvest_progress import spring5_harvest_evidence
 from stardew_agent.season_community_center_defer import make_community_center_defer_decider
@@ -45,12 +45,21 @@ def anyio_backend():
 @pytest.mark.parametrize("scenario", [
     "normal", "rain", "early", "late", "late_page", "resume_scroll", "intro_only",
     "overnight_rain", "overnight_late", "overnight_early", "overnight_unapproved",
-    "overnight_deadline", "overnight_sleep_lost", "overnight_entry_lost", "overnight_wrong_date",
+    "overnight_deadline", "overnight_sleep_lost", "overnight_entry_lost", "overnight_wrong_date", "overnight_wait",
+    "overnight_wait_denied", "overnight_wait_revoked", "overnight_wait_frozen", "overnight_wait_timeout",
+    "overnight_wait_weather", "overnight_wait_epoch", "overnight_wait_identity", "overnight_wait_date",
 ])
 async def test_harvest_and_story_share_one_durable_run(tmp_path, monkeypatch, scenario):
     monkeypatch.setattr(season_community_center, "_PAGE_POLL_SECONDS", 0.005)
     monkeypatch.setattr(season_community_center, "_PAGE_WAIT_SECONDS", 0.08 if scenario == "late_page" else 0.5)
     overnight = scenario.startswith("overnight_")
+    wait_enabled = scenario.startswith("overnight_wait")
+    if wait_enabled:
+        monkeypatch.setattr(season_community_center_defer, "_MORNING_POLL_SECONDS", 0.005)
+        monkeypatch.setattr(season_community_center_defer, "_MORNING_WAIT_SECONDS",
+                            0.06 if scenario == "overnight_wait_timeout" else 0.5)
+        monkeypatch.setattr(season_community_center_defer, "_CLOCK_IDLE_SECONDS",
+                            0.04 if scenario == "overnight_wait_frozen" else 0.3)
     deadline = DAY6 if overnight and scenario != "overnight_deadline" else DAY
     story_goals = [goal("intro", INTRO_METRIC, deadline)]
     if scenario != "intro_only":
@@ -66,7 +75,7 @@ async def test_harvest_and_story_share_one_durable_run(tmp_path, monkeypatch, sc
     state["player"].update(FARM)
     progress = state["social"]["progression"]
     progress.update(
-        community_center_town_raining=scenario in {
+        community_center_town_raining=wait_enabled or scenario in {
             "rain", "overnight_rain", "overnight_unapproved", "overnight_deadline",
             "overnight_sleep_lost", "overnight_entry_lost", "overnight_wrong_date",
         },
@@ -81,6 +90,8 @@ async def test_harvest_and_story_share_one_durable_run(tmp_path, monkeypatch, sc
     entry_lost = False
     permissions = []
     weather_samples = []
+    wait_checks = []
+    wait_reads = []
 
     async def call(tool, arguments):
         nonlocal page, delayed_reads, scroll_receipt, entry_lost
@@ -90,6 +101,24 @@ async def test_harvest_and_story_share_one_durable_run(tmp_path, monkeypatch, sc
             if waiting_on_page and scenario == "late_page" and not resumed:
                 delayed_reads += 1
                 await asyncio.sleep(0.1)
+            if wait_enabled and waiting_on_page and state["game_date"] == DAY6 and page == 0:
+                if scenario == "overnight_wait_timeout":
+                    await asyncio.sleep(0.12)
+                if scenario == "overnight_wait":
+                    state["game_time"] = 700 if not wait_reads else 800
+                elif scenario not in {"overnight_wait_frozen", "overnight_wait_revoked"}:
+                    state["game_time"] = 800
+                if state["game_time"] == 800:
+                    state["exits"] = [{"target": HOUSE, "destination": FARM, "available": True}]
+                if scenario == "overnight_wait_weather":
+                    progress["community_center_town_raining"] = True
+                if scenario == "overnight_wait_epoch":
+                    state["control_epoch"] += 1
+                if scenario == "overnight_wait_identity":
+                    state["player"]["farmer_id"] = "different farmer"
+                if scenario == "overnight_wait_date":
+                    state["game_date"] = "Spring 7, Year 1"
+                wait_reads.append(state["game_time"])
             state["seq"] += 1
             weather_samples.append((state["game_date"], progress["community_center_town_raining"]))
             if waiting_on_page and page == 1:
@@ -145,6 +174,8 @@ async def test_harvest_and_story_share_one_durable_run(tmp_path, monkeypatch, sc
             assert arguments["day"] == 5 and arguments["menu_id"] == "shipping" and state["game_date"] == DAY6
             state.update(menu=None, menu_state=None)
             event["controllable"] = True
+            if wait_enabled:
+                state["exits"] = []  # Only the fresh 08:00 frame exposes the exit.
         elif tool == "event_choose":
             assert arguments["page_id"] == f"intro:{page}"
             page += 1
@@ -185,7 +216,15 @@ async def test_harvest_and_story_share_one_durable_run(tmp_path, monkeypatch, sc
             assert spring5_harvest_evidence(records) is not None
             return state["game_date"] == DAY and all(item.id != "pending_fishing" for item in plan.goals)
 
-        composed = make_community_center_defer_decider(composed, can_close_day=can_close_day)
+        def can_wait_for_intro(state, plan, records):
+            wait_checks.append(state["game_time"])
+            return scenario != "overnight_wait_denied" and (
+                scenario != "overnight_wait_revoked" or not wait_reads
+            )
+
+        composed = make_community_center_defer_decider(
+            composed, can_close_day=can_close_day, can_wait_for_intro=can_wait_for_intro if wait_enabled else None,
+        )
 
     async def decide(state, plan, records, read):
         async def signal(tool, arguments):
@@ -239,14 +278,39 @@ async def test_harvest_and_story_share_one_durable_run(tmp_path, monkeypatch, sc
             assert result["reason"] == "disconnected" and nights[-1] == "farm_sleep"
             loop = new_loop()
             result = await loop.run(plan)
-        assert result == {"status": "paused", "reason": "community_center_defer_outside_window",
-                          "game_date": DAY6, "operation_id": None}
-        assert [tool for tool, _ in writes] == ["farm_harvest", "travel_to", "farm_sleep", "farm_settle"]
         assert (DAY, scenario != "overnight_late") in weather_samples and (DAY6, False) in weather_samples
         assert permissions == [(DAY, "Farm"), (DAY, "FarmHouse")]
-        state["game_time"] = 900  # Simulate the clock advancing naturally before the host resumes.
-        loop = new_loop()
-        result = await loop.run(plan)
+        if wait_enabled:
+            if scenario == "overnight_wait":
+                assert wait_checks == [600, 700, 800] and wait_reads == [700, 800]
+            else:
+                reasons = {
+                    "overnight_wait_denied": "community_center_defer_outside_window",
+                    "overnight_wait_revoked": "community_center_wait_not_authorized",
+                    "overnight_wait_frozen": "community_center_wait_clock_frozen",
+                    "overnight_wait_timeout": "community_center_wait_timeout",
+                    "overnight_wait_weather": "community_center_wait_weather_changed",
+                    "overnight_wait_epoch": "community_center_wait_context_changed",
+                    "overnight_wait_identity": "community_center_wait_context_changed",
+                    "overnight_wait_date": "community_center_wait_context_changed",
+                }
+                assert result["status"] == "paused" and result["reason"] == reasons[scenario]
+                assert [tool for tool, _ in writes] == ["farm_harvest", "travel_to", "farm_sleep", "farm_settle"]
+                if scenario == "overnight_wait_denied":
+                    assert wait_reads == []
+                elif scenario == "overnight_wait_frozen":
+                    assert wait_reads and set(wait_reads) == {600}
+                else:
+                    # Even a late, otherwise eligible reply must finish and be ignored.
+                    assert len(wait_reads) == 1
+                return
+        else:
+            assert result == {"status": "paused", "reason": "community_center_defer_outside_window",
+                              "game_date": DAY6, "operation_id": None}
+            assert [tool for tool, _ in writes] == ["farm_harvest", "travel_to", "farm_sleep", "farm_settle"]
+            state["game_time"] = 900  # Simulate the clock advancing naturally before the host resumes.
+            loop = new_loop()
+            result = await loop.run(plan)
         if scenario == "overnight_entry_lost":
             assert result["reason"] == "disconnected" and page == 1
             loop = new_loop()
