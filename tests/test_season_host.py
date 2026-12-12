@@ -32,7 +32,8 @@ def test_entrypoint_preserves_source_and_validates_client_output(tmp_path, plan_
     client = tmp_path / "codex"
     inferred = {key: value for key, value in plan_data.items() if key != "source_text"}
     client.write_text(
-        "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\n"
+        "#!/bin/sh\n[ -z \"${STARDEW_MCP_CONTROL_OWNER+x}\" ] || exit 9\n"
+        "while [ \"$1\" != -o ]; do shift; done\n"
         "shift\ncat > \"$0.prompt\"\n"
         f"printf '%s' '{json.dumps(inferred, ensure_ascii=False)}' > \"$1\"\n",
         encoding="utf-8",
@@ -42,7 +43,7 @@ def test_entrypoint_preserves_source_and_validates_client_output(tmp_path, plan_
     result = subprocess.run(
         [str(entrypoint), "plan", "-"], input=plan_data["source_text"],
         capture_output=True, text=True, check=True,
-        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "STARDEW_MCP_CONTROL_OWNER": "not_for_the_model"},
     )
     assert json.loads(result.stdout) == plan_data
     prompt = client.with_suffix(".prompt").read_text(encoding="utf-8")

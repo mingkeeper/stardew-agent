@@ -73,7 +73,7 @@ $serverPath = (Resolve-Path '.venv/Scripts/stardew-mcp.exe').Path
 
 ## 季度参考宿主
 
-`stardew-season` 通过已登录的 Codex CLI 把一份中文攻略保存为可校验的季目标，并根据执行证据显示进度。先运行 `uv sync --locked`，再按[季度宿主启动说明](docs/season-host.md)试跑春季或秋季攻略。解析和查询进度可在游戏关闭时运行。
+`stardew-season` 通过已登录的 Codex CLI 把一份中文攻略保存为可校验的季目标。`run` 经 MCP stdio 执行 M1 目标，使用本地运行日志恢复，并根据执行证据显示进度。先运行 `uv sync --locked`，再按[季度宿主启动说明](docs/season-host.md)解析和执行攻略。解析和查询进度可在游戏关闭时运行。
 
 ## CLI 诊断与测试
 
