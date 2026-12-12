@@ -55,6 +55,7 @@ STARDEW_M1_LIVE=starter_crops uv run --locked pytest -m live tests/live/test_sta
 - `checkpoints` 每项含下表的 `phase`、可追查日志与录像的独立证据 `ref`，以及指向宿主原记录 `evidence.ref` 的 `result`。开局引用 `started`，领取复核引用 `resumed`，其余引用对应动作的 `observed` 或 `verified`。春 1 作物检查点使用最后一次浇水的结果，木材每次入包增量各用一个检查点。存箱和取箱各链接自己的操作。
 - `before`、`after` 默认分别指向相应意图的前态和结果后态，开局没有前态，领取复核使用 `resumed` 的两份快照。开局、播种前、睡眠结算后可显式补相应的观测。引用日志快照用 `{"journal_ref":"…#journal:42","field":"before"}`。独立录制的完整 `observe.observation` 保存在 `observations` 中，以原始日志定位符为键，用 `{"capture_ref":"mcp.jsonl:17/observation"}` 引用。例如作物阶段可引用首播前同时覆盖全部选定格的观测。输出保留快照、操作意图、宿主结果和独立采证引用。
 - `fresh_standard_save`、`host_restarted`、`origin`、`trigger` 从下表所列独立证据核对后填入对应检查点。宿主日志无法单独证明这些事实。缺少开局观测、同帧地块读数、原操作的恢复记录、同一箱的两次库存变化或春 2 的干湿前后态时，保留原始失败材料并补测对应场景。已有两个专项档不可用于补齐同档证据。
+- 跨动作自然入包的 `wood` 检查点可引用 `status: "wood_pickup_observed"`、`operation_id: null` 的宿主行。其 `evidence` 需要原始 `before`、`after`、`ref`、`drop_id`、`origin`、`source_operation_id`。前后观测的 `wood_pickups.events` 提供实际入包的木材 GUID、农夫、数量及桥端标记的清障来源。导出器与原 `farm_clear` 的意图和后态对账并保留引用。要求同档、同农夫、同会话、同控制代次、同日同图，且 `dropped_through` 未越过上一观测的事件游标。以事件编号去重，同一掉落可凭不同事件分次入账；背包净增须等于实收数量并接上制箱前的木材余额。缺少原生来源、只能从时序推断、实收区间有缺口或重复计数时拒绝导出。
 
 ```sh
 uv run --locked python tests/season_m1_export.py journal.json capture.json > m1-record.json

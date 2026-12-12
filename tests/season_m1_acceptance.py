@@ -12,6 +12,8 @@ DAY2 = "Spring 2, Year 1"
 SEED = "(O)472"
 WOOD = "(O)388"
 CHEST = "(BC)130"
+WOOD_PICKUP = "wood_pickup_observed"
+WOOD_ORIGINS = {"tree": "tree", "twig": "branch"}
 STARTER_TOOLS = {"(T)Axe", "(T)Hoe", "(T)Pickaxe", "(T)WateringCan", "(W)47"}
 PHASES = ("start", "claim", "claim_retry", "crop", "wood", "craft", "place", "deposit", "withdraw", "sleep", "resume")
 
@@ -80,6 +82,66 @@ def snapshot_key(snapshot, identity, date):
     return snapshot["seq"]
 
 
+def wood_receipts(snapshot):
+    ledger = snapshot.get("wood_pickups") or {}
+    dropped, events = ledger.get("dropped_through"), ledger.get("events")
+    require(type(dropped) is int and dropped >= 0 and isinstance(events, list), "缺少桥端原生木材实收记录")
+    indexed = {}
+    for seq, event in enumerate(events, start=dropped + 1):
+        require(type(event.get("event_id")) is int and event["event_id"] == seq,
+                "原生木材实收事件序列有缺口或重复")
+        indexed[seq] = event
+    return dropped, indexed
+
+
+def validate_wood_pickup(evidence, identity):
+    source = evidence.get("source") or {}
+    source_op = evidence.get("source_operation_id")
+    drop_id = evidence.get("drop_id")
+    require(text(source_op) and source.get("operation_id") == source_op and text(source.get("ref"))
+            and text(source.get("intent_ref")) and source.get("tool") == "farm_clear"
+            and WOOD_ORIGINS.get(source.get("obstacle")) == evidence["origin"]
+            and source.get("target") == evidence["target"], "自然入包缺少原清障来源")
+    before, after = evidence["before"], evidence["after"]
+    source_before, source_after = source.get("before"), source.get("after")
+    samples = (source_before, source_after, before, after)
+    first, second, third, fourth = (snapshot_key(frame, identity, DAY1) for frame in samples)
+    epoch = before.get("control_epoch")
+    require(first < second <= third < fourth and type(epoch) is int and epoch >= 0
+            and all(frame.get("map_id") == "Farm" and frame.get("control_epoch") == epoch for frame in samples),
+            "自然入包与清障观测的地图、控制代次或采样次序不符")
+    source_tile = tiles(source_before).get(ref(source["target"]))
+    require(source_tile and source_tile.get("obstacle") == source["obstacle"], "原清障目标缺少树或树枝前态")
+    require(all(item.get("id") != drop_id for item in source_before.get("pickups") or ()),
+            "原清障前已可见相同木材 GUID")
+    old_floor, previous = wood_receipts(before)
+    new_floor, current = wood_receipts(after)
+    cursor = max(previous, default=old_floor)
+    require(old_floor <= new_floor <= cursor and max(current, default=new_floor) > cursor
+            and all(previous[key] == current[key] for key in previous.keys() & current.keys()),
+            "自然入包的原生实收区间缺失、回滚或内容不一致")
+    arrivals = [event for key, event in current.items() if key > cursor]
+    quality = arrivals[0].get("quality")
+    require(type(quality) is int and quality >= 0 and all(
+        event.get("drop_id") == drop_id and event.get("farmer_id") == identity[1]
+        and event.get("item_id") == WOOD and type(event.get("quality")) is int and event["quality"] == quality
+        and event.get("source_operation_id") == source_op and event.get("source_target") == source["target"]
+        and event.get("origin") == evidence["origin"] and type(event.get("quantity")) is int and event["quantity"] > 0
+        for event in arrivals
+    ), "原生实收的木材 GUID、农夫、数量或清障来源不符")
+    for frame in (before, after):
+        for item in frame.get("pickups") or ():
+            if item.get("id") == drop_id:
+                require(all(item.get(key) in (None, arrivals[0][key])
+                            for key in ("source_operation_id", "source_target", "origin")),
+                        "原生掉落观测与实收事件的清障来源冲突")
+    amount = sum(event["quantity"] for event in arrivals)
+    old, new = quantity(before, WOOD, quality), quantity(after, WOOD, quality)
+    require(old is not None and new == old + amount and quantity(after, WOOD) == quantity(before, WOOD) + amount,
+            "自然入包掉落与背包增量不守恒")
+    return (source_before, source_after), {event["event_id"] for event in arrivals}
+
+
 def index_evidence(run):
     records = run["records"]
     require(isinstance(records, list) and bool(records), "缺少验收记录")
@@ -102,6 +164,7 @@ def index_evidence(run):
     require(all(text(value) for value in (run_id, *identity)), "缺少运行、存档或玩家身份")
     phases = {phase: [] for phase in PHASES}
     operations = set()
+    wood_event_ids = set()
     observations = {}
     previous_after = 0
     for row in records:
@@ -110,9 +173,13 @@ def index_evidence(run):
         require(phase in phases, f"未知验收阶段 {phase}")
         require((row["run_id"], row["save_id"], row["farmer_id"]) == (run_id, save_id, farmer_id)
                 and row["goal_id"] in goal_ids, "记录运行身份或目标不匹配")
-        require(row["status"] == "observed" and text(evidence["ref"]), f"{phase} 缺少观测证据来源")
+        natural = row["status"] == WOOD_PICKUP
+        require((row["status"] == "observed" or natural and phase == "wood") and text(evidence["ref"]),
+                f"{phase} 缺少观测证据来源")
         op = row["operation_id"]
-        if phase == "start":
+        if natural:
+            require(op is None and text(evidence.get("drop_id")), "自然入包的掉落 GUID 或操作编号无效")
+        elif phase == "start":
             require(op is None and evidence["before"] is None and previous_after == 0, "开局记录必须在首位")
         elif phase == "claim_retry":
             require(phases["claim"] and op == phases["claim"][0]["operation_id"], "复核必须关联原领取操作")
@@ -122,12 +189,18 @@ def index_evidence(run):
         before, after = evidence["before"], evidence["after"]
         date = DAY2 if phase in ("sleep", "resume") else DAY1
         after_seq = snapshot_key(after, identity, date)
+        snapshots = (after,) if before is None else (before, after)
+        if natural:
+            source_frames, event_ids = validate_wood_pickup(evidence, identity)
+            require(not wood_event_ids.intersection(event_ids), "原生木材实收事件重复计数")
+            wood_event_ids.update(event_ids)
+            snapshots += source_frames
         require(row["game_date"] == date and after_seq > previous_after, f"{phase} 的日期或采样顺序不一致")
         previous_after = after_seq
         if phase != "start":
             before_seq = snapshot_key(before, identity, DAY2 if phase == "resume" else DAY1)
             require(before_seq < after_seq, f"{phase} 缺少更新的后态快照")
-        for snapshot in (after,) if before is None else (before, after):
+        for snapshot in snapshots:
             require(observations.setdefault(snapshot["seq"], snapshot) == snapshot, "同一采样编号包含不同状态")
         phases[phase].append(row)
     for phase, rows in phases.items():
