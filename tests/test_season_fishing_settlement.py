@@ -1,5 +1,7 @@
 """Wire the outing, shipping and native settlement contracts through SeasonLoop."""
 
+from copy import deepcopy
+
 import pytest
 
 from stardew_agent import season_fishing_settlement
@@ -8,7 +10,7 @@ from stardew_agent.season_fishing import decide_mountain_fishing_outing
 from stardew_agent.season_fishing_shipping import plan_fishing_shipping
 from stardew_agent.season_loop import COMPLETED_ACTION_STATUSES, SeasonLoop, SeasonPaused
 
-from test_season_fishing_outing import PLAN, exit_to
+from test_season_fishing_outing import BACKWOODS, FARM, PLAN, exit_to
 from test_season_fishing_shipping import BIN, FISH, ShippingFarm, shipments
 
 
@@ -86,20 +88,21 @@ class SettlementFarm(ShippingFarm):
         return response
 
 
-def overnight(farm, path, *, interrupt_after_sleep=False):
+def overnight(farm, path, *, target=3, interrupt_after=None):
     async def policy(state, plan, records, read):
-        if interrupt_after_sleep and any(row["status"] in COMPLETED_ACTION_STATUSES
-                                         and row["evidence"].get("tool") == "farm_sleep" for row in records):
-            raise ConnectionError("host stopped on the morning shipping menu")
-        if state["map_id"] == "Farm":
+        if interrupt_after and any(row["status"] in COMPLETED_ACTION_STATUSES
+                                   and row["evidence"].get("tool") == interrupt_after for row in records):
+            raise ConnectionError(f"host stopped after {interrupt_after}")
+        if state["map_id"] != "FarmHouse":
+            outing = await decide_mountain_fishing_outing(
+                state, records, read, operation_id=OUTING, target_catches=target,
+                return_by=2400, return_reserve_minutes=240,
+            )
+            if outing is not None:
+                return outing
             shipping = await plan_fishing_shipping(state, records, read, operation_id=OUTING, finish_by=2400)
             if shipping is not None:
                 return shipping
-        elif state["map_id"] != "FarmHouse":
-            return await decide_mountain_fishing_outing(
-                state, records, read, operation_id=OUTING, target_catches=3,
-                return_by=2400, return_reserve_minutes=240,
-            )
         return await season_fishing_settlement.plan_fishing_settlement(state, records, read, operation_id=OUTING)
 
     return SeasonLoop(farm.call, path, run_id="fish-settlement", decide=policy, observe_interval=0)
@@ -115,7 +118,7 @@ async def test_wallet_delta_once_across_native_settlement_and_restart(tmp_path, 
     farm.drop_sleep_receipt = interruption == "lost_sleep_receipt"
     farm.drop_settle_receipt = interruption == "lost_settle_receipt"
     path = tmp_path / "overnight.sqlite"
-    first_loop = overnight(farm, path, interrupt_after_sleep=interruption == "after_sleep")
+    first_loop = overnight(farm, path, interrupt_after="farm_sleep" if interruption == "after_sleep" else None)
     first = await first_loop.run(PLAN)
     if interruption:
         assert first["reason"] == "disconnected"
@@ -178,3 +181,89 @@ async def test_waits_for_shipping_menu_after_clock_rolls_over(tmp_path):
     report = season_fishing_settlement.reconcile_fishing_settlement(loop.records(), operation_id=OUTING)
     assert report["shipping_income"] == 220
     assert [tool for tool, _ in farm.actions].count("farm_settle") == 1
+
+
+def start_on_farm(farm):
+    farm.state.update(map_id="Farm", tiles=[], exits=[exit_to("Farm", BACKWOODS), exit_to("Farm", HOUSE)])
+    farm.state["player"].update(FARM.to_dict())
+
+
+@pytest.mark.anyio
+async def test_farm_round_trip_keeps_one_from_two_new_catches(tmp_path):
+    farm = SettlementFarm()
+    start_on_farm(farm)
+    farm.catches = [(FISH, 1, 0), (FISH, 0, 1)]
+    farm.state["inventory"]["items"] = farm.state["inventory"]["items"][:1]
+    farm.total = farm.actual_income = 100
+    loop = overnight(farm, tmp_path / "two-new-catches.sqlite", target=2)
+    result = await loop.run(PLAN)
+    assert result["status"] == "completed"
+    assert [tool for tool, _ in farm.actions] == [
+        "travel_to", "travel_to", "fish_once", "fish_once", "travel_to", "travel_to",
+        "farm_ship", "travel_to", "farm_sleep", "farm_settle",
+    ]
+    assert [(args["item_id"], args["quality"], args["quantity"]) for args in shipments(farm)] == [(FISH, 0, 1)]
+    fish = [row for row in farm.state["inventory"]["items"] if row["item_id"] == FISH]
+    assert len(fish) == 1 and fish[0]["quality"] == 1 and fish[0]["quantity"] == 1
+    report = season_fishing_settlement.reconcile_fishing_settlement(loop.records(), operation_id=OUTING)
+    assert report["shipping_income"] == farm.state["wallet"] - 500 == 100
+    assert report["fish_income"] is None
+
+
+@pytest.mark.anyio
+async def test_mixed_bin_round_trip_resumes_from_same_journal_at_each_boundary(tmp_path):
+    farm = SettlementFarm(mixed=True)
+    start_on_farm(farm)
+    farm.catches = [(FISH, 1, 0), (FISH, 1, 2)]
+    prior_inventory = deepcopy(farm.state["inventory"]["items"])
+    path = tmp_path / "round-trip.sqlite"
+
+    for stop_after, expected_writes, wallet in (
+        ("fish_once", 3, 500), ("farm_ship", 7, 500), ("farm_sleep", 10, 838),
+    ):
+        loop = overnight(farm, path, target=2, interrupt_after=stop_after)
+        result = await loop.run(PLAN)
+        assert result["status"] == "paused" and result["reason"] == "disconnected"
+        assert len(farm.actions) == expected_writes and farm.actions[-1][0] == stop_after
+        assert farm.state["wallet"] == wallet
+        assert season_fishing_settlement.reconcile_fishing_settlement(loop.records(), operation_id=OUTING) is None
+        if stop_after == "farm_ship":
+            assert farm.bin_items == {(CROP, 0): 2, (FISH, 1): 2}
+
+    farm.drop_settle_receipt = True
+    lost = await overnight(farm, path, target=2).run(PLAN)
+    assert lost["status"] == "paused" and lost["reason"] == "disconnected"
+    loop = overnight(farm, path, target=2)
+    assert (await loop.run(PLAN))["status"] == "completed"
+    assert [tool for tool, _ in farm.actions] == [
+        "travel_to", "travel_to", "fish_once", "fish_once", "travel_to", "travel_to",
+        "farm_ship", "farm_ship", "travel_to", "farm_sleep", "farm_settle",
+    ]
+    assert [args["target"]["map_id"] for tool, args in farm.actions if tool == "travel_to"] == [
+        "Backwoods", "Mountain", "Backwoods", "Farm", "FarmHouse",
+    ]
+    assert [(args["source_slot"], args["quantity"], args["expected_shipped"])
+            for args in shipments(farm)] == [(0, 1, 1), (2, 1, 2)]
+    assert farm.state["inventory"]["items"] == prior_inventory
+    assert farm.state["game_date"] == "Spring 3, Year 1" and not farm.bin_items
+    money = season_fishing_settlement.reconcile_fishing_settlement(loop.records(), operation_id=OUTING)
+    assert money["shipping_income"] == farm.state["wallet"] - 500 == 338
+    assert money["fish_shipped"] == [{"item_id": FISH, "quality": 1, "quantity": 2}]
+    assert money["fish_income"] is None
+
+    replay = overnight(farm, path, target=2)
+    assert (await replay.run(PLAN))["status"] == "completed"
+    assert season_fishing_settlement.reconcile_fishing_settlement(replay.records(), operation_id=OUTING) == money
+    assert len(farm.actions) == 11 and farm.state["wallet"] == 838
+
+
+@pytest.mark.anyio
+async def test_farm_round_trip_stays_home_with_insufficient_return_time(tmp_path):
+    farm = SettlementFarm(mixed=True)
+    start_on_farm(farm)
+    farm.state["game_time"] = 1630
+    loop = overnight(farm, tmp_path / "late-start.sqlite", target=2)
+    result = await loop.run(PLAN)
+    assert result["status"] == "paused" and result["reason"] == "fishing_return_time_reserved"
+    assert not farm.actions and farm.state["map_id"] == "Farm" and farm.state["wallet"] == 500
+    assert season_fishing_settlement.reconcile_fishing_settlement(loop.records(), operation_id=OUTING) is None
