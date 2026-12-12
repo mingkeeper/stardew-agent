@@ -68,6 +68,8 @@ def purchase(state, records, *, count=1, mode="verified"):
     }})
     if mode == "wrong_delta":
         after["wallet"] += 10
+    if mode == "wrong_scope":
+        before["save_key"] = after["save_key"] = "other"
     state.update(game_time=2200, seq=5)
     stack(state)["quantity"] += count
 
@@ -155,7 +157,7 @@ def test_purchase_only_uses_ready_plots_and_preserves_old_seeds():
     assert grid(state, point(5, 2))["crop"]["crop_id"] == "(O)472"
 
 
-@pytest.mark.parametrize("mode", ["no_receipt", "wrong_delta"])
+@pytest.mark.parametrize("mode", ["no_receipt", "wrong_delta", "wrong_scope"])
 def test_purchase_must_have_verified_money_and_seed_effect(mode):
     state, records = farm()
     _, prepared = prepare(state, records)
@@ -174,7 +176,9 @@ def test_return_pauses_without_planting_when_capacity_is_lost(case):
     if case == "occupied":
         grid(state, target)["crop"] = {"crop_id": "(O)472", "dead": False}
     elif case == "late":
-        state["game_time"] = 2220
+        # Even only planting and watering from the adjacent stance ends at the cutoff.
+        state["player"].update(point(target["x"], target["y"] - 1))
+        state["game_time"] = 2210
     elif case == "empty_can":
         state["player"]["watering_can_water"] = 0
     elif case == "missing_tile":

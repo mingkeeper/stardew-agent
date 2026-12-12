@@ -102,6 +102,7 @@ def prepare_strawberry_farm(
     Capacity budgets each planned single-tile action as ten game minutes,
     walking at one minute per tile and each till/water swing at two stamina.
     Per-plot return walks go via the entry for a conservative comparison.
+    Finish-by is an exclusive cutoff.
     """
     scope = _scope(state, records)
     entry = _point(return_entry)
@@ -141,7 +142,7 @@ def prepare_strawberry_farm(
     action = None
     for untilled, night_minutes, steps, point, stand, dry in sorted(candidates):
         stamina = _SWING_ENERGY * (int(dry) + int(untilled))
-        if minutes < night_minutes or energy < stamina or water < int(dry):
+        if minutes <= night_minutes or energy < stamina or water < int(dry):
             continue
         target, standing = (TileRef("Farm", *position).to_dict() for position in (point, stand))
         if untilled:
@@ -176,6 +177,8 @@ def _verified_purchase(records: list[Data], operation: str, prepared: Data, stat
     count = args.get("quantity")
     if (any(seq is None for seq in order) or not order[0] < order[1] < order[2] < order[3]
             or any(frame.get("session_id") != state["session_id"] for frame in (prepared, before, after))
+            or before.get("save_key") != state["save_key"] or before.get("game_date") != _DAY
+            or _mapping(before.get("player")).get("farmer_id") != state["player"]["farmer_id"]
             or festival.get("id") != "festival_spring13" or offer.get("item_id") != _STRAWBERRY_SEED
             or not args.get("menu_id") or menu.get("id") != args["menu_id"] or shop.get("currency") != 0
             or receipt.get("status") != "succeeded" or receipt.get("reason") != "purchased"
@@ -247,6 +250,6 @@ def decide_strawberry_planting(
             continue
         stand = min(stands, key=lambda spot: (distances[spot], spot))
         cost = _STEP_MINUTES * distances[stand] + _ACTION_MINUTES * (1 + (tool == "farm_plant" and dry))
-        if now + cost <= finish:
+        if now + cost < finish:
             return _action(tool, target.to_dict(), TileRef("Farm", *stand).to_dict(), state, metadata)
     raise SeasonPaused("strawberry_planting_capacity_shortfall")
