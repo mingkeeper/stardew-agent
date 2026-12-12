@@ -1,8 +1,11 @@
 """Opt-in Spring 2 policy for farm work, Willy's rod, and seed shopping."""
 
+import asyncio
+from collections.abc import Mapping
 from dataclasses import replace
+from typing import Any
 
-from .host_economy import _mapping, _quantity
+from .host_economy import _mapping, _newer, _number, _quantity, _rows
 from .season.contracts import SeasonPlan
 from .season_loop import COMPLETED_ACTION_STATUSES, Data, Decide, PlannedAction, ReadTool, SeasonPaused, day_index
 from .season_m1 import decide_m1
@@ -12,6 +15,52 @@ from .season_willy import _ROD, _exit, decide_willy_intro_with_wait
 
 WILLY_ROD_METRIC = "bamboo_pole_received"
 _SPRING_2 = day_index("Spring 2, Year 1")
+_SHOP_OPENS = 900
+_SHOP_WAIT_FROM = 840
+_SHOP_WAIT_SECONDS = 20
+_SHOP_POLL_SECONDS = 2
+
+
+def _seed_shop_doors(state: Data) -> list[Mapping[str, Any]]:
+    return [row for row in _rows(state.get("exits")) or ()
+            if row.get("kind") == "door" and _mapping(row.get("target")).get("map_id") == "Town"
+            and _mapping(row.get("destination")).get("map_id") == "SeedShop"]
+
+
+async def _wait_for_seed_shop(state: Data, read: ReadTool) -> Data:
+    """Only sample the last two clock ticks before the normal Spring 2 opening."""
+    time = _number(state.get("game_time"))
+    doors = _seed_shop_doors(state)
+    if (day_index(state["game_date"]) != _SPRING_2 or state.get("map_id") != "Town"
+            or time is None or not _SHOP_WAIT_FROM <= time < _SHOP_OPENS
+            or state.get("menu") is not None or state.get("menu_state")
+            or not doors or any(row.get("available") is not False for row in doors)):
+        raise SeasonPaused("purchase_shop_closed")
+
+    try:
+        async with asyncio.timeout(_SHOP_WAIT_SECONDS):
+            while True:
+                await asyncio.sleep(_SHOP_POLL_SECONDS)
+                reply = await read("observe", {})
+                current = reply.get("observation") if reply.get("ok") is True else None
+                if not isinstance(current, dict) or not _newer(state, current):
+                    raise SeasonPaused("purchase_shop_wait_context_changed")
+                event = _mapping(_mapping(current.get("social")).get("event_state"))
+                current_time = _number(current.get("game_time"))
+                if (current.get("map_id") != "Town" or current_time is None or current_time < time
+                        or current.get("menu") is not None or current.get("menu_state")
+                        or event.get("active") is not False or event.get("controllable") is not True
+                        or not _quantity(current.get("inventory"), _ROD)):
+                    raise SeasonPaused("purchase_shop_wait_context_changed")
+                doors = _seed_shop_doors(current)
+                if _exit({**current, "exits": doors}, "SeedShop") is not None:
+                    return current
+                if (current_time >= _SHOP_OPENS or not doors
+                        or any(row.get("available") is not False for row in doors)):
+                    raise SeasonPaused("purchase_shop_closed")
+                state, time = current, current_time
+    except TimeoutError as error:
+        raise SeasonPaused("purchase_shop_wait_timeout") from error
 
 
 def make_m1_willy_shopping_decider(run_id: str) -> Decide:
@@ -77,18 +126,24 @@ def make_m1_willy_shopping_decider(run_id: str) -> Decide:
             raise SeasonPaused("shopping_deadline_missing")
         if today > day_index(deadline):
             raise SeasonPaused("purchase_deadline_passed")
-        try:
-            action = decide_spring_shopping(
-                state, records, shopping.targets, budget=shopping.budget, reserve_gold=shopping.reserve_gold,
+        def purchase(observation: Data) -> PlannedAction | None:
+            return decide_spring_shopping(
+                observation, records, shopping.targets, budget=shopping.budget, reserve_gold=shopping.reserve_gold,
                 operation_id=f"{run_id}:shopping:{shopping.goal_id}", goal_id=shopping.goal_id,
             )
+
+        try:
+            action = purchase(state)
         except SeasonPaused as error:
-            if str(error) != "purchase_route_unavailable" or state.get("map_id") != "Beach":
+            if str(error) == "purchase_shop_closed":
+                action = purchase(await _wait_for_seed_shop(state, read))
+            elif str(error) == "purchase_route_unavailable" and state.get("map_id") == "Beach":
+                target = _exit(state, "Town")
+                if target is None:
+                    raise
+                action = PlannedAction(None, "travel_to", {"target": target})
+            else:
                 raise
-            target = _exit(state, "Town")
-            if target is None:
-                raise
-            action = PlannedAction(None, "travel_to", {"target": target})
         if action is None:
             return None
         return replace(action, metadata={**action.metadata, "m1_willy_phase": "shopping"})
