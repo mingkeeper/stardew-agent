@@ -25,14 +25,20 @@ def _scoped_history(
         evidence = _mapping(row.get("evidence"))
         ref = evidence.get("ref")
         if isinstance(ref, str) and ref:
-            if by_ref.get(ref) == row:
+            existing = by_ref.get(ref)
+            if existing is not None:
+                if existing != row:
+                    raise SeasonPaused("spring_retention_evidence_ref_conflict")
                 continue
-            by_ref.setdefault(ref, row)
+            by_ref[ref] = row
         history.append(row)
 
     starts = [row for row in history if row.get("status") == "started"]
     if len(starts) != 1:
         raise SeasonPaused("spring_retention_run_unverified")
+    mode = starts[0].get("mode")
+    if mode not in ("live", "synthetic") or any(row.get("mode") != mode for row in history):
+        raise SeasonPaused("spring_retention_journal_mode_mismatch")
     try:
         journal_snapshot(starts[0], "after")
     except SeasonPaused as error:

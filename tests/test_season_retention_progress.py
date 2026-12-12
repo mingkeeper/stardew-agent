@@ -131,6 +131,34 @@ async def test_ambiguous_operation_does_not_prove_complete_category(harvested_jo
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("conflict", "reason"), [
+    ("acquisition_mode", "spring_retention_journal_mode_mismatch"),
+    ("shared_ref", "spring_retention_evidence_ref_conflict"),
+])
+async def test_retention_rejects_conflicting_same_run_provenance(harvested_journal, conflict, reason):
+    frame = deepcopy(harvested_journal[-1]["evidence"]["after"])
+    clean = await progress(frame, harvested_journal)
+    assert clean["status"] == "verified"
+    assert await progress(frame, [*harvested_journal, *deepcopy(harvested_journal)]) == clean
+
+    history = deepcopy(harvested_journal)
+    intents = {row["evidence"]["tool"]: row for row in history if row["status"] == "intent"}
+    forage = intents["farm_clear"]
+    if conflict == "acquisition_mode":
+        started = next(row for row in history if row["status"] == "started")
+        for row in history:
+            if row["operation_id"] == forage["operation_id"]:
+                row["mode"] = "live" if started["mode"] == "synthetic" else "synthetic"
+    else:
+        fish = intents["fish_once"]
+        assert fish["operation_id"] != forage["operation_id"]
+        forage["evidence"]["ref"] = fish["evidence"]["ref"]
+
+    with pytest.raises(SeasonPaused, match=reason):
+        await progress(frame, history)
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("problem", ["another_save", "stale_observation"])
 async def test_retention_refuses_unbound_current_stock(harvested_journal, problem):
     frame = deepcopy(harvested_journal[-1]["evidence"]["after"])
