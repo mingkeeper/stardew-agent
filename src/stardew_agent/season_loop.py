@@ -177,6 +177,27 @@ def _game_progress(state: Data) -> Data:
     return {key: state.get(key) for key in ("map_id", "player", "wallet", "inventory", "menu_state", "pickups")}
 
 
+def _post_gift_departure_blocked(action: PlannedAction, before: Data, after: Data, records: list[Data]) -> bool:
+    if (action.tool != "travel_to" or before["map_id"] != "FarmHouse"
+            or before["game_date"] != "Spring 1, Year 1" or action.arguments["target"]["map_id"] != "Farm"):
+        return False
+    position = (after.get("special") or {}).get("position") or {}
+    if (after["map_id"] == "FarmHouse" and not after.get("menu") and not after.get("menu_state")
+            and position.get("ready") is not False):
+        return False
+    gifts = {row["operation_id"] for row in records if row["status"] == "intent" and row["game_date"] == before["game_date"]
+             and row["evidence"]["tool"] == "interact"
+             and row["evidence"]["arguments"]["object_id"].startswith("starter_gift:")}
+    for row in reversed(records):
+        if row["game_date"] != before["game_date"] or row["status"] not in COMPLETED_ACTION_STATUSES:
+            continue
+        if row["operation_id"] in gifts:
+            return True
+        if row["evidence"].get("tool") == "travel_to" and row["evidence"]["after"]["map_id"] == "Farm":
+            return False
+    return False
+
+
 def _source_matches(action: PlannedAction, state: Data) -> bool:
     if action.tool == "farm_water":
         return tile_at(state, action.arguments["target"]).get("watered") is False
@@ -771,25 +792,33 @@ class SeasonLoop:
             anchor = state
             for _ in range(192):
                 state = await self._targeted(state, crop_targets(records))
-                for attempt in range(12):
+                # The final attempt lets the policy handle a menu revealed by the last preflight.
+                for attempt in range(13):
                     try:
                         action = await self.decide(state, plan, records, self._read)
-                        break
                     except SeasonPaused as error:
-                        if str(error) not in {"menu_not_ready", "settlement_not_ready"} or attempt == 11:
+                        if str(error) not in {"menu_not_ready", "settlement_not_ready"} or attempt >= 11:
                             raise
                         await asyncio.sleep(self.observe_interval)
                         observed = await self._observe()
                         self._guard(state, observed)
                         state = observed
+                        continue
+                    if action is None:
+                        break
+                    target = action.arguments.get("target")
+                    planned_from = state
+                    observed = await self._observe()
+                    self._guard(state, observed)
+                    state = await self._targeted(observed, crop_targets(records) + ([target] if target else []))
+                    if not _post_gift_departure_blocked(action, planned_from, state, records):
+                        break
+                    if attempt >= 11 and not (attempt == 11 and state.get("menu_state")):
+                        raise SeasonPaused("starter_gift_travel_not_ready")
+                    await asyncio.sleep(self.observe_interval)
                 if action is None:
                     self._append(records, state, "completed", after=state)
                     return {"status": "completed", "game_date": state["game_date"]}
-                target = action.arguments.get("target")
-                planned_from = state
-                observed = await self._observe()
-                self._guard(state, observed)
-                state = await self._targeted(observed, crop_targets(records) + ([target] if target else []))
                 if action.tool == "move_to":
                     drop_id = action.metadata.get("wood_drop_id") or action.metadata.get("native_wood_drop")
                     if drop_id:
