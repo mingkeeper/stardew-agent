@@ -550,10 +550,8 @@ async def test_replans_when_wood_drop_changes_before_dispatch(tmp_path, change):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(("obstacle", "new_debris", "origin"), [
-    ("tree", 1, "tree"), ("twig", 1, "branch"), ("tree", 2, None),
-])
-async def test_natural_wood_pickup_links_first_guid_sighting_to_clearance(tmp_path, obstacle, new_debris, origin):
+@pytest.mark.parametrize("obstacle", ["tree", "twig"])
+async def test_natural_wood_does_not_infer_source_from_matching_counts(tmp_path, obstacle):
     world = World()
     world.state["tiles"][0]["obstacle"] = obstacle
     world.state["pickups"] = []
@@ -571,7 +569,7 @@ async def test_natural_wood_pickup_links_first_guid_sighting_to_clearance(tmp_pa
             world.state["inventory"]["items"] = [{"item_id": "(O)388", "quantity": 1}]
         result = await world.call(tool, args)
         if tool == "farm_clear":
-            result["after"] = {"cleared": True, "new_debris": new_debris}
+            result["after"] = {"cleared": True, "new_debris": 1}
         return result
 
     async def decide(state, goals, records, read):
@@ -583,12 +581,11 @@ async def test_natural_wood_pickup_links_first_guid_sighting_to_clearance(tmp_pa
 
     loop = SeasonLoop(call, tmp_path / "run.sqlite", run_id="run", decide=decide, observe_interval=0)
     assert (await loop.run(GOALS))["status"] == "completed"
-    [(tool, args)] = world.writes
+    [(tool, _)] = world.writes
     assert tool == "farm_clear"
     [observed] = [row for row in loop.records() if row["status"] == "wood_pickup_observed"]
     assert observed["operation_id"] is None
     evidence = observed["evidence"]
     assert evidence["drop_id"] == drop["id"]
-    assert evidence["origin"] == origin
-    assert evidence["source_operation_id"] == (args["operation_id"] if origin else None)
+    assert evidence["origin"] is evidence["source_operation_id"] is None
     assert evidence["before"]["seq"] == 3 and evidence["after"]["seq"] == 4
