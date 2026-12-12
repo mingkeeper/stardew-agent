@@ -17,6 +17,12 @@ EXITS = (
     (_ref("Town", 0, 54), _ref("BusStop", 36, 23)),
     (_ref("Town", 43, 55), _ref("SeedShop", 5, 17)),
     (_ref("SeedShop", 5, 18), _ref("Town", 43, 55)),
+    (_ref("Town", 52, 20), _ref("CommunityCenter", 32, 23)),
+    (_ref("CommunityCenter", 32, 24), _ref("Town", 52, 21)),
+    (_ref("Town", 94, 37), _ref("JojaMart", 16, 24)),
+    (_ref("JojaMart", 16, 25), _ref("Town", 94, 38)),
+    (_ref("Town", 50, 103), _ref("BoatTunnel", 6, 12)),
+    (_ref("BoatTunnel", 6, 13), _ref("Town", 50, 102)),
 )
 COUNTER = _ref("SeedShop", 4, 17)
 PIERRE = _ref("SeedShop", 6, 17)

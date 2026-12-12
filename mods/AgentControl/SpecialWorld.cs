@@ -140,7 +140,7 @@ internal sealed class SpecialWorld
     {
         var festival = Festival(location);
         var menu = Game1.activeClickableMenu;
-        var site = menus.Read(allowFestival: festival is not null);
+        var site = menus.Read(eventOptions: festival is not null);
         var specialMenu = site is null ? null : new
         {
             site.id, site.kind, site.object_id,

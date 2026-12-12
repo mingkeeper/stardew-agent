@@ -156,6 +156,11 @@ public sealed class ModEntry : Mod
                     request.Completion.TrySetResult(FarmSnapshot.Sample(request.Request, this.sessionId, ++this.seq));
                     continue;
                 }
+                if (op == "npc_info")
+                {
+                    request.Completion.TrySetResult(SocialWorld.NpcInfo(request.Request));
+                    continue;
+                }
                 if (op is "farm_details" or "crop_info")
                 {
                     object details = op == "crop_info"

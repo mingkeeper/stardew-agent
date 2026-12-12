@@ -44,8 +44,10 @@ async def test_client_can_read_the_fake_farm():
             "machine_load", "machine_collect", "farm_ship", "farm_craft",
             "animal_pet", "animal_feed", "animal_collect", "farm_sleep", "farm_settle",
             "farm_build_order", "tool_upgrade_order", "tool_upgrade_collect",
+            "npc_info", "talk_to", "give_gift", "quest_accept", "quest_deliver", "quest_claim",
+            "event_choose", "bundle_donate", "joja_purchase",
         }
-        assert {tool.name for tool in tools if tool.annotations.readOnlyHint} == {"observe", "doctor", "farm_snapshot"}
+        assert {tool.name for tool in tools if tool.annotations.readOnlyHint} == {"observe", "doctor", "farm_snapshot", "npc_info"}
 
         diagnostic = await client.call_tool("doctor", {})
         assert not diagnostic.isError
@@ -673,3 +675,125 @@ async def test_farm_snapshot_shows_dry_planted_tiles():
         assert next(tile for tile in snapshot["tiles"] if tile["needs_water"]) == {
             **target, "needs_water": True, "mature": False, "tillable": False,
         }
+
+
+async def test_p7_discovery_knowledge_and_gift_replay_over_stdio():
+    async with connect("--backend", "fake") as client:
+        info = await client.call_tool("npc_info", {"npc_id": "Abigail"})
+        assert not info.isError and info.structuredContent["game_version"] == "1.6.15"
+        assert info.structuredContent["gift_examples"][0]["item_id"] == "(O)66"
+        state = (await client.call_tool("observe", {})).structuredContent["observation"]
+        assert state["social"]["source"] == "fake"
+        npc = state["social"]["npcs"][0]
+        args = {
+            "session_id": state["session_id"], "control_epoch": state["control_epoch"],
+            "operation_id": "gift", "npc_id": npc["npc_id"], "target": npc["target"],
+            "slot": 4, "item_id": "(O)24", "quality": 2,
+        }
+        given = await client.call_tool("give_gift", args)
+        assert not given.isError and given.structuredContent["reason"] == "gift_given"
+        assert (await client.call_tool("give_gift", args)).structuredContent == given.structuredContent
+        conflict = await client.call_tool("give_gift", {**args, "slot": 3})
+        assert conflict.isError and conflict.structuredContent["reason"] == "operation_conflict"
+
+
+@pytest.mark.parametrize("profile", ["old", "multiplayer", "current"])
+async def test_p7_agentcontrol_discovery_uses_bridge_capabilities(profile):
+    from stardew_agent.contracts import SOCIAL_COMMANDS, SPECIAL_COMMANDS
+
+    async def bridge(reader, writer):
+        command = json.loads(await reader.readline())["op"]
+        if command == "observe":
+            payload = {
+                "schema": 1, "ok": True, "bridge": "AgentControl test", "action_protocol": 1,
+                "session_id": "test", "seq": 1,
+                "player": {"farmer_id": "test", "map_id": "Farm", "x": 1, "y": 1},
+                "extra_actions": [*SOCIAL_COMMANDS, *SPECIAL_COMMANDS] if profile == "current" else [],
+                "allowed_actions": ["move_to", "stop"] if profile == "multiplayer" else None,
+            }
+            if profile == "current":
+                payload.update(social={"npcs": []}, special={"entries": []})
+        else:
+            payload = {"schema": 1, "status": "failed",
+                       "reason": "multiplayer_unsupported" if profile == "multiplayer" else "unsupported_op"}
+        writer.write(json.dumps(payload).encode() + b"\n")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async with await asyncio.start_server(bridge, "127.0.0.1", 0) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        async with connect("--bridge", "agentcontrol", env={"STARDEW_BRIDGE_PORT": str(port)}) as client:
+            observed = await client.call_tool("observe", {})
+            assert not observed.isError
+            names = {tool.name for tool in (await client.list_tools()).tools}
+            assert names.intersection(SOCIAL_COMMANDS) == (set(SOCIAL_COMMANDS) if profile == "current" else set())
+            if profile == "current":
+                assert names.issuperset(SPECIAL_COMMANDS)
+                state = observed.structuredContent["observation"]
+                assert state["social"] == {"npcs": []}
+                assert state["special"] == {"entries": []}
+            if profile != "current":
+                reply = await client.call_tool("quest_claim", {
+                    "session_id": "test", "control_epoch": 0, "operation_id": "quest", "quest_id": "quest:1",
+                })
+                assert reply.isError
+                assert reply.structuredContent["reason"] == "unavailable"
+
+
+async def test_p7_fake_board_event_and_reward_via_stdio():
+    from uuid import uuid4
+
+    async with connect("--backend", "fake") as client:
+        async def observe():
+            return (await client.call_tool("observe", {})).structuredContent["observation"]
+
+        async def act(name, **fields):
+            reply = await client.call_tool(name, {
+                "session_id": initial["session_id"], "control_epoch": initial["control_epoch"],
+                "operation_id": uuid4().hex, **fields,
+            })
+            assert not reply.isError, reply.structuredContent
+            return reply.structuredContent
+
+        async def open_site(kind):
+            state = await observe()
+            site = next(row for row in state["interactions"] if row["kind"] == kind)
+            await act("interact", target=site["target"], object_id=site["id"])
+            return await observe()
+
+        initial = await observe()
+        absent = await client.call_tool("island_depart", {
+            "session_id": initial["session_id"], "control_epoch": initial["control_epoch"], "operation_id": "boat",
+            "target": {"map_id": "BoatTunnel", "x": 4, "y": 8}, "price": 1000,
+        })
+        assert absent.isError and absent.structuredContent["detail"] == "fake_scenario_unavailable"
+        home = initial["player"]
+        await act("travel_to", target={"map_id": "Town", "x": 42, "y": 56})
+        board = await open_site("board")
+        offer = board["social"]["quest_offer"]
+        accepted = await act("quest_accept", page_id=offer["page_id"], quest_id=offer["quest_id"])
+        assert accepted["after"]["days_left"] == 2
+        await act("menu_close", menu_id=board["menu_state"]["id"])
+        event = (await open_site("event"))["social"]["event_state"]
+        ended = await act("event_choose", page_id=event["page_id"], choice_id=event["options"][0]["id"])
+        assert ended["after"]["controllable"]
+        await act("travel_to", target={key: home[key] for key in ("map_id", "x", "y")})
+        npc = (await observe())["social"]["npcs"][0]
+        delivery = await act("quest_deliver", npc_id=npc["npc_id"], target=npc["target"],
+                             quest_id=offer["quest_id"], slot=4.0, quality=2.0, item_id="(O)24")
+        assert delivery["after"]["slot"]["quantity"] == 1
+        payment = await act("quest_claim", quest_id=offer["quest_id"])
+        assert payment["after"]["gold_gained"] == 105
+
+
+async def test_p7_stardojo_rejects_writes_as_unavailable():
+    from stardew_agent.contracts import SOCIAL_COMMANDS
+
+    async with connect("--bridge", "stardojo") as client:
+        names = {tool.name for tool in (await client.list_tools()).tools}
+        assert "npc_info" in names and names.isdisjoint(SOCIAL_COMMANDS)
+        reply = await client.call_tool("quest_claim", {
+            "session_id": "test", "control_epoch": 0, "operation_id": "test", "quest_id": "quest:1",
+        })
+        assert reply.isError and reply.structuredContent["detail"] == "read_only_bridge"

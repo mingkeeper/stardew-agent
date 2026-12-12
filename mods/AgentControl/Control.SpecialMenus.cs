@@ -14,7 +14,7 @@ internal sealed partial class Control
     private void SpecialMenuAction(Job job, GameLocation location, Farmer player, JObject args)
     {
         var menu = Game1.activeClickableMenu;
-        var current = Menus.Read(allowFestival: SpecialWorld.Festival(location) is not null);
+        var current = Menus.Read(eventOptions: SpecialWorld.Festival(location) is not null);
         if (menu is null || current is null || current.id != ReadId(args["menu_id"]))
         {
             Finish(job, "failed", "stale_menu");
@@ -105,7 +105,7 @@ internal sealed partial class Control
             var confirmation = (ConfirmationDialog)menu;
             Click(menu, optionId == "confirm" ? confirmation.okButton : confirmation.cancelButton);
         }
-        else if (!Menus.Choose(optionId!))
+        else if (!Menus.Choose(optionId!, useSelectedResponse: true))
         {
             Finish(job, "failed", "menu_not_ready");
             return;
@@ -158,12 +158,6 @@ internal sealed partial class Control
         }
         if (!Verify(location, player))
             WaitForSpecial(job, destination is not null || exitFestival ? 55000 : fairGame ? 8000 : 3500, Verify);
-    }
-
-    private static void Click(IClickableMenu menu, ClickableComponent component)
-    {
-        var point = component.bounds.Center;
-        menu.receiveLeftClick(point.X, point.Y);
     }
 
     private void CloseSpecial(Job job, GameLocation location, Farmer player, MenuState.Snapshot current, IClickableMenu menu)

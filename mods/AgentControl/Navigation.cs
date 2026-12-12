@@ -30,6 +30,8 @@ internal static class Navigation
                     var area = new Rectangle(Tile.X * Game1.tileSize + 16, Tile.Y * Game1.tileSize + 16, 32, 32);
                     return Location.isCollidingWithWarp(area, Game1.player) is { } warp && warp.TargetName == Destination;
                 }
+                if (Action == "WarpCommunityCenter")
+                    return SocialWorld.CenterDoorOpen;
                 if (Opens is null)
                     return true;
 
@@ -133,6 +135,11 @@ internal static class Navigation
 
         foreach (var (point, action) in Actions(location))
         {
+            if (action[0] == "WarpCommunityCenter")
+            {
+                yield return new Exit(location, point, "CommunityCenter", new Point(32, 23), "WarpCommunityCenter");
+                continue;
+            }
             if (action.Length < 4 || action[0] is not ("Warp" or "LockedDoorWarp")
                 || !int.TryParse(action[1], out int x) || !int.TryParse(action[2], out int y))
                 continue;
@@ -161,11 +168,24 @@ internal static class Navigation
                 yield return new Interaction(exit.Id, "door", exit.Tile, Available: exit.Available,
                     NativeAction: exit.Action, Destination: exit.Destination, Building: exit.Building);
 
+        if (location is StardewValley.Locations.CommunityCenter && !SocialWorld.Joja
+            && location.Map.GetLayer("Buildings") is { } buildingLayer)
+        {
+            for (int y = 0; y < buildingLayer.LayerHeight; y++)
+            for (int x = 0; x < buildingLayer.LayerWidth; x++)
+                if (buildingLayer.Tiles[x, y]?.TileIndex is 1799 or >= 1824 and <= 1833)
+                    yield return new Interaction($"bundle_note:{x}:{y}", "bundle_note", new Point(x, y));
+        }
+
         foreach (var (point, action) in Actions(location))
         {
             if (action[0] is "Buy" or "Shop" or "OpenShop")
                 yield return new Interaction($"counter:{point.X}:{point.Y}", "counter", point,
                     NativeAction: string.Join(' ', action));
+            if (action[0] is "Billboard" or "Mailbox" or "WarpBoatTunnel" or "JoinJoja")
+                yield return new Interaction($"site:{point.X}:{point.Y}", action[0], point,
+                    Available: action[0] != "WarpBoatTunnel" || Game1.player.mailReceived.Contains("willyBackRoomInvitation"),
+                    NativeAction: string.Join(' ', action), Destination: action[0] == "WarpBoatTunnel" ? "BoatTunnel" : null);
             if (action[0] == "BuyBackpack")
                 yield return new Interaction($"prompt:{point.X}:{point.Y}", "prompt", point,
                     NativeAction: string.Join(' ', action));
@@ -206,6 +226,13 @@ internal static class Navigation
             return Economy.ShowChest(chest);
         if (interaction.Npc is { } npc)
             return npc.checkAction(player, location);
+        if (interaction.Kind is "bundle_note" or "JoinJoja")
+            return location.checkAction(new xTile.Dimensions.Location(interaction.Tile.X, interaction.Tile.Y), Game1.viewport, player);
+        if (interaction.Kind is "Billboard" or "Mailbox" or "WarpBoatTunnel" || interaction.NativeAction == "WarpCommunityCenter")
+        {
+            PerformAction(location, player, interaction.Tile, interaction.NativeAction!);
+            return true;
+        }
         return PerformAction(location, player, interaction.Tile, interaction.NativeAction!);
     }
 
@@ -239,7 +266,7 @@ internal sealed class MenuState
 
     public void Reset() => (menu, signature, id, objectId) = (null, null, null, null);
 
-    public Snapshot? Read(string? source = null, bool allowFestival = false)
+    public Snapshot? Read(string? source = null, bool eventOptions = false)
     {
         var current = Game1.activeClickableMenu;
         if (current is null)
@@ -257,15 +284,22 @@ internal sealed class MenuState
         else
             objectId ??= source;
 
-        var options = current is DialogueBox dialogue ? ReadOptions(dialogue, allowFestival) : [];
+        var options = current switch
+        {
+            DialogueBox dialogue => ReadOptions(dialogue, eventOptions),
+            LetterViewerMenu letter when letter.page < letter.mailMessage.Count - 1
+                => [new Option("continue", "下一页", !Game1.eventUp && letter.scale >= 1f)],
+            _ => [],
+        };
         string content = current is DialogueBox box
             ? JsonConvert.SerializeObject(new
             {
                 text = box.getCurrentString(), box.isQuestion, page = box.characterDialogue?.currentDialogueIndex,
+                event_id = Game1.CurrentEvent?.id, event_command = Game1.CurrentEvent?.CurrentCommand,
                 remaining = box.characterDialoguesBrokenUp?.Count, standalone = box.dialogues?.Count,
                 responses = box.responses?.Select(response => new { response.responseKey, response.responseText }),
             })
-            : current is LetterViewerMenu letter ? letter.page.ToString() : "";
+            : SocialWorld.PageSignature(current);
         if (signature != content)
         {
             signature = content;
@@ -294,22 +328,30 @@ internal sealed class MenuState
         {
             DialogueBox dialogue => !dialogue.isQuestion && !dialogue.transitioning
                 && dialogue.safetyTimer <= 0 && Game1.afterDialogues is null,
-            ShopMenu or ItemGrabMenu or GameMenu => current.readyToClose(),
+            LetterViewerMenu letter => !letter.HasQuestOrSpecialOrder && current.readyToClose(),
+            JunimoNoteMenu note => note.isReadyToCloseMenuOrBundle(),
+            ShopMenu or ItemGrabMenu or GameMenu or Billboard or JojaCDMenu => current.readyToClose(),
             _ => false,
         };
 
-    private static Option[] ReadOptions(DialogueBox dialogue, bool allowFestival)
+    private static Option[] ReadOptions(DialogueBox dialogue, bool eventOptions)
     {
         var responses = dialogue.responses;
-        bool ready = (!Game1.eventUp || allowFestival) && !dialogue.transitioning && dialogue.safetyTimer <= 0;
+        bool ready = (!Game1.eventUp || eventOptions) && !dialogue.transitioning && dialogue.safetyTimer <= 0;
         if (dialogue.isQuestion)
             return responses?.Select((response, index) =>
                 new Option($"response:{index}", response.responseText, ready, response.responseKey)).ToArray() ?? [];
         return [new Option("continue", "继续", ready)];
     }
 
-    public bool Choose(string optionId)
+    public bool Choose(string optionId, bool useSelectedResponse = false)
     {
+        if (menu is LetterViewerMenu letter && optionId == "continue")
+        {
+            var next = letter.forwardButton.bounds.Center;
+            letter.receiveLeftClick(next.X, next.Y);
+            return true;
+        }
         if (menu is not DialogueBox dialogue)
             return false;
         if (optionId == "continue")
@@ -322,10 +364,17 @@ internal sealed class MenuState
             || !int.TryParse(optionId.AsSpan("response:".Length), out int index)
             || dialogue.responses is not { } responses || index < 0 || index >= responses.Length)
             return false;
+        var point = new Point(dialogue.x + 16, dialogue.y + 16);
+        if (!useSelectedResponse)
+        {
+            if (dialogue.responseCC is not { } components || index >= components.Count)
+                return false;
+            point = components[index].bounds.Center;
+        }
+        // Special menus can consume selectedResponse before the clickable layout is populated.
         dialogue.finishTyping();
         dialogue.selectedResponse = index;
-        // Vanilla consumes selectedResponse; the clickable layout is populated on a later update.
-        dialogue.receiveLeftClick(dialogue.x + 16, dialogue.y + 16);
+        dialogue.receiveLeftClick(point.X, point.Y);
         return true;
     }
 
@@ -333,6 +382,8 @@ internal sealed class MenuState
     {
         if (menu is DialogueBox dialogue)
             dialogue.closeDialogue();
+        else if (menu is JunimoNoteMenu note && note.specificBundlePage)
+            note.takeDownBundleSpecificPage();
         else
             menu?.exitThisMenu();
     }

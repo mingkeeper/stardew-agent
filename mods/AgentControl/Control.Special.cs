@@ -102,7 +102,7 @@ internal sealed partial class Control
     private object SpecialEvidence(GameLocation location, Farmer player) => new
     {
         position = SpecialWorld.Position(location, player),
-        menu = Menus.Read(allowFestival: SpecialWorld.Festival(location) is not null),
+        menu = Menus.Read(eventOptions: SpecialWorld.Festival(location) is not null),
         arcade = Special.ArcadeSnapshot(),
         minigame = Game1.currentMinigame?.minigameId(),
         festival_game = Special.ReadFestivalGame(),

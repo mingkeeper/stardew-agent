@@ -1,0 +1,9 @@
+{
+    "Name": "P7 Fixture",
+    "Author": "stardew-agent",
+    "Version": "1.0.0",
+    "Description": "Prepares isolated P7 verification scenarios.",
+    "UniqueID": "stardewagent.P7Fixture",
+    "EntryDll": "P7Fixture.dll",
+    "MinimumApiVersion": "4.5.2"
+}

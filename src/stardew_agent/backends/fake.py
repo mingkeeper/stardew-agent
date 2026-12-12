@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from copy import deepcopy
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -19,6 +20,7 @@ from ..contracts import (
     STORAGE_COMMANDS,
     MINING_COMMANDS,
     SPECIAL_COMMANDS,
+    SOCIAL_COMMANDS,
     CapabilitySet,
     WRITE_COMMANDS,
     CapabilityStatus,
@@ -47,6 +49,11 @@ START_SAVE_KEY = "fake-farm-spring-1"
 START_SESSION_ID = "fake-session-1"
 START_DATE = "Spring 1, Year 1"
 CHEST = TileRef("Farm", 63, 15)
+SOCIAL_SITES = {
+    "Town": (("board", 42, 55), ("event", 44, 55)),
+    "CommunityCenter": (("bundle", 31, 18),),
+    "JojaMart": (("joja", 10, 11),),
+}
 SELL_PRICES = {PARSNIP_SEEDS_ID: 10, "(O)24": 35}
 
 
@@ -145,6 +152,23 @@ class FakeBackend:
         self.seq = 0
         self.pending: ActionRequest | None = None
         self.receipts: dict[str, tuple[ActionRequest, dict[str, Any]]] = {}
+        self.npc = {
+            "npc_id": "Abigail", "name": "Abigail",
+            "target": TileRef("Farm", 63, 16).to_dict(), "approach": TileRef("Farm", 64, 16).to_dict(),
+            "talked_today": False, "gifts_today": 0, "gifts_this_week": 0,
+            "accepts_gifts": True, "birthday_today": False, "sleeping": False, "friendship_points": 0,
+        }
+        self.quest = {
+            "quest_id": "board:0", "source": "board", "status": "offered", "days_left": 2, "reward": 105,
+            "delivery": {"npc_id": "Abigail", "item_id": "(O)24", "quantity": 2},
+        }
+        self.social_page: str | None = None
+        self.event_active = False
+        self.joja_member = False
+        self.bundle_complete = False
+        self.joja_purchased = False
+        self.boat_repaired = False
+        self.mounted = False
 
     def capabilities(self) -> CapabilitySet:
         return CapabilitySet(
@@ -152,6 +176,7 @@ class FakeBackend:
             commands={
                 **dict.fromkeys(("observe", "farm_snapshot", *WRITE_COMMANDS), CapabilityStatus.AVAILABLE),
                 **dict.fromkeys((*HOMESTEAD_COMMANDS, *FISHING_COMMANDS, *STORAGE_COMMANDS, *MINING_COMMANDS, *SPECIAL_COMMANDS), CapabilityStatus.MISSING),
+                "island_depart": CapabilityStatus.AVAILABLE if self.boat_repaired else CapabilityStatus.MISSING,
             },
             game_version="1.6.15-fake",
             bridge_build="fake-1",
@@ -236,6 +261,7 @@ class FakeBackend:
             interactions=self._interactions(map_id),
             menu_state=self._menu_snapshot(),
             wallet=self.wallet,
+            social=self._social_snapshot(),
         )
 
 
@@ -282,10 +308,190 @@ class FakeBackend:
             self.receipts[request.operation_id] = (request, receipt)
             return receipt
 
+    def _social_snapshot(self) -> dict[str, Any]:
+        here = self.npc["target"]["map_id"] == self.player.ref.map_id
+        kind = self.social_page
+        page = self.menu_state["id"] if kind and self.menu_state else kind
+        return deepcopy({
+            "source": "fake",
+            "npcs": [{**self.npc, "in_current_map": here,
+                      "interactable": here and not (self.menu or self.event_active or page or self.mounted or self.npc["sleeping"])}],
+            "quests": [self.quest],
+            "claimed_quests": [self.quest["quest_id"]] if self.quest["status"] == "claimed" else [],
+            "quest_offer": {"page_id": page, "quest_id": self.quest["quest_id"], "available": True}
+            if kind == "board" and self.quest["status"] == "offered" else None,
+            "event_state": {"active": self.event_active, "event_id": "fake-event" if self.event_active else None,
+                            "page_id": page if self.event_active else None, "controllable": not self.event_active,
+                            "options": [{"id": "response:0", "label": "继续", "available": True}]
+                            if self.event_active else []},
+            "progression": {
+                "route": "joja" if self.joja_member else "undecided",
+                "joja_member": self.joja_member,
+                "community_center_available": not self.joja_member,
+                "community_center_complete": False,
+                "bundle_progress": {"0": [self.bundle_complete]} if not self.joja_member else None,
+                "bundle_page": {"page_id": page, "can_donate": not self.joja_member,
+                                "bundles": [{"bundle_id": 0, "ingredients": [
+                                    {"ingredient_index": 0, "item_id": "(O)24", "quantity": 1,
+                                     "quality": 0, "complete": self.bundle_complete}]}]}
+                if kind == "bundle" else None,
+                "joja_page_id": page if kind == "joja" else None,
+                "projects": [{"project_id": "Vault", "price": 40000 if kind == "joja" else None,
+                              "complete": self.joja_purchased, "purchased": self.joja_purchased}],
+                "island": {"boat_repaired": self.boat_repaired, "back_room_open": self.boat_repaired,
+                           "ticket_price": 1000, "ticket_target": TileRef("BoatTunnel", 4, 8).to_dict()
+                           if self.player.ref.map_id == "BoatTunnel" else None,
+                           "map_id": self.player.ref.map_id, "destination": "IslandSouth", "wallet": self.wallet},
+            },
+        })
+
+    def _social_action(self, request: ActionRequest) -> dict[str, Any]:
+        args = request.action_args or {}
+        command = request.command
+        slot = args.get("slot")
+
+        def evidence():
+            social = self._social_snapshot()
+            item = next((item for item in self.inventory.items if item.slot == slot), None)
+            slot_state = {"slot": slot, "item_id": item.item_id if item else None,
+                          "quality": item.quality if item else None, "quantity": item.quantity if item else 0}
+            if command in {"talk_to", "give_gift"}:
+                return {"npc": social["npcs"][0], "slot": slot_state, "menu": self._menu_snapshot()}
+            if command == "quest_accept":
+                return deepcopy(self.quest)
+            if command in {"quest_deliver", "quest_claim"}:
+                return {"quest": deepcopy(self.quest), "slot": slot_state, "wallet": self.wallet}
+            if command == "event_choose":
+                return social["event_state"]
+            if command == "bundle_donate":
+                return {"bundle_id": args.get("bundle_id"), "ingredient_index": args.get("ingredient_index"),
+                        "complete": self.bundle_complete, "slot": slot_state}
+            if command == "joja_purchase":
+                return {"project_id": args.get("project_id"), "purchased": self.joja_purchased, "wallet": self.wallet}
+            return social["progression"]["island"]
+
+        before = evidence()
+
+        def result(reason: str, *, success: bool = False):
+            return {"status": "succeeded" if success else "failed", "reason": reason,
+                    "before": before, "after": evidence()}
+
+        def done(reason: str, **details):
+            receipt = result(reason, success=True)
+            receipt["after"].update(details)
+            return receipt
+
+        def deduct(item, amount):
+            self.inventory = replace(self.inventory, items=tuple(
+                replace(entry, quantity=entry.quantity - amount) if entry.slot == slot else entry
+                for entry in self.inventory.items if entry.slot != slot or item.quantity > amount
+            ))
+
+        if command in {"quest_accept", "bundle_donate", "joja_purchase", "event_choose"}:
+            page_id = self.menu_state["id"] if self.menu_state else self.social_page
+            if not self.social_page or page_id != args.get("page_id"):
+                return result("stale_event_page" if command == "event_choose" else "stale_menu")
+        elif self.menu or self.social_page or self.event_active:
+            return result("player_busy")
+        target = request.target.to_dict() if request.target else None
+        if command in {"talk_to", "give_gift", "quest_deliver"} and (
+            target != self.npc["target"] or args.get("npc_id") != self.npc["npc_id"]
+            or request.target.map_id != self.player.ref.map_id
+        ):
+            return result("npc_moved")
+        if command in {"talk_to", "give_gift", "quest_deliver"}:
+            if self.mounted or self.npc["sleeping"]:
+                return result("player_mounted" if self.mounted else "npc_unavailable")
+            self.player = replace(self.player, ref=TileRef(**self.npc["approach"]))
+        if command in {"give_gift", "quest_deliver", "bundle_donate"}:
+            item = next((entry for entry in self.inventory.items if entry.slot == slot), None)
+            if item is None or item.item_id != args.get("item_id") or item.quality != args.get("quality"):
+                return result("slot_changed")
+
+        if command == "talk_to":
+            self.npc["talked_today"] = True
+            self._open_menu("dialogue", f"npc:{self.npc['npc_id']}")
+            return done("talked")
+        if command == "give_gift":
+            if self.npc["gifts_today"] >= 1:
+                return result("daily_gift_limit")
+            if self.npc["gifts_this_week"] >= 2 and not self.npc["birthday_today"]:
+                return result("weekly_gift_limit")
+            if self.quest["status"] == "active" and item.item_id == self.quest["delivery"]["item_id"]:
+                return result("quest_intercepts_gift")
+            deduct(item, 1)
+            self.npc["gifts_today"] += 1
+            self.npc["gifts_this_week"] += 1
+            self.npc["friendship_points"] += 20
+            return done("gift_given")
+        if command.startswith("quest_") and args.get("quest_id") != self.quest["quest_id"]:
+            return result("quest_offer_changed" if command == "quest_accept" else "reward_unavailable")
+        if command == "quest_accept":
+            if self.social_page != "board" or self.quest["status"] != "offered":
+                return result("quest_offer_changed")
+            self.quest.update(status="active", source="journal")
+            return done("quest_accepted")
+        if command == "quest_deliver":
+            delivery = self.quest["delivery"]
+            if (self.quest["status"] != "active" or self.quest["days_left"] <= 0
+                    or item.item_id != delivery["item_id"] or item.quantity < delivery["quantity"]):
+                return result("delivery_requirements_changed")
+            deduct(item, delivery["quantity"])
+            self.quest["status"] = "completed"
+            return done("quest_delivered")
+        if command == "quest_claim":
+            if self.quest["status"] == "claimed":
+                return done("already_claimed", quest_id=self.quest["quest_id"], gold_gained=0)
+            if self.quest["status"] != "completed":
+                return result("reward_unavailable")
+            reward = self.quest["reward"]
+            self.wallet += reward
+            self.quest.update(status="claimed", reward=0)
+            return done("reward_claimed", quest_id=self.quest["quest_id"], gold_gained=reward, claimed=True)
+        if command == "event_choose":
+            if not self.event_active or args.get("choice_id") != "response:0":
+                return result("invalid_event_choice")
+            self.event_active = False
+            self.social_page = self.menu = self.menu_state = None
+            return done("event_finished")
+        if command == "bundle_donate":
+            if self.social_page != "bundle" or self.joja_member:
+                return result("bundle_unavailable")
+            if self.bundle_complete or args.get("bundle_id") != 0 or args.get("ingredient_index") != 0 or item.item_id != "(O)24":
+                return result("bundle_requirements_changed")
+            deduct(item, 1)
+            self.bundle_complete = True
+            return done("bundle_donated")
+        if command == "joja_purchase":
+            if self.social_page != "joja" or not self.joja_member:
+                return result("joja_unavailable")
+            if self.joja_purchased:
+                return result("project_complete")
+            if args.get("project_id") != "Vault" or args.get("price") != 40000:
+                return result("project_quote_changed")
+            if self.wallet < 40000:
+                return result("insufficient_funds")
+            self.wallet -= 40000
+            self.joja_purchased = True
+            return done("project_purchased", gold_spent=before["wallet"] - self.wallet)
+
+        if not self.boat_repaired:
+            return result("island_locked")
+        if (self.player.ref.map_id != "BoatTunnel" or target != TileRef("BoatTunnel", 4, 8).to_dict()
+                or args.get("price") != 1000):
+            return result("ticket_quote_changed")
+        if self.wallet < 1000:
+            return result("insufficient_funds")
+        self.wallet -= 1000
+        self.player = replace(self.player, ref=TileRef("IslandSouth", 21, 43))
+        return done("island_arrived", ticket_phase="arrived", gold_spent=before["wallet"] - self.wallet)
+
     def _apply(self, request: ActionRequest) -> dict[str, Any]:
         target = request.target
         tile = self.tiles.get(target)
         command = request.command
+        if command in SOCIAL_COMMANDS:
+            return self._social_action(request)
         if command in HOMESTEAD_COMMANDS:
             return {"status": "failed", "reason": "unsupported_op"}
         if command in ECONOMY_COMMANDS:
@@ -385,17 +591,27 @@ class FakeBackend:
         if entry is None or request.target is None or entry["target"] != request.target.to_dict():
             return {"status": "failed", "reason": "interaction_changed"}
         self.player = replace(self.player, ref=TileRef(**entry["approach"]))
-        self._open_menu({"counter": "shop", "chest": "container", "npc": "dialogue"}[entry["kind"]], entry["id"])
+        kind = entry["kind"]
+        if kind in {"board", "event", "bundle", "joja"}:
+            self.social_page = kind
+            self.event_active = kind == "event"
+            if kind == "joja":
+                self.joja_member = True
+            self._open_menu(kind, entry["id"])
+        else:
+            self._open_menu({"counter": "shop", "chest": "container", "npc": "dialogue"}[kind], entry["id"])
         return {"status": "succeeded", "reason": "menu_opened", "after": self.menu_state}
 
     def _open_menu(self, kind: str, object_id: str, *, page: int = 1) -> None:
         self.menu_serial += 1
-        self.menu = {"shop": "ShopMenu", "dialogue": "DialogueBox", "container": "ItemGrabMenu"}[kind]
+        self.menu = {"shop": "ShopMenu", "dialogue": "DialogueBox", "container": "ItemGrabMenu",
+                     "board": "Billboard", "event": "DialogueBox", "bundle": "JunimoNoteMenu",
+                     "joja": "JojaCDMenu"}[kind]
         self.menu_state = {
             "id": f"fake-menu-{self.menu_serial}", "kind": kind, "object_id": object_id,
             "options": [{"id": "continue", "label": "继续", "available": True}]
             if kind == "dialogue" else [],
-            "closable": True, "page": page,
+            "closable": kind != "event", "page": page,
         }
 
     def _menu_action(self, request: ActionRequest) -> dict[str, Any]:
@@ -408,8 +624,9 @@ class FakeBackend:
             if before["page"] == 1:
                 self._open_menu("dialogue", before["object_id"], page=2)
                 return {"status": "succeeded", "reason": "menu_changed", "before": before, "after": self.menu_state}
-        self.menu = None
-        self.menu_state = None
+        if not before["closable"]:
+            return {"status": "failed", "reason": "menu_not_ready"}
+        self.menu = self.menu_state = self.social_page = None
         return {"status": "succeeded", "reason": "menu_closed", "before": before}
 
 
@@ -417,7 +634,11 @@ class FakeBackend:
         if map_id == CHEST.map_id:
             return ({"id": "chest:63:15", "kind": "chest", "target": CHEST.to_dict(),
                      "approach": START_TILE.to_dict(), "available": True},)
-        return interactions_at(map_id)
+        return (*interactions_at(map_id), *(
+            {"id": f"site:{kind}", "kind": kind, "target": TileRef(map_id, x, y).to_dict(),
+             "approach": TileRef(map_id, x, y + 1).to_dict(), "available": True}
+            for kind, x, y in SOCIAL_SITES.get(map_id, ())
+        ))
 
     def _menu_snapshot(self):
         menu = self.menu_state
