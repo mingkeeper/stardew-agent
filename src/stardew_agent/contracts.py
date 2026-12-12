@@ -460,7 +460,7 @@ NAVIGATION_COMMANDS = ("travel_to", "interact", "menu_choose", "menu_close")
 ECONOMY_COMMANDS = ("inventory_move", "inventory_equip", "inventory_use", "chest_transfer", "shop_buy", "shop_sell")
 FISHING_COMMANDS = ("fish_once", "fishing_attach", "fishing_detach", "crab_pot_place", "crab_pot_bait", "crab_pot_collect")
 HOMESTEAD_COMMANDS = ("farm_clear", "farm_scythe", "farm_fill", "farm_fertilize", "farm_harvest",
-                      "machine_load", "machine_collect", "farm_ship", "farm_craft",
+                      "machine_load", "machine_collect", "farm_ship", "farm_craft", "chest_place",
                       "animal_pet", "animal_feed", "animal_collect", "farm_sleep", "farm_settle",
                       "farm_build_order", "tool_upgrade_order", "tool_upgrade_collect")
 STORAGE_COMMANDS = ("storage_configure", "storage_label", "storage_expand")

@@ -5,6 +5,7 @@ using StardewValley;
 using StardewValley.TerrainFeatures;
 using StardewValley.Locations;
 using StardewValley.Menus;
+using StardewValley.Objects;
 using StardewValley.Tools;
 using SObject = StardewValley.Object;
 
@@ -14,7 +15,7 @@ internal static class Homestead
 {
     public static readonly string[] Commands =
         ["farm_clear", "farm_scythe", "farm_fill", "farm_fertilize", "farm_harvest", "machine_load", "machine_collect", "farm_ship",
-         "farm_craft", "animal_pet", "animal_feed", "animal_collect", "farm_sleep", "farm_settle",
+         "farm_craft", "chest_place", "animal_pet", "animal_feed", "animal_collect", "farm_sleep", "farm_settle",
          "farm_build_order", "tool_upgrade_order", "tool_upgrade_collect"];
 
     public static bool NeedsTarget(string command)
@@ -137,6 +138,9 @@ internal sealed partial class Control
                 break;
             case "farm_scythe":
                 BeginScythe(job, location, player);
+                break;
+            case "chest_place":
+                PlaceWoodenChest(job, location, player, obj, args);
                 break;
             case "machine_load":
             case "machine_collect":
@@ -427,6 +431,52 @@ internal sealed partial class Control
         bool success = gained == expected && (machine.heldObject.Value != output || final != "ready");
         Finish(job, success ? "succeeded" : "unknown", success ? "completed" : "effect_unverified",
             new { state = final, item_id = id, quality, gained });
+    }
+
+    private void PlaceWoodenChest(Job job, GameLocation location, Farmer player, SObject? occupant, JObject args)
+    {
+        const string chestId = "(BC)130";
+        if (occupant is not null)
+        {
+            Finish(job, "failed", "placement_blocked");
+            return;
+        }
+        if (!MatchSlot(player.Items, args, out int slot, out var item) || item is not SObject chest || chest.QualifiedItemId != chestId)
+        {
+            Finish(job, "failed", "source_changed");
+            return;
+        }
+        var tile = job.Request.Target;
+        int x = tile.X * Game1.tileSize + Game1.tileSize / 2;
+        int y = tile.Y * Game1.tileSize + Game1.tileSize / 2;
+        if (!Utility.playerCanPlaceItemHere(location, chest, x, y, player))
+        {
+            Finish(job, "failed", "placement_blocked");
+            return;
+        }
+
+        int before = chest.Stack;
+        job.NavigationBefore = new { item_id = chestId, source_slot = slot, quantity = before };
+        job.Invoked = true;
+        bool placed = chest.placementAction(location, x, y, player);
+        location.Objects.TryGetValue(tile.ToVector2(), out var result);
+        if (!placed && result is null)
+        {
+            Finish(job, "failed", "placement_blocked");
+            return;
+        }
+        bool storageChest = result is Chest { QualifiedItemId: chestId, SpecialChestType: Chest.SpecialChestTypes.None } container
+            && Economy.IsChest(container);
+        bool canDeduct = placed && storageChest && ReferenceEquals(At(player.Items, slot), chest) && chest.Stack == before;
+        if (canDeduct)
+            DeductPlayer(player, slot, chest, 1);
+        int after = At(player.Items, slot) is { QualifiedItemId: chestId } remaining ? remaining.Stack : 0;
+        bool verified = canDeduct && before - after == 1;
+        Finish(job, verified ? "succeeded" : "unknown", verified ? "chest_placed" : "placement_not_verified", new
+        {
+            item_id = chestId, source_slot = slot, quantity = after,
+            object_id = storageChest ? $"chest:{tile.X}:{tile.Y}" : null,
+        });
     }
 
     private void Ship(Job job, Farm? farm, Farmer player, JObject args)

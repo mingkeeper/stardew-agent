@@ -357,6 +357,17 @@ internal sealed partial class Control
 
         if (Game1.activeClickableMenu is not null || Game1.eventUp || player.controller is not null)
         {
+            if (request.Command == "travel_to" && job.Traversed.Count > 0 && job.Itinerary is { Count: 0 }
+                && (location.NameOrUniqueName != request.Map || player.TilePoint != request.Target)
+                && Game1.eventUp && SpecialWorld.Festival(location) is { } festival)
+            {
+                Finish(job, "failed", "festival_redirected", new
+                {
+                    festival_id = festival.id,
+                    position = Navigation.Reference(location.NameOrUniqueName, player.TilePoint),
+                });
+                return;
+            }
             Finish(job, "failed", "player_busy");
             return;
         }

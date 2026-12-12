@@ -26,8 +26,7 @@ async def test_starter_gift_claim_and_replay():
             return sum(item["quantity"] for item in state["inventory"]["items"] if item["item_id"] == "(O)472")
 
         start = await observe()
-        date = start["game_date"]
-        assert (date["year"], date["season"], date["day"]) == (1, "spring", 1)
+        assert start["game_date"] == "Spring 1, Year 1"
         assert start["map_id"] == "FarmHouse" and start["menu_state"] is None and seed_count(start) == 0
         gift, = [entry for entry in start["interactions"] if entry["kind"] == "starter_gift"]
         assert gift["available"]

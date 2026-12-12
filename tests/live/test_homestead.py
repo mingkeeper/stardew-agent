@@ -162,6 +162,116 @@ async def test_p6_craft_and_cook(cooking, recipe, item_id):
         print("P6 recipe", json.dumps(receipt["after"], ensure_ascii=False))
 
 
+async def test_wooden_chest_from_tree_drops_through_storage():
+    if os.environ.get("STARDEW_M1_LIVE") != "chest_place":
+        pytest.skip("仅在独立 P6Test 标准新档执行 p6_fixture chest_place 后启用")
+
+    wood_id, chest_id = "(O)388", "(BC)130"
+
+    def target(x, y=24):
+        return {"map_id": "Farm", "x": x, "y": y}
+
+    def quantity(items, item_id):
+        return sum(item["quantity"] for item in items if item["item_id"] == item_id)
+
+    def source(item):
+        return {"source_slot": item["slot"], "item_id": item["item_id"], "quality": item["quality"]}
+
+    async with _client() as client:
+        farm = FarmClient(client)
+
+        async def observe(*targets):
+            return (await farm.read("observe", targets=list(targets)))["observation"]
+
+        occupied, empty = target(55, 26), target(56, 26)
+        trees = [target(x) for x in (44, 50, 56, 62, 68)]
+        initial = await observe(*trees, occupied, empty)
+        bag = initial["inventory"]["items"]
+        assert initial["map_id"] == "Farm" and initial["menu_state"] is None
+        assert (initial["player"]["x"], initial["player"]["y"]) == (43, 24)
+        terrain = {(tile["x"], tile["y"]): tile for tile in initial["tiles"]}
+        assert all(terrain[tree["x"], tree["y"]].get("obstacle") == "tree" for tree in trees)
+        assert quantity(bag, chest_id) == quantity(bag, wood_id) == 0
+        assert any(item["item_id"] == "(T)Axe" for item in bag)
+        recipe = {"recipe": "Chest", "cooking": False}
+        missing = await farm.action("farm_craft", success=False, **recipe)
+        assert missing["reason"] == "missing_ingredients" and missing["after"]["missing"] == {"388": 50}
+
+        collected = 0
+        for tree in trees:
+            x = tree["x"]
+            await farm.action("move_to", target=target(x - 1))
+            for _ in range(10):
+                hit = await farm.action("farm_clear", success=False, target=tree, obstacle="tree")
+                assert hit["reason"] == "obstacle_remains", hit
+            # A fresh oak falls away from the farmer. Walk to the landing area for native pickup.
+            await farm.action("move_to", target=target(x + 5, 25))
+            async with asyncio.timeout(10):
+                while True:
+                    collected_now = quantity((await observe())["inventory"]["items"], wood_id)
+                    if collected_now >= collected + 10:
+                        break
+                    await asyncio.sleep(0.15)
+            collected = collected_now
+            if collected >= 50:
+                break
+
+        await farm.action("move_to", target=target(56, 27))
+        collected = quantity((await observe())["inventory"]["items"], wood_id)
+        assert collected >= 50
+        craft_id = uuid4().hex
+        crafted = await farm.action("farm_craft", craft_id, **recipe)
+        assert crafted["after"]["consumed"] == {"388": 50} and crafted["after"]["gained"] == 1
+        assert await farm.action("farm_craft", craft_id, **recipe) == crafted
+        backpack = (await observe())["inventory"]
+        packed = backpack["items"]
+        assert quantity(packed, wood_id) == collected - 50 and quantity(packed, chest_id) == 1
+        chest = source(next(item for item in packed if item["item_id"] == chest_id))
+
+        blocked = await farm.action("chest_place", success=False, target=occupied, **chest)
+        assert blocked["reason"] == "placement_blocked"
+        assert (await observe())["inventory"]["items"] == packed
+        occupied_slots = {item["slot"] for item in packed}
+        destination = next(slot for slot in range(backpack["capacity"]) if slot not in occupied_slots)
+        await farm.action("inventory_move", destination_slot=destination, quantity=1, **chest)
+        stale = await farm.action("chest_place", success=False, target=empty, **chest)
+        assert stale["reason"] == "source_changed"
+        moved = (await observe())["inventory"]["items"]
+        assert quantity(moved, chest_id) == 1
+        chest = source(next(item for item in moved if item["slot"] == destination))
+
+        placement_id = uuid4().hex
+        placed = await farm.action("chest_place", placement_id, target=empty, **chest)
+        assert placed["reason"] == "chest_placed" and placed["target"] == empty
+        assert placed["before"]["quantity"] - placed["after"]["quantity"] == 1
+        assert await farm.action("chest_place", placement_id, target=empty, **chest) == placed
+        retry = await farm.action("chest_place", success=False, target=empty, **chest)
+        assert retry["reason"] == "placement_blocked"
+        state = await observe(empty)
+        assert quantity(state["inventory"]["items"], chest_id) == 0
+        interaction, = [row for row in state["interactions"] if row["target"] == empty and row["kind"] == "chest"]
+        assert interaction["id"] == placed["after"]["object_id"]
+        await farm.action("interact", target=empty, object_id=interaction["id"])
+
+        opening = await observe()
+        menu = opening["menu_state"]
+        assert menu["container"]["target"] == empty and menu["container"]["items"] == []
+        sap_id = "(O)92"
+        sap = next(item for item in opening["inventory"]["items"] if item["item_id"] == sap_id)
+        transfer = {"target": empty, "menu_id": menu["id"], "quantity": 1}
+        await farm.action("chest_transfer", direction="deposit", **transfer, **source(sap))
+        stored = await observe()
+        assert quantity(stored["inventory"]["items"], sap_id) == sap["quantity"] - 1
+        stored_sap, = stored["menu_state"]["container"]["items"]
+        assert stored_sap["quantity"] == 1 and stored_sap["item_id"] == sap_id
+        await farm.action("chest_transfer", direction="withdraw", **transfer, **source(stored_sap))
+        restored = await observe()
+        assert restored["menu_state"]["container"]["items"] == []
+        assert quantity(restored["inventory"]["items"], sap_id) == sap["quantity"]
+        await farm.action("menu_close", menu_id=menu["id"])
+        print("M1 chest", json.dumps({"wood_collected": collected, "wood_consumed": 50, "placement": placed}))
+
+
 async def test_p6_clear_and_fertilize():
     if os.environ.get("STARDEW_P6_LIVE") != "field":
         pytest.skip("需要在隔离存档中准备树枝、成熟作物和肥料")

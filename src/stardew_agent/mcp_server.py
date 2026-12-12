@@ -163,6 +163,7 @@ ACTION_TOOLS = (
     _action_tool("inventory_move", "移动或拆分背包中的指定物品堆叠"),
     _action_tool("inventory_equip", "把背包物品穿戴到指定装备槽"),
     _action_tool("inventory_use", "正常食用一件背包中的可消耗品"),
+    _action_tool("chest_place", "走近目标格并放置指定背包格位的一只普通木箱 (BC)130"),
     _action_tool("chest_transfer", "在当前打开的指定箱子和背包间转移物品"),
     _action_tool("storage_configure", "房主设置仓储区；每位农夫可设置自己的常驻保留清单，area 为 null 时仅更新清单"),
     _action_tool("storage_label", "为仓储区内当前持锁的箱子设置类别"),
@@ -338,7 +339,8 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
         if not offers_actions:
             return [*TOOLS, NPC_INFO_TOOL]
         return [*TOOLS, NPC_INFO_TOOL, FARM_SNAPSHOT_TOOL, *farm_details_tools, *social_tools(),
-                *(tool for tool in ACTION_TOOLS if offers_fishing or tool.name not in STORAGE_FIELDS and tool.name != "farm_scythe"),
+                *(tool for tool in ACTION_TOOLS
+                  if offers_fishing or tool.name not in STORAGE_FIELDS and tool.name not in {"farm_scythe", "chest_place"}),
                 *((*FISHING_TOOLS, *STORAGE_TOOLS, *MINING_TOOLS, *SPECIAL_TOOLS) if offers_fishing else ())]
 
     @server.call_tool()
