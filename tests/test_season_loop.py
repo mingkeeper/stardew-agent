@@ -442,11 +442,12 @@ async def test_native_wood_move_waits_for_backpack_evidence(tmp_path, restart):
     target = TILE if not restart else {**TILE, "x": 1}
     world.state["tiles"][0].update(target)
     drop_id = "40e2a622-7d15-4a66-8ebc-18b3bd6449b1"
-    wood = {"slot": 0, "item_id": "(O)388", "quantity": 3}
+    wood = {"slot": 0, "item_id": "(O)388", "quantity": 48}
     world.state["inventory"]["items"] = [wood]
-    world.state["pickups"] = [{"id": drop_id, "item_id": wood["item_id"], "quantity": 5, "target": target}]
+    world.state["pickups"] = [{"id": drop_id, "item_id": wood["item_id"], "quantity": 2, "target": target}]
     arrival_seq = None
     pickup_seq = None
+    observed_wood = {}
 
     def arrive(tool, args):
         nonlocal arrival_seq, pickup_seq
@@ -457,9 +458,13 @@ async def test_native_wood_move_waits_for_backpack_evidence(tmp_path, restart):
 
     async def call(tool, args):
         if tool == "observe" and world.state["seq"] + 1 == pickup_seq:
-            wood["quantity"] += 5
+            wood["quantity"] += 2
             world.state["pickups"] = []
-        return await world.call(tool, args)
+        result = await world.call(tool, args)
+        if tool == "observe":
+            frame = result["observation"]
+            observed_wood[frame["seq"]] = frame["inventory"]["items"][0]["quantity"]
+        return result
 
     async def decide(state, goals, records, read):
         if any(row["status"] == "verified" for row in records):
@@ -489,6 +494,6 @@ async def test_native_wood_move_waits_for_backpack_evidence(tmp_path, restart):
     assert verified["evidence"]["tool"] == tool
     assert verified["evidence"]["verified_by"] == "observation"
     before, after = intent["evidence"]["before"], verified["evidence"]["after"]
-    assert before["inventory"]["items"][0]["quantity"] == 3
+    assert before["inventory"]["items"][0]["quantity"] == observed_wood[arrival_seq] == 48
     assert after["seq"] == pickup_seq > arrival_seq
-    assert after["inventory"]["items"][0]["quantity"] == 8
+    assert after["inventory"]["items"][0]["quantity"] == 50
