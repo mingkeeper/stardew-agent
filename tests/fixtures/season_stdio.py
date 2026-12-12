@@ -40,7 +40,10 @@ async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = 
         world["fields"].insert(0, {**FARM, "in_bounds": True, "same_frame": True, "walkable": True,
                                    "tillable": False, "has_hoe_dirt": False, "crop": None, "watered": None})
 
-    if scenario_name in {"spring5", "spring_daily"}:
+    if scenario_name.startswith("spring13"):
+        from spring13_scenario import Spring13
+        scenario = Spring13(world, path, problem=scenario_name.removeprefix("spring13"))
+    elif scenario_name in {"spring5", "spring_daily"}:
         from spring5_scenario import Spring5
         scenario = Spring5(world, path, daily=scenario_name == "spring_daily")
     else:
@@ -101,7 +104,7 @@ async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = 
                  "farm_water", "farm_clear", "farm_craft", "chest_place", "chest_transfer", "farm_details",
                  "farm_sleep", "farm_settle", "farm_harvest", "shop_buy", "shop_buy_receipt", "event_choose")
         if scenario:
-            names += ("mine_transition", "fish_once", "special_open", "special_close", "move_to")
+            names += ("mine_transition", "fish_once", "special_open", "special_close", "special_choose", "move_to")
         return [Tool(name=name, inputSchema={"type": "object"}) for name in names]
 
     @server.call_tool()
@@ -110,8 +113,9 @@ async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = 
             world["seq"] += 1
             path.write_text(json.dumps(world))
             snapshot = observe()
-            return {"ok": True, "backend": "fake", "observation": scenario.observe(snapshot) if scenario else snapshot}
-        if scenario and (result := scenario.call(name, arguments)) is not None:
+            return {"ok": True, "backend": "fake", "observation": scenario.observe(snapshot, arguments.get("targets", ()))
+                    if scenario else snapshot}
+        if scenario and (result := await scenario.call(name, arguments)) is not None:
             return result
         if name == "farm_details":
             return {"ok": True, "day": int(world["date"].split()[1].rstrip(",")) - 1, "menu_id": "shipping",

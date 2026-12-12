@@ -9,6 +9,8 @@ import pytest
 from mcp import StdioServerParameters
 
 from stardew_agent.season import cli
+from stardew_agent.season.contracts import SPRING_13, SPRING_13_STRAWBERRY_METRIC
+from stardew_agent.season.spring13_host import SPRING13_PREPARED, spring13_farm_handoff, spring13_round_id
 from stardew_agent.season.wood_progress import WOOD_METRIC
 from stardew_agent.season_loop import SeasonLoop
 
@@ -21,13 +23,18 @@ FIXTURES = Path(__file__).parent / "fixtures"
 
 
 @pytest.mark.parametrize("scenario", ["original", "booked", "purchases_opening", "purchases_mine",
-                                     "daily", "daily_blocked", "daily_wood_short"])
+                                     "daily", "daily_blocked", "daily_wood_short",
+                                     "festival", "festival_missing", "festival_wrong_return", "festival_blocked"])
 def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsys, scenario):
     explicit = scenario != "original"
     fishing = scenario == "booked"
-    daily = scenario.startswith("daily")
-    blocked = scenario in {"daily_blocked", "daily_wood_short"}
-    unsupported_copper = not daily or scenario == "daily_blocked"
+    festival = scenario.startswith("festival")
+    daily = scenario.startswith("daily") or festival
+    blocked = scenario in {"daily_blocked", "daily_wood_short", "festival_blocked"}
+    missing = scenario == "festival_missing"
+    wrong_return = scenario == "festival_wrong_return"
+    festival_failed = missing or wrong_return
+    unsupported_copper = not daily or scenario in {"daily_blocked", "festival_blocked"}
     mine = daily or scenario in {"booked", "purchases_mine"}
     center = scenario != "purchases_mine"
     original = (FIXTURES / "spring5_original_guide.txt").read_text(encoding="utf-8")
@@ -46,6 +53,8 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
         if scenario == "daily_wood_short":
             source += "\n春一至少实收 53 木材。"
         source += "\n春五事项核实后，春六至春十二每天照料这批新购春种，收下成熟作物。"
+    if festival:
+        source += "\n春十三彩蛋节预算200金，留款100金，在当晚能播浇范围内购草莓种，返场全部播浇。"
     goals = []
 
     def add(name, metric, value, date, operator="eq"):
@@ -67,13 +76,15 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
     if daily:
         add("wood", WOOD_METRIC, 53 if scenario == "daily_wood_short" else 50, DAY1, "gte")
     if unsupported_copper:
-        add("copper_coal", "unsupported_mine_copper_and_coal", True, DAY5)
-    add("festival", "unsupported_strawberry_seeds_purchased", True, "Spring 13, Year 1")
+        add("copper_coal", "unsupported_mine_copper_and_coal", True, DAY12 if festival else DAY5)
+    add("festival", SPRING_13_STRAWBERRY_METRIC if festival else "unsupported_strawberry_seeds_purchased", True, SPRING_13)
     add("summer", "unsupported_summer_reload", True, "Summer 1, Year 1")
     plan = {"start_date": DAY1, "end_date": "Summer 1, Year 1", "constraints": ["每种作物、鱼和采集物保留一份"],
             "goals": goals, "unrecognized": [], "shopping": None, "fishing": None}
     if daily:
         plan["spring_daily_until"] = DAY12
+    if festival:
+        plan["spring13_festival"] = {"goal_id": "festival", "budget": 200, "reserve_gold": 100}
     if explicit:
         add("stock", "shopping_targets_met", True, DAY2)
         add("purchased_crops", "purchased_spring_crops_planted_and_watered", True, DAY2)
@@ -104,6 +115,7 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
     assert document["unrecognized"] == plan["unrecognized"]
     assert bool(document.get("shopping")) == explicit and bool(document.get("fishing")) == fishing
     assert document.get("spring_daily_until") == (DAY12 if daily else None)
+    assert document.get("spring13_festival") == plan.get("spring13_festival")
     plan_path = tmp_path / "plan.json"
     plan_path.write_text(json.dumps(document), encoding="utf-8")
 
@@ -113,14 +125,15 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
     def parameters(backend, owner):
         assert backend == "fake" and owner is None
         return StdioServerParameters(command=sys.executable, args=[
-            str(FIXTURES / "season_stdio.py"), str(world), "0", "0", "spring_daily" if daily else "spring5",
+            str(FIXTURES / "season_stdio.py"), str(world), "0", "0",
+            scenario.replace("festival", "spring13", 1) if festival else "spring_daily" if daily else "spring5",
         ])
 
     monkeypatch.setattr(cli, "_mcp_parameters", parameters)
     args = ["run", "--backend", "fake", "--run-id", "spring5", "--journal", str(journal)]
     command = [*args, str(plan_path)]
     disconnects = []
-    for _ in range(7):
+    for _ in range(10):
         code = cli.main(command)
         report = json.loads(capsys.readouterr().out)
         if report["execution"].get("reason") != "disconnected":
@@ -129,19 +142,22 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
         command = args
     else:
         pytest.fail("did not reach a stable result")
-    assert code == (3 if blocked else 0), report["execution"]
+    assert code == (3 if blocked or festival_failed else 0), report["execution"]
     if blocked:
         assert report["execution"]["reason"] == "spring_daily_work_pending"
     assert disconnects.count(DAY5) == int(center) + int(mine)
     completed_daily = daily and not blocked
-    assert report["execution"]["game_date"] == (DAY12 if completed_daily else DAY5)
+    reached_daily_end = completed_daily or scenario == "festival_blocked"
+    last_day = SPRING_13 if festival and not blocked else DAY12 if reached_daily_end else DAY5
+    assert report["execution"]["game_date"] == last_day
     assert report["season_completion"] == "not_evaluated"
     statuses = {row["id"]: row["status"] for row in report["progress"]["goals"]}
     assert all(statuses[key] == "achieved" for key in ("gift", "plant", "water", "craft", "place", "transfer",
                                                       "day_two", "second_water", "willy", "harvest"))
     if center:
         assert statuses["center"] == "achieved"
-    assert statuses["summer"] == statuses["festival"] == "unsupported"
+    assert statuses["summer"] == "unsupported"
+    assert statuses["festival"] == ("pending" if festival_failed or festival and blocked else "achieved" if festival else "unsupported")
     if unsupported_copper:
         assert statuses["copper_coal"] == "unsupported"
     if daily:
@@ -154,7 +170,7 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
     assert writes.count(["event_choose", DAY2]) == 1
     assert writes.count(["special_open", DAY2]) == 1
     assert [date for tool, date in writes if tool == "farm_sleep"] == [
-        f"Spring {day}, Year 1" for day in range(1, 12 if completed_daily else 5)
+        f"Spring {day}, Year 1" for day in range(1, int(last_day.split()[1].rstrip(",")))
     ]
     if explicit:
         assert statuses["stock"] == statuses["purchased_crops"] == "achieved"
@@ -164,7 +180,7 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
             assert statuses["mine"] == "achieved"
         assert writes.count(["fish_once", DAY2]) == int(fishing)
         assert writes.count(["farm_plant", DAY2]) == 3
-        assert len(state["purchases"]) == 3 and state["wallet"] == 300
+        assert len(state["purchases"]) == 3 and state["wallet"] == (100 if festival and not blocked else 300)
         assert state["receipt_queries"] == [state["purchases"][0]["operation_id"]]
         assert writes.count(["mine_transition", DAY5]) == (1 + int(center) if mine else 0)
     else:
@@ -214,17 +230,68 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
         export = tmp_path / "progress.jsonl"
         export.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
         assert cli.main(["progress", str(plan_path), "--records", str(export), "--run-id", "spring5",
-                         "--save-id", "fixture-save", "--farmer-id", "fixture-farmer", "--game-date", DAY12]) == 0
+                         "--save-id", "fixture-save", "--farmer-id", "fixture-farmer", "--game-date", last_day]) == 0
         assert json.loads(capsys.readouterr().out) == report["progress"]
     elif daily:
         assert report["progress"]["spring_daily"]["status"] == "pending"
     else:
         assert "spring_daily" not in report["progress"]
+    if festival and not blocked:
+        assert writes.count(["shop_buy", SPRING_13]) == 1
+        assert state["festival_queries"] == [state["festival_receipt"]["operation_id"]]
+        if festival_failed:
+            assert report["execution"]["reason"] == ("effect_unverified" if missing else "festival_return_unverified")
+            assert report["progress"]["spring13_festival"]["purchased"] is None
+            assert ["farm_plant", SPRING_13] not in writes
+            if wrong_return:
+                assert state["position"] == {"map_id": "Farm", "x": 63, "y": 15}
+        else:
+            assert disconnects.count(SPRING_13) == 3
+            assert report["progress"]["spring13_festival"] == {
+                "date": SPRING_13, "status": "completed", "capacity": 2, "purchased": 2, "returned_at": 2200,
+            }
+            day13 = [row for row in rows if row["status"] == "intent" and row["game_date"] == SPRING_13]
+            assert day13[0]["evidence"]["tool"] == "farm_settle"
+            assert day13[1]["evidence"]["arguments"]["target"] == {"map_id": "Farm", "x": 64, "y": 15}
+            first_leg, = [row for row in day13 if SPRING13_PREPARED in row["metadata"]]
+            settings = first_leg["metadata"]["spring13_festival"]
+            enters = [row for row in day13 if row["metadata"].get("festival_phase") == "enter"]
+            assert len(enters) == 1
+            assert settings["entry_window"] == [900, 1400] and settings["return_by"] == 2330
+            assert first_leg["metadata"][SPRING13_PREPARED]["finish_by"] == 2540
+            entry = next(row["evidence"]["receipt"] for row in rows if row["status"] == "receipt"
+                         and row["evidence"]["receipt"].get("reason") == "festival_entered")
+            assert entry["operation_id"] == enters[0]["operation_id"]
+            assert entry["native_receipt"]["reason"] == "festival_redirected"
+            final = rows[-1]["evidence"]["after"]
+            handoff = spring13_farm_handoff(final, rows, round_id=spring13_round_id("spring5", "festival"))
+            assert handoff["prepared"] == first_leg["metadata"][SPRING13_PREPARED]
+            assert handoff["handoff"]["purchase_operation_id"] == state["festival_receipt"]["operation_id"]
+            assert writes.count(["farm_plant", SPRING_13]) == 2
+            assert sum(tile.get("crop") == {"crop_id": "(O)745", "dead": False} and tile["watered"] is True
+                       for tile in state["fields"]) == 2
+            first_plant = next(i for i, row in enumerate(rows) if row["status"] == "observed"
+                               and row["game_date"] == SPRING_13 and row["evidence"].get("tool") == "farm_plant")
+            for checkpoint, status in ((rows[:first_plant + 1], "pending"), (rows[:-1], "completed")):
+                export.write_text("".join(json.dumps(row) + "\n" for row in checkpoint), encoding="utf-8")
+                assert cli.main(["progress", str(plan_path), "--records", str(export), "--run-id", "spring5",
+                                 "--save-id", "fixture-save", "--farmer-id", "fixture-farmer", "--game-date", SPRING_13]) == 0
+                assert json.loads(capsys.readouterr().out)["spring13_festival"]["status"] == status
     assert [row["game_date"] for row in rows if row["status"] == "completed"] == (
-        [] if blocked else [DAY12 if completed_daily else DAY5]
+        [] if blocked or festival_failed else [last_day]
     )
     assert rows[0]["evidence"]["goals"] == document
     assert cli.main(args) == code
     assert json.loads(capsys.readouterr().out) == report
     assert json.loads(world.read_text())["writes"] == writes
     assert (tmp_path / "codex.prompt").read_text(encoding="utf-8").count('输入 JSON：') == 1
+    if scenario == "daily":
+        # A new authorization cannot reopen a Spring 12 terminal journal.
+        goal = next(goal for goal in document["goals"] if goal["id"] == "festival")
+        goal["success"][0]["metric"] = SPRING_13_STRAWBERRY_METRIC
+        document["spring13_festival"] = {"goal_id": "festival", "budget": 200, "reserve_gold": 100}
+        plan_path.write_text(json.dumps(document), encoding="utf-8")
+        assert cli.main([*args, str(plan_path)]) == 3
+        assert json.loads(capsys.readouterr().out)["execution"]["reason"] == "goals_mismatch"
+        assert SeasonLoop(None, journal, run_id="spring5").records() == rows
+        assert json.loads(world.read_text())["writes"] == writes
