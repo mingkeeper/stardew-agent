@@ -25,30 +25,34 @@ def _confirmed_open(state: Data) -> bool:
 
 
 async def _continue_intro(state: Data, read: ReadTool, goal_id: str | None) -> PlannedAction | None:
-    try:
-        async with asyncio.timeout(_PAGE_WAIT_SECONDS):
-            while True:
-                event = _mapping(_mapping(state.get("social")).get("event_state"))
-                if event.get("active") is not True or event.get("event_id") != _EVENT or state.get("map_id") not in _EVENT_MAPS:
-                    if _confirmed_open(state):
-                        return None
-                    raise SeasonPaused("community_center_event_changed")
-                available = [option.get("id") for option in _rows(event.get("options")) or ()
-                             if option.get("available") is True]
-                if state.get("menu") not in (None, "DialogueBox") or any(option != "continue" for option in available):
-                    raise SeasonPaused("community_center_event_menu_unavailable")
-                page = event.get("page_id")
-                if isinstance(page, str) and page and available == ["continue"]:
-                    return PlannedAction(goal_id, "event_choose", {"page_id": page, "choice_id": "continue"})
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + _PAGE_WAIT_SECONDS
+    while (remaining := deadline - clock()) > 0:
+        event = _mapping(_mapping(state.get("social")).get("event_state"))
+        if event.get("active") is not True or event.get("event_id") != _EVENT or state.get("map_id") not in _EVENT_MAPS:
+            if _confirmed_open(state):
+                return None
+            raise SeasonPaused("community_center_event_changed")
+        available = [option.get("id") for option in _rows(event.get("options")) or ()
+                     if option.get("available") is True]
+        if state.get("menu") not in (None, "DialogueBox") or any(option != "continue" for option in available):
+            raise SeasonPaused("community_center_event_menu_unavailable")
+        page = event.get("page_id")
+        if isinstance(page, str) and page and available == ["continue"]:
+            return PlannedAction(goal_id, "event_choose", {"page_id": page, "choice_id": "continue"})
 
-                await asyncio.sleep(_PAGE_POLL_SECONDS)
-                reply = await read("observe", {})
-                refreshed = reply.get("observation") if reply.get("ok") is True else None
-                if not isinstance(refreshed, dict) or not _newer(state, refreshed):
-                    raise SeasonPaused("community_center_wait_context_changed")
-                state = refreshed
-    except TimeoutError as error:
-        raise SeasonPaused("community_center_event_waiting") from error
+        await asyncio.sleep(min(_PAGE_POLL_SECONDS, remaining))
+        if clock() >= deadline:
+            break
+        # Let the transport finish its bounded read before the stdio client can close.
+        reply = await read("observe", {})
+        if clock() >= deadline:
+            break
+        refreshed = reply.get("observation") if reply.get("ok") is True else None
+        if not isinstance(refreshed, dict) or not _newer(state, refreshed):
+            raise SeasonPaused("community_center_wait_context_changed")
+        state = refreshed
+    raise SeasonPaused("community_center_event_waiting")
 
 
 async def decide_community_center_intro(

@@ -102,10 +102,13 @@ async def test_rain_defers_until_a_new_eligible_day():
     assert (await decide_community_center_intro(state, unexpected_read)).arguments == {"target": TOWN}
 
 
-@pytest.mark.parametrize("scenario", ["success", "not_triggered", "still_locked", "forced_menu", "epoch_changed", "timeout"])
+@pytest.mark.parametrize("scenario", [
+    "success", "not_triggered", "still_locked", "forced_menu", "epoch_changed", "timeout",
+    "late_page_reply", "missing_page_reply",
+])
 async def test_native_entry_and_pages_through_season_loop(tmp_path, monkeypatch, scenario):
     monkeypatch.setattr(season_community_center, "_PAGE_POLL_SECONDS", 0.01)
-    if scenario == "timeout":
+    if scenario in {"timeout", "late_page_reply", "missing_page_reply"}:
         monkeypatch.setattr(season_community_center, "_PAGE_WAIT_SECONDS", 0.5)
     position = BUS
     page = 0
@@ -113,6 +116,8 @@ async def test_native_entry_and_pages_through_season_loop(tmp_path, monkeypatch,
     waits = []
     requests = []
     errors = []
+    late_page_sent = asyncio.Event()
+    unanswered_connection_closed = asyncio.Event()
 
     async def bridge(reader, writer):
         nonlocal position, page, observations
@@ -120,12 +125,22 @@ async def test_native_entry_and_pages_through_season_loop(tmp_path, monkeypatch,
             request = json.loads(await reader.readline())
             command = request["op"]
             requests.append(command)
+            late_page_reply = False
             if command == "observe":
+                if waits and scenario == "missing_page_reply":
+                    # A genuine AgentControl socket must close without receiving any bytes.
+                    assert await reader.read() == b""
+                    unanswered_connection_closed.set()
+                    return
+                late_page_reply = bool(waits) and scenario == "late_page_reply"
+                if late_page_reply:
+                    # The first planner read delivers a ready page after the policy deadline.
+                    await asyncio.sleep(0.55)
                 observations += int(page == 1)
                 active = page in {1, 2}
                 # Opening flag is set by the script before its first dialogue.
                 opened = active or (page == 3 and scenario != "still_locked")
-                ready = page == 2 or (page == 1 and observations >= 5 and scenario != "timeout")
+                ready = late_page_reply or page == 2 or (page == 1 and observations >= 5 and scenario != "timeout")
                 dialogue = {"id": f"page-{page}", "kind": "dialogue"} if ready else None
                 menu = "DialogueBox" if ready else ("ItemGrabMenu" if active and scenario == "forced_menu" else None)
                 epoch = int(page == 1 and observations >= 4 and scenario == "epoch_changed")
@@ -167,6 +182,8 @@ async def test_native_entry_and_pages_through_season_loop(tmp_path, monkeypatch,
                          "position": position}
             writer.write(json.dumps(reply).encode() + b"\n")
             await writer.drain()
+            if late_page_reply:
+                late_page_sent.set()
         except Exception as error:
             errors.append(error)
             writer.write(b'{"schema": 1, "ok": false, "error": "fixture_failure"}\n')
@@ -188,7 +205,9 @@ async def test_native_entry_and_pages_through_season_loop(tmp_path, monkeypatch,
                "STARDEW_MCP_CONTROL_OWNER": uuid4().hex}
         async with connect("--bridge", "agentcontrol", env=env) as first:
             loop = SeasonLoop(first.call_tool, path, run_id="spring5", decide=decide, observe_interval=0)
-            result = await loop.run(PLAN)
+            async with asyncio.timeout(15 if scenario == "missing_page_reply" else None):
+                result = await loop.run(PLAN)
+            reply_drained_at_pause = late_page_sent.is_set()
         if scenario == "success":
             assert result == {"status": "completed", "game_date": DAY}
             before_restart = len(requests)
@@ -223,4 +242,12 @@ async def test_native_entry_and_pages_through_season_loop(tmp_path, monkeypatch,
             "forced_menu": "community_center_event_menu_unavailable",
             "epoch_changed": "community_center_wait_context_changed",
             "timeout": "community_center_event_waiting",
+            "late_page_reply": "community_center_event_waiting",
+            "missing_page_reply": "read_timeout",
         }[scenario]
+        if scenario == "late_page_reply":
+            assert reply_drained_at_pause
+            assert waits == [("observe", {})]
+        if scenario == "missing_page_reply":
+            assert unanswered_connection_closed.is_set()
+            assert waits == [("observe", {})]
