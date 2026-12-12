@@ -89,7 +89,8 @@ class DescentWorld(World):
         self.state["mining"] = {"floor": floor, "visit_id": f"visit-{floor}", "monsters": [], "nodes": [],
                                 "pickaxe": {"slot": 0, "item_id": "(T)SteelPickaxe", "hit_damage": 3,
                                             "stamina_per_hit_upper_bound": 2}, "transitions": [], "rewards": [], "weeds": [],
-                                "scythe": {"slot": 2, "item_id": "(W)47", "hit_damage": 2}}
+                                "scythe": {"slot": 2, "item_id": "(W)47", "hit_damage": 1,
+                                           "stamina_per_hit_upper_bound": 0}}
         if floor < 85 and floor != 82:
             self.ladder()
         if floor == 80:
@@ -119,10 +120,10 @@ class DescentWorld(World):
         self.state["mining"]["nodes"].append({"id": name, "item_id": item, "target": tile(floor, x, 1),
                                              "remaining_durability": durability})
 
-    def weed(self, x, y):
+    def weed(self, x, y, *, durability=1):
         mine = self.state["mining"]
-        mine["weeds"].append({"id": f"weed-{x}-{y}", "item_id": "(O)674", "target": tile(mine["floor"], x, y),
-                              "remaining_durability": 1})
+        mine["weeds"].append({"id": f"weed-{x}-{y}", "item_id": "(O)316", "target": tile(mine["floor"], x, y),
+                              "remaining_durability": durability})
 
     def gain(self, item, count):
         items = self.state["inventory"]["items"]
@@ -158,17 +159,25 @@ class DescentWorld(World):
             weed = next(row for row in mine["weeds"] if row["id"] == args["target_id"] and row["target"] == args["target"])
             x, y = weed["target"]["x"], weed["target"]["y"]
             swept = [weed["target"], tile(floor, x + 1, y)]
-            cleared = [row for row in mine["weeds"] if row["target"] in swept]
+            source = {"tool_slot": 2, "tool_item_id": "(W)47", **before}
+            ticket["before"] = {**source, "item_id": weed["item_id"], "remaining_durability": weed["remaining_durability"]}
+            changed = [row for row in mine["weeds"] if row["target"] in swept]
+            for row in changed:
+                row["remaining_durability"] -= 1
+            cleared = [row for row in changed if row["remaining_durability"] <= 0]
             mine["weeds"] = [row for row in mine["weeds"] if row not in cleared]
             places = [row["target"] for row in cleared]
+            changed_tiles = [row["target"] for row in changed]
             for row in state["tiles"]:
                 target = {axis: row[axis] for axis in ("map_id", "x", "y")}
                 if target in places:
                     row.update(obstacle=None, route_passable=not self.blocked_after_sweep)
-            ticket.update(reason="weed_cleared", after={
-                **before, "tool_slot": 2, "tool_item_id": "(W)47", "target_cleared": True, "swings": 1, "swept_tiles": swept,
-                "cleared": places, "changed_tiles": places, "outside_target": [point for point in places if point != weed["target"]],
-            })
+            removed = weed in cleared
+            ticket.update(status="succeeded" if removed else "partial", reason="weed_cleared" if removed else "weed_damaged",
+                          after={**source, "same_visit": True, "target_cleared": removed, "swings": 1, "swept_tiles": swept,
+                                 "remaining_durability": None if removed else weed["remaining_durability"],
+                                 "cleared": places, "changed_tiles": changed_tiles,
+                                 "outside_target": [point for point in changed_tiles if point != weed["target"]]})
         elif tool == "mine_reward":
             reward = next(row for row in mine["rewards"] if row["id"] == args["target_id"] and row["state"] == "available")
             assert args["target"] == reward["target"] and args["visit_id"] == visit
@@ -275,7 +284,7 @@ def replay_floor_81():
                 world.state["mining"]["nodes"].append({"id": f"node-{x}-{y}", "item_id": "(O)760",
                                                           "target": tile(81, x, y), "remaining_durability": 4})
             if kind == "w":
-                world.weed(x, y)
+                world.weed(x, y, durability=2)
     world.state["mining"]["transitions"][0]["target"] = tile(81, 17, 14)
     return world
 
@@ -287,8 +296,9 @@ async def test_floor_81_rechecks_original_geometry_after_each_native_sweep(tmp_p
     assert (await host(world, journal, limits).run(GOALS))["status"] == "completed"
     assert world.writes[-1][1] == "mine_transition"
     assert {tool for _, tool, _ in world.writes[:-1]} == {"mine_scythe"}
-    assert len({args["target_id"] for _, _, args in world.writes}) == len(world.writes)
+    assert len({args["operation_id"] for _, _, args in world.writes}) == len(world.writes)
     rows = host(world, journal, limits).records()
+    assert any(row["status"] == "receipt" and row["evidence"]["receipt"]["reason"] == "weed_damaged" for row in rows)
     intents = [row for row in rows if row["status"] == "intent"]
     for prior, later in zip(intents, intents[1:]):
         proof = next(row for row in rows if row["status"] == "observed" and row["operation_id"] == prior["operation_id"])

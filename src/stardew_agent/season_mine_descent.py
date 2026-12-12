@@ -109,6 +109,7 @@ def _choose(
     scythe = _mapping(mining.get("scythe"))
     tool_id, slot, damage = scythe.get("item_id"), _number(scythe.get("slot")), _number(scythe.get("hit_damage"))
     can_clear_weed = ("mine_scythe" in tools and slot is not None and damage
+                      and _number(scythe.get("stamina_per_hit_upper_bound")) == 0
                       and isinstance(tool_id, str) and any(item.item_id == tool_id and item.slot == slot and item.quantity == 1
                                                             for item in inventory.items))
     pickaxe = _pickaxe(state)
@@ -129,10 +130,11 @@ def _choose(
             continue
         weeds.add(point)
         durability = _number(weed.get("remaining_durability"))
-        if (can_clear_weed and durability is not None and durability <= damage
+        if (can_clear_weed and durability is not None
                 and all(isinstance(weed.get(key), str) and weed[key] for key in ("id", "item_id"))):
             action = _target_action("mine_scythe", weed, visit, tool_slot=slot, tool_item_id=tool_id)
-            blockers[point] = (action, Clearance(1.2, 0))
+            swings = max(1, (durability + damage - 1) // damage)
+            blockers[point] = (replace(action, metadata={"expected_swings": swings}), Clearance(1.2 * swings, 0))
 
     def route_for(action: PlannedAction, *, diagnostic_weeds: bool = False):
         target = _point(_mapping(action.arguments.get("target")), location)
@@ -154,7 +156,9 @@ def _choose(
             return None
         if route.clears:
             total_hits = sum(blockers[point][0].arguments.get("max_hits", 0) for point in route.clears if point in blockers)
-            if total_hits > hits_left or len(route.clears) >= budget:
+            total_actions = sum(blockers[point][0].metadata.get("expected_swings", 1) if point in blockers else 1
+                                for point in route.clears)
+            if total_hits > hits_left or total_actions >= budget:
                 return None
         return route
 
