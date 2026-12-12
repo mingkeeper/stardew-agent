@@ -17,9 +17,25 @@ def test_mining_snapshot_retains_floor_visit_and_health():
         "session_id": "load", "seq": 11,
     }
     assert _build_observation(payload).to_dict()["mining"] == payload["mining"]
+    assert "pickaxe" not in _build_observation(payload).to_dict()["mining"]
     assert _build_observation(payload).to_dict()["player"]["health"] == 42
     payload.pop("mining")
     assert "mining" not in _build_observation(payload).to_dict()
+
+
+@pytest.mark.parametrize("pickaxe", [
+    None,
+    {"slot": 2, "item_id": "(T)Pickaxe", "upgrade_level": 0, "hit_damage": 1, "stamina_per_hit_upper_bound": 2},
+    {"slot": 1, "item_id": "(T)Pickaxe", "upgrade_level": 0, "hit_damage": None, "stamina_per_hit_upper_bound": None},
+])
+def test_mining_snapshot_preserves_optional_clearance_evidence(pickaxe):
+    mining = {"floor": 1, "visit_id": "fresh-visit", "pickaxe": pickaxe, "nodes": [{
+        "id": "stone", "item_id": "(O)751", "remaining_durability": 0,
+        "target": {"map_id": "UndergroundMine1", "x": 8, "y": 6},
+    }]}
+    payload = {"player": {"farmer_id": "miner", "map_id": "UndergroundMine1", "x": 7, "y": 6},
+               "mining": mining, "session_id": "load", "seq": 12}
+    assert _build_observation(payload).to_dict()["mining"] == mining
 
 
 def test_all_mining_tools_bind_actions_to_an_observed_visit():
