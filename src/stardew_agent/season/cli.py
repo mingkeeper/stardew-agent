@@ -32,10 +32,12 @@ from ..season_spring_care import decide_spring_crop_day
 from ..season_spring_daily import make_spring_daily_decider
 from .contracts import (
     M1_METRICS, MINE_COAL_METRIC, MINE_COPPER_METRIC, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC,
-    SPRING_5, SPRING_5_HARVEST_METRIC, SPRING_13, SPRING_13_STRAWBERRY_METRIC, SPRING_SHOPPING_SEEDS,
+    SPRING_5, SPRING_5_HARVEST_METRIC, SPRING_13, SPRING_13_STRAWBERRY_METRIC, SPRING_28, SPRING_SHOPPING_SEEDS,
+    STRAWBERRY_QUANTITY_METRIC, STRAWBERRY_ROUNDS_METRIC,
     InferredSeasonPlan, SeasonPlan, date_order, purchased_crops_check, spring5_harvest_check,
 )
 from .fishing_progress import catch_proof, fishing_operation_id
+from .late_spring_host import make_late_spring_day_decider, spring28_inventory
 from .mine_host import make_first_mine_decider
 from .mine_progress import MINE_METRIC, first_mine_evidence
 from .progress import summarize_progress, unsupported_goal_metrics
@@ -52,7 +54,8 @@ def _inference_schema() -> dict[str, Any]:
     schema = InferredSeasonPlan.model_json_schema()
     # 结构化推理使用封闭对象。未指定的种子键由推理返回 null，落盘时省略。
     seeds = sorted(SPRING_SHOPPING_SEEDS)
-    for field in ("shopping", "fishing", "fishing_itinerary", "mining", "spring_daily_until", "spring13_festival"):
+    for field in ("shopping", "fishing", "fishing_itinerary", "mining", "spring_daily_until", "spring13_festival",
+                  "late_spring_until", "summer_seed_reserve_gold"):
         schema["required"].append(field)
         schema["properties"][field].pop("default", None)
     schema["$defs"]["SpringShopping"]["properties"]["targets"] = {
@@ -107,6 +110,9 @@ budget 和 reserve_gold 是非负整数金币，禁止默认取 0。goal_id 指�
 仅在明确春十二日程后参加第一年春十三彩蛋节、按当晚容量买草莓种并返场全部播浇，且给出预算与最低留款时，填 spring13_festival。
 spring13_festival 的 goal_id 引用期限为第一年春十三的独立 {SPRING_13_STRAWBERRY_METRIC} eq true 目标；budget 为正数，reserve_gold 为明示非负数。
 未定资金、仅要求参节或没有明确播浇时填 null，保留对应未识别内容，不推断消费或过夜。
+仅在明确春十三播浇后继续逐日照料到第一年春十四至春二十八某一明确终日时填 late_spring_until。单独收获愿望和计划总截止日期不授权晚春过夜。
+明确要求这批草莓原格收一轮或两轮时用 {STRAWBERRY_ROUNDS_METRIC} gte 1 或 2；若有明确实收数量下限，使用 {STRAWBERRY_QUANTITY_METRIC} gte 正整数。轮数与实收数量分别保留，不推断数量。
+晚春明确到春二十八时，只读盘点已验证收获、箱位及实际余额。summer_seed_reserve_gold 仅填写原文明示的夏种留款金额，否则填 null。春末盘点不授权跨季。
 仅要求达到背包库存、只提到播种或只提到浇水时，不使用该指标。保留目标原有期限；不能推断需要续跑到春 5。
 种子、数量含糊或预算、保留金、期限任一未定时，shopping 填 null，并在 unrecognized 保留对应原文片段和未定项。
 只在攻略明确指定第一年春 2 至春 5 的某天去山湖，并说明要钓到多少条鱼时，建立独立 {MOUNTAIN_FISH_METRIC} gte 正整数目标。
@@ -221,6 +227,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         plan = SeasonPlan.model_validate(existing[0]["evidence"]["goals"])
     spring5 = any(spring5_harvest_check(check) for goal in plan.goals for check in goal.success)
     daily_until = plan.spring_daily_until
+    late_until = plan.late_spring_until
+    closeout = None
     purchased_crops = plan.shopping is not None and any(
         purchased_crops_check(check) for goal in plan.goals for check in goal.success
     )
@@ -317,6 +325,17 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         schedule = {f"Spring {day}, Year 1": decide_spring_crop_day for day in range(6, date_order(daily_until)[2] + 1)}
         if plan.spring13_festival is not None:
             schedule[SPRING_13], loop.call_tool = make_spring13_host(loop.call_tool, plan.spring13_festival, args.run_id)
+        if late_until:
+            late_care = make_late_spring_day_decider()
+
+            async def late_day(state, plan, records, read):
+                nonlocal closeout
+                action = await late_care(state, plan, records, read)
+                if action is None and state["game_date"] == SPRING_28:
+                    closeout = await spring28_inventory(plan, records, read, run_id=args.run_id)
+                return action
+
+            schedule.update({f"Spring {day}, Year 1": late_day for day in range(14, date_order(late_until)[2] + 1)})
         loop.decide = make_spring_daily_decider(loop.decide, schedule=schedule, story_pending=story_pending)
     owner = _control_owner(journal, args.run_id, fresh=fresh) if mode == "live" else None
     if mode == "live" and owner is None:
@@ -340,6 +359,14 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                     while (reason := execution.get("reason")) in rechecks:
                         rechecks.remove(reason)
                         execution = await loop.run(plan, resume_control=args.resume_control)
+                    if (closeout is None and late_until == SPRING_28 and execution["status"] == "completed"
+                            and execution["game_date"] == SPRING_28):
+                        try:
+                            closeout = await spring28_inventory(plan, loop.records(), loop._read, run_id=args.run_id)
+                        except SeasonPaused as error:
+                            execution = {**execution, "status": "paused", "reason": str(error)}
+                        except TRANSPORT_ERRORS:
+                            execution = {**execution, "status": "paused", "reason": "disconnected"}
 
     records = loop.records()
     first = records[0] if records else {}
@@ -350,7 +377,9 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         game_date=execution["game_date"],
     )
     if execution["status"] == "completed":
-        if plan.spring13_festival is not None and (execution["game_date"] != SPRING_13
+        if late_until and (execution["game_date"] != late_until or progress["late_spring"]["status"] != "completed"):
+            execution = {**execution, "status": "paused", "reason": "late_spring_completion_unverified", "operation_id": None}
+        elif plan.spring13_festival is not None and (not late_until and execution["game_date"] != SPRING_13
                 or progress["spring13_festival"]["status"] != "completed"):
             execution = {**execution, "status": "paused", "reason": "spring13_completion_unverified", "operation_id": None}
         elif plan.spring13_festival is None and daily_until and date_order(execution["game_date"]) != date_order(daily_until):
@@ -377,7 +406,9 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     scope = "m1_willy" if any(willy_check(check) for goal in plan.goals for check in goal.success) else "m1"
     if plan.shopping is not None:
         scope += "_shopping"
-    if plan.spring13_festival is not None:
+    if late_until:
+        scope = "late_spring"
+    elif plan.spring13_festival is not None:
         scope = "spring13_festival"
     elif daily_until:
         scope = "spring_daily"
@@ -395,11 +426,14 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         scope = "m2_farm"
     elif purchased_crops:
         scope += "_planting"
-    return {
+    result = {
         "execution": {**execution, "scope": scope},
         "season_completion": "not_evaluated",
         "progress": progress,
     }
+    if closeout is not None:
+        result["spring_closeout"] = closeout
+    return result
 
 
 def main(argv: Sequence[str] | None = None) -> int:

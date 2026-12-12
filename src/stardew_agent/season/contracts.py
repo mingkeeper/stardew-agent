@@ -13,7 +13,10 @@ MOUNTAIN_FISH_METRIC = "mountain_lake_fish_caught"
 SPRING_5 = "Spring 5, Year 1"
 SPRING_12 = "Spring 12, Year 1"
 SPRING_13 = "Spring 13, Year 1"
+SPRING_28 = "Spring 28, Year 1"
 SPRING_13_STRAWBERRY_METRIC = "spring13_strawberries_planted_and_watered"
+STRAWBERRY_ROUNDS_METRIC = "strawberry_harvest_rounds"
+STRAWBERRY_QUANTITY_METRIC = "strawberry_harvest_quantity"
 PURCHASED_CROPS_METRIC = "purchased_spring_crops_planted_and_watered"
 SPRING_5_HARVEST_METRIC = "spring_5_original_parsnips_harvested"
 MINE_METRIC = "mine_first_floor_entered"
@@ -176,6 +179,8 @@ class InferredSeasonPlan(BaseModel):
     mining: MiningOuting | None = None
     spring_daily_until: str | None = None
     spring13_festival: Spring13Festival | None = None
+    late_spring_until: str | None = None
+    summer_seed_reserve_gold: Annotated[int, Field(ge=0)] | None = None
 
     @property
     def mining_targets(self) -> dict[str, int]:
@@ -215,6 +220,10 @@ class InferredSeasonPlan(BaseModel):
             document.pop("spring_daily_until", None)
         if self.spring13_festival is None:
             document.pop("spring13_festival", None)
+        if self.late_spring_until is None:
+            document.pop("late_spring_until", None)
+        if self.summer_seed_reserve_gold is None:
+            document.pop("summer_seed_reserve_gold", None)
         return document
 
     @model_validator(mode="after")
@@ -244,6 +253,13 @@ class InferredSeasonPlan(BaseModel):
                     or goal.success[0].metric != SPRING_13_STRAWBERRY_METRIC or goal.success[0].operator != "eq"
                     or goal.success[0].value is not True):
                 raise ValueError("春十三节日须明确春十二日程、春十三独立播浇目标及资金界限")
+        if self.late_spring_until is not None:
+            through = date_order(self.late_spring_until)
+            if (self.spring13_festival is None or not (1, 0, 14) <= through <= (1, 0, 28)
+                    or end and through > end):
+                raise ValueError("晚春日程需要同运行的明确彩蛋节计划及第一年春十四至春二十八内的明确终日")
+        if self.summer_seed_reserve_gold is not None and self.late_spring_until != SPRING_28:
+            raise ValueError("夏种留款盘点需要明确安排至春二十八")
         deadline = self.shopping_deadline
         if self.shopping is not None and (deadline is None or date_order(deadline)[1] != _SEASONS.index("Spring")):
             raise ValueError("采购目标须引用具有明确春季期限的目标 ID")
