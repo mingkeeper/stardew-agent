@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from stardew_agent.season import cli
 from stardew_agent.season.contracts import SeasonPlan
 from stardew_agent.season.progress import summarize_progress
 
@@ -197,3 +198,70 @@ def test_progress_labels_record_sources_without_making_acceptance_claims(plan_da
     assert progress["achieved"] == 1
     assert progress["evidence_mode"] == mode
     assert progress["live_acceptance"] == "not_evaluated"
+
+
+def test_legacy_plan_keeps_its_journal_representation(plan_data):
+    plan = SeasonPlan.model_validate(plan_data)
+    assert plan.shopping is None
+    assert plan.model_dump(mode="json") == plan_data
+    assert json.loads(plan.model_dump_json()) == plan_data
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("targets", {}), ("targets", {"(O)745": 2}), ("targets", {"(O)475": True}),
+    ("targets", {"(O)475": 0}), ("budget", -1), ("reserve_gold", 0.5), ("goal_id", "unknown"),
+])
+def test_shopping_rejects_unsafe_or_unbound_parameters(plan_data, field, value):
+    plan_data["shopping"] = {
+        "targets": {"(O)475": 2}, "budget": 180, "reserve_gold": 100,
+        "goal_id": plan_data["goals"][0]["id"], field: value,
+    }
+    with pytest.raises(ValueError):
+        SeasonPlan.model_validate(plan_data)
+
+
+def test_shopping_inherits_a_required_spring_deadline(plan_data):
+    goal = plan_data["goals"][0]
+    plan_data["end_date"] = None
+    plan_data["shopping"] = {"targets": {"(O)475": 1}, "budget": 200, "reserve_gold": 0, "goal_id": goal["id"]}
+    assert SeasonPlan.model_validate(plan_data).shopping_deadline == goal["deadline"]
+    for deadline in (None, "Summer 2, Year 1"):
+        goal["deadline"] = deadline
+        with pytest.raises(ValueError, match="明确春季期限"):
+            SeasonPlan.model_validate(plan_data)
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_plan_entrypoint_preserves_uncertainty_or_emits_typed_shopping(tmp_path, monkeypatch, capsys, explicit, plan_data):
+    raw = ("春 2 把背包马铃薯种子补到 2 颗，预算 180 金，至少保留 100 金。\n" if explicit
+           else "春 2 买些马铃薯种子，预算 180 金，至少保留 100 金。\n")
+    source = tmp_path / "strategy.txt"
+    source.write_text(raw, encoding="utf-8")
+    goal = {**plan_data["goals"][0], "id": "buy_potato", "deadline": "Spring 2, Year 1", "success": [
+        {"metric": "unsupported_potato_seed_stock", "operator": "gte", "value": 2},
+    ]}
+    inferred = {key: value for key, value in plan_data.items() if key != "source_text"}
+    inferred["goals"] = [goal]
+    inferred["unrecognized"] = [] if explicit else ["买些马铃薯种子（数量未定）"]
+    inferred["shopping"] = ({"targets": {"(O)473": None, "(O)474": None, "(O)475": 2},
+                             "budget": 180, "reserve_gold": 100, "goal_id": "buy_potato"} if explicit else None)
+
+    def fake_model(command, **kwargs):
+        schema = json.loads(Path(command[command.index("--output-schema") + 1]).read_text())
+        assert "shopping" in schema["required"]
+        targets = schema["$defs"]["SpringShopping"]["properties"]["targets"]
+        assert targets["additionalProperties"] is False
+        assert set(targets["required"]) == {"(O)473", "(O)474", "(O)475"}
+        assert "数量含糊" in kwargs["input"]
+        Path(command[command.index("-o") + 1]).write_text(json.dumps(inferred), encoding="utf-8")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_model)
+    assert cli.main(["plan", str(source)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["source_text"] == raw
+    if explicit:
+        assert result["shopping"] == {**inferred["shopping"], "targets": {"(O)475": 2}}
+        assert SeasonPlan.model_validate(result).shopping_deadline == "Spring 2, Year 1"
+    else:
+        assert "shopping" not in result
+        assert result["unrecognized"] == inferred["unrecognized"]
