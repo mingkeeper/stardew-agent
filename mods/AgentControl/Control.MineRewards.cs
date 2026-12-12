@@ -23,6 +23,7 @@ internal sealed partial class Control
         internal int DirectPickup { get; set; }
         internal long CollectAfter { get; set; }
         internal bool Invoked { get; set; }
+        internal bool PromptContinued { get; set; }
         internal string? Special { get; } = item is SpecialItem { which.Value: SpecialItem.skullKey } && mine.mineLevel == 120 ? "skull_key"
             : item.QualifiedItemId == "(O)434" && mine.mineLevel == 100 ? "stardrop" : null;
 
@@ -36,6 +37,9 @@ internal sealed partial class Control
             "stardrop" => !FruitBefore && farmer.mailReceived.Contains("CF_Mines") && farmer.maxStamina.Value > StaminaBefore,
             _ => false,
         };
+
+        internal bool NeedsPickupPrompt => target.Chest is not null && Special is null;
+        internal DialogueBox? PickupPrompt() => MineRewards.RewardDialogue(item, player, visit, Expected);
 
         internal int Quantity(GameLocation location, Farmer farmer)
         {
@@ -80,7 +84,12 @@ internal sealed partial class Control
         {
             bool consumed = claim.State(mine, player) == "consumed";
             if (consumed && (claim.Quantity(mine, player) == claim.Expected || claim.NativeReward(player)))
-                Finish(job, "succeeded", "mine_reward_collected");
+            {
+                if (claim.NeedsPickupPrompt)
+                    CompleteChestReward(job, claim, player);
+                else
+                    Finish(job, "succeeded", "mine_reward_collected");
+            }
             else if (Game1.activeClickableMenu is ItemGrabMenu)
                 Finish(job, "unknown", "mine_reward_menu_open");
             else if (consumed && claim.Drops.Count > 0 && Game1.activeClickableMenu is null
@@ -158,6 +167,33 @@ internal sealed partial class Control
             }
             reward.CollectAfter = Environment.TickCount64 + 1000;
         }
+    }
+
+    private void CompleteChestReward(Job job, RewardClaim claim, Farmer player)
+    {
+        if (job.Request.Epoch != Epoch || Game1.eventUp || Game1.CurrentEvent is not null
+            || Game1.currentMinigame is not null || Game1.afterDialogues is not null || player.controller is not null
+            || Game1.currentObjectDialogue is { Count: > 0 })
+        {
+            Finish(job, "unknown", "mine_reward_prompt_unverified");
+            return;
+        }
+        var prompt = claim.PickupPrompt();
+        if (Game1.activeClickableMenu is not { } menu)
+        {
+            if (prompt is not null && player.CanMove && !player.UsingTool && !Game1.dialogueUp)
+                Finish(job, "succeeded", "mine_reward_collected");
+            return;
+        }
+        if (!ReferenceEquals(menu, prompt) || prompt is not { isQuestion: false, characterDialogue: null }
+            || (!claim.PromptContinued && prompt.dialogues?.Count != 1)
+            || prompt.responses is { Length: > 0 })
+        {
+            Finish(job, "unknown", "mine_reward_prompt_unverified");
+            return;
+        }
+        if (!claim.PromptContinued && Menus.Read() is { closable: true, options: [{ id: "continue", available: true }] })
+            claim.PromptContinued = Menus.Choose("continue");
     }
 
     private void ApproachCoalDrop(Job job, RewardClaim claim, MineShaft mine, Farmer player)

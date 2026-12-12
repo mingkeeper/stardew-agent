@@ -3,6 +3,7 @@ using HarmonyLib;
 using Microsoft.Xna.Framework;
 using StardewValley;
 using StardewValley.Locations;
+using StardewValley.Menus;
 using StardewValley.Objects;
 using xTile.Layers;
 
@@ -15,13 +16,39 @@ internal static class MineRewards
     private static string? visit;
     private static readonly Dictionary<string, Target> observedChests = new();
     private static readonly ConditionalWeakTable<Chest, ChestPickup> pickups = new();
+    private static readonly ConditionalWeakTable<Item, PickupPrompt> prompts = new();
 
     private sealed record ChestPickup(Item Item, string Visit, long FarmerId, int Before, int Quantity = 0);
+    private sealed record PickupPrompt(long FarmerId, string Visit, int Quantity, DialogueBox Dialogue);
 
     internal static void Install(Harmony harmony)
-        => harmony.Patch(AccessTools.DeclaredMethod(typeof(Chest), nameof(Chest.dumpContents)),
+    {
+        harmony.Patch(AccessTools.DeclaredMethod(typeof(Chest), nameof(Chest.dumpContents)),
             prefix: new HarmonyMethod(typeof(MineRewards), nameof(BeforeDump)),
             postfix: new HarmonyMethod(typeof(MineRewards), nameof(AfterDump)));
+        harmony.Patch(AccessTools.DeclaredMethod(typeof(Farmer), nameof(Farmer.showReceiveNewItemMessage)),
+            prefix: new HarmonyMethod(typeof(MineRewards), nameof(BeforePickupPrompt)),
+            postfix: new HarmonyMethod(typeof(MineRewards), nameof(AfterPickupPrompt)));
+    }
+
+    private static void BeforePickupPrompt(Farmer __0, Item __1, out MineShaft? __state)
+        => __state = ReferenceEquals(__0, Game1.player) && ReferenceEquals(__1, __0.mostRecentlyGrabbedItem)
+            && Game1.activeClickableMenu is null && !Game1.eventUp && Game1.CurrentEvent is null
+            && Game1.currentLocation is MineShaft mine && MineWorld.Floor(mine) is > 0 ? mine : null;
+
+    private static void AfterPickupPrompt(Farmer __0, Item __1, int __2, MineShaft? __state)
+    {
+        // This native callback creates the actual menu after the item hold-up animation.
+        if (__state is not { } mine || !ReferenceEquals(mine, Game1.currentLocation)
+            || Game1.activeClickableMenu is not DialogueBox dialogue)
+            return;
+        prompts.Remove(__1);
+        prompts.Add(__1, new PickupPrompt(__0.UniqueMultiplayerID, MineWorld.Visit(mine)!, __2, dialogue));
+    }
+
+    internal static DialogueBox? RewardDialogue(Item item, Farmer player, string visitId, int quantity)
+        => prompts.TryGetValue(item, out var prompt) && prompt.FarmerId == player.UniqueMultiplayerID
+            && prompt.Visit == visitId && prompt.Quantity == quantity ? prompt.Dialogue : null;
 
     private static void BeforeDump(Chest __instance, out ChestPickup? __state)
     {
