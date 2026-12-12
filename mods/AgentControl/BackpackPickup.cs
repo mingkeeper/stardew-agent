@@ -231,23 +231,27 @@ internal sealed class BackpackPickup(Farmer farmer, GameLocation location, JObje
         return Ordinary(result) ? result : null;
     }
 
-    internal sealed record DropObservation(Guid DropId, Point Tile, string ItemId, int Quality, int Quantity, int ChunkCount)
+    internal sealed record DropObservation(Guid DropId, Point Tile, string ItemId, int Quality, int Quantity, int ChunkCount,
+        WoodProvenance.Source? Source)
     {
         internal object Snapshot(GameLocation location) => new
         {
             id = DropId.ToString("N"), target = Navigation.Reference(location.NameOrUniqueName, Tile),
             mine_level = (location as MineShaft)?.mineLevel, item_id = ItemId, quality = Quality, quantity = Quantity,
-            chunk_count = ChunkCount,
+            chunk_count = ChunkCount, source_operation_id = Source?.OperationId,
+            source_target = Source?.Target, origin = Source?.Origin,
         };
     }
 
-    internal static IEnumerable<object> Observe(GameLocation location, Point origin)
-        => ObserveDrops(location, origin.ToVector2(), includeResourceBatches: true).Select(drop => drop.Snapshot(location));
+    internal static IEnumerable<object> Observe(GameLocation location, Point origin, bool includeWoodSource)
+        => ObserveDrops(location, origin.ToVector2(), includeResourceBatches: true, includeWoodSource)
+            .Select(drop => drop.Snapshot(location));
 
     internal static IEnumerable<DropObservation> ObserveDrops(GameLocation location, Farmer player)
         => ObserveDrops(location, player.StandingPixel.ToVector2(), includeResourceBatches: false);
 
-    private static IEnumerable<DropObservation> ObserveDrops(GameLocation location, Vector2 origin, bool includeResourceBatches)
+    private static IEnumerable<DropObservation> ObserveDrops(GameLocation location, Vector2 origin, bool includeResourceBatches,
+        bool includeWoodSource = false)
     {
         foreach (var drop in location.debris)
         {
@@ -274,7 +278,7 @@ internal sealed class BackpackPickup(Farmer farmer, GameLocation location, JObje
 
             var tile = (position / 64).ToPoint();
             yield return new DropObservation(location.debris.GuidOf(drop), tile, item.QualifiedItemId, item.Quality,
-                chunks == 1 ? item.Stack : chunks, chunks);
+                chunks == 1 ? item.Stack : chunks, chunks, includeWoodSource ? WoodProvenance.FindSource(location, drop) : null);
         }
     }
 }

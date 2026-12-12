@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
+using StardewModdingAPI;
 using StardewValley;
 using StardewValley.Locations;
 using StardewValley.Monsters;
@@ -27,6 +28,8 @@ internal static class MineWorld
     internal sealed record Pickup(string ItemId, int Quality, int Quantity);
     private sealed record PickupCheck(string ItemId, int Quality, int Expected, int Before);
 
+    private sealed record CollectionCheck(PickupCheck? Mine, WoodProvenance.Pickup? Wood, int WoodBefore);
+
     internal static void Install(string modId)
     {
         new Harmony(modId).Patch(AccessTools.DeclaredMethod(typeof(Debris), nameof(Debris.collect)),
@@ -37,17 +40,28 @@ internal static class MineWorld
     private static int Count(Farmer farmer, string id, int quality)
         => farmer.Items.Where(item => item?.QualifiedItemId == id && item.Quality == quality).Sum(item => item.Stack);
 
-    private static void BeforePickup(Debris __instance, Farmer __0, out PickupCheck? __state)
+    private static void BeforePickup(Debris __instance, Farmer __0, Chunk? __1, out CollectionCheck? __state)
     {
-        __state = __0 == Game1.player && __0.currentLocation is { } location && Floor(location) is > 0 && __instance.Chunks.Count == 1
+        __state = null;
+        if (__0 != Game1.player || __0.currentLocation is not { } location)
+            return;
+
+        var mine = Floor(location) is > 0 && __instance.Chunks.Count == 1
             && BackpackPickup.Identify(__instance) is { } item
             ? new PickupCheck(item.QualifiedItemId, item.Quality, item.Stack, Count(__0, item.QualifiedItemId, item.Quality))
             : null;
+        var wood = Context.IsMultiplayer ? null : WoodProvenance.InspectPickup(location, __instance, __1);
+        if (mine is not null || wood is not null)
+            __state = new CollectionCheck(mine, wood, wood is null ? 0 : Count(__0, WoodProvenance.WoodId, wood.Quality));
     }
 
-    private static void AfterPickup(Debris __instance, Farmer __0, bool __result, PickupCheck? __state)
+    private static void AfterPickup(Debris __instance, Farmer __0, bool __result, CollectionCheck? __state)
     {
-        if (__result && __state is { } check && Count(__0, check.ItemId, check.Quality) - check.Before == check.Expected)
+        if (__result && __state?.Wood is { } wood)
+            WoodProvenance.RecordPickup(wood, __0.Name, __result,
+                Count(__0, WoodProvenance.WoodId, wood.Quality) - __state.WoodBefore);
+
+        if (__result && __state?.Mine is { } check && Count(__0, check.ItemId, check.Quality) - check.Before == check.Expected)
         {
             pickups.Remove(__instance);
             pickups.Add(__instance, new Pickup(check.ItemId, check.Quality, check.Expected));

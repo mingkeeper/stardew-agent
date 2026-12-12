@@ -406,6 +406,7 @@ def _build_observation(payload: Mapping[str, Any]) -> Observation:
         fishing=payload["fishing"] if isinstance(payload.get("fishing"), dict) else None,
         storage=payload["storage"] if isinstance(payload.get("storage"), dict) else None,
         pickups=tuple(payload["pickups"]) if isinstance(payload.get("pickups"), list) else None,
+        wood_pickups=payload["wood_pickups"] if isinstance(payload.get("wood_pickups"), dict) else None,
         special=payload["special"] if isinstance(payload.get("special"), dict) else None,
         mining=payload["mining"] if isinstance(payload.get("mining"), dict) else None,
         social=payload["social"] if isinstance(payload.get("social"), dict) else None,
