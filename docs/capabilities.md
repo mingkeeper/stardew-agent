@@ -9,6 +9,7 @@
 | `doctor`、`observe` | 同帧背包与农田，三格半径外定点读取 | 实机通过 |
 | `move_to(target)` | 同图多格到达、受阻、越界、单写入者、控制过期 | 实机通过 |
 | `stop` | 停止在途动作与旧代次拒绝 | 实机通过 |
+| `exit_to_title` | 专用隔离档的原版返回标题流程、同号回执、旧会话失效 | 离线通过，[隔离实机待验](validation/exit-to-title.md) |
 | `farm_till(target)` | 基础锄头单格，读回耕地标志 | 实机通过 |
 | `farm_plant(target, seed_id)` | 春季防风草，作物 ID 与种子总数变化，重复请求使用已有回执 | 实机通过 |
 | `farm_water(target)` | 基础壶单位耗水与目标格湿润 | 实机通过 |

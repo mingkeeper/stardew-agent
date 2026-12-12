@@ -47,6 +47,7 @@ $serverPath = (Resolve-Path '.venv/Scripts/stardew-mcp.exe').Path
 | `menu_choose` | `menu_id`、`option_id` | 选择当前对话页中可用的选项，返回新页或关闭结果。 |
 | `menu_close` | `menu_id` | 在游戏允许时关闭该菜单。 |
 | `stop` | 写操作公共参数 | 停止本客户端的在途操作并更新控制代次。 |
+| `exit_to_title` | 写操作公共参数、存档和农夫标识、地图、`confirm_discard_unsaved: true` | 在显式启用的隔离单人档丢弃未保存进度并回到标题。[配置与回执](docs/validation/exit-to-title.md) |
 | `farm_till` | `target` | 用基础锄头锄一格并读回耕地标志。 |
 | `farm_plant` | `target`、`seed_id: "(O)472"` | 春季播一颗防风草种子，核对作物与种子总数。 |
 | `farm_water` | `target` | 用基础水壶浇一格，读回湿润状态与水量。 |
