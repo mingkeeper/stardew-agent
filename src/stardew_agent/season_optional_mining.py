@@ -3,7 +3,7 @@
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from math import isfinite
-from re import split
+from re import fullmatch, split
 
 from .host_economy import _mapping, _newer, _number, _rows
 from .season.contracts import SeasonPlan, date_order
@@ -30,6 +30,22 @@ class OptionalMineWindow:
     max_hits: int
     return_by: int
     stamina_reserve: int
+    source_clause: str
+
+
+def _check_source_binding(plan: SeasonPlan, window: OptionalMineWindow) -> None:
+    # An exact, standalone permission is supported. Other mining clauses or raw
+    # goals require a source-to-goal mapping that the current plan cannot prove.
+    mining_clauses = [clause.strip() for clause in split(r"[。；;！？\n]", plan.source_text)
+                      if any(character in clause for character in "矿铜煤")]
+    raw_goals = [goal.id for goal in plan.goals
+                 if any(check.metric in OPTIONAL_MINE_METRICS for check in goal.success)]
+    if raw_goals != [window.goal_id] or mining_clauses != [window.source_clause]:
+        raise ValueError("可选采矿目标须唯一绑定原文中的完整采矿条款")
+    permission = fullmatch(r"(?:春(?P<day>[1-9][0-9]?)[：:]?\s*)?有条件时下矿[收采]铜和煤", window.source_clause)
+    if (permission is None or permission["day"] is not None
+            and date_order(window.game_date)[1:] != (0, int(permission["day"]))):
+        raise ValueError("可选采矿目标须唯一绑定原文中完整且明确允许的采矿条款")
 
 
 def _approach_steps(location: str) -> int | None:
@@ -73,8 +89,8 @@ def make_optional_mine_policy(
     """Return decision, fenced tools, and window report for the same SeasonLoop log.
 
     The host explicitly selects a source goal and a single date/window after reserving
-    time for prior obligations and travel beyond the mine lobby. The unquantified
-    objective remains optional and no scalar goal metrics are emitted.
+    time for prior obligations and travel beyond the mine lobby. Its source_clause
+    quotes the whole permission from the original plan. No goal metrics are emitted.
     """
     date = date_order(window.game_date)
     opens, closes, returns = map(_clock_minutes, (window.opens_at, window.closes_at, window.return_by))
@@ -88,11 +104,7 @@ def make_optional_mine_policy(
             or plan.start_date and date < date_order(plan.start_date)
             or any(date > date_order(limit) for limit in (goal.deadline, plan.end_date) if limit)):
         raise ValueError("可选采矿需要明确的原目标、日期、当日时窗、返厅截止和预算")
-    # The legacy metric was also used for unquantified goals without explicit optional wording.
-    if not any("铜" in clause and "煤" in clause
-               and any(phrase in clause for phrase in ("有条件", "如果条件允许", "可选", "酌情"))
-               for clause in split(r"[。；;！？\n]", plan.source_text)):
-        raise ValueError("原文未明确授权可选采矿")
+    _check_source_binding(plan, window)
 
     binding = asdict(window)
     goal_document = plan.model_dump(mode="json")

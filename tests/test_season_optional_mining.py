@@ -1,6 +1,7 @@
 """Isolate the original optional goal and exercise a bounded outing on SeasonLoop."""
 
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -20,9 +21,11 @@ DAY = DATES[5]
 GOAL = {**PLAN["goals"][1], "id": "conditional_mine", "success": [
     {"metric": "unsupported_conditional_copper_coal", "operator": "eq", "value": True},
 ]}
-RAW = {**PLAN, "source_text": "春5有条件时下矿收铜和煤。", "goals": [GOAL]}
+ORIGINAL_GUIDE = (Path(__file__).parent / "fixtures" / "spring5_original_guide.txt").read_text(encoding="utf-8")
+SOURCE_CLAUSE = "有条件时下矿收铜和煤"
+RAW = {**PLAN, "source_text": ORIGINAL_GUIDE, "goals": [GOAL]}
 OPTIONAL = SeasonPlan.model_validate(RAW)
-WINDOW = OptionalMineWindow("conditional_mine", DAY, 830, 1310, 3, 1300, 10)
+WINDOW = OptionalMineWindow("conditional_mine", DAY, 830, 1310, 3, 1300, 10, source_clause=SOURCE_CLAUSE)
 TOOL = "(T)Pickaxe"
 
 
@@ -206,3 +209,48 @@ async def test_safety_gaps_never_release_the_window_as_a_completed_attempt(tmp_p
         assert progress["collected"] == {COPPER: 0, COAL: 0} and steps(mine) == [1]
     else:
         assert progress["returned_to_lobby"] and progress["collected"] == {COPPER: 2, COAL: 1}
+
+
+@pytest.mark.parametrize(("source", "extra", "goal_id", "clause"), [
+    ("即使有条件也不要下矿采铜和煤。", [], "conditional_mine", "即使有条件也不要下矿采铜和煤"),
+    ("有条件就钓鱼，铜和煤必须采到。", [], "conditional_mine", "有条件就钓鱼，铜和煤必须采到"),
+    ("有条件时下矿收铜和煤。春6铜和煤必须采到。", [
+        {**GOAL, "id": "required_mine", "deadline": DATES[6]},
+    ], "required_mine", SOURCE_CLAUSE),
+    ("有条件时下矿收铜和煤。", [{**GOAL, "id": "other_raw_mine"}], "other_raw_mine", SOURCE_CLAUSE),
+    ("有条件时下矿收铜和煤。不要下矿。", [], "conditional_mine", SOURCE_CLAUSE),
+    (ORIGINAL_GUIDE, [], "conditional_mine", "有条件时下矿采铜和煤"),
+    ("春6：有条件时下矿收铜和煤。", [], "conditional_mine", "春6：有条件时下矿收铜和煤"),
+])
+async def test_ambiguous_or_negative_source_cannot_authorize_an_outing(tmp_path, source, extra, goal_id, clause):
+    mine = OptionalMine()
+    plan = SeasonPlan.model_validate({**RAW, "source_text": source, "goals": [GOAL, *extra]})
+    with pytest.raises(ValueError, match="原文"):
+        decide, call, _ = make_optional_mine_policy(
+            mine.call, plan, run_id="optional", window=replace(WINDOW, goal_id=goal_id, source_clause=clause),
+        )
+        loop = SeasonLoop(call, tmp_path / "wrong-binding.sqlite", run_id="optional", decide=decide, observe_interval=0)
+        await loop.run(plan)
+    assert mine.actions == []
+
+
+async def test_original_clause_is_bound_to_goal_in_window_report_and_action_journal(tmp_path):
+    mine = OptionalMine()
+    loop, report = host(mine, tmp_path / "bound.sqlite")
+    result = report(await loop.run(OPTIONAL), loop.records())
+    assert result["status"] == "collected" and result["window"]["source_clause"] == SOURCE_CLAUSE
+    intents = [row for row in loop.records() if row["status"] == "intent"]
+    assert intents and all(row["goal_id"] == WINDOW.goal_id
+                           and row["metadata"]["optional_mine_window"]["source_clause"] == SOURCE_CLAUSE
+                           for row in intents)
+
+
+async def test_standalone_permission_with_matching_day_remains_authorized(tmp_path):
+    mine = OptionalMine()
+    clause = "春5有条件时下矿收铜和煤"
+    plan = SeasonPlan.model_validate({**RAW, "source_text": clause + "。"})
+    decide, call, report = make_optional_mine_policy(
+        mine.call, plan, run_id="optional", window=replace(WINDOW, source_clause=clause),
+    )
+    loop = SeasonLoop(call, tmp_path / "same-day.sqlite", run_id="optional", decide=decide, observe_interval=0)
+    assert report(await loop.run(plan), loop.records())["status"] == "collected"
