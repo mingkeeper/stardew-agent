@@ -120,11 +120,17 @@ async def test_unknown_purchase_with_only_debit_stays_paused(tmp_path, fault, re
     assert len(world.lookups) == lookups
 
 @pytest.mark.anyio
-async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path):
+@pytest.mark.parametrize(("natural_pickup", "wrong_water_row"), [
+    pytest.param(False, False, id="delayed-pickup"),
+    pytest.param(True, False, id="natural-pickup-before-dispatch"),
+    pytest.param(True, True, id="same-column-watering-does-not-verify"),
+])
+async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natural_pickup, wrong_water_row):
     from mcp.types import CallToolResult
 
     from stardew_agent.season.contracts import SeasonPlan
     from stardew_agent.season.progress import summarize_progress
+    from stardew_agent.season_m1 import decide_m1
 
     day1, day2 = "Spring 1, Year 1", "Spring 2, Year 1"
     plan = SeasonPlan.model_validate({
@@ -158,6 +164,8 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path):
     obstacle.update(kind="obstacle", walkable=False, tillable=True, obstacle="stone")
     tree = {**farm_tiles[0], "x": 18, "walkable": False, "tillable": False, "obstacle": "tree"}
     farm_tiles.append(tree)
+    other_row = {**farm_tiles[1], "y": 3, "walkable": False, "tillable": False,
+                 "has_hoe_dirt": True, "watered": False}
     water_sources = [{**farm_tiles[0], "x": x, "y": y, "water_source": True, "tillable": False}
                      for x, y in [(0, 0), (3, 0), (0, 3), (12, 12)]]
     water_queries = []
@@ -167,11 +175,21 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path):
     claimed = False
     gift_animation = 0
     wood_in_flight = 0
+    natural_pickup_pending = False
     noticed_occupied = False
     placement_attempts = 0
     waking = True
+    wood = "(O)388"
+    transfer_item = "(O)92" if natural_pickup else wood
+    craft_balance = 50 if natural_pickup else 52
     drop = {"id": "drop", "target": {"map_id": "Farm", "x": 18, "y": 2},
-            "item_id": "(O)388", "quantity": 52, "quality": 0}
+            "item_id": wood, "quantity": 38 if natural_pickup else 52, "quality": 0}
+    if natural_pickup:
+        drop["chunk_count"] = 38
+    stale_drop = {**drop, "id": "natural-single", "target": {**drop["target"], "x": 19},
+                  "quantity": 1, "chunk_count": 1}
+    remainder = {**drop, "id": "remaining-batch", "target": {**drop["target"], "x": 20},
+                 "quantity": 11, "chunk_count": 11}
 
     def enter(position):
         state.update(map_id=position["map_id"], tiles=farm_tiles if position["map_id"] == "Farm" else [
@@ -194,11 +212,26 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path):
         if count:
             items.append({"item_id": item_id, "name": item_id, "quantity": count, "slot": slot, "quality": 0})
 
+    def wood_count(snapshot):
+        return sum(item["quantity"] for item in snapshot["inventory"]["items"] if item["item_id"] == wood)
+
+    def find_tile(tiles, target):
+        return next(tile for tile in tiles if all(tile[key] == target[key] for key in ("map_id", "x", "y")))
+
+    async def decide(snapshot, goals, records, read):
+        nonlocal natural_pickup_pending
+        action = await decide_m1(snapshot, goals, records, read)
+        if action and action.metadata.get("wood_drop_id") == stale_drop["id"]:
+            assert wood_count(snapshot) == 38
+            natural_pickup_pending = True
+        return action
+
     enter(bed)
     state["player"]["watering_can_water"] = 5
 
     async def call(tool, args):
         nonlocal claimed, chest_target, gift_animation, wood_in_flight, noticed_occupied, placement_attempts, waking
+        nonlocal natural_pickup_pending
         if tool == "observe":
             if gift_animation:
                 gift_animation -= 1
@@ -209,8 +242,15 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path):
             if wood_in_flight:
                 wood_in_flight -= 1
                 if not wood_in_flight:
-                    inventory("(O)388", 52)
-                    state["pickups"] = []
+                    inventory(wood, drop["quantity"])
+                    state["pickups"] = [stale_drop, remainder] if natural_pickup else []
+                    if natural_pickup:
+                        inventory(transfer_item, 2, slot=3)
+            if natural_pickup_pending:
+                # Replay the observed 38 -> 39 transition at preflight, without a write or live data.
+                natural_pickup_pending = False
+                inventory(wood, 39)
+                state["pickups"] = [remainder]
             payload = await world.call(tool, args)
             sample = payload["observation"]
             targets = args.get("targets", [])
@@ -251,7 +291,7 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path):
         elif tool in {"menu_choose", "menu_close", "farm_settle"}:
             state.update(menu=None, menu_state=None)
         elif tool in {"farm_till", "farm_plant", "farm_water"}:
-            tile = next(tile for tile in farm_tiles if tile["x"] == target["x"])
+            tile = find_tile(farm_tiles, target)
             if tool == "farm_till":
                 assert tile is not obstacle
                 if tile["x"] == 5 and not noticed_occupied:
@@ -266,7 +306,8 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path):
             else:
                 assert state["player"]["watering_can_water"] > 0
                 state["player"]["watering_can_water"] -= 1
-                tile["watered"] = True
+                watered_tile = other_row if wrong_water_row and state["game_date"] == day2 else tile
+                watered_tile["watered"] = True
         elif tool == "farm_fill":
             if target != {"map_id": "Farm", "x": 12, "y": 12}:
                 return {"status": "failed", "reason": "unreachable", "operation_id": args["operation_id"]}
@@ -278,14 +319,19 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path):
             state["pickups"] = [drop]
         elif tool == "move_to":
             state["player"].update(target)
-            if args.get("pickup"):
+            visible_drops = state.get("pickups", [])
+            if args.get("pickup") or (natural_pickup and target == drop["target"] and drop in visible_drops):
                 assert target == drop["target"] and not wood_in_flight
                 wood_in_flight = 6
                 raise ConnectionError("arrived while wood was still moving")
+            if natural_pickup and target == remainder["target"] and remainder in visible_drops:
+                assert wood_count(state) == 39
+                assert "pickup" not in args
+                inventory(wood, 50)
+                state["pickups"] = []
         elif tool == "farm_craft":
-            assert any(item["item_id"] == "(O)388" and item["quantity"] == 52
-                       for item in state["inventory"]["items"])
-            inventory("(O)388", 2)
+            assert wood_count(state) == craft_balance
+            inventory(wood, craft_balance - 50)
             inventory("(BC)130", 1, slot=1)
             return {"status": "succeeded", "operation_id": args["operation_id"], "session_id": state["session_id"],
                     "after": {"recipe": "Chest", "cooking": False, "item_id": "(BC)130",
@@ -309,33 +355,59 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path):
                          "container": {"target": target, "items": []}})
         elif tool == "chest_transfer":
             box = state["menu_state"]["container"]["items"]
+            assert args["item_id"] == transfer_item and args["quantity"] == 1
+            slot = 3 if natural_pickup else 0
             if args["direction"] == "deposit":
-                inventory("(O)388", 1)
-                box.append({"item_id": "(O)388", "name": "木材", "quantity": 1, "slot": 0, "quality": 0})
+                inventory(transfer_item, 1, slot=slot)
+                box.append({"item_id": transfer_item, "quantity": 1, "slot": 0, "quality": 0})
             else:
-                inventory("(O)388", 2)
+                inventory(transfer_item, 2, slot=slot)
                 box.clear()
         elif tool == "farm_sleep":
             for tile in farm_tiles:
                 if tile["crop"]:
                     tile["watered"] = False
             farm_tiles[0]["watered"] = True
+            farm_tiles.insert(0, other_row)
             state.update(game_date=day2, menu="ShippingMenu", menu_state={"id": "shipping"})
         else:
             pytest.fail(f"unexpected MCP tool {tool}")
         return {"status": "succeeded", "operation_id": args["operation_id"]}
 
     path = tmp_path / "m1.sqlite"
-    assert (await SeasonLoop(call, path, run_id="m1", observe_interval=0).run(plan))["reason"] == "disconnected"
-    assert (await SeasonLoop(call, path, run_id="m1", observe_interval=0).run(plan))["reason"] == "disconnected"
-    loop = SeasonLoop(call, path, run_id="m1", observe_interval=0)
-    assert await loop.run(plan) == {"status": "completed", "game_date": day2}
+    for _ in range(2):
+        interrupted = SeasonLoop(call, path, run_id="m1", mode="synthetic", decide=decide, observe_interval=0)
+        paused = await interrupted.run(plan)
+        assert (paused["status"], paused["reason"]) == ("paused", "disconnected")
+    loop = SeasonLoop(call, path, run_id="m1", mode="synthetic", decide=decide, observe_interval=0)
+    result = await loop.run(plan)
+    rows = loop.records()
+    spring2_water, = (row for row in rows if row["status"] == "intent" and row["game_date"] == day2
+                      and row["evidence"]["tool"] == "farm_water")
+    watered_target = spring2_water["evidence"]["arguments"]["target"]
+    assert (other_row["map_id"], other_row["x"]) == (watered_target["map_id"], watered_target["x"])
+    assert other_row["y"] != watered_target["y"]
+    assert any(row["status"] == "intent" and row["game_date"] == day1 and row["evidence"]["tool"] == "farm_plant"
+               and row["evidence"]["arguments"]["target"] == watered_target for row in rows)
+    before_tiles = spring2_water["evidence"]["before"]["tiles"]
+    assert find_tile(before_tiles, watered_target)["watered"] is False
+    assert find_tile(before_tiles, other_row)["watered"] is False
+    if wrong_water_row:
+        assert other_row["watered"] is True and find_tile(farm_tiles, watered_target)["watered"] is False
+        assert result == {"status": "paused", "reason": "effect_unverified", "game_date": day2,
+                          "operation_id": spring2_water["operation_id"]}
+        assert not any(row["status"] == "completed"
+                       or row["status"] == "verified" and row["operation_id"] == spring2_water["operation_id"]
+                       for row in rows)
+        return
+    assert result == {"status": "completed", "game_date": day2}
     tools = [tool for tool, _ in world.writes]
     assert sum(args.get("object_id") == gift_id for _, args in world.writes) == 1
     assert tools.count("farm_till") == 16 and tools.count("farm_plant") == 15
     assert tools.count("farm_water") == 16
     assert tools.count("farm_sleep") == tools.count("farm_settle") == 1
-    assert sum(tool == "move_to" and bool(args.get("pickup")) for tool, args in world.writes) == 1
+    assert tools.count("farm_craft") == 1
+    assert sum(tool == "move_to" and bool(args.get("pickup")) for tool, args in world.writes) == int(not natural_pickup)
     assert tools[-4:] == ["farm_settle", "travel_to", "travel_to", "farm_water"]
     refills = [args["target"] for tool, args in world.writes if tool == "farm_fill"]
     assert len(refills) == 4 and refills[-1] == {"map_id": "Farm", "x": 12, "y": 12}
@@ -344,7 +416,30 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path):
     assert None in snapshot_pages and "next" in snapshot_pages
     assert obstacle["obstacle"] == "stone" and not obstacle["has_hoe_dirt"]
     assert placement_attempts == 3
-    rows = loop.records()
+    assert rows[-1]["status"] == "completed"
+    assert sum(row["status"] == "completed" for row in rows) == 1
+    assert len({args["operation_id"] for _, args in world.writes}) == len(world.writes)
+    assert [args["direction"] for tool, args in world.writes if tool == "chest_transfer"] == ["deposit", "withdraw"]
+    if natural_pickup:
+        assert not any(row["status"] == "intent" and row["metadata"].get("wood_drop_id") == stale_drop["id"]
+                       for row in rows)
+        observed, = (row for row in rows if row["status"] == "wood_pickup_observed")
+        assert observed["operation_id"] is None
+        evidence = observed["evidence"]
+        assert evidence["drop_id"] == stale_drop["id"]
+        assert evidence["origin"] is evidence["source_operation_id"] is None
+        assert (wood_count(evidence["before"]), wood_count(evidence["after"])) == (38, 39)
+        assert [drop["id"] for drop in evidence["before"]["pickups"]] == [stale_drop["id"], remainder["id"]]
+        assert [drop["id"] for drop in evidence["after"]["pickups"]] == [remainder["id"]]
+        moves = [row for row in rows if row["status"] == "intent" and row["metadata"].get("native_wood_drop")]
+        assert [row["metadata"]["native_wood_drop"] for row in moves] == [drop["id"], remainder["id"]]
+        assert rows.index(moves[0]) < rows.index(observed) < rows.index(moves[1])
+        crafted, = (row for row in rows if row["status"] == "intent" and row["evidence"]["tool"] == "farm_craft")
+        assert (wood_count(moves[1]["evidence"]["before"]), wood_count(crafted["evidence"]["before"])) == (39, 50)
+    assert rows[-2]["status"] == "verified" and rows[-2]["operation_id"] == spring2_water["operation_id"]
+    after_tiles = rows[-2]["evidence"]["after"]["tiles"]
+    assert find_tile(after_tiles, watered_target)["watered"] is True
+    assert find_tile(after_tiles, other_row)["watered"] is False
     plant_before = next(row["evidence"]["before"] for row in rows
                         if row["status"] == "intent" and row["evidence"]["tool"] == "farm_plant")
     assert sum(tile["has_hoe_dirt"] and tile["crop"] is None for tile in plant_before["tiles"]) == 15
@@ -365,6 +460,9 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path):
     next_day = next(goal for goal in first_day["goals"] if goal["id"] == "next_day")
     assert next_day["status"] == "pending" and next_day["evidence"] is None
     assert first_day["evidence_mode"] == "synthetic"
+    assert await loop.run(plan) == {"status": "completed", "game_date": day2}
+    assert len(world.writes) == len(tools)
+    assert loop.records() == rows
 
 
 @pytest.mark.anyio
