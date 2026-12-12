@@ -13,6 +13,7 @@ from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, Plan
 SPRING_FORAGING_METRIC = "spring_foraging_bundle_completed"
 _ITEMS = {"(O)16", "(O)18", "(O)20", "(O)22"}
 _MARKER = "spring_foraging_donation"
+_CLOSE = "spring_foraging_close"
 _ROUTE = {"WizardHouse": ("Forest",), "Forest": ("Farm", "Town"), "FarmHouse": ("Farm",),
           "Farm": ("BusStop",), "BusStop": ("Town",), "Town": (_CENTER,)}
 
@@ -160,17 +161,26 @@ def _verified(intent: Data, receipt: Mapping, after_row: Data) -> Data:
 
 
 def make_spring_foraging_policy(
-    call_tool: CallTool, *, run_id: str, goal_id: str,
+    call_tool: CallTool, *, run_id: str, goal_id: str, wizard: Decide | None = None, following: Decide | None = None,
 ) -> tuple[Decide, CallTool, Callable[[Data, list[Data]], Data]]:
-    """Attach all three callbacks to one journal; the recognized goal opts in to depositing."""
+    """Bind one journal and optionally continue into the caller's following schedule.
+
+    When the plan requests a donation, wizard runs the prerequisites and following
+    runs after the verified note exit. Otherwise wizard retains its original role.
+    """
     if not run_id or not goal_id:
         raise ValueError("春季采集包需要运行编号与明确目标")
-    latest = planned = None
+    if (wizard is None) != (following is None):
+        raise ValueError("组合阶段须提供巫师决策和后续日程")
+    latest = planned = planned_close = None
 
-    def restored(state: Data, records: Sequence[Data]) -> list[Data]:
-        rows = [row for row in records if row["metadata"].get(_MARKER) is True and row.get("goal_id") == goal_id
-                and (row.get("run_id"), row.get("save_id"), row.get("farmer_id"))
-                == (run_id, state["save_key"], state["player"]["farmer_id"])]
+    def phase_rows(state: Mapping, records: Sequence[Data]) -> list[Data]:
+        return [row for row in records if row["metadata"].get(_MARKER) is True and row.get("goal_id") == goal_id
+                and (row.get("run_id"), row.get("save_id"), row.get("farmer_id")) ==
+                (run_id, state["save_key"], state["player"]["farmer_id"])]
+
+    def restored(state: Mapping, records: Sequence[Data]) -> list[Data]:
+        rows = phase_rows(state, records)
         donations = []
         for intent in (row for row in rows if row["status"] == "intent" and row["evidence"]["tool"] == "bundle_donate"):
             matches = [row for row in rows if row["operation_id"] == intent["operation_id"]]
@@ -189,7 +199,7 @@ def make_spring_foraging_policy(
             donations.append(proof)
         return donations
 
-    def complete_bundle(state: Data, donations: list[Data]) -> int | None:
+    def complete_bundle(state: Mapping, donations: list[Data]) -> int | None:
         if donations and all(_flags(state, donations[0]["bundle_id"])):
             return donations[0]["bundle_id"]
         if state.get("menu_state") or state.get("menu"):
@@ -210,13 +220,81 @@ def make_spring_foraging_policy(
                 or any(today > date_order(limit) for limit in (plan.end_date, goal.deadline) if limit)):
             raise SeasonPaused("spring_foraging_outside_dates")
 
+    def goal_requested(plan: SeasonPlan) -> bool:
+        return any(check.metric == SPRING_FORAGING_METRIC for goal in plan.goals for check in goal.success)
+
+    def control_restored(state: Mapping) -> bool:
+        event = _mapping(_mapping(state.get("social")).get("event_state"))
+        return (not state.get("menu") and not state.get("menu_state")
+                and event.get("active") is False and event.get("controllable") is True)
+
+    def close_page(state: Mapping) -> tuple[str, int]:
+        page, bundle, _, complete = _page(state)
+        if not complete:
+            raise SeasonPaused("spring_foraging_completion_unverified")
+        if _mapping(_mapping(state.get("social")).get("event_state")).get("active") is not False:
+            raise SeasonPaused("spring_foraging_control_unavailable")
+        if _mapping(state.get("menu_state")).get("closable") is not True:
+            raise SeasonPaused("menu_not_ready")
+        return page, bundle
+
+    def phase_completion(state: Mapping, plan: SeasonPlan, records: list[Data]) -> Data | None:
+        rows = phase_rows(state, records)
+        intents = {row["operation_id"]: row for row in rows if row["status"] == "intent"}
+        for done in reversed(rows):
+            if done["status"] not in COMPLETED_ACTION_STATUSES:
+                continue
+            tool = done["evidence"].get("tool")
+            if tool not in {"bundle_donate", "menu_close"}:
+                continue
+            after = journal_snapshot(done, "after")
+            if after.get("map_id") != _CENTER or not control_restored(after):
+                continue
+            _access(after)
+            history = records[:records.index(done) + 1]
+            donations = restored(after, history)
+            if tool == "menu_close":
+                intent = intents[done["operation_id"]]
+                before = journal_snapshot(intent, "before")
+                _access(before)
+                page, bundle_id = close_page(before)
+                if (intent["metadata"].get(_CLOSE) is not True
+                        or intent["evidence"]["arguments"]["menu_id"] != page
+                        or done["evidence"].get("verified_by") != "observation"
+                        or not _newer(before, after) or not all(_flags(after, bundle_id))):
+                    raise SeasonPaused("spring_foraging_handoff_unverified")
+            else:
+                bundle_id = complete_bundle(after, donations)
+                if bundle_id is None:
+                    continue
+            check_dates(after["game_date"], plan, authorized_goal(plan))
+            if date_order(after["game_date"]) > date_order(state["game_date"]):
+                raise SeasonPaused("spring_foraging_handoff_unverified")
+            return {"bundle_id": bundle_id, "bundle_complete": True, "completion_date": after["game_date"],
+                    "completion_ref": done["evidence"]["ref"], "donations": donations}
+        return None
+
     async def decide(state, plan, records, _read):
-        nonlocal planned
+        nonlocal planned, planned_close
+        planned_close = None
+        if wizard is not None and not goal_requested(plan):
+            return await wizard(state, plan, records, _read)
         goal = authorized_goal(plan)
+        if wizard is not None and following is not None:
+            if phase_completion(state, plan, records) is not None:
+                return await following(state, plan, records, _read)
+            if not phase_rows(state, records):
+                action = await wizard(state, plan, records, _read)
+                if action is not None:
+                    return action
         _access(state)
         donations = restored(state, records)
         check_dates(state["game_date"], plan, goal)
         if complete_bundle(state, donations) is not None:
+            if following is not None:
+                page = close_page(state)
+                planned_close = (state, page)
+                return PlannedAction(goal_id, "menu_close", {"menu_id": page[0]}, metadata={_MARKER: True, _CLOSE: True})
             return None
         event = _mapping(_mapping(state.get("social")).get("event_state"))
         if event.get("active") is not False:
@@ -232,15 +310,25 @@ def make_spring_foraging_policy(
         if event.get("controllable") is not True:
             raise SeasonPaused("spring_foraging_control_unavailable")
         if state["map_id"] != _CENTER:
-            return replace(_observed_route(state, _ROUTE, reason="spring_foraging_route_unavailable"), goal_id=goal_id)
+            return replace(_observed_route(state, _ROUTE, reason="spring_foraging_route_unavailable"), goal_id=goal_id,
+                           metadata={_MARKER: True} if following is not None else {})
         if any(row.get("id") == _FIRST_SCROLL_ID and row.get("kind") == "bundle_note"
                and row.get("target") == _FIRST_SCROLL and row.get("available") is True
                for row in _rows(state.get("interactions")) or ()):
-            return PlannedAction(goal_id, "interact", {"target": dict(_FIRST_SCROLL), "object_id": _FIRST_SCROLL_ID})
+            return PlannedAction(goal_id, "interact", {"target": dict(_FIRST_SCROLL), "object_id": _FIRST_SCROLL_ID},
+                                 metadata={_MARKER: True} if following is not None else {})
         raise SeasonPaused("spring_foraging_note_unavailable")
 
     async def call(tool: str, args: Data):
-        nonlocal latest, planned
+        nonlocal latest, planned, planned_close
+        if tool == "menu_close" and planned_close is not None:
+            frame, page = planned_close
+            planned_close = None
+            if latest is None or not _newer(frame, latest) or args["menu_id"] != page[0]:
+                raise SeasonPaused("spring_foraging_preflight_changed")
+            _access(latest)
+            if close_page(latest) != page:
+                raise SeasonPaused("spring_foraging_preflight_changed")
         if tool == "bundle_donate" and planned is not None:
             frame, offered = planned
             planned = None
@@ -262,7 +350,16 @@ def make_spring_foraging_policy(
                                                       "spring_foraging_not_authorized"}:
             return result
         try:
-            if result["status"] == "completed" or result.get("reason") == "date_mismatch":
+            if following is not None and records:
+                plan = SeasonPlan.model_validate(records[0]["evidence"]["goals"])
+                if not goal_requested(plan):
+                    return result
+                completion = phase_completion(latest, plan, records)
+                if completion is not None:
+                    return {**result, "spring_foraging": completion}
+                if result["status"] == "completed":
+                    raise SeasonPaused("spring_foraging_handoff_unverified")
+            if following is None and (result["status"] == "completed" or result.get("reason") == "date_mismatch"):
                 completion = next((row for row in reversed(records) if row["status"] != "paused"), None)
                 if (completion is None or completion["status"] != "completed"
                         or (completion["run_id"], completion["save_id"], completion["farmer_id"])
