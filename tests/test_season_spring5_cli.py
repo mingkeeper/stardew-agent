@@ -401,6 +401,22 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
             assert cli.main(["progress", str(plan_path), "--records", str(export), "--run-id", "spring5",
                              "--save-id", "fixture-save", "--farmer-id", "fixture-farmer", "--game-date", SUMMER_1]) == 0
             assert json.loads(capsys.readouterr().out)["spring_boundary"]["reload"]["status"] == "pending"
+            exit_code, drift = reload(session_id="reloaded-again", seq=0, wallet=877,
+                                      pack={**state["pack"], "(O)400": 1})
+            assert exit_code == 3 and drift["execution"]["reason"] == "spring_boundary_reload_economy_mismatch"
+            proof = drift["progress"]["spring_boundary"]
+            assert proof["reload_identity"]["status"] == "verified"
+            assert proof["economy"]["overnight"]["wallet"]["delta"] == 0
+            assert proof["economy"]["reload"]["wallet"]["delta"] == 777
+            assert proof["economy"]["reload"]["backpack"]["changes"] == [
+                {"item_id": "(O)400", "quality": 0, "before": 16, "after": 1},
+            ]
+            updated = SeasonLoop(None, journal, run_id="spring5").records()
+            assert updated[:len(final)] == final and proof["summer_intents"] == 0
+            export.write_text("".join(json.dumps(row) + "\n" for row in updated), encoding="utf-8")
+            assert cli.main(["progress", str(plan_path), "--records", str(export), "--run-id", "spring5",
+                             "--save-id", "fixture-save", "--farmer-id", "fixture-farmer", "--game-date", SUMMER_1]) == 0
+            assert json.loads(capsys.readouterr().out) == drift["progress"]
         assert (tmp_path / "codex.prompt").read_text(encoding="utf-8").count("输入 JSON：") == 1
         return
     assert cli.main(args) == code
