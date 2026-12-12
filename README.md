@@ -70,6 +70,10 @@ $serverPath = (Resolve-Path '.venv/Scripts/stardew-mcp.exe').Path
 
 [可复跑的 MVP 验收](docs/validation/p1-p3-mvp.md) · [P4 跨图与菜单验收](docs/validation/p4-navigation.md) · [P5 物品与交易验收](docs/validation/p5-economy.md) · [P6 跨日农场验收](docs/validation/p6-homestead.md)
 
+## 季度参考宿主
+
+`stardew-season` 通过已登录的 Codex CLI 把一份中文攻略保存为可校验的季目标，并根据执行证据显示进度。先运行 `uv sync --locked`，再按[季度宿主启动说明](docs/season-host.md)试跑春季或秋季攻略。解析和查询进度可在游戏关闭时运行。
+
 ## CLI 诊断与测试
 
 已有的 `stardew-agent` 命令可以单独检查游戏适配器。
