@@ -135,11 +135,11 @@ def test_full_spring_plan_resumes_m1_without_losing_later_goals(tmp_path, monkey
     assert inputs == [source.read_text(encoding="utf-8")]
 
 
-@pytest.mark.parametrize(("budget", "reserve", "expected_count", "exit_code"), [
-    (120, 350, 2, 0), (70, 350, 1, 3), (300, 400, 1, 3),
+@pytest.mark.parametrize(("budget", "reserve", "expected_count", "exit_code", "willy"), [
+    (120, 350, 2, 0, False), (70, 350, 1, 3, False), (300, 400, 1, 3, False), (120, 350, 2, 0, True),
 ])
 def test_run_shops_after_watering_and_recovers_paid_purchase(tmp_path, monkeypatch, capsys,
-                                                            budget, reserve, expected_count, exit_code):
+                                                            budget, reserve, expected_count, exit_code, willy):
     potato = "(O)475"
     document = plan_for("春 1 播种，春 2 浇水后把背包马铃薯种子补到 2 颗。", "parsnip_tiles_planted", 1).model_dump()
     document["end_date"] = DAY_TWO
@@ -148,6 +148,10 @@ def test_run_shops_after_watering_and_recovers_paid_purchase(tmp_path, monkeypat
         {"metric": "spring_2_parsnip_tiles_watered", "operator": "gte", "value": 1},
     ]})
     document["shopping"] = {"targets": {potato: 2}, "budget": budget, "reserve_gold": reserve, "goal_id": "other"}
+    if willy:
+        document["goals"].append({**document["goals"][0], "id": "willy", "deadline": DAY_TWO, "success": [
+            {"metric": "bamboo_pole_received", "operator": "eq", "value": True},
+        ]})
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
     world = tmp_path / "world.json"
@@ -169,7 +173,7 @@ def test_run_shops_after_watering_and_recovers_paid_purchase(tmp_path, monkeypat
     actual_exit_code = cli.main(args)
     report = json.loads(capsys.readouterr().out)
     assert actual_exit_code == exit_code, report["execution"]
-    assert report["execution"]["scope"] == "m1_shopping"
+    assert report["execution"]["scope"] == ("m1_willy_shopping" if willy else "m1_shopping")
     assert report["execution"]["status"] == ("completed" if exit_code == 0 else "paused")
     assert report["season_completion"] == "not_evaluated"
     assert next(goal["status"] for goal in report["progress"]["goals"] if goal["id"] == "water") == "achieved"
@@ -183,6 +187,11 @@ def test_run_shops_after_watering_and_recovers_paid_purchase(tmp_path, monkeypat
 
     state = json.loads(world.read_text())
     assert state["writes"].index(["farm_water", DAY_TWO]) < state["writes"].index(["shop_buy", DAY_TWO])
+    if willy:
+        assert state["writes"].index(["farm_water", DAY_TWO]) < state["writes"].index(["event_choose", DAY_TWO])
+        assert state["writes"].index(["event_choose", DAY_TWO]) < state["writes"].index(["shop_buy", DAY_TWO])
+        assert state["pack"]["(T)BambooPole"] == 1
+        assert next(goal["status"] for goal in report["progress"]["goals"] if goal["id"] == "willy") == "achieved"
     assert [purchase["quantity"] for purchase in state["purchases"]] == [expected_count]
     assert state["receipt_queries"] == [state["purchases"][0]["operation_id"]]
     assert state["pack"][potato] == expected_count

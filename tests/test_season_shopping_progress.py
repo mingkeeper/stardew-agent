@@ -75,6 +75,21 @@ def test_three_purchases_deduplicate_recovered_operations_and_keep_exact_legacy_
     assert progress(goal_plan, rows, DAY_ONE)["goals"][0]["status"] == "pending"
 
 
+def test_three_purchases_stay_achieved_using_checkout_before_later_inventory_changes():
+    goal_plan = plan(("shopping_targets_met", "eq", True))
+    rows = journal(goal_plan)
+    checkout = deepcopy(rows[-1])
+    checkout.update(status="observed", operation_id="close", metadata={"purchase_departure": "r:shopping:purchase"})
+    checkout["evidence"].update(tool="menu_close", verified_by="observation")
+    checkout["evidence"]["after"]["seq"] = 8
+    rows.insert(-1, checkout)
+    rows[-1]["evidence"]["after"]["inventory"]["items"].append({"item_id": "(O)145", "quantity": 1, "quality": 0})
+    rows[-1]["evidence"]["after"]["wallet"] += 50
+    result = progress(goal_plan, rows)
+    assert result["goals"][0]["status"] == "achieved"
+    assert result["shopping"]["evidence"]["evidence"]["operation_ids"] == ["buy-1", "buy-2", "buy-3"]
+
+
 @pytest.mark.parametrize(("condition", "expected"), [
     (("unsupported_plant_seeds", "eq", True), "unsupported"),
     (("unsupported_inventory_potato_seeds", "gte", 3), "pending"),

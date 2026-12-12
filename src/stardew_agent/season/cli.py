@@ -18,9 +18,10 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from ..season_loop import TRANSPORT_ERRORS, SeasonLoop
-from ..season_m1_shopping import make_m1_shopping_decider
+from ..season_m1_willy import make_m1_willy_shopping_decider
 from .contracts import M1_METRICS, SPRING_SHOPPING_SEEDS, InferredSeasonPlan, SeasonPlan, date_order
 from .progress import summarize_progress, unsupported_goal_metrics
+from .willy_progress import willy_check
 
 _CONTROL_OWNER_ENV = "STARDEW_MCP_CONTROL_OWNER"
 
@@ -54,6 +55,7 @@ def _infer(source_text: str, game_date: str | None) -> SeasonPlan:
 第一年春 1 至春 2 的 M1 执行器支持以下指标。凡是含义相同的可验收条件，使用其准确名称和类型：
 {metrics}
 春 2 继续浇水单列目标，用 spring_2_parsnip_tiles_watered，不能用到达春 2 或春 1 浇水证明。
+春 2 从威利原生剧情领竹竿时单列目标，success 使用 bamboo_pole_received eq true；仅读信或看过剧情不使用此条件。
 无法用上面指标完整表达的条件保留为独立的未支持目标，使用以 unsupported_ 开头的指标。
 不能把其他年份、季节、作物或不同操作的目标映射为这些 M1 指标。
 同一目标的所有条件必须同时成立，优先级从 1 起，1 最高。
@@ -162,7 +164,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         return await client.call_tool(name, arguments)
 
     loop = SeasonLoop(call_tool, journal, run_id=args.run_id, mode=mode,
-                      decide=make_m1_shopping_decider(args.run_id))
+                      decide=make_m1_willy_shopping_decider(args.run_id))
     if plan is None:
         existing = loop.records()
         if not existing:
@@ -189,8 +191,11 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         plan, records, run_id=args.run_id, save_id=first.get("save_id"), farmer_id=first.get("farmer_id"),
         game_date=execution["game_date"],
     )
+    scope = "m1_willy" if any(willy_check(check) for goal in plan.goals for check in goal.success) else "m1"
+    if plan.shopping is not None:
+        scope += "_shopping"
     return {
-        "execution": {**execution, "scope": "m1_shopping" if plan.shopping is not None else "m1"},
+        "execution": {**execution, "scope": scope},
         "season_completion": "not_evaluated",
         "progress": progress,
     }

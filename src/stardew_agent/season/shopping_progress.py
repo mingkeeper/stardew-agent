@@ -23,7 +23,7 @@ SHOPPING_METRIC_TYPES = {
 }
 
 
-def _snapshot(row: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+def journal_snapshot(row: Mapping[str, Any], key: str) -> Mapping[str, Any]:
     evidence = _mapping(row.get("evidence"))
     snapshot = _mapping(evidence.get(key))
     identity = (row.get("save_id"), row.get("farmer_id"), row.get("game_date"))
@@ -31,12 +31,12 @@ def _snapshot(row: Mapping[str, Any], key: str) -> Mapping[str, Any]:
     if (context[:3] != identity or not isinstance(context[3], str) or not context[3]
             or _number(context[4]) is None or not _number(snapshot.get("seq"))
             or not isinstance(evidence.get("ref"), str) or not evidence["ref"].strip()):
-        raise SeasonPaused("shopping_snapshot_unverified")
+        raise SeasonPaused("journal_snapshot_unverified")
     return snapshot
 
 
 def _verify_window(intent: Mapping[str, Any], proof: Mapping[str, Any], final: Mapping[str, Any]) -> None:
-    before, after = _snapshot(intent, "before"), _snapshot(proof, "after")
+    before, after = journal_snapshot(intent, "before"), journal_snapshot(proof, "after")
     evidence = proof["evidence"]
     args = _mapping(intent["evidence"].get("arguments"))
     menu = _mapping(before.get("menu_state"))
@@ -65,10 +65,17 @@ def shopping_evidence(
         cutoff = min(date_order(deadline), date_order(game_date)) if game_date is not None else date_order(deadline)
         start = date_order(plan.start_date) if plan.start_date is not None else (0, 0, 0)
         records = [row for row in records if start <= date_order(row["game_date"]) <= cutoff]
-        completion = next((row for row in reversed(records) if row["status"] == "completed"), None)
+        checkout = next((row for row in reversed(records)
+                         if row["status"] in ("observed", "verified")
+                         and isinstance(row.get("operation_id"), str) and row["operation_id"].strip()
+                         and _mapping(row.get("evidence")).get("tool") == "menu_close"
+                         and _mapping(row.get("evidence")).get("verified_by") == "observation"
+                         and _mapping(row.get("metadata")).get("purchase_departure")
+                         == f"{row['run_id']}:shopping:{shopping.goal_id}"), None)
+        completion = checkout or next((row for row in reversed(records) if row["status"] == "completed"), None)
         if completion is None:
             return None
-        final = _snapshot(completion, "after")
+        final = journal_snapshot(completion, "after")
         wallet, stock = _checkpoint(final)
         counts = {seed: sum(count for (item, _), count in stock.items() if item == seed)
                   for seed in shopping.targets.keys() | _SEED_METRICS.values()}
@@ -111,7 +118,7 @@ def shopping_evidence(
             if (first.get("status") != "started" or first.get("mode") != completion.get("mode")
                     or first["evidence"].get("goals") != plan.model_dump(mode="json")):
                 return None
-            opening, old_stock = _checkpoint(_snapshot(first, "after"))
+            opening, old_stock = _checkpoint(journal_snapshot(first, "after"))
             if opening != wallet or any(sum(count for (item, _), count in old_stock.items() if item == seed) < target
                                         for seed, target in shopping.targets.items()):
                 return None
