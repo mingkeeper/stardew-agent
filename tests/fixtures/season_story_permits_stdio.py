@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 
 from mcp.server import Server
@@ -50,7 +51,22 @@ async def serve(path: Path, case: str) -> None:
         }}
     state = world["state"]
     mine = case.startswith("mine_")
-    wizard = case.startswith("wizard_") or case in {"mine_rain", "mine_invitation"}
+    materials = case.startswith("mine_materials")
+    sunny = case == "mine_materials_sunny"
+    invitation = sunny or case == "mine_invitation"
+    wizard = case.startswith("wizard_") or case == "mine_rain" or invitation
+    if materials:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from test_season_mine_materials import STONE, tile
+        from test_season_mine_shortcut import BLOCKER, Corridor
+        corridor = Corridor()
+        if "corridor" in world:
+            corridor.__dict__.update(world["corridor"])
+            corridor.stock = Counter(corridor.stock)
+        elif invitation:
+            corridor.nodes.append({"id": STONE, "item_id": "(O)668", "target": tile(10), "remaining_durability": 2})
+        corridor.pickaxe["stamina_per_hit_upper_bound"] = 0
+        corridor.mode = "only_blocker_changed"
     routes = ROUTES if not wizard else {
         **ROUTES, "Farm": [HOUSE, BUS, FOREST], "BusStop": [TOWN, FARM], "Town": [CENTER, BUS],
         "CommunityCenter": [TOWN], "Forest": [TOWER], "WizardHouse": [FOREST],
@@ -61,6 +77,9 @@ async def serve(path: Path, case: str) -> None:
         flags = state["social"]["progression"]
         flags.setdefault("mine_entrance_open", True)
         flags.setdefault("mine_intro_seen", False)
+        if sunny:
+            routes["Town"].append(MOUNTAIN)
+            flags["community_center_town_raining"] = False
         if not path.exists() and case == "mine_rain":
             state["tiles"] = [{**PARSNIP, "in_bounds": True, "same_frame": True,
                                "crop": {"crop_id": "(O)472", "fully_grown": True, "dead": False}}]
@@ -79,6 +98,8 @@ async def serve(path: Path, case: str) -> None:
     flags = state["social"]["progression"]
 
     def save():
+        if materials:
+            world["corridor"] = {name: getattr(corridor, name) for name in ("nodes", "drops", "stock", "energy")}
         path.write_text(json.dumps(world))
 
     server = Server("stardew-mcp")
@@ -88,6 +109,7 @@ async def serve(path: Path, case: str) -> None:
         return [Tool(name=name, inputSchema={"type": "object"}) for name in (
             "observe", "travel_to", "farm_details", "farm_sleep", "farm_settle", "event_choose",
             "interact", "menu_close", "special_open", "letter_page", "special_close", "mine_transition", "farm_harvest",
+            "mine_node", "mine_pickup",
         )]
 
     @server.call_tool()
@@ -114,6 +136,22 @@ async def serve(path: Path, case: str) -> None:
             if wizard and location == "Farm":
                 state["special"]["entries"] = [{"id": "mail:68:16", "kind": "mail",
                                                 "available": True, "target": {**FARM, "x": 68}}]
+            if materials:
+                state["player"]["energy"] = corridor.energy
+                state["inventory"]["items"] = [row for row in state["inventory"]["items"]
+                                               if row["slot"] < 10 and row["slot"] != corridor.pickaxe["slot"]]
+                state["inventory"]["items"].extend(
+                    {"item_id": item, "quantity": quantity, "quality": 0, "slot": slot}
+                    for slot, (item, quantity) in enumerate(corridor.stock.items(), start=10)
+                )
+                if location == LEVEL1["map_id"]:
+                    frame = (await corridor.call("observe", {}))["observation"]
+                    state["tiles"] = frame["tiles"]
+                    state["player"].update({axis: frame["player"][axis] for axis in ("x", "y")})
+                    state["pickups"] = frame["pickups"]
+                    state["mining"].update({name: frame["mining"][name] for name in ("nodes", "pickaxe")})
+                    state["inventory"]["items"].append({"item_id": corridor.pickaxe["item_id"], "slot": corridor.pickaxe["slot"],
+                                                         "quantity": 1, "quality": 0})
             save()
             return {"ok": True, "backend": "fake", "observation": state}
         if tool == "farm_details":
@@ -125,6 +163,15 @@ async def serve(path: Path, case: str) -> None:
 
         world["writes"].append([tool, state["game_date"], state["game_time"]])
         receipt = {"status": "succeeded", "operation_id": args["operation_id"]}
+        if materials and tool in {"mine_node", "mine_pickup"}:
+            native = await corridor.call(tool, args)
+            if args["target_id"] == BLOCKER:
+                world["drop_mail_observation"] = True
+            if case == "mine_materials_missing_receipt" and tool == "mine_pickup":
+                save()
+                os._exit(0)
+            save()
+            return native
         if tool == "travel_to":
             target = args["target"]
             assert target in routes[location]
@@ -139,12 +186,12 @@ async def serve(path: Path, case: str) -> None:
             elif location == "Mine" and target == MOUNTAIN:
                 state.pop("mining")
             if opening:
-                assert morning and state["game_time"] >= 800
+                assert (morning or sunny) and 800 <= state["game_time"] <= 1300
                 event.update(active=True, controllable=False, event_id="611439", page_id="opening",
                              options=[{"id": "continue", "available": True}])
                 state.update(menu="DialogueBox", menu_state={"id": "opening", "kind": "dialogue"})
             elif target == TOWER:
-                assert state["game_date"] == (DAY6 if case == "mine_invitation" else DAY7)
+                assert state["game_date"] == (DAY6 if invitation else DAY7)
                 assert flags["community_center_wizard_letter"] == "read"
                 event.update(active=True, controllable=False, event_id="112", page_id="wizard",
                              options=[{"id": "continue", "available": True}])
@@ -164,11 +211,14 @@ async def serve(path: Path, case: str) -> None:
                 target = {**LEVEL1, "map_id": "UndergroundMine2"}
             state.update(map_id=target["map_id"], mining={
                 "floor": 2 if wrong_floor else 1 if first else 0,
-                "visit_id": args["visit_id"] if first and case == "mine_stale_visit" else "floor1" if first else "lobby-return",
+                "visit_id": args["visit_id"] if first and case == "mine_stale_visit" else (
+                    corridor.visit if first and materials else "floor1" if first else "lobby-return"
+                ),
                 "transitions": [MINE_OUT if first else MINE_IN],
             })
             state["player"].update(target)
-            receipt.update(reason="mine_arrived", session_id=args["session_id"], control_epoch=args["control_epoch"],
+            receipt.update(reason="mine_arrived", target=args["target"],
+                           session_id=args["session_id"], control_epoch=args["control_epoch"],
                            after={"floor": args["destination_level"], "visit_id": state["mining"]["visit_id"]})
             if first and case == "mine_restart":
                 world["drop_mail_observation"] = True
@@ -181,7 +231,7 @@ async def serve(path: Path, case: str) -> None:
             state.update(game_date=DAY7 if morning else DAY6, game_time=600,
                          menu="ShippingMenu", menu_state={"id": "ship"})
             flags["community_center_town_raining"] = False
-            if morning or case == "mine_invitation":
+            if morning or invitation:
                 assert wizard and flags["community_center_wizard_letter"] == "scheduled"
                 flags["community_center_wizard_letter"] = "mailbox"
                 state["special"]["next_mail_id"] = "earlierMail" if case == "wizard_nonfirst" else MAIL

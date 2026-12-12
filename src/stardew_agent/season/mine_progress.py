@@ -6,11 +6,8 @@ from typing import Any
 from ..host_economy import _mapping, _newer, _number, _quantity, _rows
 from ..season_first_mine import _ENTRY_MARKER, _FIRST_FLOOR, _LOBBY, _SWORD
 from ..season_loop import COMPLETED_ACTION_STATUSES, SeasonPaused
-from .contracts import SeasonGoal, date_order
+from .contracts import MINE_METRIC, SeasonGoal, date_order
 from .shopping_progress import journal_snapshot
-
-MINE_METRIC = "mine_first_floor_entered"
-
 
 def first_mine_goal(goal: SeasonGoal) -> bool:
     return all(check.metric == MINE_METRIC and check.operator == "eq" and check.value is True for check in goal.success)

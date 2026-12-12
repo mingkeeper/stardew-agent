@@ -197,10 +197,22 @@ def _post_gift_departure_blocked(action: PlannedAction, before: Data, after: Dat
 
 
 def _source_matches(action: PlannedAction, state: Data) -> bool:
+    night = action.metadata.get("spring_daily_night")
+    if night is not None and action.tool in {"farm_sleep", "farm_settle"}:
+        if state["map_id"] != "FarmHouse":
+            return False
+        if action.tool == "farm_sleep":
+            return night == state["game_date"] and state.get("menu") is None and not state.get("menu_state")
+        return (day_index(night) + 1 == day_index(state["game_date"]) and state.get("menu") == "ShippingMenu"
+                and (state.get("menu_state") or {}).get("id") == action.arguments["menu_id"])
     if action.tool == "farm_water":
         return tile_at(state, action.arguments["target"]).get("watered") is False
     if action.tool == "farm_harvest" and action.metadata.get("harvest_item_id") == "(O)24":
         return _mature_parsnip(tile_at(state, action.arguments["target"]))
+    if action.tool == "farm_harvest" and "spring_crop_harvest" in action.metadata:
+        from .season_spring_harvest import spring_crop_harvest_source_matches
+
+        return spring_crop_harvest_source_matches(action, state)
     if action.tool not in {"chest_place", "chest_transfer"}:
         return True
     args = action.arguments
@@ -741,6 +753,7 @@ class SeasonLoop:
             raise SeasonPaused(receipt["reason"])
         gift = tool == "interact" and details["arguments"]["object_id"].startswith("starter_gift:")
         parsnip_harvest = tool == "farm_harvest" and intent.get("metadata", {}).get("harvest_item_id") == "(O)24"
+        spring_harvest = tool == "farm_harvest" and "spring_crop_harvest" in intent["metadata"]
         tracked_wood_move = tool == "move_to" and bool(_wood_drop_id(intent))
         pickup = tracked_wood_move or (tool == "move_to" and bool(details["arguments"].get("pickup")))
         wait = overnight and (receipt is None or receipt.get("status") in {"unknown", "succeeded"})
@@ -773,8 +786,14 @@ class SeasonLoop:
         else:
             targets = ([target] if target else []) + crop_targets(records)
             state = await self._targeted(state, list({ref(tile): tile for tile in targets}.values()), overnight=overnight)
-            effect_evidence = _wood_move_evidence(records, intent, state) if pickup else None
-            proved = effect_evidence is not None if pickup else _observed_effect(intent, state)
+            if spring_harvest:
+                from .season_spring_harvest import spring_crop_harvest_evidence
+
+                effect_evidence = spring_crop_harvest_evidence(intent, state)
+                proved = effect_evidence is not None
+            else:
+                effect_evidence = _wood_move_evidence(records, intent, state) if pickup else None
+                proved = effect_evidence is not None if pickup else _observed_effect(intent, state)
         receipted = receipt is not None and receipt.get("status") == "succeeded"
         reason = receipt.get("reason") if receipt else None
         temporarily_blocked = (
@@ -804,12 +823,13 @@ class SeasonLoop:
                 self._append(records, state, WOOD_PICKUP_MISSED, intent=intent,
                              companion=("wood_pickup_observed", pickup), **missed)
                 return state
-        requires_postcondition = (gift or parsnip_harvest or tracked_wood_move or mine_shortcut or bool(details["arguments"].get("pickup"))
+        requires_postcondition = (gift or parsnip_harvest or spring_harvest or tracked_wood_move or mine_shortcut
+                                  or bool(details["arguments"].get("pickup"))
                                   or tool in {"farm_till", "farm_plant", "farm_water", "farm_sleep",
                                               "farm_craft", "chest_place", "chest_transfer", "shop_buy"})
         progressed = proved or _game_progress(before) != _game_progress(state)
         if not proved and (not same_control or requires_postcondition or (not receipted and not partial_clear)):
-            if receipted and not progressed and not (overnight or gift or tracked_wood_move or parsnip_harvest
+            if receipted and not progressed and not (overnight or gift or tracked_wood_move or parsnip_harvest or spring_harvest
                                                      or chest_craft or mine_shortcut):
                 self._append(records, state, "no_progress", intent=intent, after=state)
                 raise SeasonPaused("no_progress")
@@ -914,6 +934,10 @@ class SeasonLoop:
                             anchor = state
                             continue
                 if not _source_matches(action, state):
+                    if action.metadata.get("spring_daily_night") and action.tool in {"farm_sleep", "farm_settle"}:
+                        raise SeasonPaused("spring_daily_night_source_changed")
+                    if action.tool == "farm_harvest" and "spring_crop_harvest" in action.metadata:
+                        raise SeasonPaused("spring_crop_harvest_source_changed")
                     continue
                 args = {**action.arguments, "operation_id": uuid4().hex,
                         "session_id": state["session_id"], "control_epoch": state["control_epoch"]}
