@@ -20,6 +20,7 @@
 | `observe` 背包与交易 | 品质、容量、装备、钱包、商店报价与库存、当前箱子 | macOS 实机通过 |
 | `inventory_move`、`inventory_equip`、`inventory_use` | 拆分与合并、格位和装备不匹配、正常穿戴与食用 | macOS 实机通过 |
 | `chest_transfer` | 同一坐标箱子存取、满包部分取出、关闭后旧菜单拒绝 | macOS 实机通过 |
+| `chest_place` | 单人放置指定背包栏的普通木箱 `(BC)130`，核对该格的箱子和一件消耗。放置后用 `observe` 发现并存取。 | MCP 协议离线通过，[隔离农场实机待验](validation/p6-homestead.md#普通木箱放置) |
 | `shop_buy`、`shop_sell` | 买 5 粒、钱不足、限量与售罄、出售一件、付款回执丢失后补查 | macOS 实机通过 |
 | `farm_snapshot`、`crop_info` | 标准农场分页、旧游标失效、原版防风草生长期 | macOS 实机通过 |
 | `farm_clear`、`farm_fertilize`、`farm_harvest` | 树枝、错误类型、肥料扣减、手摘收获 | macOS 实机场景通过 |

@@ -248,6 +248,18 @@ public sealed class Fixture : Mod
                 farm.Objects[twig] = (StardewValley.Object)ItemRegistry.Create("(O)294");
                 farm.Objects[twig].TileLocation = twig;
                 break;
+            case "chest_place":
+                Game1.exitActiveMenu();
+                Game1.warpFarmer("Farm", 43, 24, false);
+                farm.removeObjectsAndSpawned(42, 23, 33, 5);
+                foreach (int x in new[] { 44, 50, 56, 62, 68 })
+                    farm.terrainFeatures[new Vector2(x, 24)] = new Tree("1", Tree.treeStage);
+                var occupied = new Vector2(55, 26);
+                var chestObstacle = (StardewValley.Object)ItemRegistry.Create("(BC)15");
+                chestObstacle.TileLocation = occupied;
+                farm.Objects[occupied] = chestObstacle;
+                player.Stamina = player.MaxStamina;
+                break;
             case "fertilizer_retry":
                 Game1.exitActiveMenu();
                 Game1.warpFarmer("Farm", 64, 15, false);

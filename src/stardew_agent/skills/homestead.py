@@ -17,6 +17,7 @@ HOMESTEAD_FIELDS = {
     "machine_collect": {"machine_id": _ITEM},
     "farm_ship": {**_STACK, "quantity": _QUANTITY, "day": _DAY, "expected_shipped": _DAY},
     "farm_craft": {"recipe": _ITEM, "cooking": {"type": "boolean"}},
+    "chest_place": {**_STACK, "item_id": {"enum": ["(BC)130"]}},
     "animal_pet": {"animal_id": _ITEM, "day": _DAY},
     "animal_feed": {"day": _DAY, **_STACK},
     "animal_collect": {"animal_id": _ITEM, "day": _DAY},

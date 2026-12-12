@@ -22,7 +22,7 @@ async def run_action(
     raw = arguments.get("target")
     fields = (FISHING_FIELDS | ECONOMY_FIELDS | HOMESTEAD_FIELDS | STORAGE_FIELDS | MINING_FIELDS | SOCIAL_FIELDS | QUEST_FIELDS | SPECIAL_FIELDS).get(command)
     normalized_fields = SOCIAL_FIELDS.get(command, QUEST_FIELDS.get(command, {}))
-    if fields is not None and (command in MINING_FIELDS or command in {"fish_once", "crab_pot_bait"}):
+    if fields is not None and (command in MINING_FIELDS or command in {"fish_once", "crab_pot_bait", "chest_place"}):
         # JSON Schema accepts integral floats as integers, while the bridge requires integer tokens.
         normalized_fields = {
             key: schema for key, schema in fields.items()
