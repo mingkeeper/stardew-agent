@@ -15,21 +15,34 @@ uv run --locked stardew-season plan strategy.txt --game-date 'Spring 1, Year 1' 
 uv run --locked stardew-season progress spring-plan.json --game-date 'Spring 1, Year 1'
 ```
 
-使用秋季攻略时，将日期和文件名分别改为 `Fall 5, Year 2` 和 `fall-plan.json`。日期上下文可省略。`plan -` 从标准输入读入攻略。首次生成后保留计划文件，后续查询直接读取它。
+使用秋季攻略时，将日期和文件名分别改为 `Fall 5, Year 2` 和 `fall-plan.json`。秋季目标会保留，并显示为当前 M1 执行器未支持。日期上下文可省略。`plan -` 从标准输入读入攻略。首次生成后保留计划文件，后续查询直接读取它。
 
 计划包含原文 `source_text`、目标 `goals`、约束 `constraints`、未识别项 `unrecognized` 和可确定的季程范围。每项目标的 `id` 在计划内唯一，`deadline` 采用游戏观测的日期格式，未知时为 `null`。`priority` 从 1 起，数字越小越优先。`prerequisites` 与 `alternatives` 保存前置条件和允许的替代方案。`success` 是一组 `metric`、`operator`、`value` 条件。`eq` 要求值与类型相同，`gte` 和 `lte` 比较整数。请核对未识别条目和模型推断出的条件。
 
 ## 执行证据与进度
 
-当前入口支持攻略解析和进度查询。游戏动作、日调度与恢复由执行器负责，通过 MCP 获取后态；模型生成的条件本身不会触发动作。进度读取 JSONL 时，用 `run_id`、`save_id` 和 `farmer_id` 选择这次运行。`save_id` 使用实际观测的 `save_key`，`farmer_id` 使用 `player.farmer_id`。执行器从后态核实目标指标后，可以追加类似下面的记录。指标名以计划文件中该目标的 `success` 为准。
+当前入口支持攻略解析和进度查询。游戏动作、日调度与恢复由执行器负责，通过 MCP 获取后态。M1 的执行指标如下。
+
+| 指标 | 核实依据 |
+| --- | --- |
+| `parsnip_seeds_claimed` | 原版礼盒消失与背包种子增加 |
+| `parsnip_tiles_planted`、`parsnip_tiles_watered` | 春 1 同帧定点快照的防风草和湿润状态 |
+| `wood_chests_crafted`、`wood_chests_placed` | 木材和箱子背包差额、目标格的普通箱交互 |
+| `chest_round_trips` | 同一个新箱与背包之间同品质同数量物品存取守恒 |
+| `spring_2_reached` | 原版床铺过夜后的春 2 可操作状态，值为布尔型 |
+| `spring_2_parsnip_tiles_watered` | 春 1 所种的地块在春 2 的干湿变化 |
+
+进度读取 JSONL 时，用 `run_id`、`save_id` 和 `farmer_id` 选择这次运行。`save_id` 使用实际观测的 `save_key`，`farmer_id` 使用 `player.farmer_id`。`observed` 行保存采样后的 `evidence.after`。只有 `verified` 行的 `evidence.metrics` 可以用于判断目标。执行器从后态核实指标后，可以追加类似下面的记录。请使用计划文件中的实际目标 ID。
 
 ```json
-{"run_id":"season-01","save_id":"save-01","farmer_id":"farmer-01","game_date":"Fall 6, Year 2","goal_id":"plant_cranberries","operation_id":"plant-window-01","status":"verified","evidence":{"metrics":{"cranberry_tiles_planted":8}}}
+{"run_id":"season-01","save_id":"save-01","farmer_id":"farmer-01","game_date":"Spring 1, Year 1","goal_id":"plant_parsnips","operation_id":"plant-window-01","status":"verified","mode":"synthetic","evidence":{"metrics":{"parsnip_tiles_planted":15}}}
 ```
 
 ```sh
-uv run --locked stardew-season progress fall-plan.json --records evidence.jsonl \
-  --run-id season-01 --save-id save-01 --farmer-id farmer-01 --game-date 'Fall 6, Year 2'
+uv run --locked stardew-season progress spring-plan.json --records evidence.jsonl \
+  --run-id season-01 --save-id save-01 --farmer-id farmer-01 --game-date 'Spring 1, Year 1'
 ```
 
-一条 `verified` 后态记录须覆盖该目标的全部条件。进度将按期达成、逾期达成、待验和已过期分别显示。`achieved` 统计按期达成的目标，`next_deadline` 指向尚未到期的未达目标。日期由调用方提供为当前观测；查询使用历史记录时，晚于该观测的记录不会计入。
+一条 `verified` 后态记录须覆盖该目标的全部条件。进度将按期达成、逾期达成、待验、已过期和未支持分别显示。`achieved` 统计按期达成的目标，`next_deadline` 指向尚未到期且受支持的未达目标。日期由调用方提供为当前观测。查询历史进度时，晚于该观测的记录不计入。
+
+JSONL 中每条证据可携带自己的 `mode`。`synthetic` 表示模拟。`live` 表示记录声明来自实机且 `evidence.ref` 能定位原始记录，由验收人员复核。缺少这些信息的记录标为 `unverified`，仍可查询普通目标进度。存在多种来源时，`evidence_mode` 为 `mixed`。`live_acceptance` 始终为 `not_evaluated`，实机验收由[独立验收流程](validation/season-m1.md)核对原始材料。

@@ -12,6 +12,17 @@ Scalar = str | int | bool
 Nonempty = Annotated[str, Field(min_length=1, pattern=r"\S")]
 Identifier = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")]
 
+M1_METRICS: dict[str, tuple[type[Scalar], str]] = {
+    "parsnip_seeds_claimed": (int, "原版农舍礼盒消失且实际入包的防风草种子数"),
+    "parsnip_tiles_planted": (int, "春 1 新种且经地块后态确认的防风草格数"),
+    "parsnip_tiles_watered": (int, "春 1 已播防风草中经地块后态确认湿润的格数"),
+    "wood_chests_crafted": (int, "扣除制箱木材并确认新入背包的普通木箱数"),
+    "wood_chests_placed": (int, "从背包扣除并确认出现在目标格的普通木箱数"),
+    "chest_round_trips": (int, "在同一口新箱实际存入并取回同品质同数量物品的次数"),
+    "spring_2_reached": (bool, "正常床铺过夜并观测到春 2 可操作后态"),
+    "spring_2_parsnip_tiles_watered": (int, "春 1 所种防风草在春 2 从干变湿的格数"),
+}
+
 
 def date_order(value: str) -> tuple[int, int, int]:
     """使用后端观测中的日期表示，按游戏日历排序。"""
@@ -59,6 +70,13 @@ class SeasonGoal(BaseModel):
         if value is not None:
             date_order(value)
         return value
+
+    @property
+    def unsupported_metrics(self) -> list[str]:
+        return list(dict.fromkeys(
+            check.metric for check in self.success
+            if check.metric not in M1_METRICS or type(check.value) is not M1_METRICS[check.metric][0]
+        ))
 
 
 class InferredSeasonPlan(BaseModel):
