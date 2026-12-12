@@ -14,6 +14,16 @@
 
 `picked_up` 记录通过原版领取确认的物品。`inventory_gains` 另外列出操作期间观测到的背包净增量。战斗回执中的 `ground` 列出目标附近新出现的掉落。
 
+## 矿井多块掉落回执
+
+`mine_pickup` 使用 `observe.pickups` 的掉落 GUID 和当前 `visit_id` 定位原版资源批次。多块时移动到剩余碎块附近并等待原版逐块领取。单块物品堆保留原有领取方式。矿井原版领取钩子核对农夫、矿层访问、GUID、物品及品质，并按每块的实际入包数量去重。
+
+- `pickup_batches` 逐 GUID 列出本次操作的原版实收。`picked_up` 按物品和品质汇总同一证据。`inventory_gains` 独立显示背包净增，包含其他来源的入包。调用方应对照两份证据，相同物品同品质的差额不符时暂停处理。
+- 完整领取返回 `succeeded/picked_up`。例如背包只能容纳批次的一部分时，`partial/pickup_partial` 只记经核对的实收，未领取碎块仍可留在地上。没有原版实收证据的消失或受其他同类来源干扰时，暂停并核对现态。
+- 同一会话中，以原所有者、操作编号及原参数查询缓存回执可恢复结果，包括租约过期回执。未知状态下先核对背包与当前批次。重载后原会话的回执不可恢复，宿主需要暂停。
+
+无界面专项沿用 [GroundDrops 复跑命令](storage-backpack.md#批量资源掉落观测)，由原版程序集执行实际 `Debris.collect`，验证铜、煤批次及单块、满包部分领取、错批、矿层访问隔离和租约过期后的同号回执。该专项模拟原版收集后的移除与桥处理时序。游戏内地面移动和自然拾取过程待实机复验。
+
 ## 复跑
 
 以 Release 构建 `mods/AgentControl/AgentControl.csproj` 和 `tests/live/fixtures/p9/P9Fixture.csproj`。在隔离游戏副本加载两个模组。在标题画面的 SMAPI 控制台执行 `p9_fixture_create`，创建名为 `P9Test` 的专用档。启动游戏时设置 `STARDEW_P9_FIXTURE_REQUEST`，让实机测试可准备确定的节点、怪物和背包状态。原版交互和入包由 AgentControl 执行。

@@ -15,6 +15,7 @@ internal sealed partial class Control
     {
         public GameLocation Location { get; } = location;
         public string Visit { get; } = visit;
+        public long FarmerId { get; } = player.UniqueMultiplayerID;
         public string TargetId { get; } = targetId;
         public Dictionary<(string Id, int Quality), int> Before { get; } = MiningInventory(player);
         public HashSet<Guid> OriginalDrops { get; } = location.debris.Select(location.debris.GuidOf).ToHashSet();
@@ -24,7 +25,12 @@ internal sealed partial class Control
         public Monster? Monster { get; set; }
         public MeleeWeapon? ActiveWeapon { get; set; }
         public Debris? Drop { get; set; }
+        public Guid DropId { get; set; }
         public Item? ExpectedDrop { get; set; }
+        public int DropQuantity { get; set; }
+        public int DropBaseline { get; set; }
+        public int RemainingChunks { get; set; }
+        public bool DropIsBatch { get; set; }
         public Point? DestinationTile { get; set; }
         public Point EffectTile { get; set; }
         public int Hits { get; set; }
@@ -47,26 +53,43 @@ internal sealed partial class Control
             var gains = MiningInventory(player)
                 .Select(pair => new { item_id = pair.Key.Id, quality = pair.Key.Quality, quantity = pair.Value - Before.GetValueOrDefault(pair.Key) })
                 .Where(item => item.quantity > 0).ToArray();
-            var pickups = Drop is { } target ? new[] { MineWorld.Collected(target) }
-                : NodeDrops.Keys.Select(MineWorld.Collected).ToArray();
-            var verified = pickups.OfType<MineWorld.Pickup>().GroupBy(item => (item.ItemId, item.Quality))
-                .Select(group => new { item_id = group.Key.ItemId, quality = group.Key.Quality, quantity = group.Sum(item => item.Quantity) }).ToArray();
+            var currentVisit = MineWorld.Visit(current);
+            IEnumerable<KeyValuePair<Debris, Guid>> tracked = Drop is { } target ? [new(target, DropId)] : NodeDrops;
+            if (!ReferenceEquals(current, Location) || currentVisit != Visit || player.UniqueMultiplayerID != FarmerId)
+                tracked = [];
+            var batches = tracked
+                .Select(pair => (Id: pair.Value, Pickup: Collected(pair.Key, pair.Value)))
+                .Where(entry => entry.Pickup is not null)
+                .Select(entry => new { drop_id = entry.Id.ToString("N"), item_id = entry.Pickup!.ItemId,
+                    quality = entry.Pickup.Quality, quantity = entry.Pickup.Quantity }).ToArray();
+            var verified = batches.GroupBy(item => (item.item_id, item.quality))
+                .Select(group => new { group.Key.item_id, group.Key.quality, quantity = group.Sum(item => item.quantity) }).ToArray();
             return new
             {
-                floor = MineWorld.Floor(current), visit_id = MineWorld.Visit(current),
+                floor = MineWorld.Floor(current), visit_id = currentVisit,
                 position = Navigation.Reference(current.NameOrUniqueName, player.TilePoint),
                 health = player.health, stamina = player.Stamina, hits = Hits, dodges = Dodges,
                 target_id = TargetId,
                 node_present = Node is null ? (bool?)null : ReferenceEquals(MineWorld.Node(Location, EffectTile), Node),
                 drop_present = Drop is null ? (bool?)null : current.debris.Contains(Drop),
                 monster = Monster is null ? null : new { id = TargetId, health = Math.Max(0, Monster.Health), present = current.characters.Contains(Monster) },
-                picked_up = verified, inventory_gains = gains,
+                picked_up = verified, pickup_batches = batches, inventory_gains = gains,
                 ground = ReferenceEquals(current, Location) ? BackpackPickup.ObserveDrops(current, player)
                     .Where(entry => Drop is not null ? entry.DropId.ToString("N") == TargetId
                         : Node is not null ? NodeDrops.ContainsValue(entry.DropId)
                         : !OriginalDrops.Contains(entry.DropId) && Vector2.DistanceSquared(entry.Tile.ToVector2(), EffectTile.ToVector2()) <= 16)
                     .Select(entry => entry.Snapshot(current)).ToArray() : [],
             };
+        }
+
+        public MineWorld.Pickup? Collected(Debris drop, Guid id)
+        {
+            var pickup = MineWorld.Collected(drop, id, Visit, FarmerId);
+            if (Drop != drop)
+                return pickup;
+            return pickup is not null && ExpectedDrop is { } expected && pickup.ItemId == expected.QualifiedItemId
+                && pickup.Quality == expected.Quality && pickup.Quantity > DropBaseline
+                ? pickup with { Quantity = pickup.Quantity - DropBaseline } : null;
         }
     }
 
@@ -116,7 +139,8 @@ internal sealed partial class Control
             return;
         }
 
-        if (!ReferenceEquals(location, action.Location) || MineWorld.Visit(location) != action.Visit)
+        if (!ReferenceEquals(location, action.Location) || MineWorld.Visit(location) != action.Visit
+            || player.UniqueMultiplayerID != action.FarmerId)
         {
             Finish(job, job.Invoked ? "unknown" : "failed", "stale_mine_visit");
             return;
@@ -130,7 +154,10 @@ internal sealed partial class Control
 
         if (job.Elapsed.ElapsedMilliseconds >= 25000)
         {
-            Finish(job, job.Invoked ? "unknown" : "failed", "mine_action_timeout");
+            if (action.Drop is not null && Guid.TryParseExact(action.TargetId, "N", out Guid id))
+                FinishMinePickup(job, action, location, player, id, "mine_action_timeout");
+            else
+                Finish(job, job.Invoked ? "unknown" : "failed", "mine_action_timeout");
             return;
         }
         if (action.DestinationLevel is not null)
@@ -270,41 +297,55 @@ internal sealed partial class Control
         }
         if (!location.debris.TryGetValue(id, out var drop))
         {
-            bool received = action.Drop is { } tracked && MineWorld.Collected(tracked) is not null;
-            Finish(job, received ? "succeeded" : action.Drop is not null ? "unknown" : "failed",
-                received ? "picked_up" : "drop_gone");
+            FinishMinePickup(job, action, location, player, id, "drop_gone");
             return;
         }
-        if (drop.Chunks.Count != 1 || drop.isSinking.Value
-            || BackpackPickup.Identify(drop) is not { } item
+        if (MineWorld.PickupItem(drop) is not { } item
             || action.Drop is { } original && !ReferenceEquals(drop, original))
         {
-            Finish(job, "failed", "drop_changed");
+            FinishMinePickup(job, action, location, player, id, "drop_changed");
             return;
         }
-        action.Drop = drop;
-        if (!drop.chunksMoveTowardPlayer)
-            return;
         if (action.ExpectedDrop is null)
         {
+            action.Drop = drop;
+            action.DropId = id;
             action.ExpectedDrop = item.getOne();
             action.ExpectedDrop.Stack = item.Stack;
+            action.DropIsBatch = drop.Chunks.Count > 1;
+            action.RemainingChunks = drop.Chunks.Count;
+            action.DropQuantity = action.DropIsBatch ? drop.Chunks.Count : item.Stack;
+            var prior = MineWorld.Collected(drop, id, action.Visit, action.FarmerId);
+            action.DropBaseline = prior?.ItemId == item.QualifiedItemId && prior.Quality == item.Quality ? prior.Quantity : 0;
             job.NavigationBefore = action.Evidence(location, player);
+            // Native collection can occur between ticks once the batch is tracked.
+            job.Invoked |= action.DropIsBatch;
         }
         else if (item.QualifiedItemId != action.ExpectedDrop.QualifiedItemId || item.Quality != action.ExpectedDrop.Quality
-            || item.Stack != action.ExpectedDrop.Stack)
+            || item.Stack != action.ExpectedDrop.Stack || drop.Chunks.Count > action.RemainingChunks)
         {
-            Finish(job, "failed", "drop_changed");
+            FinishMinePickup(job, action, location, player, id, "drop_changed");
             return;
         }
+        if (drop.Chunks.Count != action.RemainingChunks)
+        {
+            action.RemainingChunks = drop.Chunks.Count;
+            action.SettlingUntil = null;
+        }
+        if (!drop.chunksMoveTowardPlayer)
+            return;
         if (AvailableSpace(player.Items, player.maxItems.Value, item) < item.Stack)
         {
-            Finish(job, "failed", "inventory_full");
+            FinishMinePickup(job, action, location, player, id, "inventory_full");
             return;
         }
-        var tile = (BackpackPickup.GroundPosition(drop) / 64).ToPoint();
+        var foot = player.StandingPixel.ToVector2();
+        var position = drop.Chunks.Select(BackpackPickup.GroundPosition)
+            .MinBy(point => Vector2.DistanceSquared(point, foot));
+        var tile = (position / 64).ToPoint();
         action.EffectTile = tile;
-        if (!BackpackPickup.InPickupRange(player, drop))
+        var offset = position - foot;
+        if (Math.Abs(offset.X) > 64 || Math.Abs(offset.Y) > 64)
         {
             if (drop.player.Value == player)
             {
@@ -314,8 +355,7 @@ internal sealed partial class Control
             }
             if (FollowRoute(job, player))
                 return;
-            Vector2 position = BackpackPickup.GroundPosition(drop);
-            Vector2 footOffset = player.StandingPixel.ToVector2() - player.TilePoint.ToVector2() * 64;
+            Vector2 footOffset = foot - player.TilePoint.ToVector2() * 64;
             var route = Directions.Select(offset => tile + offset).Prepend(tile)
                 .Where(point => InBounds(location, point))
                 .Where(point =>
@@ -326,25 +366,55 @@ internal sealed partial class Control
                 .Select(point => FindRoute(location, player, point, adjacent: false))
                 .OfType<Stack<Point>>().Where(path => path.Count > 0).OrderBy(path => path.Count).FirstOrDefault();
             if (route is null || ++job.RouteAttempts > 3)
-                Finish(job, "failed", "unreachable");
+                FinishMinePickup(job, action, location, player, id, "unreachable");
             else
+            {
+                action.SettlingUntil = null;
                 StartRoute(job, location, player, route);
+            }
             return;
         }
         ReleaseRoute(job);
         job.Invoked = true;
-        int quantity = item.Stack;
-        var key = (item.QualifiedItemId, item.Quality);
-        var before = MiningInventory(player).GetValueOrDefault(key);
-        bool accepted = drop.collect(player, drop.Chunks[0]);
-        if (accepted)
+        if (action.DropIsBatch)
+        {
+            // Let the native debris update choose the recipient and collect each resource chunk.
+            action.SettlingUntil ??= Environment.TickCount64 + 850;
+            if (Environment.TickCount64 >= action.SettlingUntil)
+                FinishMinePickup(job, action, location, player, id, "pickup_unverified");
+            return;
+        }
+        if (drop.collect(player, drop.Chunks[0]))
         {
             drop.Chunks.RemoveAt(0);
             location.debris.Remove(id);
         }
-        bool verified = accepted && !location.debris.ContainsGuid(id)
-            && MiningInventory(player).GetValueOrDefault(key) - before == quantity;
-        Finish(job, verified ? "succeeded" : "unknown", verified ? "picked_up" : "pickup_unverified");
+        FinishMinePickup(job, action, location, player, id, "pickup_unverified");
+    }
+
+    private void FinishMinePickup(Job job, MiningJob action, GameLocation location, Farmer player, Guid id, string reason)
+    {
+        var pickup = action.Drop is { } drop ? action.Collected(drop, id) : null;
+        if (action.ExpectedDrop is { } item)
+        {
+            var key = (item.QualifiedItemId, item.Quality);
+            int gained = MiningInventory(player).GetValueOrDefault(key) - action.Before.GetValueOrDefault(key);
+            int collected = pickup?.Quantity ?? 0;
+            if (collected != gained || collected > action.DropQuantity)
+            {
+                Finish(job, "unknown", "pickup_unverified");
+                return;
+            }
+            if (collected > 0)
+            {
+                bool complete = collected == action.DropQuantity && !location.debris.ContainsGuid(id);
+                Finish(job, complete ? "succeeded" : "partial", complete ? "picked_up" : "pickup_partial");
+                return;
+            }
+        }
+        bool uncertain = job.Invoked || action.Drop is { } original
+            && (!location.debris.TryGetValue(id, out var current) || !ReferenceEquals(original, current));
+        Finish(job, uncertain ? "unknown" : "failed", reason);
     }
 
     private void EngageMineMonster(Job job, MiningJob action, GameLocation location, Farmer player, int minHealth, int timeout)

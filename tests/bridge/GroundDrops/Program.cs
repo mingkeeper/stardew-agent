@@ -7,10 +7,12 @@ using System.Runtime.Serialization;
 using System.Text.Json;
 using Microsoft.Xna.Framework;
 using Netcode;
+using Newtonsoft.Json.Linq;
 using StardewValley;
 using StardewValley.GameData.Objects;
 using StardewValley.Inventories;
 using StardewValley.ItemTypeDefinitions;
+using StardewValley.Locations;
 using StardewValley.Menus;
 using StardewValley.Network;
 using StardewValley.TerrainFeatures;
@@ -30,6 +32,8 @@ Game1.netWorldState = new NetRoot<NetWorldState>(new NetWorldState());
 Game1.objectData = new Dictionary<string, ObjectData>
 {
     ["388"] = new() { Name = "Wood", DisplayName = "Wood", Description = "Wood", Type = "Basic" },
+    ["378"] = new() { Name = "Copper Ore", DisplayName = "Copper Ore", Description = "Copper Ore", Type = "Basic" },
+    ["382"] = new() { Name = "Coal", DisplayName = "Coal", Description = "Coal", Type = "Basic" },
 };
 ItemRegistry.AddTypeDefinition(new HeadlessObjectData());
 var location = new GameLocation();
@@ -203,6 +207,178 @@ Require(Pickups().GetProperty("events").GetArrayLength() == 0
     && Pickups().GetProperty("dropped_through").GetInt64() == 0
     && Provenance("FindSource", location, treeBatches[0]) is null, "The previous session leaked into a fresh save.");
 Console.WriteLine("Native debris provenance, delayed fall scope, pickup evidence, and session reset passed.");
+
+var mine = (MineShaft)FormatterServices.GetUninitializedObject(typeof(MineShaft));
+typeof(GameLocation).GetField("debris")!.SetValue(mine, new NetCollection<Debris>());
+typeof(GameLocation).GetField("name")!.SetValue(mine, new NetString("UndergroundMine1"));
+typeof(GameLocation).GetField("uniqueName")!.SetValue(mine, new NetString());
+typeof(GameLocation).GetField("isStructure")!.SetValue(mine, new NetBool());
+typeof(MineShaft).GetField("netMineLevel", BindingFlags.Instance | BindingFlags.NonPublic)!
+    .SetValue(mine, new NetInt(1));
+typeof(Character).GetField("position")!.SetValue(farmer, new NetPosition());
+typeof(Farmer).GetField("netStamina", BindingFlags.Instance | BindingFlags.NonPublic)!
+    .SetValue(farmer, new NetFloat(270));
+typeof(Character).GetField("cachedStandingPixel", BindingFlags.Instance | BindingFlags.NonPublic)!
+    .SetValue(farmer, origin.ToPoint());
+farmer.currentLocation = mine;
+Game1.game1.instanceGameLocation = mine;
+farmer.Items[0] = ItemRegistry.Create("(O)378", 5);
+farmer.Items[1] = null;
+
+var controlType = mod.GetType("AgentControl.Control")!;
+const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+var handle = controlType.GetMethod("Handle")!;
+var tickPickup = controlType.GetMethod("MinePickup", PrivateInstance)!;
+var active = controlType.GetField("active", PrivateInstance)!;
+var miningJob = controlType.GetNestedType("MiningJob", BindingFlags.NonPublic)!;
+var mineWorld = mod.GetType("AgentControl.MineWorld")!;
+var control = Activator.CreateInstance(controlType)!;
+string Visit() => (string)mineWorld.GetMethod("Visit", BindingFlags.Static | BindingFlags.NonPublic)!
+    .Invoke(null, new object[] { mine })!;
+
+Debris Batch(int itemId, int count)
+{
+    var debris = new Debris(itemId, count, origin, origin) { chunksMoveTowardPlayer = true };
+    mine.debris.Add(debris);
+    return debris;
+}
+
+JsonElement Request(JObject request)
+    => JsonSerializer.SerializeToElement(handle.Invoke(control, new object[] { request, "mine-session" }));
+
+(object Job, object Mining, JObject Request) Start(string operation, Debris drop, int epoch = 0)
+{
+    var request = JObject.FromObject(new
+    {
+        op = "mine_pickup", owner = "mine-fixture", operation_id = operation,
+        session_id = "mine-session", control_epoch = epoch, poll = false,
+        target = new { map_id = "UndergroundMine1", x = 5, y = 5 },
+        action_args = new { visit_id = Visit(), target_id = mine.debris.GuidOf(drop).ToString("N") }
+    });
+    Require(Request(request).GetProperty("status").GetString() == "running", "Mining operation was not admitted.");
+    var job = active.GetValue(control)!;
+    var action = Activator.CreateInstance(miningJob, mine, farmer, Visit(), (string)request["action_args"]!["target_id"]!)!;
+    job.GetType().GetProperty("Mining")!.SetValue(job, action);
+    tickPickup.Invoke(control, new[] { job, action, mine, farmer });
+    if (drop.Chunks.Count > 1)
+    {
+        var result = Poll(request);
+        Require(result.GetProperty("status").GetString() == "running", $"The bridge rejected a native batch: {result}");
+    }
+    return (job, action, request);
+}
+
+void Collect(Debris drop)
+{
+    Require(drop.collect(farmer, drop.Chunks[0]), "Native Debris.collect rejected an expected resource chunk.");
+    drop.Chunks.RemoveAt(0);
+    if (drop.Chunks.Count == 0)
+        mine.debris.Remove(drop);
+}
+
+JsonElement Poll(JObject request)
+{
+    var query = (JObject)request.DeepClone();
+    query["poll"] = true;
+    return Request(query);
+}
+
+void Check(JsonElement receipt, string status, string reason, int collected, int net, string itemId, string dropId)
+{
+    Require(receipt.GetProperty("status").GetString() == status && receipt.GetProperty("reason").GetString() == reason,
+        $"Unexpected {status}/{reason} receipt: {receipt}");
+    var after = receipt.GetProperty("after");
+    int Net(string field) => after.GetProperty(field).EnumerateArray()
+        .Where(row => row.GetProperty("item_id").GetString() == itemId).Sum(row => row.GetProperty("quantity").GetInt32());
+    var sources = after.GetProperty("pickup_batches");
+    Require(Net("picked_up") == collected && Net("inventory_gains") == net
+        && sources.GetArrayLength() == (collected == 0 ? 0 : 1)
+        && sources.EnumerateArray().All(row => row.GetProperty("drop_id").GetString() == dropId
+            && row.GetProperty("quantity").GetInt32() == collected), $"Wrong batch or quantity: {receipt}");
+}
+
+var copper = Batch(378, 3);
+var id = mine.debris.GuidOf(copper).ToString("N");
+var (mineJob, mining, request) = Start("copper-all", copper);
+Require(copper.Chunks.Count == 3 && farmer.Items[0].Stack == 5, "Starting a batch pickup forced native collection.");
+for (int i = 0; i < 3; i++)
+    Collect(copper);
+tickPickup.Invoke(control, new[] { mineJob, mining, mine, farmer });
+var finished = Poll(request);
+Check(finished, "succeeded", "picked_up", 3, 3, "(O)378", id);
+Require(Poll(request).GetRawText() == finished.GetRawText() && Request(request).GetRawText() == finished.GetRawText()
+    && farmer.Items[0].Stack == 8, "The same operation ID did not return the cached receipt.");
+var conflict = (JObject)request.DeepClone();
+conflict["action_args"]!["target_id"] = Guid.NewGuid().ToString("N");
+Require(Poll(conflict).GetProperty("reason").GetString() == "operation_conflict",
+    "A repeated number accepted a different drop.");
+
+farmer.Items[0].Stack = 998;
+farmer.Items[1] = ItemRegistry.Create("(O)388", 999);
+copper = Batch(378, 3);
+id = mine.debris.GuidOf(copper).ToString("N");
+(mineJob, mining, request) = Start("copper-partial", copper);
+Collect(copper);
+tickPickup.Invoke(control, new[] { mineJob, mining, mine, farmer });
+Check(Poll(request), "partial", "pickup_partial", 1, 1, "(O)378", id);
+Require(copper.Chunks.Count == 2 && farmer.Items[0].Stack == 999, "Partial collection changed the remainder.");
+
+farmer.Items[0].Stack = 5;
+var wrong = Batch(378, 1);
+(mineJob, mining, request) = Start("copper-wrong-batch", copper);
+Collect(copper);
+Collect(wrong);
+mine.debris.Remove(copper); // The remaining chunk disappears without native collection.
+tickPickup.Invoke(control, new[] { mineJob, mining, mine, farmer });
+Check(Poll(request), "unknown", "pickup_unverified", 1, 2, "(O)378", id);
+
+farmer.Items[1] = null;
+var coal = Batch(382, 3);
+id = mine.debris.GuidOf(coal).ToString("N");
+(mineJob, mining, request) = Start("coal-disconnect", coal);
+Collect(coal);
+mineJob.GetType().GetProperty("Lease")!.SetValue(mineJob, 0L);
+controlType.GetMethod("ExpireLease")!.Invoke(control, null);
+var expired = Poll(request);
+Check(expired, "unknown", "control_expired", 1, 1, "(O)382", id);
+Require(Request(request).GetRawText() == expired.GetRawText() && coal.Chunks.Count == 2,
+    "A reconnect with the original request replayed the expired operation.");
+(mineJob, mining, request) = Start("coal-remainder", coal, epoch: 1);
+Collect(coal);
+Collect(coal);
+tickPickup.Invoke(control, new[] { mineJob, mining, mine, farmer });
+Check(Poll(request), "succeeded", "picked_up", 2, 2, "(O)382", id);
+
+coal = new Debris(ItemRegistry.Create("(O)382", 2), origin, origin) { chunksMoveTowardPlayer = true };
+mine.debris.Add(coal);
+id = mine.debris.GuidOf(coal).ToString("N");
+(_, _, request) = Start("coal-stack", coal, epoch: 1);
+Check(Poll(request), "succeeded", "picked_up", 2, 2, "(O)382", id);
+
+// A node may create several native drops. Only its own newly created GUIDs belong in its receipt.
+var node = Activator.CreateInstance(miningJob, mine, farmer, Visit(), "copper-node")!;
+miningJob.GetProperty("EffectTile")!.SetValue(node, new Point(5, 5));
+copper = Batch(378, 3);
+wrong = Batch(378, 1);
+var nodeDrops = (Dictionary<Debris, Guid>)miningJob.GetProperty("NodeDrops")!.GetValue(node)!;
+nodeDrops.Add(copper, mine.debris.GuidOf(copper));
+id = mine.debris.GuidOf(copper).ToString("N");
+Collect(copper);
+Collect(copper);
+Collect(wrong);
+JsonElement NodeEvidence() => JsonSerializer.SerializeToElement(
+    miningJob.GetMethod("Evidence")!.Invoke(node, new object[] { mine, farmer }));
+var afterNode = NodeEvidence();
+Require(afterNode.GetProperty("pickup_batches")[0].GetProperty("drop_id").GetString() == id
+    && afterNode.GetProperty("picked_up")[0].GetProperty("quantity").GetInt32() == 2
+    && afterNode.GetProperty("inventory_gains")[0].GetProperty("quantity").GetInt32() == 3
+    && afterNode.GetProperty("ground")[0].GetProperty("quantity").GetInt32() == 1,
+    $"The node receipt confused collected and remaining resources: {afterNode}");
+var visitBefore = Visit();
+mine.mineLevel = 2;
+Require(Visit() != visitBefore && NodeEvidence().GetProperty("picked_up").GetArrayLength() == 0,
+    "Previous floor-visit pickup evidence carried over.");
+Console.WriteLine("Native mine pickup receipts passed for batches, partials, wrong batches, expired leases, repeats, stacks and visits.");
 
 object? Provenance(string name, params object?[] arguments)
     => provenance.GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, arguments);
