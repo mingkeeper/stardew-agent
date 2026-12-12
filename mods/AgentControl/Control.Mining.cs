@@ -40,6 +40,7 @@ internal sealed partial class Control
         public long? SettlingUntil { get; set; }
         public int? DestinationLevel { get; set; }
         public IClickableMenu? TransitionMenu { get; set; }
+        public RewardClaim? Reward { get; set; }
 
         public void ReleaseWeapon(GameLocation location, Farmer player)
         {
@@ -50,6 +51,8 @@ internal sealed partial class Control
 
         public object Evidence(GameLocation current, Farmer player)
         {
+            if (Reward is not null)
+                return Reward.Evidence(current, player);
             var gains = MiningInventory(player)
                 .Select(pair => new { item_id = pair.Key.Id, quality = pair.Key.Quality, quantity = pair.Value - Before.GetValueOrDefault(pair.Key) })
                 .Where(item => item.quantity > 0).ToArray();
@@ -169,6 +172,11 @@ internal sealed partial class Control
         if (action.DestinationLevel is not null)
         {
             CompleteMineTransition(job, action, location);
+            return;
+        }
+        if (request.Command == "mine_reward")
+        {
+            ClaimMineReward(job, action, location, player);
             return;
         }
         if (Game1.activeClickableMenu is not null || Game1.eventUp || player.controller is not null)
