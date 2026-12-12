@@ -168,9 +168,15 @@ def itinerary_document(*, partial=False, harvest=True):
     ("itinerary", None, 5, 1),
     ("itinerary_partial", "m2_fishing_target_unmet", 5, 1),
     ("itinerary_missing_receipt", "effect_unverified", 3, 0),
+    ("itinerary_unsettled", "fishing_settlement_menu_unverified", 5, 1),
 ])
 def test_multi_day_fishing_through_stdio(tmp_path, monkeypatch, capsys, case, reason, date_reached, third_day_catches):
-    plan = SeasonPlan.model_validate(itinerary_document(partial=case.endswith("partial")))
+    unsettled = case.endswith("unsettled")
+    document = itinerary_document(partial=case.endswith("partial"))
+    if unsettled:
+        document["spring_daily_until"] = date(12)
+        document["end_date"] = date(12)
+    plan = SeasonPlan.model_validate(document)
     source = tmp_path / "plan.json"
     source.write_text(plan.model_dump_json(), encoding="utf-8")
     journal = tmp_path / "run.sqlite"
@@ -202,21 +208,26 @@ def test_multi_day_fishing_through_stdio(tmp_path, monkeypatch, capsys, case, re
     ]
     assert days[0]["settlement"]["settlement_date"] == date(3)
     assert days[1]["settlement"] is None
-    if date_reached == 5:
+    if date_reached == 5 and not unsettled:
         assert days[2]["settlement"]["settlement_date"] == date(5)
         assert days[0]["settlement"]["settlement_id"] != days[2]["settlement"]["settlement_id"]
+    if unsettled:
+        assert days[2]["settlement"] is None
+        assert progress["spring_daily"]["status"] == "pending"
     statuses = {row["id"]: row["status"] for row in progress["goals"]}
     assert statuses["catch_2"] == "achieved"
-    assert statuses["catch_3"] == ("achieved" if not reason else "overdue" if date_reached == 5 else "pending")
+    assert statuses["catch_3"] == ("achieved" if not reason or unsettled else "overdue" if date_reached == 5 else "pending")
     assert statuses["intro"] == ("pending" if reason else "achieved")
     assert statuses["mine"] == statuses["intro"]
     effects = json.loads(world.read_text())["writes"]
     assert [day for day, tool, _ in effects if tool == "fish_once"] == ([2, 3, 4] if date_reached == 5 else [2, 3])
     assert [day for day, tool, _ in effects if tool == "farm_ship"] == ([2, 4] if date_reached == 5 else [2])
     assert next(tool for day, tool, _ in effects if day == 3) == "farm_settle"
-    if date_reached == 5:
+    if date_reached == 5 and not unsettled:
         assert next(tool for day, tool, _ in effects if day == 5) == "farm_settle"
         assert statuses["harvest"] == "achieved"
+    if unsettled:
+        assert not any(day >= 5 for day, _, _ in effects)
     if not reason:
         actions = [tool for day, tool, _ in effects if day == 5]
         assert actions.index("farm_settle") < actions.index("farm_harvest") < actions.index("event_choose")

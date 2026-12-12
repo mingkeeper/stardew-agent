@@ -54,7 +54,8 @@ async def serve(path: Path, case: str) -> None:
     materials = case.startswith("mine_materials")
     sunny = case == "mine_materials_sunny"
     invitation = sunny or case == "mine_invitation"
-    wizard = case.startswith("wizard_") or case == "mine_rain" or invitation
+    rainy_mine = case in {"mine_rain", "mine_rain_daily"}
+    wizard = case.startswith("wizard_") or rainy_mine or invitation
     if materials:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         from test_season_mine_materials import STONE, tile
@@ -80,7 +81,7 @@ async def serve(path: Path, case: str) -> None:
         if sunny:
             routes["Town"].append(MOUNTAIN)
             flags["community_center_town_raining"] = False
-        if not path.exists() and case == "mine_rain":
+        if not path.exists() and rainy_mine:
             state["tiles"] = [{**PARSNIP, "in_bounds": True, "same_frame": True,
                                "crop": {"crop_id": "(O)472", "fully_grown": True, "dead": False}}]
     if wizard:

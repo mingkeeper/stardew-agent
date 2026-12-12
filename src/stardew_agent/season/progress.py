@@ -14,6 +14,7 @@ from .harvest_progress import spring5_harvest_evidence
 from .mine_progress import MINE_METRIC, first_mine_evidence, first_mine_goal
 from .purchased_crop_progress import purchased_crop_evidence
 from .shopping_progress import SHOPPING_METRIC_TYPES, shopping_evidence
+from .spring_daily_progress import spring_daily_progress
 from .willy_progress import WILLY_ROD_METRIC, willy_check, willy_evidence
 from .wood_progress import WOOD_METRIC, wood_check, wood_gathered_evidence
 
@@ -79,6 +80,7 @@ def summarize_progress(
     bookings = plan.fishing_bookings
     itinerary = plan.fishing_itinerary is not None
     mine_records = []
+    daily_records = []
     mine_goals = {goal.id for goal in plan.goals if first_mine_goal(goal)}
     wood_requested = any(wood_check(check) for goal in plan.goals for check in goal.success)
     wood_records = []
@@ -92,6 +94,8 @@ def summarize_progress(
             continue
         if wood_requested:
             wood_records.append(record)
+        if plan.spring_daily_until is not None:
+            daily_records.append(record)
         if plan.shopping is not None:
             shopping_records.append(record)
         status = record.get("status")
@@ -285,6 +289,8 @@ def summarize_progress(
                                     "pickup_windows": last.get("wood_pickup_windows", [])}
     if mining is not None:
         result["mining"] = mining
+    if plan.spring_daily_until is not None:
+        result["spring_daily"] = spring_daily_progress(plan, daily_records, game_date)
     if plan.shopping is not None:
         due = plan.shopping_deadline
         status = "overdue" if today is not None and due is not None and today > date_order(due) else "pending"

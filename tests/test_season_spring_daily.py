@@ -192,3 +192,56 @@ async def test_schedule_respects_explicit_plan_end(tmp_path, limit):
                       decide=make_spring_daily_decider(farm_day, schedule={DATES[6]: farm_day, DATES[7]: farm_day}))
     assert await loop.run(plan) == {"status": "completed", "game_date": DATES[limit or 5]}
     assert [day for day, tool in world.daily_writes if tool == "farm_sleep"] == ([5] if limit == 6 else [])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("day", "reason"), [
+    (4, "spring_daily_handoff_unreached"), (6, "spring_daily_handoff_unverified"),
+])
+async def test_explicit_daily_stage_needs_spring_five_handoff(tmp_path, day, reason):
+    world = DailyWorld()
+    world.state["game_date"] = f"Spring {day}, Year 1"
+
+    async def earlier(*_):
+        return None
+
+    plan = {**PLAN, "start_date": None, "spring_daily_until": DATES[6]}
+    loop = SeasonLoop(world.call, tmp_path / "daily.sqlite", run_id="daily",
+                      decide=make_spring_daily_decider(earlier, schedule={DATES[6]: farm_day}))
+    assert (await loop.run(plan))["reason"] == reason
+    assert world.daily_writes == []
+    assert all(row["status"] != "completed" for row in loop.records())
+
+
+@pytest.mark.parametrize("settled", [False, True])
+def test_due_work_checks_every_itinerary_settlement(monkeypatch, settled):
+    from stardew_agent import season_spring_daily
+    from stardew_agent.season.contracts import MOUNTAIN_FISH_METRIC, SeasonPlan
+
+    rows = [{"status": "started", "operation_id": None, "run_id": "daily", "save_id": "save", "farmer_id": "farmer"},
+            {"status": "intent", "operation_id": "ship", "metadata": {"fishing_shipping": "outing_4"},
+             "run_id": "daily", "save_id": "save", "farmer_id": "farmer"},
+            {"status": "observed", "operation_id": "ship", "run_id": "daily", "save_id": "save", "farmer_id": "farmer"}]
+    days = ["Spring 2, Year 1", "Spring 4, Year 1"]
+    plan = SeasonPlan.model_validate({**PLAN, "start_date": None, "goals": [
+        {**PLAN["goals"][0], "id": f"catch_{day}", "deadline": date,
+         "success": [{"metric": MOUNTAIN_FISH_METRIC, "operator": "gte", "value": 1}]}
+        for day, date in zip((2, 4), days, strict=True)
+    ], "fishing_itinerary": [
+        {"goal_id": f"catch_{day}", "outing_date": date, "ship_surplus": day == 4}
+        for day, date in zip((2, 4), days, strict=True)
+    ]})
+    progress = {"goals": [{"status": "achieved", "deadline": date} for date in days],
+                "fishing_itinerary": [
+                    {"outing_date": days[0], "operation_id": "outing_2", "verified_catches": 1,
+                     "target_catches": 1, "settlement": None},
+                    {"outing_date": days[1], "operation_id": "outing_4", "verified_catches": 1,
+                     "target_catches": 1, "settlement": {"settlement_id": "verified"} if settled else None},
+                ]}
+    monkeypatch.setattr(season_spring_daily, "summarize_progress", lambda *args, **kwargs: progress)
+    state = {"save_key": "save", "player": {"farmer_id": "farmer"}, "game_date": DATES[5]}
+    if settled:
+        season_spring_daily._require_due_work(state, plan, rows)
+    else:
+        with pytest.raises(SeasonPaused, match="spring_daily_work_pending"):
+            season_spring_daily._require_due_work(state, plan, rows)

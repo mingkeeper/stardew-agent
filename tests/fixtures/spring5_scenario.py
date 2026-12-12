@@ -30,9 +30,10 @@ class Spring5:
         "BusStop": [TOWN, FARM], "Town": [SHOP, BEACH, BUS, MOUNTAIN], "SeedShop": [TOWN], "Beach": [TOWN],
     }
 
-    def __init__(self, world, path):
+    def __init__(self, world, path, *, daily=False):
         self.world = world
         self.path = path
+        self.daily = daily
         if "elapsed" not in world:
             world.update(elapsed=0, story_seen=False, mine_seen=False, event=None)
             world["fields"].extend({**FARM, "x": x, "y": y, "in_bounds": True, "same_frame": True,
@@ -52,6 +53,9 @@ class Spring5:
                     community_center_available=world["story_seen"],
                     mine_entrance_open=state["game_date"] == DAY5, mine_intro_seen=world["mine_seen"])
         state["storage"] = {"is_host": True}
+        if self.daily:
+            state["pickups"] = world.get("wood_drops", [])
+            state["wood_pickups"] = {"dropped_through": 0, "events": world.get("wood_events", [])}
         state["player"]["energy"] = 100
         if state["game_date"] == DAY5:
             minutes = 360 + world["elapsed"]
@@ -110,6 +114,50 @@ class Spring5:
             return {"ok": True, "section": "shipping", "map_id": world["position"]["map_id"],
                     "day": int(world["date"].split()[1].rstrip(",")) - 1,
                     "menu_id": "shipping" if details["pending_settlement"] else None, "data": details}
+        day = int(world["date"].split()[1].rstrip(","))
+        if self.daily and tool == "farm_clear":
+            tile = next(tile for tile in world["fields"] if (tile["x"], tile["y"]) == (target["x"], target["y"]))
+            assert tile["obstacle"] == "tree"
+            tile.update(obstacle=None, walkable=True)
+            world["wood_drops"] = [{"id": "daily-wood", "target": target, "item_id": "(O)388", "quantity": 52,
+                                    "quality": 0, "source_target": target, "source_operation_id": args["operation_id"],
+                                    "origin": "tree"}]
+            return self.effect(tool, args, target=target)
+        if self.daily and tool == "move_to":
+            drop, = world["wood_drops"]
+            assert target == drop["target"]
+            world["position"] = target
+            world["wood_drops"] = []
+            world["wood_events"] = [{**{key: value for key, value in drop.items() if key not in {"id", "target"}},
+                                    "event_id": 1, "drop_id": drop["id"], "farmer_id": "fixture-farmer"}]
+            pack["(O)388"] = drop["quantity"]
+            return self.effect(tool, args, reason="arrived", target=target, position=target)
+        if self.daily and day >= 5 and tool == "farm_sleep":
+            assert world["position"]["map_id"] == "FarmHouse" and target == HOUSE and args["day"] == day - 1
+            assert world["menu"] is None and day < 12
+            world["writes"].append([tool, world["date"]])
+            world.update(date=f"Spring {day + 1}, Year 1", menu="ShippingMenu", water=40)
+            for tile in world["fields"]:
+                if tile["crop"]:
+                    tile["watered"] = False
+                    mature = {"(O)473": {6, 9, 12}, "(O)474": {12}, "(O)475": {8}}
+                    tile["crop"]["fully_grown"] = day + 1 in mature[tile["crop"]["crop_id"]]
+            self.path.write_text(json.dumps(world), encoding="utf-8")
+            return {"status": "succeeded", "operation_id": args["operation_id"]}
+        if self.daily and day >= 6 and tool == "farm_harvest":
+            tile = next(tile for tile in world["fields"] if (tile["x"], tile["y"]) == (target["x"], target["y"]))
+            assert tile["crop"]["fully_grown"] is True
+            seed = tile["crop"]["crop_id"]
+            item = {"(O)473": "(O)188", "(O)474": "(O)190", "(O)475": "(O)192"}[seed]
+            pack[item] = pack.get(item, 0) + 1
+            if seed == "(O)473":
+                tile["crop"]["fully_grown"] = False
+            else:
+                tile["crop"] = None
+            receipt = self.effect(tool, args)
+            if day == 6:
+                os._exit(0)
+            return receipt
         if tool == "travel_to":
             previous = world["position"]["map_id"]
             if target == BUS and previous == "Farm" and world["date"] == DAY5 and not world["story_seen"]:

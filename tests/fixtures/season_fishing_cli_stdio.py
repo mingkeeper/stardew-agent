@@ -119,6 +119,9 @@ async def serve(path: Path, day: int, case: str) -> None:
                      **{key: args[key] for key in ("operation_id", "session_id", "control_epoch")}}
         else:
             reply = await world.call(tool, args)
+        if (case == "itinerary_unsettled" and tool == "farm_details" and world.day == 5
+                and world.state.get("menu") == "ShippingMenu"):
+            reply["data"]["shipping_income"] = None
         if story and world.day == 5 and tool == "travel_to" and args["target"] == EXITS["Town"]:
             breaks["intro"] = "active"
             world.state.update(menu="DialogueBox", menu_state={"id": "community-center"})

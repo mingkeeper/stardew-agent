@@ -26,6 +26,7 @@ DAY7 = "Spring 7, Year 1"
 
 @pytest.mark.parametrize(("case", "date", "final_reason"), [
     ("mine_rain", DAY7, None),
+    ("mine_rain_daily", DAY7, None),
     ("mine_invitation", DAY6, None),
     ("mine_standalone", DAY5, None),
     ("mine_restart", DAY5, None),
@@ -40,7 +41,8 @@ def test_first_mine_cli(tmp_path, monkeypatch, capsys, case, date, final_reason)
     monkeypatch.setattr(season_community_center_defer, "_MORNING_WAIT_SECONDS", 1)
     goals = [goal("mine", MINE_METRIC, DAY5),
              goal("copper_coal", "unsupported_mine_copper_and_coal", "Spring 8, Year 1")]
-    if case == "mine_rain":
+    rainy_mine = case in {"mine_rain", "mine_rain_daily"}
+    if rainy_mine:
         goals[:0] = [goal("harvest", SPRING_5_HARVEST_METRIC, DAY5), goal("intro", INTRO_METRIC, DAY6),
                      goal("scroll", SCROLL_METRIC, DAY6), goal("wizard", WIZARD_METRIC, DAY7)]
     if case == "mine_invitation":
@@ -48,6 +50,8 @@ def test_first_mine_cli(tmp_path, monkeypatch, capsys, case, date, final_reason)
     if case == "mine_copper_only":
         goals = goals[1:]
     plan = plan_for(*goals)
+    if case == "mine_rain_daily":
+        plan = SeasonPlan.model_validate({**plan.model_dump(), "spring_daily_until": DAY7})
     source = tmp_path / "plan.json"
     source.write_text(plan.model_dump_json(), encoding="utf-8")
     journal = tmp_path / "journal.sqlite"
@@ -62,7 +66,7 @@ def test_first_mine_cli(tmp_path, monkeypatch, capsys, case, date, final_reason)
     args = ["run", "--backend", "fake", "--run-id", "first-mine", "--journal", str(journal)]
     command = [*args, str(source)]
     loop = SeasonLoop(None, journal, run_id="first-mine", mode="synthetic")
-    if case == "mine_rain":
+    if rainy_mine:
         farm = {"map_id": "Farm", "x": 2, "y": 3}
         tile = {**farm, "x": 3}
         state = {"save_key": "permits-save", "session_id": "fixture-session", "control_epoch": 0,
@@ -97,11 +101,13 @@ def test_first_mine_cli(tmp_path, monkeypatch, capsys, case, date, final_reason)
     if case == "mine_copper_only":
         assert not tools
     else:
-        assert tools.count("mine_transition") == (2 if case in {"mine_rain", "mine_invitation"} else 1)
-    if case == "mine_rain":
+        assert tools.count("mine_transition") == (2 if rainy_mine or case == "mine_invitation" else 1)
+    if rainy_mine:
         assert all(statuses[key] == "achieved" for key in ("harvest", "intro", "scroll", "wizard"))
         assert tools.index("farm_harvest") < tools.index("mine_transition") < tools.index("farm_sleep")
         assert tools.count("farm_sleep") == 2
+    if case == "mine_rain_daily":
+        assert report["progress"]["spring_daily"]["status"] == "completed"
     if case == "mine_invitation":
         assert tools.count("farm_sleep") == 1 and tools.index("mine_transition") < tools.index("farm_sleep")
         assert statuses["wizard"] == "achieved"

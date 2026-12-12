@@ -28,6 +28,8 @@ from ..season_m1_willy import make_m1_willy_shopping_decider
 from ..season_m2_fishing import FishingOuting, make_m2_fishing_decider, make_m2_fishing_itinerary_decider
 from ..season_m2_host import make_m2_farm_decider
 from ..season_mine_outing import make_mine_outing_policy, mine_outing_progress
+from ..season_spring_care import decide_spring_crop_day
+from ..season_spring_daily import make_spring_daily_decider
 from .contracts import (
     M1_METRICS, MINE_COAL_METRIC, MINE_COPPER_METRIC, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC,
     SPRING_5, SPRING_5_HARVEST_METRIC, SPRING_SHOPPING_SEEDS,
@@ -40,6 +42,7 @@ from .progress import summarize_progress, unsupported_goal_metrics
 from .shopping_preview import preview_shopping
 from .story_permissions import can_close_day, can_close_day_for_wizard, can_wait_for_intro
 from .willy_progress import willy_check
+from .wood_progress import WOOD_METRIC
 
 _CONTROL_OWNER_ENV = "STARDEW_MCP_CONTROL_OWNER"
 
@@ -48,7 +51,7 @@ def _inference_schema() -> dict[str, Any]:
     schema = InferredSeasonPlan.model_json_schema()
     # 结构化推理使用封闭对象。未指定的种子键由推理返回 null，落盘时省略。
     seeds = sorted(SPRING_SHOPPING_SEEDS)
-    for field in ("shopping", "fishing", "fishing_itinerary", "mining"):
+    for field in ("shopping", "fishing", "fishing_itinerary", "mining", "spring_daily_until"):
         schema["required"].append(field)
         schema["properties"][field].pop("default", None)
     schema["$defs"]["SpringShopping"]["properties"]["targets"] = {
@@ -73,6 +76,7 @@ def _infer(source_text: str, game_date: str | None) -> SeasonPlan:
 每条 success 指定标量 metric、operator 和 value。数量用整数；布尔值使用 eq。
 第一年春 1 至春 2 的 M1 执行器支持以下指标。凡是含义相同的可验收条件，使用其准确名称和类型：
 {metrics}
+明示用斧头从农场树或树枝实收至少 N 个木材，沿用指标 {WOOD_METRIC} gte N，和制箱目标分开。
 春 2 继续浇水单列目标，用 spring_2_parsnip_tiles_watered，不能用到达春 2 或春 1 浇水证明。
 春 2 从威利原生剧情领竹竿时单列目标，success 使用 bamboo_pole_received eq true；仅读信或看过剧情不使用此条件。
 第一年春 5 收齐春 1 原格防风草时单列目标，使用 {SPRING_5_HARVEST_METRIC} eq true，期限写春 5。
@@ -97,6 +101,8 @@ targets 使用青豆种子 (O)473、花椰菜种子 (O)474、马铃薯种子 (O)
 budget 和 reserve_gold 是非负整数金币，禁止默认取 0。goal_id 指向已有采购目标，期限取该目标的 deadline。
 该目标用 shopping_targets_met 等于 true 表达已完整核实的 targets、budget 与 reserve_gold。独立条件保留在 success 中。
 仅在原文明确要求种下并浇湿同一轮新购春种，且填写了有效 shopping 时，另建目标使用 {PURCHASED_CROPS_METRIC} eq true。
+原文明示从春五交接、逐日照料已播的新购春种并按需收成熟作物时，spring_daily_until 填第一年春六至春十二内明确的最后一日。
+只有远期目标或单独期限时 spring_daily_until 填 null，不能推断连续照料或过夜。无需为日程新造鱼获、采购或整季达成目标。
 仅要求达到背包库存、只提到播种或只提到浇水时，不使用该指标。保留目标原有期限；不能推断需要续跑到春 5。
 种子、数量含糊或预算、保留金、期限任一未定时，shopping 填 null，并在 unrecognized 保留对应原文片段和未定项。
 只在攻略明确指定第一年春 2 至春 5 的某天去山湖，并说明要钓到多少条鱼时，建立独立 {MOUNTAIN_FISH_METRIC} gte 正整数目标。
@@ -210,6 +216,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("运行日志尚无计划，请传入原计划文件")
         plan = SeasonPlan.model_validate(existing[0]["evidence"]["goals"])
     spring5 = any(spring5_harvest_check(check) for goal in plan.goals for check in goal.success)
+    daily_until = plan.spring_daily_until
     purchased_crops = plan.shopping is not None and any(
         purchased_crops_check(check) for goal in plan.goals for check in goal.success
     )
@@ -256,6 +263,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         prior = loop.decide
 
         async def before_wizard(state, plan, records, read):
+            if daily_until and not story_ids and day_index(state["game_date"]) > day_index(SPRING_5):
+                return None
             if story_ids or spring5 or bookings or _early_phase_requested(
                 state, plan, records, day_index(state["game_date"]),
             ):
@@ -288,9 +297,21 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                     raise SeasonPaused("mine_outing_return_unverified")
                 return action
 
-        loop.decide = make_first_mine_decider(
-            farm, loop.decide if story_ids or wizard_ids else None, harvest=spring5, outing=outing,
-        )
+        async def after_mine(state, plan, records, read):
+            return None
+
+        followup = loop.decide if story_ids or wizard_ids else after_mine if daily_until else None
+        loop.decide = make_first_mine_decider(farm, followup, harvest=spring5, outing=outing)
+    if daily_until:
+        def story_pending(state, plan, records):
+            if not (story_ids or wizard_ids):
+                return False
+            progress = summarize_progress(plan, records, run_id=args.run_id, save_id=state["save_key"],
+                                          farmer_id=state["player"]["farmer_id"], game_date=state["game_date"])
+            return any(goal["id"] in story_ids | wizard_ids and goal["evidence"] is None for goal in progress["goals"])
+
+        schedule = {f"Spring {day}, Year 1": decide_spring_crop_day for day in range(6, date_order(daily_until)[2] + 1)}
+        loop.decide = make_spring_daily_decider(loop.decide, schedule=schedule, story_pending=story_pending)
     owner = _control_owner(journal, args.run_id, fresh=fresh) if mode == "live" else None
     if mode == "live" and owner is None:
         execution = _paused("control_owner_unavailable")
@@ -323,7 +344,9 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         game_date=execution["game_date"],
     )
     if execution["status"] == "completed":
-        if spring5 and date_order(execution["game_date"]) < date_order(SPRING_5):
+        if daily_until and date_order(execution["game_date"]) != date_order(daily_until):
+            execution = {**execution, "status": "paused", "reason": "spring_daily_completion_unverified", "operation_id": None}
+        elif spring5 and date_order(execution["game_date"]) < date_order(SPRING_5):
             execution = {**execution, "status": "paused", "reason": "legacy_m1_completed", "operation_id": None}
         elif any(goal["id"] in fishing_ids and goal["evidence"] is None
                                                for goal in progress["goals"]):
@@ -345,7 +368,9 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     scope = "m1_willy" if any(willy_check(check) for goal in plan.goals for check in goal.success) else "m1"
     if plan.shopping is not None:
         scope += "_shopping"
-    if wizard_ids:
+    if daily_until:
+        scope = "spring_daily"
+    elif wizard_ids:
         scope = "community_center_wizard"
     elif story_ids:
         scope = "community_center"
