@@ -1,4 +1,4 @@
-"""Project the two Community Center milestones from scoped journal snapshots."""
+"""Project Community Center milestones from scoped journal snapshots."""
 
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -7,13 +7,24 @@ from ..host_economy import _mapping
 from ..season_community_center import _confirmed_open
 from ..season_community_center_flow import INTRO_METRIC, SCROLL_METRIC, STORY_METRICS
 from ..season_community_scroll import _CONFIRMED_LETTER
+from ..season_community_wizard_flow import WIZARD_METRIC
 from ..season_loop import COMPLETED_ACTION_STATUSES, SeasonPaused
 from .contracts import GoalCheck, SeasonGoal, date_order
 from .shopping_progress import journal_snapshot
 
 
+COMMUNITY_METRICS = STORY_METRICS | {WIZARD_METRIC}
+
+
 def community_center_check(check: GoalCheck) -> bool:
-    return check.metric in STORY_METRICS and check.operator == "eq" and check.value is True
+    return check.metric in COMMUNITY_METRICS and check.operator == "eq" and check.value is True
+
+
+def community_center_goal(goal: SeasonGoal) -> bool:
+    metrics = {check.metric for check in goal.success}
+    return all(map(community_center_check, goal.success)) and (
+        WIZARD_METRIC not in metrics or metrics == {WIZARD_METRIC}
+    )
 
 
 def community_center_evidence(goal: SeasonGoal, records: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
@@ -38,6 +49,9 @@ def community_center_evidence(goal: SeasonGoal, records: Sequence[Mapping[str, A
             SCROLL_METRIC: (flags.get("community_center_available") is True
                             and flags.get("community_center_scroll_seen") is True
                             and isinstance(invitation, str) and invitation in _CONFIRMED_LETTER),
+            WIZARD_METRIC: (flags.get("community_center_wizard_intro_seen") is True
+                            and flags.get("community_center_scroll_deciphered") is True
+                            and not _mapping(state.get("special")).get("menu")),
         }
         if all(check.matches(metrics.get(check.metric)) for check in goal.success):
             candidates.append({**row, "goal_id": goal.id, "evidence": {
