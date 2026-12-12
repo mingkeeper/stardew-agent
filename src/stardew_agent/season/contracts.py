@@ -16,6 +16,7 @@ SPRING_13 = "Spring 13, Year 1"
 SPRING_28 = "Spring 28, Year 1"
 SUMMER_1 = "Summer 1, Year 1"
 SUMMER_1_RELOAD_METRIC = "summer1_reload_verified"
+SPRING_FORAGING_METRIC = "spring_foraging_bundle_completed"
 SPRING_13_STRAWBERRY_METRIC = "spring13_strawberries_planted_and_watered"
 STRAWBERRY_ROUNDS_METRIC = "strawberry_harvest_rounds"
 STRAWBERRY_QUANTITY_METRIC = "strawberry_harvest_quantity"
@@ -184,6 +185,14 @@ class InferredSeasonPlan(BaseModel):
     late_spring_until: str | None = None
     summer_seed_reserve_gold: Annotated[int, Field(ge=0)] | None = None
     summer1_reload_goal_id: Identifier | None = None
+
+    @property
+    def spring_foraging_goal(self) -> SeasonGoal | None:
+        goals = [goal for goal in self.goals if any(check.metric == SPRING_FORAGING_METRIC for check in goal.success)]
+        if (len(goals) == 1 and len(goals[0].success) == 1 and goals[0].success[0].operator == "eq"
+                and goals[0].success[0].value is True):
+            return goals[0]
+        return None
 
     @property
     def mining_targets(self) -> dict[str, int]:

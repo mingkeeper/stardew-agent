@@ -9,9 +9,10 @@ from mcp import StdioServerParameters
 
 from stardew_agent import season_community_center_defer
 from stardew_agent.season import cli
-from stardew_agent.season.contracts import MOUNTAIN_FISH_METRIC, SPRING_5_HARVEST_METRIC, SeasonPlan
-from stardew_agent.season.story_permissions import can_close_day, can_wait_for_intro
+from stardew_agent.season.contracts import MOUNTAIN_FISH_METRIC, SPRING_5_HARVEST_METRIC, SPRING_FORAGING_METRIC, SeasonPlan
+from stardew_agent.season.story_permissions import can_close_day, can_close_day_for_wizard, can_wait_for_intro
 from stardew_agent.season_community_center_flow import INTRO_METRIC
+from stardew_agent.season_community_wizard_flow import WIZARD_METRIC
 from stardew_agent.season_loop import SeasonLoop
 
 from test_season_community_center import DAY
@@ -197,6 +198,16 @@ def test_actual_harvest_is_required_even_with_a_later_deadline(tmp_path):
     compound_rows = [{**rows[0], "evidence": {**rows[0]["evidence"], "goals": compound_plan.model_dump(mode="json")}}]
     assert not can_close_day(state, compound_plan, compound_rows)
     assert not can_wait_for_intro(state, compound_plan, compound_rows)
+
+
+@pytest.mark.parametrize(("deadline", "allowed"), [(DAY, False), (DAY6, True)])
+def test_invitation_night_respects_the_downstream_bundle_deadline(tmp_path, deadline, allowed):
+    state = {**World().state, "game_date": DAY, "seq": 10}
+    plan = plan_for(goal("wizard", WIZARD_METRIC, DAY6), goal("bundle", SPRING_FORAGING_METRIC, deadline))
+    loop = SeasonLoop(None, tmp_path / "bundle.sqlite", run_id="proof", mode="synthetic")
+    rows = []
+    loop._append(rows, state, "started", after=state, goals=plan.model_dump(mode="json"))
+    assert can_close_day_for_wizard(state, plan, rows) is allowed
 
 
 @pytest.mark.anyio

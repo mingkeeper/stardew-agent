@@ -85,6 +85,11 @@ def _day_available(state: Data, plan: SeasonPlan, records: list[Data], *, close_
         if row["id"] in stage_goals or row["status"] in _ACHIEVED:
             continue
         deadline = row["deadline"]
+        if plan.spring_foraging_goal is not None and row["id"] == plan.spring_foraging_goal.id:
+            # A prerequisite night can deliver the wizard letter before the bundle deadline.
+            if close_day and deadline is not None and day_index(deadline) <= today:
+                return False
+            continue
         if not wizard and row["id"] in wizard_goals:
             # An opening night may leave future wizard work for later, but
             # must not move past an unfinished goal already due.

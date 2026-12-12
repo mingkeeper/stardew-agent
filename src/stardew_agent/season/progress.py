@@ -4,10 +4,12 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from ..season_mine_outing import mine_outing_progress
+from ..season_loop import SeasonPaused
+from ..season_spring_foraging import spring_foraging_completion
 from .community_center_progress import COMMUNITY_METRICS, community_center_evidence, community_center_goal
 from .contracts import (
     MINE_MATERIAL_METRICS, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, SPRING_5_HARVEST_METRIC, SPRING_13_STRAWBERRY_METRIC,
-    SUMMER_1, SUMMER_1_RELOAD_METRIC, SeasonGoal, SeasonPlan, date_order,
+    SPRING_FORAGING_METRIC, SUMMER_1, SUMMER_1_RELOAD_METRIC, SeasonGoal, SeasonPlan, date_order,
     purchased_crops_check, spring5_harvest_check,
 )
 from .fishing_progress import fishing_progress
@@ -15,7 +17,7 @@ from .harvest_progress import spring5_harvest_evidence
 from .late_spring_host import STRAWBERRY_METRICS, late_spring_progress, strawberry_check
 from .mine_progress import MINE_METRIC, first_mine_evidence, first_mine_goal
 from .purchased_crop_progress import purchased_crop_evidence
-from .shopping_progress import SHOPPING_METRIC_TYPES, shopping_evidence
+from .shopping_progress import SHOPPING_METRIC_TYPES, journal_snapshot, shopping_evidence
 from .spring13_host import spring13_progress
 from .spring_daily_progress import spring_daily_progress
 from .willy_progress import WILLY_ROD_METRIC, willy_check, willy_evidence
@@ -65,6 +67,8 @@ def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
         unsupported = [metric for metric in unsupported if metric not in STRAWBERRY_METRICS]
     if goal.id == plan.summer1_reload_goal_id:
         unsupported = [metric for metric in unsupported if metric != SUMMER_1_RELOAD_METRIC]
+    if goal == plan.spring_foraging_goal:
+        unsupported = [metric for metric in unsupported if metric != SPRING_FORAGING_METRIC]
     if any(goal.id == booking.goal_id for booking in plan.fishing_bookings):
         unsupported = [metric for metric in unsupported if metric != MOUNTAIN_FISH_METRIC]
     if plan.shopping is None or goal.id != plan.shopping.goal_id:
@@ -91,6 +95,8 @@ def summarize_progress(
     shopping_records = []
     willy_records = []
     harvest_records = []
+    foraging_records = []
+    foraging_goal = plan.spring_foraging_goal
     story_records = []
     fishing_records = []
     bookings = plan.fishing_bookings
@@ -110,6 +116,8 @@ def summarize_progress(
             continue
         if wood_requested:
             wood_records.append(record)
+        if foraging_goal is not None and _in_report_window(record.get("game_date"), today):
+            foraging_records.append(record)
         if plan.spring_daily_until is not None:
             daily_records.append(record)
         if plan.shopping is not None:
@@ -221,6 +229,29 @@ def summarize_progress(
                         "evidence": {**reload["evidence"], "metrics": metrics}}
             verified[plan.summer1_reload_goal_id] = [(date_order(SUMMER_1), evidence, metrics)]
             modes.add(_evidence_mode(reload, reload["evidence"]))
+    foraging_proof = None
+    if foraging_records and foraging_goal is not None:
+        started = foraging_records[0]
+        if (started.get("status") == "started" and started["evidence"].get("goals") == plan.model_dump(mode="json")
+                and all(row.get("mode") == started.get("mode") for row in foraging_records)):
+            for row in reversed(foraging_records):
+                if row.get("goal_id") != foraging_goal.id or row.get("status") not in {"verified", "observed"}:
+                    continue
+                try:
+                    proof = spring_foraging_completion(
+                        journal_snapshot(row, "after"), plan, foraging_records, run_id=run_id, goal=foraging_goal,
+                    )
+                except (KeyError, TypeError, ValueError, SeasonPaused):
+                    break
+                if proof is not None:
+                    source = next(record for record in foraging_records if record["evidence"].get("ref") == proof["completion_ref"])
+                    metrics = {SPRING_FORAGING_METRIC: True}
+                    foraging_proof = {**source, "evidence": {**source["evidence"], "metrics": metrics, "spring_foraging": proof}}
+                    verified.setdefault(foraging_goal.id, []).append(
+                        (date_order(proof["completion_date"]), foraging_proof, metrics)
+                    )
+                    modes.add(_evidence_mode(source, source["evidence"]))
+                    break
     goals = []
     next_deadlines = []
     wood = wood_gathered_evidence(wood_records, start_date=plan.start_date, game_date=game_date)
@@ -281,6 +312,7 @@ def summarize_progress(
                 and (check.metric != MINE_METRIC or mine is not None and entry[1]["evidence"] is mine["evidence"])
                 and (check.metric not in MINE_MATERIAL_METRICS or entry[1] is materials)
                 and (check.metric != SPRING_13_STRAWBERRY_METRIC or entry[1] is festival_proof)
+                and (check.metric != SPRING_FORAGING_METRIC or entry[1] is foraging_proof)
                 and (check.metric not in COMMUNITY_METRICS or entry[1] is story)
                 and (check.metric != PURCHASED_CROPS_METRIC or entry[1] is planted)
                 and (check.metric != SPRING_5_HARVEST_METRIC or harvest is not None
