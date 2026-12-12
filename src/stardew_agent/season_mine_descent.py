@@ -1,6 +1,6 @@
 """Bounded lower-mine collection and descent over observed native MCP actions."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from math import isfinite
 
@@ -8,7 +8,7 @@ from .host_economy import _inventory, _mapping, _newer, _number, _purchase_space
 from .route_cost import Clearance, Point, compare_route, neighbors
 from .season_fishing import _clock_minutes
 from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, PlannedAction, SeasonPaused, tile_at
-from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site
+from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
 from .season_mine_route import _point
 
 _MARKER = "mine_descent"
@@ -19,9 +19,7 @@ _VALUABLE_DROPS = frozenset(
     f"(O){item}" for item in (*range(60, 75, 2), 80, 82, 84, 86, 378, 380, 382, 384, 386, 535, 536, 537, 749)
 )
 _SEARCH_STONES = _MINE_STONES | {f"(O){item}" for item in (48, 50, 52, 54, 56, 58, 668, 670, 760, 762)}
-_VISIT_TOOLS = {"mine_node", "mine_pickup", "mine_transition"}
-RewardChoices = Callable[[Data, list[Data]], Sequence[PlannedAction]]
-RewardProof = Callable[[Data, Data, Data], bool]
+_VISIT_TOOLS = {"mine_node", "mine_pickup", "mine_reward", "mine_transition"}
 
 
 @dataclass(frozen=True)
@@ -88,7 +86,7 @@ def _target_action(tool: str, row: Data, visit: str, **arguments) -> PlannedActi
 
 
 def _choose(
-    state: Data, limits: MineDescentLimits, tools: frozenset[str], records: list[Data], choices: RewardChoices | None,
+    state: Data, limits: MineDescentLimits, tools: frozenset[str],
     *, actions_left: int, hits_left: int, tried: set[tuple[str, str]],
 ) -> PlannedAction | None:
     floor, visit = _site(state)
@@ -131,7 +129,9 @@ def _choose(
         if target is None:
             return None
         stands = set(neighbors(target))
-        if action.tool == "mine_pickup":
+        if action.tool == "mine_reward":
+            stands = {_point(action.metadata["reward_approach"], location)}
+        elif action.tool == "mine_pickup":
             stands.add(target)
         walkable = passable if action.tool == "mine_pickup" else passable - {target}
         clearances = {point: cost for point, (_, cost) in blockers.items()
@@ -155,7 +155,8 @@ def _choose(
         if budget <= 0:
             raise SeasonPaused("mine_descent_action_budget" if actions_left <= 0 else "mine_descent_time_limit")
         if action.tool not in tools:
-            raise SeasonPaused("mine_descent_tool_unavailable")
+            raise SeasonPaused("mine_descent_reward_capability_unavailable" if action.tool == "mine_reward"
+                               else "mine_descent_tool_unavailable")
         if action.tool == "mine_node":
             cost = strikes.get(action.arguments["target_id"])
             if cost is None:
@@ -169,7 +170,11 @@ def _choose(
             action = replace(action, arguments={**action.arguments, "max_hits": hits})
         return blockers[route.clears[0]][0] if route.clears else action
 
-    rewards = list(choices(state, records)) if choices is not None else []
+    rewards = [replace(_target_action("mine_reward", row, visit), metadata={"reward_approach": row["approach"]})
+               for row in _rows(mining.get("rewards")) or () if row.get("state") == "available"
+               and row.get("kind") in {"chest", "coal_bag"} and isinstance(row.get("id"), str) and row["id"]
+               and _point(_mapping(row.get("target")), location) is not None
+               and _point(_mapping(row.get("approach")), location) is not None]
     if action := select(rewards):
         return action
     worthwhile_drops = []
@@ -207,7 +212,29 @@ def _choose(
     raise SeasonPaused("mine_descent_no_verified_route")
 
 
-def _ledger(state: Data, records: list[Data], terms: Data, reward_proof: RewardProof | None) -> tuple[int, int, set[tuple[str, str]]]:
+def _prove_reward(before: Data, after: Data, args: Data, proof: Data) -> bool:
+    def original(frame, status):
+        matches = [row for row in _rows(frame["mining"].get("rewards")) or () if row.get("state") == status
+                   and row.get("id") == args["target_id"] and row.get("target") == args["target"]]
+        return matches[0].get("kind") if len(matches) == 1 else None
+
+    outcome = _mapping(proof.get("after"))
+    if (proof.get("status") != "succeeded" or proof.get("target") != args["target"]
+            or outcome.get("reward_state") != "consumed" or args["visit_id"] != _site(before)[1]):
+        return False
+    kind = original(before, "available")
+    if kind not in {"chest", "coal_bag"} or original(after, "consumed") != kind:
+        return False
+    rows = _rows(outcome.get("picked_up"))
+    if not rows or any(not isinstance(row.get("item_id"), str) for row in rows):
+        return False
+    items = frozenset(row["item_id"] for row in rows)
+    received = _totals(rows, items=items)
+    old, new = _stock(before, items=items), _stock(after, items=items)
+    return bool(received and not old - new and new - old == received)
+
+
+def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, set[tuple[str, str]]]:
     site = _site(state)
     expected = None
     tried = set()
@@ -248,7 +275,7 @@ def _ledger(state: Data, records: list[Data], terms: Data, reward_proof: RewardP
                     or tile_at(before, args["target"]).get("obstacle") != "weed"
                     or tile_at(after, args["target"]).get("obstacle") == "weed"):
                 raise SeasonPaused("mine_descent_clearance_unverified")
-        elif reward_proof is None or not reward_proof(intent, dict(proof), after):
+        elif tool != "mine_reward" or not _prove_reward(before, after, args, proof):
             raise SeasonPaused("mine_descent_reward_unverified")
         actions += 1
         expected = destination
@@ -259,14 +286,12 @@ def _ledger(state: Data, records: list[Data], terms: Data, reward_proof: RewardP
 
 def make_mine_descent_policy(
     call_tool: CallTool, limits: MineDescentLimits, *, tools: frozenset[str] = frozenset(_VISIT_TOOLS),
-    reward_choices: RewardChoices | None = None, reward_proof: RewardProof | None = None,
 ) -> tuple[Decide, CallTool]:
     """Supply these callbacks to one SeasonLoop, retaining its journal across restarts."""
     if (not 1 <= limits.start_floor <= limits.finish_floor <= 120 or _clock_minutes(limits.finish_by) is None
-            or not 1 <= limits.max_actions <= 192 or limits.max_hits < 0 or limits.min_health < 1 or limits.stamina_reserve < 0
-            or (reward_choices is None) != (reward_proof is None)):
-        raise ValueError("invalid mine descent limits or reward adapter")
-    terms = {"limits": asdict(limits), "reward_adapter": reward_choices is not None}
+            or not 1 <= limits.max_actions <= 192 or limits.max_hits < 0 or limits.min_health < 1 or limits.stamina_reserve < 0):
+        raise ValueError("invalid mine descent limits")
+    terms = {"limits": asdict(limits)}
     planned = latest = None
     live = False
     capabilities = {}
@@ -280,11 +305,11 @@ def make_mine_descent_policy(
                 raise SeasonPaused("mine_survival_lease_short")
             if (_number(survival.get("min_health")) or 0) < limits.min_health:
                 raise SeasonPaused("mine_survival_threshold_unverified")
-            if reward_choices is None:
+            if _rows(_mapping(state.get("mining")).get("rewards")) is None:
                 raise SeasonPaused("mine_descent_reward_capability_unavailable")
         usable = frozenset(tool for tool in tools if capabilities.get(tool, "available") == "available")
-        actions, hits, tried = _ledger(state, records, terms, reward_proof)
-        return _choose(state, limits, usable, records, reward_choices, actions_left=limits.max_actions - actions,
+        actions, hits, tried = _ledger(state, records, terms)
+        return _choose(state, limits, usable, actions_left=limits.max_actions - actions,
                        hits_left=limits.max_hits - hits, tried=tried)
 
     async def decide(state, _plan, records, _read):

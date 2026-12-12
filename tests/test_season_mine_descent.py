@@ -6,14 +6,14 @@ from dataclasses import replace
 import pytest
 
 from stardew_agent.route_cost import Clearance, compare_route, neighbors
-from stardew_agent.season_loop import PlannedAction, SeasonLoop
+from stardew_agent.season_loop import SeasonLoop
 from stardew_agent.season_mine_descent import MineDescentLimits, make_mine_descent_policy
 
 from test_mcp_server import anyio_backend
 from test_season_loop import GOALS, World
 
 LIMITS = MineDescentLimits(80, 85, 2400, 26, 14, 35, 10)
-TOOLS = frozenset({"mine_node", "mine_pickup", "mine_transition", "mine_claim_reward", "farm_clear"})
+TOOLS = frozenset({"mine_node", "mine_pickup", "mine_transition", "mine_reward", "farm_clear"})
 
 
 # Same-frame route plane from the 20x20 floor 81 observation. No save, farmer,
@@ -78,6 +78,7 @@ class DescentWorld(World):
         self.lose_observation = False
         self.respond_on_83 = False
         self.interrupt_hit = False
+        self.omit_reward_item = False
         self.reenter(80)
 
     def reenter(self, floor):
@@ -86,12 +87,14 @@ class DescentWorld(World):
         self.state.update(map_id=origin["map_id"], pickups=[], tiles=[terrain(floor, x, 0, ".") for x in range(7)])
         self.state["mining"] = {"floor": floor, "visit_id": f"visit-{floor}", "monsters": [], "nodes": [],
                                 "pickaxe": {"slot": 0, "item_id": "(T)SteelPickaxe", "hit_damage": 3,
-                                            "stamina_per_hit_upper_bound": 2}, "transitions": []}
-        self.state["rewards"] = []
+                                            "stamina_per_hit_upper_bound": 2}, "transitions": [], "rewards": []}
         if floor < 85 and floor != 82:
             self.ladder()
         if floor == 80:
-            self.state["rewards"] = [{"id": "chest", "target": tile(floor, 1, 1)}, {"id": "coal", "target": tile(floor, 2, 1)}]
+            self.state["mining"]["rewards"] = [
+                {"id": kind, "kind": kind, "target": tile(floor, x, 1), "approach": tile(floor, x, 0), "state": "available"}
+                for x, kind in enumerate(("chest", "coal_bag"), 1)
+            ]
             self.state["pickups"] = [stack("(O)384", 2, id="a" * 32, target=tile(floor, 3, 1), mine_level=floor, chunk_count=2)]
             self.node("gold", "(O)764", 4, 3)
             self.node("unneeded", "(O)760", 5, 3)
@@ -142,11 +145,15 @@ class DescentWorld(World):
             assert args["obstacle"] == "weed"
             state["tiles"][3] = terrain(floor, 3, 0, ".")
             ticket.update(reason="completed", after={"cleared": True})
-        elif tool == "mine_claim_reward":
-            reward = next(row for row in state["rewards"] if row["target"] == args["target"])
-            state["rewards"].remove(reward)
-            self.gain("(O)382" if reward["id"] == "coal" else "(O)74", 1)
-            ticket.update(reason="reward_collected", after={"reward": reward["id"]})
+        elif tool == "mine_reward":
+            reward = next(row for row in mine["rewards"] if row["id"] == args["target_id"] and row["state"] == "available")
+            assert args["target"] == reward["target"] and args["visit_id"] == visit
+            reward["state"] = "consumed"
+            state["player"].update(reward["approach"])
+            item = "(O)382" if reward["kind"] == "coal_bag" else "(O)74"
+            if not self.omit_reward_item:
+                self.gain(item, 1)
+            ticket.update(reason="reward_collected", after={"reward_state": "consumed", "picked_up": [stack(item)]})
         else:
             rows = mine["nodes"] if tool == "mine_node" else state["pickups"]
             source = next(row for row in rows if row["id"] == args["target_id"])
@@ -179,20 +186,8 @@ class DescentWorld(World):
         return ticket
 
 
-def choose_test_rewards(state, _records):
-    return [PlannedAction(None, "mine_claim_reward", {"target": reward["target"], "reward_id": reward["id"]})
-            for reward in state["rewards"]]
-
-
-def prove_test_reward(intent, proof, after):
-    reward = intent["evidence"]["arguments"]["reward_id"]
-    return (proof.get("reason") == "reward_collected" and proof["after"]["reward"] == reward
-            and all(row["id"] != reward for row in after["rewards"]))
-
-
 def host(world, journal, limits=LIMITS, tools=TOOLS):
-    decide, call = make_mine_descent_policy(world.call, limits, tools=tools,
-                                           reward_choices=choose_test_rewards, reward_proof=prove_test_reward)
+    decide, call = make_mine_descent_policy(world.call, limits, tools=tools)
     return SeasonLoop(call, journal, run_id="descent", decide=decide, observe_interval=0)
 
 
@@ -206,12 +201,12 @@ async def test_80_to_85_prioritizes_loot_and_refreshes_after_every_action(tmp_pa
     assert (await host(world, journal).run(GOALS))["status"] == "completed"
     assert world.state["mining"]["floor"] == 85
     assert [(floor, tool) for floor, tool, _ in world.writes] == [
-        (80, "mine_claim_reward"), (80, "mine_claim_reward"), (80, "mine_pickup"), (80, "mine_node"),
+        (80, "mine_reward"), (80, "mine_reward"), (80, "mine_pickup"), (80, "mine_node"),
         (80, "mine_transition"), (81, "farm_clear"), (81, "mine_transition"), (82, "mine_node"),
         (82, "mine_transition"), (83, "mine_transition"), (84, "mine_transition"),
     ]
     assert [args["target_id"] for _, tool, args in world.writes if tool == "mine_node"] == ["gold", "nearest"]
-    assert [args["reward_id"] for _, tool, args in world.writes if tool == "mine_claim_reward"] == ["chest", "coal"]
+    assert [args["target_id"] for _, tool, args in world.writes if tool == "mine_reward"] == ["chest", "coal_bag"]
     assert sum(args["operation_id"] == first["operation_id"] for _, _, args in world.writes) == 1
     intents = [row for row in host(world, journal).records() if row["status"] == "intent"]
     seqs = [row["evidence"]["before"]["seq"] for row in intents]
@@ -294,14 +289,25 @@ async def test_unknown_effect_after_risk_interruption_is_never_replayed(tmp_path
 async def test_live_shaped_observation_fails_closed_without_protection_or_reward_reader(tmp_path, protection, reward, reason):
     world = DescentWorld()
     world.state["mine_survival"] = protection
+    if not reward:
+        world.state["mining"].pop("rewards")
 
     async def simulated_live(tool, args):
         assert tool == "observe"
         return {**await world.call(tool, args), "backend": "live", "capabilities": {"bridge_build": "synthetic-fixture"}}
 
-    decide, fence = make_mine_descent_policy(simulated_live, LIMITS, tools=TOOLS,
-                                             reward_choices=choose_test_rewards if reward else None,
-                                             reward_proof=prove_test_reward if reward else None)
+    decide, fence = make_mine_descent_policy(simulated_live, LIMITS, tools=TOOLS)
     loop = SeasonLoop(fence, tmp_path / "lease.sqlite", run_id="lease", decide=decide, observe_interval=0, mode="live")
     assert (await loop.run(GOALS))["reason"] == reason
     assert not world.writes
+
+
+@pytest.mark.anyio
+async def test_consumed_reward_without_backpack_gain_cannot_close_or_replay(tmp_path):
+    world = DescentWorld()
+    world.omit_reward_item = True
+    journal = tmp_path / "reward-proof.sqlite"
+    for _ in range(2):
+        result = await host(world, journal).run(GOALS)
+        assert result["reason"] == "mine_descent_reward_unverified"
+    assert [tool for _, tool, _ in world.writes] == ["mine_reward"]
