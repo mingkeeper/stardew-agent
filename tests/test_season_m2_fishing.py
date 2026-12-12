@@ -59,6 +59,7 @@ class FarmFishingWorld(ShippingFarm):
         self.case, self.outing_day = case, outing_day
         self.bin_items = {}
         self.shipping_income = None
+        self.offers = {"potato": (POTATO, 60, 2, 6)}
         self.writes = []
         self.state["player"]["watering_can_water"] = 20
         self.state["game_time"] = 940
@@ -112,17 +113,20 @@ class FarmFishingWorld(ShippingFarm):
             state.update(menu="ShopMenu", menu_state={
                 "id": "shop", "kind": "shop", "object_id": COUNTER["id"], "closable": True, "shop": {
                     "currency": 0, "balance": state["wallet"], "entries": [
-                        {"id": "potato", "item_id": POTATO, "price": 60, "stock": 5, "quality": 0,
-                         "available": True, "supported": True},
+                        {"id": offer, "item_id": seed, "price": price, "stock": 5, "quality": 0,
+                         "available": True, "supported": True}
+                        for offer, (seed, price, _, _) in self.offers.items()
                     ],
                 },
             })
         elif tool == "shop_buy":
-            assert self.jobs and self.owns_rod and args["quantity"] == 2 and args["expected_unit_price"] == 60
-            state["wallet"] -= 120
-            state["menu_state"]["shop"]["balance"] -= 120
-            state["menu_state"]["shop"]["entries"][0]["stock"] -= 2
-            stock.append(InventoryItem(POTATO, "", 2, 6, 0).to_dict())
+            seed, price, count, slot = self.offers[args["offer_id"]]
+            assert self.jobs and self.owns_rod and args["quantity"] == count and args["expected_unit_price"] == price
+            state["wallet"] -= price * count
+            shop = state["menu_state"]["shop"]
+            shop["balance"] -= price * count
+            next(entry for entry in shop["entries"] if entry["id"] == args["offer_id"])["stock"] -= count
+            stock.append(InventoryItem(seed, "", count, slot, 0).to_dict())
         elif tool == "menu_close":
             state.update(menu=None, menu_state=None)
         elif tool == "farm_sleep":
@@ -154,9 +158,10 @@ class FarmFishingWorld(ShippingFarm):
             if tool == "farm_till":
                 tile.update(kind="soil", has_hoe_dirt=True, watered=False)
             elif tool == "farm_plant":
-                assert self.jobs and args["seed_id"] == POTATO
-                next(item for item in stock if item["item_id"] == POTATO)["quantity"] -= 1
-                tile["crop"] = {"crop_id": POTATO, "dead": False}
+                seed = args["seed_id"]
+                assert self.jobs and any(seed == offer[0] for offer in self.offers.values())
+                next(item for item in stock if item["item_id"] == seed)["quantity"] -= 1
+                tile["crop"] = {"crop_id": seed, "dead": False}
             elif tool == "farm_water":
                 assert tile["watered"] is False and tile["crop"] is not None
                 tile["watered"] = True
@@ -170,7 +175,7 @@ class FarmFishingWorld(ShippingFarm):
         return result
 
 
-def prepare(tmp_path, *, outing_day=2, jobs=False, case="full", compose=None, harvest=True):
+def prepare(tmp_path, *, outing_day=2, jobs=False, case="full", compose=None, harvest=True, minimum_shopping=False):
     plan = make_plan(targets={POTATO: 2} if jobs else None)
     if not jobs:
         plan.goals = plan.goals[:1]
@@ -181,6 +186,19 @@ def prepare(tmp_path, *, outing_day=2, jobs=False, case="full", compose=None, ha
         add_goal(plan, "willy", WILLY_ROD_METRIC, SPRING_2)
         add_goal(plan, "plant_purchases", PLANTING, SPRING_2)
     farm = FarmFishingWorld(outing_day=outing_day, jobs=jobs, case=case)
+    if minimum_shopping:
+        from test_season_farm_plots import BEAN, CAULIFLOWER
+
+        farm.offers = {"potato": (POTATO, 60, 1, 6), "bean": (BEAN, 60, 1, 10),
+                       "cauliflower": (CAULIFLOWER, 80, 1, 11)}
+        plan.shopping = plan.shopping.model_copy(update={
+            "targets": {key: count for key, _, count, _ in farm.offers.values()},
+            "budget": None, "reserve_gold": None, "minimum_mode": "buy",
+        })
+        plan.goals[1].success[0].metric = "shopping_targets_met"
+        plan.goals[1].success[0].operator = "eq"
+        plan.goals[1].success[0].value = True
+        plan.source_text = "春二领竿，三种春种各买一颗并播浇，按独立授权钓鱼赚钱，照料到春五。"
     path = tmp_path / "farm-fishing.sqlite"
 
     def loop():

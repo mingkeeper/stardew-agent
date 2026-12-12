@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, replace
 from .host_economy import _mapping
 from .season.contracts import SeasonPlan, spring5_harvest_check
 from .season_fishing_day import make_fishing_day_decider
+from .season_fishing_income import make_fishing_income_decider, read_fishing_income_progress
 from .season_fishing_settlement import plan_fishing_settlement
 from .season_loop import Data, Decide, PlannedAction, ReadTool, SeasonPaused, day_index
 from .season_m2_farm import _PHASE, _SPRING_2, _SPRING_5
@@ -13,6 +14,7 @@ from .season_m2_host import make_m2_farm_decider
 
 _HANDOFF = "m2_fishing_handoff"
 _TIME_PAUSES = {"fishing_return_time_reserved", "fishing_return_late", "fishing_day_time_reserved"}
+_INCOME_OUTCOMES = {"fishing_income_target_unmet", "fishing_income_unverified"}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -29,6 +31,26 @@ class FishingOuting:
     ship_surplus: bool = False
 
 
+@dataclass(frozen=True, kw_only=True)
+class FishingIncomeOuting:
+    """Host booking for bounded fishing and explicitly authorized surplus shipment."""
+
+    operation_id: str
+    outing_date: str
+    location: str
+    start_at: int
+    return_by: int
+    return_reserve_minutes: int
+    finish_by: int
+    max_casts: int
+    ship_surplus: bool
+    minimum_gold: int | None = None
+    goal_id: str | None = None
+
+
+_Booking = FishingOuting | FishingIncomeOuting
+
+
 def make_m2_fishing_decider(
     m1: Decide, *, operation_id: str, outing_date: str, target_catches: int, return_by: int,
     return_reserve_minutes: int, finish_by: int, goal_id: str | None = None, ship_surplus: bool = True,
@@ -42,20 +64,21 @@ def make_m2_fishing_decider(
     return _make_schedule(m1, (outing,), last_day=_SPRING_5)
 
 
-def make_m2_fishing_itinerary_decider(m1: Decide, *, outings: Sequence[FishingOuting]) -> Decide:
+def make_m2_fishing_itinerary_decider(m1: Decide, *, outings: Sequence[_Booking]) -> Decide:
     """Compose Spring 2–4 bookings with the usual Spring 2 policy and farm care.
 
     Use a distinct operation ID per day and reuse the bookings and journal on
     resume. The farm handles unbooked days. After overnight fish shipments,
     the previous booking's settlement runs before the new day's farm work.
-    Read actual proceeds with reconcile_fishing_settlement for each ID.
+    Read income bookings with read_fishing_income_progress for each ID.
+    A settled shortfall or unattributed payment hands back to farm care.
     """
     return _make_schedule(m1, outings, last_day=_SPRING_5 - 1)
 
 
-def _make_schedule(m1: Decide, outings: Sequence[FishingOuting], *, last_day: int) -> Decide:
+def _make_schedule(m1: Decide, outings: Sequence[_Booking], *, last_day: int) -> Decide:
     farming = make_m2_farm_decider(m1)
-    bookings: dict[int, tuple[FishingOuting, Decide]] = {}
+    bookings: dict[int, tuple[_Booking, Decide]] = {}
     ids = set()
     for outing in outings:
         day = day_index(outing.outing_date)
@@ -65,7 +88,8 @@ def _make_schedule(m1: Decide, outings: Sequence[FishingOuting], *, last_day: in
             raise ValueError("各钓鱼日的日期与操作编号须唯一")
         if type(outing.ship_surplus) is not bool:
             raise ValueError("逐日出货授权须明确为布尔值")
-        bookings[day] = outing, make_fishing_day_decider(**asdict(outing))
+        make_decider = make_fishing_income_decider if isinstance(outing, FishingIncomeOuting) else make_fishing_day_decider
+        bookings[day] = outing, make_decider(**asdict(outing))
         ids.add(outing.operation_id)
     if not bookings:
         return farming
@@ -84,7 +108,13 @@ def _make_schedule(m1: Decide, outings: Sequence[FishingOuting], *, last_day: in
                           and metadata.get("fishing_settlement") == prior.operation_id), None)
             if sleep is not None:
                 if sleep.get("fishing_day"):
-                    settlement = await prior_decider(state, plan, records, read)
+                    try:
+                        settlement = await prior_decider(state, plan, records, read)
+                    except SeasonPaused as error:
+                        if (not isinstance(prior, FishingIncomeOuting) or str(error) not in _INCOME_OUTCOMES
+                                or read_fishing_income_progress(records, operation_id=prior.operation_id)["settlement_id"] is None):
+                            raise
+                        settlement = None
                 else:
                     settlement = await plan_fishing_settlement(
                         state, records, read, operation_id=prior.operation_id, goal_id=prior.goal_id,
@@ -115,7 +145,10 @@ def _make_schedule(m1: Decide, outings: Sequence[FishingOuting], *, last_day: in
             try:
                 outing_action = await fishing(state, plan, records, read)
             except SeasonPaused as error:
-                if str(error) not in _TIME_PAUSES or state.get("map_id") not in {"Farm", "FarmHouse"}:
+                income_budget_used = (isinstance(outing, FishingIncomeOuting)
+                                      and str(error) == "fishing_cast_budget_exhausted")
+                if ((str(error) not in _TIME_PAUSES and not income_budget_used)
+                        or state.get("map_id") not in {"Farm", "FarmHouse"}):
                     raise
             else:
                 if outing_action is not None:
