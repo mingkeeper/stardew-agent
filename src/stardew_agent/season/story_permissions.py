@@ -79,15 +79,18 @@ def _day_available(state: Data, plan: SeasonPlan, records: list[Data], *, close_
         if outing["verified_catches"] < outing["target_catches"] or (shipped and outing["settlement"] is None):
             return False
 
-    # Opening and scroll lead to the invitation. The invitation night only
-    # exempts the wizard goal; previously requested opening/scroll must be done.
-    deferred_goals = wizard_goals if wizard else story_goals | wizard_goals
     for row in progress["goals"]:
-        if row["id"] in deferred_goals or row["status"] in _ACHIEVED:
+        if row["id"] in stage_goals or row["status"] in _ACHIEVED:
+            continue
+        deadline = row["deadline"]
+        if not wizard and row["id"] in wizard_goals:
+            # An opening night may leave future wizard work for later, but
+            # must not move past an unfinished goal already due.
+            if close_day and deadline is not None and day_index(deadline) <= today:
+                return False
             continue
         if fishing is not None and row["id"] == fishing.goal_id and day_index(fishing.outing_date) > today:
             continue
-        deadline = row["deadline"]
         wholly_unsupported = row["status"] == "unsupported" and all(
             check["metric"] in row["unsupported_metrics"] for check in row["success"]
         )
