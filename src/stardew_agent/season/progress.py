@@ -5,6 +5,18 @@ from typing import Any
 
 from .contracts import SeasonPlan, date_order
 
+_SPRING_2 = "Spring 2, Year 1"
+_SPRING_2_METRICS = {"spring_2_reached", "spring_2_parsnip_tiles_watered"}
+
+
+def _evidence_mode(record: Mapping[str, Any], evidence: Mapping[str, Any]) -> str:
+    if record.get("mode") == "synthetic":
+        return "synthetic"
+    ref = evidence.get("ref")
+    if record.get("mode") == "live" and isinstance(ref, str) and ref.strip():
+        return "live"
+    return "unverified"
+
 
 def summarize_progress(
     plan: SeasonPlan,
@@ -19,34 +31,61 @@ def summarize_progress(
     today = date_order(game_date) if game_date is not None else None
     start = date_order(plan.start_date) if plan.start_date is not None else None
     verified = {}
+    modes: set[str] = set()
     for record in records:
         if not all(scope.values()):
             raise ValueError("读取执行记录需要运行、存档和农夫标识")
         if any(record.get(key) != value for key, value in scope.items()):
             continue
-        if record.get("status") != "verified" or not record.get("operation_id"):
+        status = record.get("status")
+        if status not in ("observed", "verified"):
             continue
         record_date = record.get("game_date")
-        if not isinstance(record_date, str):
-            raise ValueError("已核实记录缺少游戏日期")
-        date = date_order(record_date)
+        operation_id = record.get("operation_id")
+        has_operation = isinstance(operation_id, str) and bool(operation_id.strip())
+        try:
+            if not isinstance(record_date, str):
+                raise ValueError("已核实记录缺少游戏日期")
+            date = date_order(record_date)
+        except ValueError:
+            if status == "verified" and has_operation:
+                raise
+            modes.add("unverified")
+            continue
         if (start is not None and date < start) or (today is not None and date > today):
             continue
         evidence = record.get("evidence")
-        metrics = evidence.get("metrics") if isinstance(evidence, Mapping) else None
+        if not isinstance(evidence, Mapping):
+            modes.add("unverified")
+            continue
+        if status == "observed":
+            modes.add(_evidence_mode(record, evidence) if isinstance(evidence.get("after"), Mapping) else "unverified")
+            continue
+        metrics = evidence.get("metrics")
         goal_id = record.get("goal_id")
-        if isinstance(goal_id, str) and isinstance(metrics, Mapping):
-            verified.setdefault(goal_id, []).append((date, record, metrics))
+        if not has_operation or not isinstance(goal_id, str) or not isinstance(metrics, Mapping):
+            modes.add("unverified")
+            continue
+        modes.add(_evidence_mode(record, evidence))
+        verified.setdefault(goal_id, []).append((date, record, metrics))
 
     goals = []
     next_deadlines = []
     for goal in sorted(plan.goals, key=lambda goal: goal.priority):
         deadline = date_order(goal.deadline) if goal.deadline is not None else None
+        unsupported = goal.unsupported_metrics
         # 同一条后态记录必须满足全部条件，避免跨日拼接成虚假的成功。
-        matches = [entry for entry in verified.get(goal.id, ())
-                   if all(check.matches(entry[2].get(check.metric)) for check in goal.success)]
+        matches = [
+            entry for entry in verified.get(goal.id, ())
+            if all(
+                (check.metric not in _SPRING_2_METRICS or entry[1]["game_date"] == _SPRING_2)
+                and check.matches(entry[2].get(check.metric)) for check in goal.success
+            )
+        ]
         evidence = None
-        if matches:
+        if unsupported:
+            status = "unsupported"
+        elif matches:
             date, evidence, _ = min(matches, key=lambda entry: entry[0])
             status = "achieved_late" if deadline is not None and date > deadline else "achieved"
         elif today is not None and deadline is not None and today > deadline:
@@ -55,11 +94,13 @@ def summarize_progress(
             status = "pending"
             if goal.deadline is not None:
                 next_deadlines.append(goal.deadline)
-        goals.append({**goal.model_dump(), "status": status, "evidence": evidence})
+        goals.append({**goal.model_dump(), "status": status, "evidence": evidence, "unsupported_metrics": unsupported})
 
     return {
         **scope,
         "game_date": game_date,
+        "evidence_mode": "mixed" if len(modes) > 1 else next(iter(modes), "unverified"),
+        "live_acceptance": "not_evaluated",
         "achieved": sum(goal["status"] == "achieved" for goal in goals),
         "total": len(goals),
         "next_deadline": min(next_deadlines, key=date_order, default=None),
