@@ -25,7 +25,7 @@ internal static class Sampler
 {
     private static readonly string[] FacingNames = ["up", "right", "down", "left"];
 
-    public static object Sample(GameLocation location, Farmer player, JObject request, string bridgeBuild, string sessionId, int seq, int controlEpoch, MenuState menus, object? fishing)
+    public static object Sample(GameLocation location, Farmer player, JObject request, string bridgeBuild, string sessionId, int seq, int controlEpoch, MenuState menus, object? fishing, SpecialWorld special)
     {
         int radius = ClampRadius(request.Value<int?>("radius") ?? 2);
         int maxX = location.Map.Layers[0].LayerWidth;
@@ -102,7 +102,8 @@ internal static class Sampler
             control_epoch = controlEpoch,
             action_protocol = 1,
             allowed_actions = Context.IsMultiplayer ? Control.MultiplayerActions : null,
-            extra_actions = Context.IsMultiplayer ? Array.Empty<string>() : Navigation.Commands.Concat(Economy.Commands).Concat(Homestead.Commands).Concat(FishingController.Commands).Concat(Control.StorageActions).Concat(MineWorld.Commands).Concat(SocialWorld.Commands).ToArray(),
+            extra_actions = Context.IsMultiplayer ? Array.Empty<string>() : Navigation.Commands.Concat(Economy.Commands).Concat(Homestead.Commands).Concat(FishingController.Commands).Concat(Control.StorageActions).Concat(MineWorld.Commands).Concat(SocialWorld.Commands).Concat(SpecialWorld.Commands).ToArray(),
+            special = Context.IsMultiplayer ? null : special.Snapshot(location, player, menus),
             seq,
             save_key = Game1.uniqueIDForThisGame.ToString(),
             sampled_utc = DateTime.UtcNow.ToString("O"),

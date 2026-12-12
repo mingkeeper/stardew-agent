@@ -2,7 +2,7 @@
     "Name": "AgentControl",
     "Author": "stardew-agent",
     "Version": "0.10.0",
-    "Description": "本地 MCP 游戏桥，提供同帧观测、跨图导航、农场经营、物品流转、捕鱼、共享仓储、社交与委托。",
+    "Description": "本地 MCP 游戏桥，提供同帧观测、跨图导航、农场经营、物品流转、捕鱼、共享仓储、社交、委托及特殊玩法。",
     "UniqueId": "stardewagent.AgentControl",
     "EntryDll": "AgentControl.dll",
     "MinimumApiVersion": "4.5.2",

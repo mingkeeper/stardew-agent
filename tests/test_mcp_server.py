@@ -699,7 +699,7 @@ async def test_p7_discovery_knowledge_and_gift_replay_over_stdio():
 
 @pytest.mark.parametrize("profile", ["old", "multiplayer", "current"])
 async def test_p7_agentcontrol_discovery_uses_bridge_capabilities(profile):
-    from stardew_agent.contracts import SOCIAL_COMMANDS
+    from stardew_agent.contracts import SOCIAL_COMMANDS, SPECIAL_COMMANDS
 
     async def bridge(reader, writer):
         command = json.loads(await reader.readline())["op"]
@@ -708,9 +708,11 @@ async def test_p7_agentcontrol_discovery_uses_bridge_capabilities(profile):
                 "schema": 1, "ok": True, "bridge": "AgentControl test", "action_protocol": 1,
                 "session_id": "test", "seq": 1,
                 "player": {"farmer_id": "test", "map_id": "Farm", "x": 1, "y": 1},
-                "extra_actions": list(SOCIAL_COMMANDS) if profile == "current" else [],
+                "extra_actions": [*SOCIAL_COMMANDS, *SPECIAL_COMMANDS] if profile == "current" else [],
                 "allowed_actions": ["move_to", "stop"] if profile == "multiplayer" else None,
             }
+            if profile == "current":
+                payload.update(social={"npcs": []}, special={"entries": []})
         else:
             payload = {"schema": 1, "status": "failed",
                        "reason": "multiplayer_unsupported" if profile == "multiplayer" else "unsupported_op"}
@@ -722,9 +724,15 @@ async def test_p7_agentcontrol_discovery_uses_bridge_capabilities(profile):
     async with await asyncio.start_server(bridge, "127.0.0.1", 0) as listener:
         port = listener.sockets[0].getsockname()[1]
         async with connect("--bridge", "agentcontrol", env={"STARDEW_BRIDGE_PORT": str(port)}) as client:
-            assert not (await client.call_tool("observe", {})).isError
+            observed = await client.call_tool("observe", {})
+            assert not observed.isError
             names = {tool.name for tool in (await client.list_tools()).tools}
             assert names.intersection(SOCIAL_COMMANDS) == (set(SOCIAL_COMMANDS) if profile == "current" else set())
+            if profile == "current":
+                assert names.issuperset(SPECIAL_COMMANDS)
+                state = observed.structuredContent["observation"]
+                assert state["social"] == {"npcs": []}
+                assert state["special"] == {"entries": []}
             if profile != "current":
                 reply = await client.call_tool("quest_claim", {
                     "session_id": "test", "control_epoch": 0, "operation_id": "quest", "quest_id": "quest:1",

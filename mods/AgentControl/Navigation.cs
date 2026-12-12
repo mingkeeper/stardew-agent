@@ -344,7 +344,7 @@ internal sealed class MenuState
         return [new Option("continue", "继续", ready)];
     }
 
-    public bool Choose(string optionId)
+    public bool Choose(string optionId, bool useSelectedResponse = false)
     {
         if (menu is LetterViewerMenu letter && optionId == "continue")
         {
@@ -360,10 +360,18 @@ internal sealed class MenuState
             dialogue.receiveLeftClick(dialogue.x + 16, dialogue.y + 16);
             return true;
         }
-        if (!int.TryParse(optionId.AsSpan("response:".Length), out int index)
-            || dialogue.responseCC is not { } components || index < 0 || index >= components.Count)
+        if (!optionId.StartsWith("response:", StringComparison.Ordinal)
+            || !int.TryParse(optionId.AsSpan("response:".Length), out int index)
+            || dialogue.responses is not { } responses || index < 0 || index >= responses.Length)
             return false;
-        var point = components[index].bounds.Center;
+        var point = new Point(dialogue.x + 16, dialogue.y + 16);
+        if (!useSelectedResponse)
+        {
+            if (dialogue.responseCC is not { } components || index >= components.Count)
+                return false;
+            point = components[index].bounds.Center;
+        }
+        // Special menus can consume selectedResponse before the clickable layout is populated.
         dialogue.finishTyping();
         dialogue.selectedResponse = index;
         dialogue.receiveLeftClick(point.X, point.Y);
