@@ -196,6 +196,9 @@ class DescentWorld(World):
                 proof = {**before, "hits": 0, "node_present": True, "picked_up": [], "pickup_batches": [], "inventory_gains": []}
                 state["control_epoch"] += 1
                 state["mine_survival"].update(state="responding", interrupted_operation_id=args["operation_id"])
+                if status == "not_invoked":
+                    return {**ticket, "status": "unknown", "reason": "mine_survival_interrupted", "before": proof,
+                            "after": {**proof, "node_strike": "not_invoked"}}
                 return {**ticket, "status": status, "reason": "mine_survival_interrupted", "before": proof, "after": proof}
             rows.remove(source)
             gains = []
@@ -410,6 +413,107 @@ def test_floor_82_native_snapshots_distinguish_unknown_from_proven_cancellation(
     if change == "target":
         receipt["after"]["target_id"] = "other-node"
     assert mine_hit_cancelled(before, current, args, receipt) is (change in {None, "pre_tick", "node_not_bound"})
+
+
+def floor_82_interruption():
+    world = DescentWorld()
+    world.reenter(82)
+    world.state["mining"]["nodes"] = []
+    world.node("gold", "(O)44", 4, 4)
+    before = deepcopy(world.state)
+    target = tile(82, 4, 10)
+    before["mining"]["nodes"][0]["target"] = target
+    before.update(seq=22, control_epoch=0, game_time=620)
+    current = deepcopy(before)
+    current.update(seq=27, control_epoch=3)
+    args = {"operation_id": "interrupted", "session_id": before["session_id"], "control_epoch": 0,
+            "visit_id": "visit-82", "target_id": "gold", "target": target, "max_hits": 2}
+    native = {"floor": 82, "visit_id": "visit-82", "target_id": "gold", "node_present": True, "hits": 0,
+              "ground": [], "picked_up": [], "pickup_batches": [], "inventory_gains": []}
+    receipt = {**args, "status": "unknown", "reason": "mine_survival_interrupted", "before": native, "after": dict(native)}
+    return before, current, args, receipt
+
+
+def test_floor_82_bridge_attestation_is_distinct_from_zero_hits():
+    before, current, args, receipt = floor_82_interruption()
+    assert not mine_hit_cancelled(before, current, args, receipt)
+    receipt["after"]["node_strike"] = "not_invoked"
+    assert mine_hit_cancelled(before, current, args, receipt)
+
+
+def test_no_strike_receipt_can_explain_exact_incidental_gains_before_the_first_new_epoch():
+    before, current, args, receipt = floor_82_interruption()
+    receipt["after"].update(node_strike="not_invoked", inventory_gains=[stack("(O)771")])
+    current["inventory"]["items"].append(stack("(O)771", slot=8))
+    assert mine_hit_cancelled(before, current, args, receipt)
+    intermediate = deepcopy(current)
+    intermediate["seq"] -= 1
+    intermediate["inventory"]["items"].pop()
+    assert not mine_hit_cancelled(before, current, args, receipt, samples=[intermediate])
+    current["inventory"]["items"][-1]["quantity"] = 2
+    assert not mine_hit_cancelled(before, current, args, receipt)
+
+
+@pytest.mark.parametrize("change", [None, "missing_sample", "changed_quantity", "moved_slot", "old_source", "wrong_visit",
+                                     "old_batch", "unexplained_copper", "strike_invoked"])
+def test_attested_no_strike_only_accepts_observed_independent_floor_82_pickups(change):
+    before, current, args, receipt = floor_82_interruption()
+    receipt["after"]["node_strike"] = "not_invoked"
+    # Line 36 observes the first drop, line 38 its gain and the second drop,
+    # and line 41 the second gain. The final sample is the resumed watch.
+    drop = stack("(O)771", id="a" * 32, target=tile(82, 8, 12), mine_level=82, chunk_count=1)
+    first = deepcopy(current)
+    first.update(seq=30, pickups=[drop])
+    second = deepcopy(current)
+    second.update(seq=32, control_epoch=4,
+                  pickups=[stack("(O)92", id="b" * 32, target=tile(82, 5, 13), mine_level=82, chunk_count=1)])
+    second["inventory"]["items"].append(stack("(O)771", slot=8))
+    current = deepcopy(second)
+    current.update(seq=36, pickups=[])
+    current["inventory"]["items"].append(stack("(O)92", slot=9))
+    samples = [first, second]
+    if change == "missing_sample":
+        samples = [second]
+    elif change == "changed_quantity":
+        current["inventory"]["items"][-1]["quantity"] = 2
+    elif change == "moved_slot":
+        current["inventory"]["items"][0]["slot"] = 11
+    elif change == "old_source":
+        drop["source_operation_id"] = args["operation_id"]
+    elif change == "wrong_visit":
+        first["mining"]["visit_id"] = "different-visit"
+    elif change == "old_batch":
+        receipt["after"]["pickup_batches"] = [stack("(O)771", drop_id=drop["id"])]
+    elif change == "unexplained_copper":
+        current["inventory"]["items"].append(stack("(O)378", slot=10))
+    elif change == "strike_invoked":
+        receipt["after"]["node_strike"] = "invoked"
+    assert mine_hit_cancelled(before, current, args, receipt, samples=samples) is (change is None)
+
+
+@pytest.mark.anyio
+async def test_proven_no_strike_replans_after_a_separately_observed_pickup(tmp_path):
+    world = DescentWorld()
+    world.reenter(82)
+    world.interrupt_hit = "not_invoked"
+    limits = replace(LIMITS, start_floor=82, finish_floor=83, max_actions=2, max_hits=1)
+    journal = tmp_path / "attested-replan.sqlite"
+    result = await host(world, journal, limits).run(GOALS)
+    operation = result["operation_id"]
+    assert result["reason"] == "mine_survival_interrupted"
+    world.state["pickups"].append(stack("(O)771", id="a" * 32, target=tile(82, 2, 1), mine_level=82, chunk_count=1))
+    assert (await host(world, journal, limits).run(GOALS, resume_control=True))["reason"] == "mine_survival_interrupted"
+    world.state["control_epoch"] = 3
+    world.state["mine_survival"]["state"] = "watching"
+    world.state["pickups"].clear()
+    world.gain("(O)771", 1)
+    world.ladder()
+    assert (await host(world, journal, limits).run(GOALS, resume_control=True))["status"] == "completed"
+    assert [tool for _, tool, _ in world.writes] == ["mine_node", "mine_transition"]
+    assert world.writes[-1][2]["operation_id"] != operation and world.writes[-1][2]["control_epoch"] == 3
+    rows = host(world, journal, limits).records()
+    deferred, = [row for row in rows if row["status"] == "deferred" and row["operation_id"] == operation]
+    assert "metrics" not in deferred["evidence"]
 
 
 @pytest.mark.anyio

@@ -8,7 +8,7 @@ from .host_economy import _inventory, _mapping, _newer, _number, _purchase_space
 from .route_cost import Clearance, Point, compare_route, neighbors
 from .season_fishing import _clock_minutes
 from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, PlannedAction, SeasonLoop, SeasonPaused
-from .season_mine_descent_evidence import _INTERRUPTED, _MARKER, _NO_HIT, mine_hit_cancelled, scythe_proved
+from .season_mine_descent_evidence import _INTERRUPTED, _MARKER, _NO_HIT, mine_hit_cancelled, mine_interrupt_observations, scythe_proved
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
 from .season_mine_route import _point
 
@@ -271,7 +271,8 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
             raise SeasonPaused("mine_descent_evidence_mismatch")
         if proof.get("reason") == _INTERRUPTED:
             resumed = no_hit.get(operation)
-            if tool != "mine_node" or resumed is None or not mine_hit_cancelled(before, resumed, args, proof):
+            if (tool != "mine_node" or resumed is None
+                    or not mine_hit_cancelled(before, resumed, args, proof, samples=mine_interrupt_observations(records, operation))):
                 raise SeasonPaused(_INTERRUPTED)
             actions += 1
             expected = origin
@@ -375,7 +376,8 @@ class MineDescentLoop(SeasonLoop):
             if not resume or tool != "mine_node":
                 raise SeasonPaused(_INTERRUPTED)
             self._guard(before, state, resume=True)
-            if not mine_hit_cancelled(before, state, args, receipt):
+            if not mine_hit_cancelled(before, state, args, receipt,
+                                     samples=mine_interrupt_observations(records, intent["operation_id"])):
                 raise SeasonPaused(_INTERRUPTED)
             self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=_NO_HIT)
             return state
