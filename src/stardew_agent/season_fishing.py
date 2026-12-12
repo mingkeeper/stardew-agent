@@ -1,5 +1,6 @@
 """One observed Mountain Lake cast with the original Bamboo Pole."""
 
+from collections import deque
 from collections.abc import Sequence
 from math import isfinite
 
@@ -13,6 +14,7 @@ _ROUTE = {
     "BusStop": ("Town",), "Beach": ("Town",), "SeedShop": ("Town",), "Town": ("Mountain",),
 }
 _MIN_CAST_ENERGY = 8  # Level-zero cast cost, https://stardewvalleywiki.com/Fishing#Energy
+_DIRECTIONS = ((0, -1), (1, 0), (0, 1), (-1, 0))
 
 
 def _observed_route(state: Data) -> PlannedAction:
@@ -57,6 +59,45 @@ def _tile_observed(state: Data, point: TileRef, flag: str) -> bool:
                for row in _rows(state.get("tiles")) or ())
 
 
+def _select_full_cast(state: Data, rod_slot: int) -> tuple[TileRef, TileRef, int]:
+    items = _rows(_mapping(state.get("inventory")).get("items")) or ()
+    rod = next((item for item in items if item.get("slot") == rod_slot and item.get("item_id") == _BAMBOO_POLE), {})
+    profile = _mapping(_mapping(rod.get("fishing_rod")).get("full_cast"))
+    player = _mapping(state.get("player"))
+    x, y = _number(player.get("x")), _number(player.get("y"))
+    pixel_x, pixel_y = _number(profile.get("standing_x")), _number(profile.get("standing_y"))
+    horizontal, vertical = _number(profile.get("horizontal_pixels")), _number(profile.get("vertical_pixels"))
+    if (profile.get("game_version") != "1.6.15" or x is None or y is None or pixel_x is None or pixel_y is None
+            or (pixel_x // 64, pixel_y // 64) != (x, y) or vertical not in range(192, 449, 64)
+            or horizontal != vertical + 56):
+        raise SeasonPaused("fishing_cast_basis_unknown")
+
+    # A connected chain of observed passable tiles is required before walking to another stand.
+    tiles = {(row["x"], row["y"]): row for row in _rows(state.get("tiles")) or ()
+             if row.get("map_id") == "Mountain" and row.get("same_frame") is True and row.get("in_bounds") is True
+             and _number(row.get("x")) is not None and _number(row.get("y")) is not None}
+    origin = (x, y)
+    reachable = deque([origin]) if tiles.get(origin, {}).get("walkable") is True else deque()
+    visited = {origin}
+    while reachable:
+        sx, sy = reachable.popleft()
+        for dx, dy in _DIRECTIONS:
+            neighbor = (sx + dx, sy + dy)
+            if neighbor not in visited and tiles.get(neighbor, {}).get("walkable") is True:
+                reachable.append(neighbor)
+                visited.add(neighbor)
+            if (sx, sy) == origin:
+                landing = ((pixel_x + dx * horizontal) // 64, (pixel_y + dy * vertical) // 64)
+            elif dx == 0:
+                # Vertical full casts cover whole tiles even if the walking endpoint is off-center.
+                landing = (sx, sy + dy * (vertical // 64))
+            else:
+                continue
+            if tiles.get(landing, {}).get("fishable") is True:
+                return TileRef("Mountain", sx, sy), TileRef("Mountain", *landing), 100
+    raise SeasonPaused("fishing_spot_unverified")
+
+
 def _verified_fish(intent: Data, after: Data, receipt: Data) -> bool:
     before = intent["evidence"]["before"]
     args = intent["evidence"]["arguments"]
@@ -85,18 +126,22 @@ def _verified_fish(intent: Data, after: Data, receipt: Data) -> bool:
 
 def decide_mountain_fishing(
     state: Data, records: Sequence[Data], *, operation_id: str,
-    stand: TileRef, target: TileRef, cast_power: int, goal_id: str | None = None,
+    stand: TileRef | None = None, target: TileRef | None = None, cast_power: int | None = None,
+    goal_id: str | None = None,
 ) -> PlannedAction | None:
     """Return one travel, stand or cast action, or finish once the fish is in the bag.
 
-    Supply the cast geometry and calibrated power. On Mountain, request both tiles in
-    one observe call. The bridge still checks the native landing. Reuse operation_id
+    With no explicit cast, choose a reachable stand and a native full-power landing
+    from the same snapshot. An explicitly calibrated cast still requires both tiles
+    in one observation. The bridge checks the actual landing. Reuse operation_id
     for this cast across resumes. This policy leaves any sale to its caller.
     """
-    if (not operation_id or stand.map_id != "Mountain" or target.map_id != "Mountain" or stand == target
-            or any(_number(value) is None for value in (stand.x, stand.y, target.x, target.y))
-            or (stand.x != target.x and stand.y != target.y)
-            or _number(cast_power) is None or not 10 <= cast_power <= 100):
+    explicit = any(value is not None for value in (stand, target, cast_power))
+    if not operation_id or (explicit and (
+        stand is None or target is None or stand.map_id != "Mountain" or target.map_id != "Mountain" or stand == target
+        or any(_number(value) is None for value in (stand.x, stand.y, target.x, target.y))
+        or (stand.x != target.x and stand.y != target.y) or _number(cast_power) is None or not 10 <= cast_power <= 100
+    )):
         raise ValueError("山湖抛竿需要同轴的山湖站位和水格、有效力度与单竿编号")
 
     intent = next((row for row in records if row["status"] == "intent"
@@ -104,8 +149,8 @@ def decide_mountain_fishing(
                    and _mapping(row.get("metadata")).get("mountain_cast") == operation_id), None)
     if intent is not None:
         args = intent["evidence"]["arguments"]
-        if (args.get("target") != target.to_dict() or args.get("cast_power") != cast_power
-                or (args.get("stand_x"), args.get("stand_y")) != (stand.x, stand.y)):
+        if explicit and (args.get("target") != target.to_dict() or args.get("cast_power") != cast_power
+                         or (args.get("stand_x"), args.get("stand_y")) != (stand.x, stand.y)):
             raise SeasonPaused("fishing_cast_changed")
         op = intent["operation_id"]
         relevant = [row for row in records if row["operation_id"] == op]
@@ -124,6 +169,8 @@ def decide_mountain_fishing(
         raise SeasonPaused("fishing_player_busy")
     if state.get("map_id") != "Mountain":
         return _observed_route(state)
+    if not explicit:
+        stand, target, cast_power = _select_full_cast(state, rod_slot)
     if not _tile_observed(state, stand, "walkable") or not _tile_observed(state, target, "fishable"):
         raise SeasonPaused("fishing_spot_unverified")
     player = _mapping(state.get("player"))

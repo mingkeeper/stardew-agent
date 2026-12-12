@@ -146,3 +146,75 @@ def test_closed_mountain_exit_does_not_generate_travel():
     state["exits"] = [exit_to("Town", MOUNTAIN, available=False)]
     with pytest.raises(SeasonPaused, match="fishing_route_unavailable"):
         decide(state)
+
+
+def full_power_observation(*, x=42, y=15, offset_x=32):
+    state = snapshot()
+    state["player"].update(x=x, y=y)
+    state["inventory"]["items"][0]["fishing_rod"] = {"full_cast": {
+        "game_version": "1.6.15", "standing_x": x * 64 + offset_x, "standing_y": y * 64 + 32,
+        "horizontal_pixels": 248, "vertical_pixels": 192,
+    }}
+    return state
+
+
+@pytest.mark.parametrize(("offset_x", "landing_x"), [(7, 45), (8, 46)])
+def test_automatic_cast_uses_native_standing_pixel_at_horizontal_boundary(offset_x, landing_x):
+    state = full_power_observation(offset_x=offset_x)
+    water = {"map_id": "Mountain", "x": landing_x, "y": 15}
+    state["tiles"][1].update(water)
+
+    action = decide_mountain_fishing(state, [], operation_id="first")
+
+    assert action.tool == "fish_once"
+    assert action.arguments["target"] == water
+    assert action.arguments["cast_power"] == 100
+
+
+def test_automatic_cast_rechecks_reachable_shore_after_walking():
+    state = full_power_observation(x=40)
+    for x in (40, 41):
+        state["tiles"].append({"map_id": "Mountain", "x": x, "y": 15, "walkable": True,
+                               "same_frame": True, "in_bounds": True})
+
+    action = decide_mountain_fishing(state, [], operation_id="first")
+
+    assert action.tool == "move_to" and action.arguments["target"] == STAND.to_dict()
+    cast = decide_mountain_fishing(full_power_observation(), [], operation_id="first")
+    assert cast.tool == "fish_once" and cast.arguments["target"] == WATER.to_dict()
+
+    state["tiles"][-1]["walkable"] = False
+    with pytest.raises(SeasonPaused, match="fishing_spot_unverified"):
+        decide_mountain_fishing(state, [], operation_id="first")
+
+
+@pytest.mark.parametrize("profile", [None, {"game_version": "1.6.16"}, {"standing_y": 3}])
+def test_automatic_cast_requires_matching_native_observation(profile):
+    state = full_power_observation()
+    info = state["inventory"]["items"][0]["fishing_rod"]
+    if profile is None:
+        info["full_cast"] = None
+    else:
+        info["full_cast"].update(profile)
+
+    with pytest.raises(SeasonPaused, match="fishing_cast_basis_unknown"):
+        decide_mountain_fishing(state, [], operation_id="first")
+
+
+@pytest.mark.anyio
+async def test_automatic_cast_recovery_uses_original_intent_without_reselecting(tmp_path):
+    lake = Lake()
+    lake.state = full_power_observation()
+    path = tmp_path / "native.sqlite"
+
+    async def policy(state, plan, records, read):
+        return decide_mountain_fishing(state, records, operation_id="automatic")
+
+    loop_instance = SeasonLoop(lake.call, path, run_id="spring", decide=policy)
+    first = await loop_instance.run(PLAN)
+    assert first["status"] == "completed"
+    assert [tool for tool, _ in lake.actions] == ["fish_once"]
+    lake.state["inventory"]["items"][0].pop("fishing_rod")
+    assert decide_mountain_fishing(lake.state, loop_instance.records(), operation_id="automatic") is None
+    resumed = await SeasonLoop(lake.call, path, run_id="spring", decide=policy).run(PLAN)
+    assert resumed["status"] == "completed" and len(lake.actions) == 1
