@@ -19,7 +19,11 @@ from mcp.client.stdio import stdio_client
 
 from ..season_loop import TRANSPORT_ERRORS, SeasonLoop
 from ..season_m1_willy import make_m1_willy_shopping_decider
-from .contracts import M1_METRICS, SPRING_SHOPPING_SEEDS, InferredSeasonPlan, SeasonPlan, date_order
+from ..season_m2_host import make_m2_farm_decider
+from .contracts import (
+    M1_METRICS, SPRING_5, SPRING_5_HARVEST_METRIC, SPRING_SHOPPING_SEEDS,
+    InferredSeasonPlan, SeasonPlan, date_order, spring5_harvest_check,
+)
 from .progress import summarize_progress, unsupported_goal_metrics
 from .willy_progress import willy_check
 
@@ -56,6 +60,8 @@ def _infer(source_text: str, game_date: str | None) -> SeasonPlan:
 {metrics}
 春 2 继续浇水单列目标，用 spring_2_parsnip_tiles_watered，不能用到达春 2 或春 1 浇水证明。
 春 2 从威利原生剧情领竹竿时单列目标，success 使用 bamboo_pole_received eq true；仅读信或看过剧情不使用此条件。
+第一年春 5 收齐春 1 原格防风草时单列目标，使用 {SPRING_5_HARVEST_METRIC} eq true，期限写春 5。
+原文要求收首批原格防风草且未指定只收部分时，可使用该指标，原格照料是收获的前置；其余作物、剧情、献祭保留为独立未支持目标。
 无法用上面指标完整表达的条件保留为独立的未支持目标，使用以 unsupported_ 开头的指标。
 不能把其他年份、季节、作物或不同操作的目标映射为这些 M1 指标。
 同一目标的所有条件必须同时成立，优先级从 1 起，1 最高。
@@ -163,13 +169,16 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     async def call_tool(name: str, arguments: dict[str, Any]):
         return await client.call_tool(name, arguments)
 
-    loop = SeasonLoop(call_tool, journal, run_id=args.run_id, mode=mode,
-                      decide=make_m1_willy_shopping_decider(args.run_id))
+    m1 = make_m1_willy_shopping_decider(args.run_id)
+    loop = SeasonLoop(call_tool, journal, run_id=args.run_id, mode=mode, decide=m1)
     if plan is None:
         existing = loop.records()
         if not existing:
             raise ValueError("运行日志尚无计划，请传入原计划文件")
         plan = SeasonPlan.model_validate(existing[0]["evidence"]["goals"])
+    spring5 = any(spring5_harvest_check(check) for goal in plan.goals for check in goal.success)
+    if spring5:
+        loop.decide = make_m2_farm_decider(m1)
     owner = _control_owner(journal, args.run_id, fresh=fresh) if mode == "live" else None
     if mode == "live" and owner is None:
         execution = _paused("control_owner_unavailable")
@@ -191,9 +200,13 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         plan, records, run_id=args.run_id, save_id=first.get("save_id"), farmer_id=first.get("farmer_id"),
         game_date=execution["game_date"],
     )
+    if spring5 and execution["status"] == "completed" and execution["game_date"] != SPRING_5:
+        execution = {**execution, "status": "paused", "reason": "legacy_m1_completed", "operation_id": None}
     scope = "m1_willy" if any(willy_check(check) for goal in plan.goals for check in goal.success) else "m1"
     if plan.shopping is not None:
         scope += "_shopping"
+    if spring5 and execution.get("reason") != "legacy_m1_completed":
+        scope = "m2_farm"
     return {
         "execution": {**execution, "scope": scope},
         "season_completion": "not_evaluated",
@@ -207,7 +220,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     compile_plan = commands.add_parser("plan", help="用当前已登录的 Codex CLI 解析攻略")
     compile_plan.add_argument("source", help="UTF-8 攻略文件，- 从标准输入读取")
     compile_plan.add_argument("--game-date", help="日期上下文，例如 Spring 1, Year 1")
-    run = commands.add_parser("run", help="通过 MCP stdio 执行 M1 开局和可选采购，或从已有日志恢复")
+    run = commands.add_parser("run", help="通过 MCP stdio 执行开局和可选春 5 农务，或从已有日志恢复")
     run.add_argument("plan", nargs="?", type=Path, help="首次运行使用计划 JSON；恢复时从日志读取")
     run.add_argument("--journal", required=True, type=Path, help="本次运行的 SQLite 日志")
     run.add_argument("--run-id", required=True, help="本次运行的标识，恢复时使用同一值")
