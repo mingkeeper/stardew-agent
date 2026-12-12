@@ -141,6 +141,45 @@ async def test_pierre_round_trip(shop_open):
         print("P4 interrupted", json.dumps({"position": cancelled["position"], "reason": cancelled["reason"]}))
 
 
+@pytest.mark.parametrize("unlocked", [False, True], ids=["locked", "unlocked"])
+async def test_fish_shop_back_room_is_a_navigation_exit(unlocked):
+    setting = "boat-open" if unlocked else "boat-closed"
+    if os.environ.get("STARDEW_P4_LIVE") != setting:
+        pytest.skip(f"在专用存档中进入鱼店并准备邀请函状态后，设置 STARDEW_P4_LIVE={setting}")
+
+    async with _client() as client:
+        observed = await client.call_tool("observe", {})
+        assert not observed.isError, observed.structuredContent
+        start = observed.structuredContent["observation"]
+        assert start["map_id"] == "FishShop" and start["menu_state"] is None
+        assert start["social"]["progression"]["island"]["back_room_open"] is unlocked
+
+        destination = {"map_id": "BoatTunnel", "x": 6, "y": 12}
+        door = next(exit for exit in start["exits"] if exit["destination"] == destination)
+        assert door["kind"] == "door" and door["available"] is unlocked
+        interaction = next(obj for obj in start["interactions"] if obj["kind"] == "WarpBoatTunnel")
+        assert interaction["id"] == f"site:{door['target']['x']}:{door['target']['y']}"
+        assert interaction["target"] == door["target"] and interaction["available"] is unlocked
+
+        result = await client.call_tool("travel_to", {
+            "session_id": start["session_id"], "control_epoch": start["control_epoch"],
+            "operation_id": uuid4().hex, "target": destination,
+        })
+        receipt = result.structuredContent
+        after = (await client.call_tool("observe", {})).structuredContent["observation"]
+        if unlocked:
+            assert not result.isError and receipt["reason"] == "arrived", receipt
+            assert receipt["position"] == destination
+            assert [exit["destination"] for exit in receipt["route"]] == [destination]
+            assert after["map_id"] == "BoatTunnel"
+        else:
+            assert result.isError and receipt["reason"] == "exit_closed", receipt
+            assert receipt["after"]["id"] == door["id"] and receipt["after"]["available"] is False
+            assert after["map_id"] == "FishShop"
+            position, target = receipt["position"], door["target"]
+            assert abs(position["x"] - target["x"]) + abs(position["y"] - target["y"]) == 1
+
+
 async def test_native_dialogue_expires_old_page():
     if os.environ.get("STARDEW_P4_LIVE") != "pages":
         pytest.skip("在专用存档打开至少两页的原版对话后，设置 STARDEW_P4_LIVE=pages")
