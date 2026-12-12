@@ -35,6 +35,7 @@ class Spring5:
         self.path = path
         self.daily = daily
         self.last_day = 12
+        self.maturity = {"(O)473": {6, 9, 12}, "(O)474": {12}, "(O)475": {8}}
         if "elapsed" not in world:
             world.update(elapsed=0, story_seen=False, mine_seen=False, event=None)
             world["fields"].extend({**FARM, "x": x, "y": y, "in_bounds": True, "same_frame": True,
@@ -141,8 +142,7 @@ class Spring5:
             for tile in world["fields"]:
                 if tile["crop"]:
                     tile["watered"] = False
-                    mature = {"(O)473": {6, 9, 12}, "(O)474": {12}, "(O)475": {8}}
-                    tile["crop"]["fully_grown"] = day + 1 in mature[tile["crop"]["crop_id"]]
+                    tile["crop"]["fully_grown"] = day + 1 in self.maturity[tile["crop"]["crop_id"]]
             self.path.write_text(json.dumps(world), encoding="utf-8")
             return {"status": "succeeded", "operation_id": args["operation_id"]}
         if self.daily and day >= 6 and tool == "farm_harvest":
