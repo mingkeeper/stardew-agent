@@ -33,6 +33,9 @@ class Spring13(Spring5):
 
     def observe(self, state, targets=()):
         state = super().observe(state, targets)
+        if state["game_date"].startswith("Summer "):
+            state["game_time"] = 600
+            return state
         if self.late:
             for slot, item in enumerate(state["inventory"]["items"]):
                 item["slot"] = slot
@@ -77,6 +80,18 @@ class Spring13(Spring5):
         if world["date"] != DAY:
             day = int(world["date"].split()[1].rstrip(","))
             target = args.get("target")
+            if world["date"] == "Summer 1, Year 1":
+                raise AssertionError(f"unexpected Summer 1 call {tool}")
+            if day == 28 and tool == "farm_sleep" and self.problem.startswith("_late_summer"):
+                assert world["position"]["map_id"] == "FarmHouse" and target == HOUSE and args["day"] == 27
+                assert world["menu"] is None
+                receipt = self.effect(tool, args, target=target, reason="sleep_started", before={"day": 27}, after={"day": 27})
+                world["date"] = "Summer 1, Year 1"
+                world["disconnect_next_observe"] = self.problem == "_late_summer"
+                self.path.write_text(json.dumps(world), encoding="utf-8")
+                if self.problem == "_late_summer_missing":
+                    os._exit(0)
+                return receipt
             if self.late and day >= 14 and tool == "farm_harvest" and target["x"] in {63, 64}:
                 tile = next(tile for tile in world["fields"] if (tile["x"], tile["y"]) == (target["x"], target["y"]))
                 assert tile["crop"]["crop_id"] == SEED and tile["crop"]["fully_grown"]
@@ -89,7 +104,7 @@ class Spring13(Spring5):
                     self.path.write_text(json.dumps(world), encoding="utf-8")
                     os._exit(0)
                 return receipt
-            if self.late and day == 26 and tool == "farm_settle" and self.problem == "_late_short":
+            if self.late and day == 26 and tool == "farm_settle" and self.problem.endswith("_short"):
                 tile = next(tile for tile in world["fields"] if (tile["x"], tile["y"]) == (63, 16))
                 tile["crop"]["fully_grown"] = False
             if self.late and day >= 14 and tool == "move_to":

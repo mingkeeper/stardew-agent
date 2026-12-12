@@ -82,10 +82,11 @@ async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = 
                          ]}},
         }
         return {
-            "save_key": "fixture-save", "session_id": "fixture-session", "control_epoch": 0, "seq": world["seq"],
+            "save_key": world.get("save_key", "fixture-save"), "session_id": world.get("session_id", "fixture-session"),
+            "control_epoch": 0, "seq": world["seq"],
             "game_date": date, "game_time": 600, "map_id": position["map_id"], "menu": menu,
             "menu_state": menu_states.get(menu), "wallet": world["wallet"],
-            "player": {**position, "farmer_id": "fixture-farmer", "watering_can_water": world.get("water", 40)},
+            "player": {**position, "farmer_id": world.get("farmer_id", "fixture-farmer"), "watering_can_water": world.get("water", 40)},
             "tiles": world["fields"] if farm else [{**GIFT, "same_frame": True}],
             "inventory": {"items": items(world["pack"]), "capacity": 12}, "interactions": interactions,
             "exits": [{"available": True, "target": {**position, "x": 0} if farm else position, "destination": target}

@@ -7,7 +7,7 @@ from ..season_mine_outing import mine_outing_progress
 from .community_center_progress import COMMUNITY_METRICS, community_center_evidence, community_center_goal
 from .contracts import (
     MINE_MATERIAL_METRICS, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, SPRING_5_HARVEST_METRIC, SPRING_13_STRAWBERRY_METRIC,
-    SeasonGoal, SeasonPlan, date_order,
+    SUMMER_1, SUMMER_1_RELOAD_METRIC, SeasonGoal, SeasonPlan, date_order,
     purchased_crops_check, spring5_harvest_check,
 )
 from .fishing_progress import fishing_progress
@@ -63,6 +63,8 @@ def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
         unsupported = [metric for metric in unsupported if metric != SPRING_13_STRAWBERRY_METRIC]
     if plan.late_spring_until is not None and all(map(strawberry_check, goal.success)):
         unsupported = [metric for metric in unsupported if metric not in STRAWBERRY_METRICS]
+    if goal.id == plan.summer1_reload_goal_id:
+        unsupported = [metric for metric in unsupported if metric != SUMMER_1_RELOAD_METRIC]
     if any(goal.id == booking.goal_id for booking in plan.fishing_bookings):
         unsupported = [metric for metric in unsupported if metric != MOUNTAIN_FISH_METRIC]
     if plan.shopping is None or goal.id != plan.shopping.goal_id:
@@ -206,6 +208,19 @@ def summarize_progress(
     if plan.late_spring_until is not None:
         late, strawberry_proofs = late_spring_progress(plan, daily_records, today)
         modes.update(_evidence_mode(row, row["evidence"]) for row in strawberry_proofs)
+    boundary = None
+    if plan.summer1_reload_goal_id is not None:
+        from .summer1_host import boundary_progress
+
+        boundary, reload = boundary_progress(plan, daily_records, today)
+        if "spring_closeout" in boundary:
+            late["status"] = "completed"
+        if reload is not None:
+            metrics = {SUMMER_1_RELOAD_METRIC: True}
+            evidence = {**reload, "goal_id": plan.summer1_reload_goal_id,
+                        "evidence": {**reload["evidence"], "metrics": metrics}}
+            verified[plan.summer1_reload_goal_id] = [(date_order(SUMMER_1), evidence, metrics)]
+            modes.add(_evidence_mode(reload, reload["evidence"]))
     goals = []
     next_deadlines = []
     wood = wood_gathered_evidence(wood_records, start_date=plan.start_date, game_date=game_date)
@@ -328,6 +343,8 @@ def summarize_progress(
         result["spring13_festival"] = festival
     if late is not None:
         result["late_spring"] = late
+    if boundary is not None:
+        result["spring_boundary"] = boundary
     if plan.shopping is not None:
         due = plan.shopping_deadline
         status = "overdue" if today is not None and due is not None and today > date_order(due) else "pending"
