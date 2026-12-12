@@ -19,9 +19,29 @@ uv run --locked stardew-season progress spring-plan.json --game-date 'Spring 1, 
 
 计划包含原文 `source_text`、目标 `goals`、约束 `constraints`、未识别项 `unrecognized` 和可确定的季程范围。每项目标的 `id` 在计划内唯一，`deadline` 采用游戏观测的日期格式，未知时为 `null`。`priority` 从 1 起，数字越小越优先。`prerequisites` 与 `alternatives` 保存前置条件和允许的替代方案。`success` 是一组 `metric`、`operator`、`value` 条件。`eq` 要求值与类型相同，`gte` 和 `lte` 比较整数。请核对未识别条目和模型推断出的条件。
 
+## 启动与恢复
+
+提交一次攻略并保存生成的计划。`run` 使用同一安装的 MCP 服务，经 stdio 连接已载入的 AgentControl 存档。`STARDEW_GAME_DIR` 和 `STARDEW_BRIDGE_PORT` 沿用 MCP 的连接设置。为这次运行选择新的日志路径和运行 ID。
+
+```sh
+uv run --locked stardew-season run spring-plan.json --journal spring.sqlite --run-id spring-01
+```
+
+中断后，在同一个游戏存档上使用原运行 ID 和日志恢复。已有开始记录时，入口从日志加载原计划。若首次观测失败且日志尚无计划，重用原计划文件即可。
+
+```sh
+uv run --locked stardew-season run --journal spring.sqlite --run-id spring-01
+```
+
+实机运行同时保存一个私有的 `.sqlite.owner` 文件。它绑定运行 ID，只在启动本机 MCP 子进程时传递控制身份。保留该文件和对应的 SQLite 日志。已有日志的身份文件缺失、无效或属于另一运行时，入口以 `control_owner_unavailable` 暂停。
+
+人工接管后，确认交还控制权再带 `--resume-control` 运行。执行器核对同一存档、农夫、日期及未结动作的后态。如果需要查旧采购回执，将由执行器按原参数调用只读 `shop_buy_receipt`。证据不足时保持暂停，保留原操作编号。
+
+`run` 默认使用 `live`，离线演示可指定 `--backend fake`。内置假农场适合单日播种，状态随 MCP 进程退出而清除。恢复同一日志时保持后端一致。报告的 `execution` 显示执行器状态，`progress` 显示已核实目标、未支持目标和记录来源。退出码 `0` 表示执行轮结束，`3` 表示暂停并保留断点，`2` 表示输入或本地配置错误。
+
 ## 执行证据与进度
 
-当前入口支持攻略解析和进度查询。游戏动作、日调度与恢复由执行器负责，通过 MCP 获取后态。M1 的执行指标如下。
+游戏动作、日调度与恢复由执行器负责，通过 MCP 获取后态。M1 的执行指标如下。
 
 | 指标 | 核实依据 |
 | --- | --- |

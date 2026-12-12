@@ -1,7 +1,12 @@
 """独立参考宿主入口。"""
 
 import argparse
+import asyncio
 import json
+import os
+import re
+import secrets
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Iterator, Sequence
@@ -9,8 +14,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from ..season_loop import TRANSPORT_ERRORS, SeasonLoop
 from .contracts import M1_METRICS, InferredSeasonPlan, SeasonPlan, date_order
 from .progress import summarize_progress
+
+_CONTROL_OWNER_ENV = "STARDEW_MCP_CONTROL_OWNER"
 
 
 def _infer(source_text: str, game_date: str | None) -> SeasonPlan:
@@ -48,6 +59,7 @@ def _infer(source_text: str, game_date: str | None) -> SeasonPlan:
                     "--output-schema", str(schema_file), "-o", str(result_file), "-",
                 ],
                 cwd=working_dir, input=prompt, encoding="utf-8", capture_output=True,
+                env={key: value for key, value in os.environ.items() if key != _CONTROL_OWNER_ENV},
                 check=True, timeout=120,
             )
         except FileNotFoundError as error:
@@ -74,12 +86,95 @@ def _read_records(path: Path) -> Iterator[dict[str, Any]]:
             yield row
 
 
+def _control_owner(journal: Path, run_id: str, *, fresh: bool) -> str | None:
+    path = journal.with_name(journal.name + ".owner")
+    try:
+        if fresh:
+            owner = secrets.token_hex(16)
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as file:
+                json.dump({"run_id": run_id, "owner": owner}, file)
+                file.flush()
+                os.fsync(file.fileno())
+            return owner
+        if path.is_symlink() or not path.is_file() or (os.name == "posix" and path.stat().st_mode & 0o077):
+            return None
+        identity = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(identity, dict) and identity.get("run_id") == run_id:
+        owner = identity.get("owner")
+        if isinstance(owner, str) and re.fullmatch(r"[0-9a-f]{32}", owner):
+            return owner
+    return None
+
+
+def _mcp_parameters(backend: str, owner: str | None) -> StdioServerParameters:
+    bridge_env = ("STARDEW_BRIDGE", "STARDEW_BRIDGE_PORT", "STARDEW_BRIDGE_RADIUS", "STARDEW_GAME_DIR")
+    env = {key: os.environ[key] for key in bridge_env if key in os.environ}
+    if owner is not None:
+        env[_CONTROL_OWNER_ENV] = owner
+    return StdioServerParameters(
+        command=sys.executable, args=["-I", "-m", "stardew_agent.mcp_server", "--backend", backend], env=env,
+    )
+
+
+def _paused(reason: str) -> dict[str, Any]:
+    return {"status": "paused", "reason": reason, "game_date": None, "operation_id": None}
+
+
+async def _run(args: argparse.Namespace) -> dict[str, Any]:
+    plan = SeasonPlan.model_validate_json(args.plan.read_bytes()) if args.plan is not None else None
+    journal = args.journal.resolve()
+    fresh = not journal.exists()
+    if plan is None and fresh:
+        raise ValueError("恢复需要已有运行日志，首次运行请传入 plan 生成的 JSON 文件")
+    mode = "synthetic" if args.backend == "fake" else "live"
+
+    async def call_tool(name: str, arguments: dict[str, Any]):
+        return await client.call_tool(name, arguments)
+
+    loop = SeasonLoop(call_tool, journal, run_id=args.run_id, mode=mode)
+    if plan is None:
+        existing = loop.records()
+        if not existing:
+            raise ValueError("运行日志尚无计划，请传入原计划文件")
+        plan = SeasonPlan.model_validate(existing[0]["evidence"]["goals"])
+    owner = _control_owner(journal, args.run_id, fresh=fresh) if mode == "live" else None
+    if mode == "live" and owner is None:
+        execution = _paused("control_owner_unavailable")
+    else:
+        async with stdio_client(_mcp_parameters(args.backend, owner)) as (reader, writer):
+            async with ClientSession(reader, writer) as client:
+                try:
+                    await client.initialize()
+                except TRANSPORT_ERRORS:
+                    execution = _paused("disconnected")
+                else:
+                    execution = await loop.run(plan, resume_control=args.resume_control)
+
+    records = loop.records()
+    first = records[0] if records else {}
+    if first.get("run_id") != args.run_id or first["evidence"]["goals"] != plan.model_dump(mode="json"):
+        records, first = [], {}
+    progress = summarize_progress(
+        plan, records, run_id=args.run_id, save_id=first.get("save_id"), farmer_id=first.get("farmer_id"),
+        game_date=execution["game_date"],
+    )
+    return {"execution": execution, "progress": progress}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="stardew-season", description="解析中文攻略并查看依据证据计算的季目标进度。")
+    parser = argparse.ArgumentParser(prog="stardew-season", description="解析、执行中文攻略并查询季目标进度。")
     commands = parser.add_subparsers(dest="command", required=True)
     compile_plan = commands.add_parser("plan", help="用当前已登录的 Codex CLI 解析攻略")
     compile_plan.add_argument("source", help="UTF-8 攻略文件，- 从标准输入读取")
     compile_plan.add_argument("--game-date", help="日期上下文，例如 Spring 1, Year 1")
+    run = commands.add_parser("run", help="通过 MCP stdio 执行已保存的计划，或从已有日志恢复")
+    run.add_argument("plan", nargs="?", type=Path, help="首次运行使用计划 JSON；恢复时从日志读取")
+    run.add_argument("--journal", required=True, type=Path, help="本次运行的 SQLite 日志")
+    run.add_argument("--run-id", required=True, help="本次运行的标识，恢复时使用同一值")
+    run.add_argument("--backend", choices=("live", "fake"), default="live", help="默认连接真实桥；fake 为离线演示")
+    run.add_argument("--resume-control", action="store_true", help="人工已交还控制权后，允许恢复执行")
     progress = commands.add_parser("progress", help="读取季目标和可选的 JSONL 执行记录")
     progress.add_argument("plan", type=Path)
     progress.add_argument("--records", type=Path)
@@ -88,6 +183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     progress.add_argument("--farmer-id")
     progress.add_argument("--game-date", help="当前观测日期，例如 Spring 2, Year 1")
     args = parser.parse_args(argv)
+    exit_code = 0
     try:
         if args.command == "plan":
             source = sys.stdin.buffer.read() if args.source == "-" else Path(args.source).read_bytes()
@@ -96,6 +192,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if unsupported := goal.unsupported_metrics:
                     print(f"stardew-season: {goal.id} 未支持指标 {', '.join(unsupported)}", file=sys.stderr)
             result = plan.model_dump()
+        elif args.command == "run":
+            if not args.run_id.strip():
+                raise ValueError("运行标识不能为空")
+            result = asyncio.run(_run(args))
+            if result["execution"]["status"] == "paused":
+                exit_code = 3
         else:
             plan = SeasonPlan.model_validate_json(args.plan.read_bytes())
             if args.records is not None and not (args.run_id and args.save_id and args.farmer_id):
@@ -105,8 +207,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 plan, records, run_id=args.run_id, save_id=args.save_id,
                 farmer_id=args.farmer_id, game_date=args.game_date,
             )
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, sqlite3.Error) as error:
         print(f"stardew-season: {error}", file=sys.stderr)
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
+    return exit_code
