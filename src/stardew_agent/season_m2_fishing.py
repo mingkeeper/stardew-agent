@@ -16,7 +16,7 @@ _TIME_PAUSES = {"fishing_return_time_reserved", "fishing_return_late", "fishing_
 
 def make_m2_fishing_decider(
     m1: Decide, *, operation_id: str, outing_date: str, target_catches: int, return_by: int,
-    return_reserve_minutes: int, finish_by: int, goal_id: str | None = None,
+    return_reserve_minutes: int, finish_by: int, goal_id: str | None = None, ship_surplus: bool = True,
 ) -> Decide:
     """Compose the original farm host and a requested fishing day on one SeasonLoop.
 
@@ -31,11 +31,12 @@ def make_m2_fishing_decider(
     farming = make_m2_farm_decider(m1)
     fishing = make_fishing_day_decider(
         operation_id=operation_id, outing_date=outing_date, target_catches=target_catches,
-        return_by=return_by, return_reserve_minutes=return_reserve_minutes, finish_by=finish_by, goal_id=goal_id,
+        return_by=return_by, return_reserve_minutes=return_reserve_minutes, finish_by=finish_by, goal_id=goal_id, ship_surplus=ship_surplus,
     )
 
     async def decide(state: Data, plan: SeasonPlan, records: list[Data], read: ReadTool) -> PlannedAction | None:
         today = day_index(state["game_date"])
+        care_through_spring5 = any(spring5_harvest_check(check) for goal in plan.goals for check in goal.success)
         intents = [row for row in records if row["status"] == "intent"]
         handed_back = any(_mapping(row.get("metadata")).get(_HANDOFF) == operation_id for row in intents)
         fishing_started = any(_mapping(_mapping(row.get("metadata")).get("fishing_day")).get("operation_id")
@@ -51,21 +52,23 @@ def make_m2_fishing_decider(
                     settled = await plan_fishing_settlement(state, records, read, operation_id=operation_id, goal_id=goal_id)
                 if settled is not None:
                     return settled
-                if today > _SPRING_5 or not any(spring5_harvest_check(check)
-                                                for goal in plan.goals for check in goal.success):
+                if today > _SPRING_5 or not care_through_spring5:
                     return None
             elif not handed_back and not fishing_started:
                 raise SeasonPaused("m2_fishing_day_missed")
-            return await farming(state, plan, records, read)
+            return await farming(state, plan, records, read) if care_through_spring5 else None
 
         if today < day:
+            if today > _SPRING_2 and not care_through_spring5:
+                raise SeasonPaused("m2_fishing_day_unreachable")
             action = await farming(state, plan, records, read)
             if action is None:
                 raise SeasonPaused("m2_fishing_day_unreachable")
             return action
 
         action = None
-        if not fishing_started or handed_back:
+        farm_work_today = today <= _SPRING_2 or care_through_spring5
+        if farm_work_today and (not fishing_started or handed_back):
             action = await farming(state, plan, records, read)
         if not handed_back:
             if action is not None and action.tool != "farm_sleep" and action.metadata.get(_PHASE) != "bedtime":
@@ -78,7 +81,7 @@ def make_m2_fishing_decider(
             else:
                 if outing_action is not None:
                     return outing_action
-            if fishing_started:
+            if fishing_started and farm_work_today:
                 action = await farming(state, plan, records, read)
 
         if action is None:

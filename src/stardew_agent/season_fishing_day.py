@@ -12,7 +12,7 @@ from .season_loop import Data, Decide, PlannedAction, ReadTool, SeasonPaused, da
 
 def make_fishing_day_decider(
     *, operation_id: str, outing_date: str, target_catches: int, return_by: int,
-    return_reserve_minutes: int, finish_by: int, goal_id: str | None = None,
+    return_reserve_minutes: int, finish_by: int, goal_id: str | None = None, ship_surplus: bool = True,
 ) -> Decide:
     """Make a SeasonLoop policy for one game day and its resulting settlement.
 
@@ -38,14 +38,18 @@ def make_fishing_day_decider(
     }
 
     def mark(action: PlannedAction, phase: str) -> PlannedAction:
-        return replace(action, metadata={**action.metadata, "fishing_day": {**settings, "phase": phase}})
+        metadata = {**settings, "phase": phase}
+        if not ship_surplus:
+            metadata["ship_surplus"] = False
+        return replace(action, metadata={**action.metadata, "fishing_day": metadata})
 
     async def decide(state: Data, plan: SeasonPlan, records: list[Data], read: ReadTool) -> PlannedAction | None:
         intents = [
             (row, metadata) for row in records if row["status"] == "intent"
             and (metadata := _mapping(_mapping(row.get("metadata")).get("fishing_day"))).get("operation_id") == operation_id
         ]
-        if any(any(metadata.get(key) != value for key, value in settings.items()) for _, metadata in intents):
+        if any(any(metadata.get(key) != value for key, value in settings.items())
+               or metadata.get("ship_surplus", True) != ship_surplus for _, metadata in intents):
             raise SeasonPaused("fishing_day_changed")
         phase = intents[-1][1]["phase"] if intents else "outing"
         slept = any(row["evidence"]["tool"] == "farm_sleep" for row, _ in intents)
@@ -63,6 +67,8 @@ def make_fishing_day_decider(
             )
             if action is not None:
                 return mark(action, "outing")
+        if not ship_surplus:
+            return None
 
         latest = state
 

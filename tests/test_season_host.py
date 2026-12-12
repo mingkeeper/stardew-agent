@@ -54,6 +54,9 @@ def test_entrypoint_preserves_source_and_validates_client_output(tmp_path, plan_
     assert "bamboo_pole_received eq true" in prompt
     assert "community_center_intro_completed eq true" in prompt
     assert "community_center_scroll_completed eq true" in prompt
+    assert "mountain_lake_fish_caught gte" in prompt
+    assert "抛竿次数不等于鱼获" in prompt
+    assert "明确要求出货多余鱼获才将 ship_surplus 设为 true" in prompt
     assert "禁止以开场、卷轴或邀请推断其完成" in prompt
     assert "purchased_spring_crops_planted_and_watered eq true" in prompt
     assert "仅要求达到背包库存、只提到播种或只提到浇水时，不使用该指标" in prompt

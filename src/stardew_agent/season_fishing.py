@@ -154,7 +154,7 @@ def _verified_fish(intent: Data, after: Data, receipt: Data) -> bool:
     return old is not None and new is not None and new - old == quantity
 
 
-def _require_verified_catch(intent: Data, records: Sequence[Data]) -> None:
+def _require_verified_catch(intent: Data, records: Sequence[Data]) -> int:
     op = intent["operation_id"]
     relevant = [row for row in records if row["operation_id"] == op]
     receipt = next((row["evidence"]["receipt"] for row in reversed(relevant) if row["status"] == "receipt"), {})
@@ -163,6 +163,7 @@ def _require_verified_catch(intent: Data, records: Sequence[Data]) -> None:
         raise SeasonPaused("fishing_cast_pending")
     if not _verified_fish(intent, done["evidence"]["after"], receipt):
         raise SeasonPaused("fishing_catch_unverified")
+    return receipt["after"]["items"][0]["quantity"]
 
 
 def decide_mountain_fishing(
@@ -365,12 +366,11 @@ async def decide_mountain_fishing_outing(
     intents = [row for row in records if row["status"] == "intent"
                and _mapping(row.get("metadata")).get("mountain_outing") == operation_id]
     catches = [row for row in intents if row["evidence"]["tool"] == "fish_once"]
-    for intent in catches:
-        _require_verified_catch(intent, records)
+    caught = sum(_require_verified_catch(intent, records) for intent in catches)
     returning = next((_mapping(row.get("metadata"))["return_reason"] for row in intents
                       if "return_reason" in _mapping(row.get("metadata"))), None)
 
-    if len(catches) >= target_catches:
+    if caught >= target_catches:
         returning = "target_met"
     elif returning is None and remaining_minutes(state) <= return_reserve_minutes:
         returning = "fishing_return_time_reserved"
