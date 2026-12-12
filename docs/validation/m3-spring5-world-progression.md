@@ -6,6 +6,19 @@
 
 原版星露谷物语 1.6.15 的镇上事件资源要求游戏已玩超过四天、08:00 至 13:00（含边界）、镇上满足 `w sunny`、农夫在 `Town (0,54)` 且为房主。原版 `sunny` 判断是镇上的 `IsRainingHere()` 为假。雨态为假只确认天气这项条件，雨态未知时保留不确定。新观测读取现存天气状态，在条目缺失时也不会初始化天气或消耗随机数。
 
+## 卷轴与巫师来信
+
+原版社区中心首个可见卷轴在工艺室 `(14,23)`。打开原版 `JunimoNoteMenu` 时，游戏在当前农夫的来信记录写入 `seenJunimoNote`，移除任务 26，并将 `wizardJunimoNote` 安排到次日。解读卷轴另由 `canReadJunimoText` 控制。献祭动作仍须核对现场的 `bundle_page.can_donate`。
+
+`observe.social.progression.community_center_scroll_seen` 读取当前农夫的已调查标记。`community_center_wizard_letter` 按当前农夫的信件记录、完整邮箱和次日队列依序报告 `read`、`mailbox`、`scheduled`，均无匹配时报告 `none`。状态重叠时优先取已到达的较后阶段。`read` 表示原版已登记，登记发生在点开信件时。特殊的 `%&NL&%` 次日标记不会投递可打开的信件，只有该标记时返回 `null`。旧桥字段缺失仍为未知。邮箱中的巫师信可以排在其他邮件之后，`special.next_mail_id` 仍指向首封信。
+
+宿主可将 `season_community_scroll.decide_community_center_scroll(state, goal_id=...)` 包装进 `SeasonLoop`。决策只在社区中心开放且确认卷轴未调查、巫师信也未排队时进入和交互。卷轴已调查且巫师信已排队、在邮箱或已登记时，若原版卷轴页仍开着，核对来源后关闭后即完成本段。次日调度和前往巫师塔由后续宿主策略负责。
+
+```sh
+uv run --locked pytest tests/test_season_community_scroll.py -q
+dotnet run --project tests/bridge/WizardLetter -c Release -- mods/AgentControl/bin/Release/net6.0/AgentControl.dll
+```
+
 ## 玩家路径与证据
 
 | 阶段 | MCP 路径与通过条件 |
