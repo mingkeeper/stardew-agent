@@ -124,4 +124,6 @@ async def test_only_the_remaining_chunk_of_a_native_batch_keeps_native_pickup(dr
     if drop_id == "radial-wood":
         assert action.metadata == move["metadata"] and "pickup" not in action.arguments
     else:
+        assert action.metadata == {"wood_drop_id": "twig"}
+        assert "wood_drop_id" not in action.arguments
         assert action.arguments["pickup"]["carry"] == [{"item_id": WOOD, "quantity": 1, "quality": 0}]

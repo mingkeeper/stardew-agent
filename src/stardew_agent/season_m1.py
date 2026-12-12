@@ -290,9 +290,9 @@ def _chest_action(state: Data, records: list[Data], tiles: list[Data], blocked: 
                 if drop.get("chunk_count", 1) > 1 or drop["id"] in native_drops:
                     return PlannedAction(craft_goal, "move_to", {"target": goal},
                                          metadata={NATIVE_WOOD_DROP: drop["id"]})
-                return action(craft_goal, "move_to", {"target": goal, "pickup": {"keep": [WOOD], "carry": [
+                return PlannedAction(craft_goal, "move_to", {"target": goal, "pickup": {"keep": [WOOD], "carry": [
                     {"item_id": WOOD, "quality": drop["quality"], "quantity": drop["quantity"]},
-                ]}})
+                ]}}, metadata={"wood_drop_id": drop["id"]})
         timber = next((tile for tile in tiles if tile.get("obstacle") in {"twig", "tree"}
                        and ("farm_clear", ref(tile)) not in blocked), None)
         if timber is None:
