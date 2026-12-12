@@ -8,11 +8,13 @@ from ..season_loop import SeasonPaused
 from ..season_spring_foraging import spring_foraging_completion
 from .community_center_progress import COMMUNITY_METRICS, community_center_evidence, community_center_goal
 from .contracts import (
+    FISH_INCOME_METRICS,
     MINE_MATERIAL_METRICS, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC,
     SPRING_5_HARVEST_METRIC, SPRING_13_STRAWBERRY_METRIC,
     SPRING_FORAGING_METRIC, SUMMER_1, SUMMER_1_RELOAD_METRIC, SeasonGoal, SeasonPlan, date_order,
     purchased_crops_check, spring5_harvest_check,
 )
+from .fishing_income_progress import fishing_income_progress
 from .fishing_progress import fishing_progress
 from .harvest_progress import spring5_harvest_evidence
 from .late_spring_host import STRAWBERRY_METRICS, late_spring_progress, strawberry_check
@@ -72,6 +74,8 @@ def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
         unsupported = [metric for metric in unsupported if metric != SPRING_FORAGING_METRIC]
     if any(goal.id == booking.goal_id for booking in plan.fishing_bookings):
         unsupported = [metric for metric in unsupported if metric != MOUNTAIN_FISH_METRIC]
+    if any(goal.id == booking.goal_id for booking in plan.fishing_income or ()):
+        unsupported = [metric for metric in unsupported if metric not in FISH_INCOME_METRICS]
     if plan.shopping is None or goal.id != plan.shopping.goal_id:
         return unsupported
     return [metric for metric in unsupported if any(
@@ -101,6 +105,7 @@ def summarize_progress(
     story_records = []
     fishing_records = []
     bookings = plan.fishing_bookings
+    income_bookings = plan.fishing_income or ()
     itinerary = plan.fishing_itinerary is not None
     mine_records = []
     daily_records = []
@@ -124,7 +129,9 @@ def summarize_progress(
         if plan.shopping is not None:
             shopping_records.append(record)
         status = record.get("status")
-        if status not in ("observed", "verified") and not (willy_goals or harvest_goals or story_goals or mine_goals or bookings):
+        if status not in ("observed", "verified") and not (
+            willy_goals or harvest_goals or story_goals or mine_goals or bookings or income_bookings
+        ):
             continue
         record_date = record.get("game_date")
         operation_id = record.get("operation_id")
@@ -148,7 +155,7 @@ def summarize_progress(
             story_records.append(record)
         if mine_goals:
             mine_records.append(record)
-        if bookings:
+        if bookings or income_bookings:
             fishing_records.append(record)
         if status not in ("observed", "verified"):
             continue
@@ -191,6 +198,16 @@ def summarize_progress(
             fish_proofs[goal_id] = fish
             verified.setdefault(goal_id, []).append((date_order(fish["game_date"]), fish, metrics))
             modes.add(_evidence_mode(fish, fish["evidence"]))
+    fishing_income = []
+    income_proofs = {}
+    for booking in income_bookings:
+        goal = goals_by_id[booking.goal_id]
+        report, proof = fishing_income_progress(fishing_records, booking, goal, run_id)
+        fishing_income.append(report)
+        if proof is not None:
+            income_proofs[goal.id] = proof
+            verified.setdefault(goal.id, []).append((date_order(proof["game_date"]), proof, proof["evidence"]["metrics"]))
+            modes.add(_evidence_mode(proof, proof["evidence"]))
     mine = first_mine_evidence(mine_records, mine_goals)
     if mine is not None:
         metrics = mine["evidence"]["metrics"]
@@ -311,6 +328,7 @@ def summarize_progress(
                 (check.metric not in SHOPPING_METRIC_TYPES or entry[1] is shopping)
                 and (check.metric != WILLY_ROD_METRIC or entry[1] is received)
                 and (check.metric != MOUNTAIN_FISH_METRIC or entry[1] is fish_proofs.get(goal.id))
+                and (check.metric not in FISH_INCOME_METRICS or entry[1] is income_proofs.get(goal.id))
                 and (check.metric != MINE_METRIC or mine is not None and entry[1]["evidence"] is mine["evidence"])
                 and (check.metric not in MINE_MATERIAL_METRICS or entry[1] is materials)
                 and (check.metric != SPRING_13_STRAWBERRY_METRIC or entry[1] is festival_proof)
@@ -365,6 +383,8 @@ def summarize_progress(
         result["fishing_itinerary"] = fishing
     elif fishing:
         result["fishing"] = fishing[0]
+    if fishing_income:
+        result["fishing_income"] = fishing_income
     if wood_requested:
         last = wood[-1]["evidence"] if wood else {}
         result["wood_gathering"] = {"verified_quantity": last.get("metrics", {}).get(WOOD_METRIC, 0),

@@ -10,6 +10,9 @@ from pydantic import (
 from ..host_economy import _SPRING_SEEDS as SPRING_SHOPPING_SEEDS
 
 MOUNTAIN_FISH_METRIC = "mountain_lake_fish_caught"
+FISH_INCOME_METRIC = "mountain_lake_fish_income"
+FISH_INCOME_POSITIVE_METRIC = "mountain_lake_fish_income_positive"
+FISH_INCOME_METRICS = {FISH_INCOME_METRIC, FISH_INCOME_POSITIVE_METRIC}
 SPRING_5 = "Spring 5, Year 1"
 SPRING_12 = "Spring 12, Year 1"
 SPRING_13 = "Spring 13, Year 1"
@@ -85,6 +88,13 @@ def spring5_harvest_check(check: GoalCheck) -> bool:
     return check.metric == SPRING_5_HARVEST_METRIC and check.operator == "eq" and check.value is True
 
 
+def fishing_income_check(check: GoalCheck) -> bool:
+    return (
+        check.metric == FISH_INCOME_POSITIVE_METRIC and check.operator == "eq" and check.value is True
+        or check.metric == FISH_INCOME_METRIC and check.operator == "gte" and type(check.value) is int and check.value > 0
+    )
+
+
 class SeasonGoal(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -118,6 +128,26 @@ class MountainFishing(BaseModel):
     goal_id: Identifier
     outing_date: str
     ship_surplus: bool
+
+
+class MountainFishingIncome(MountainFishing):
+    """Explicit terms for a bounded outing and sale of verified surplus."""
+
+    location: Literal["Mountain"]
+    start_at: Annotated[int, Field(ge=600, le=2600)]
+    return_by: Annotated[int, Field(ge=600, le=2600)]
+    finish_by: Annotated[int, Field(ge=600, le=2600)]
+    return_reserve_minutes: Annotated[int, Field(gt=0)]
+    max_casts: Annotated[int, Field(gt=0)]
+
+    @model_validator(mode="after")
+    def validate_window(self) -> Self:
+        clocks = (self.start_at, self.return_by, self.finish_by)
+        if any(clock % 100 >= 60 for clock in clocks) or not self.start_at < self.return_by <= self.finish_by:
+            raise ValueError("鱼款行程须有实际可用的开始、返场和结束时刻")
+        if not self.ship_surplus:
+            raise ValueError("鱼款行程需要明确出货许可")
+        return self
 
 
 class MiningOuting(BaseModel):
@@ -194,6 +224,7 @@ class InferredSeasonPlan(BaseModel):
     shopping: SpringShopping | None = None
     fishing: MountainFishing | None = None
     fishing_itinerary: Annotated[list[MountainFishing], Field(min_length=2, max_length=3)] | None = None
+    fishing_income: Annotated[list[MountainFishingIncome], Field(min_length=1, max_length=3)] | None = None
     mining: MiningOuting | None = None
     spring_daily_until: str | None = None
     spring13_festival: Spring13Festival | None = None
@@ -241,6 +272,8 @@ class InferredSeasonPlan(BaseModel):
             document.pop("fishing", None)
         if self.fishing_itinerary is None:
             document.pop("fishing_itinerary", None)
+        if self.fishing_income is None:
+            document.pop("fishing_income", None)
         if self.mining is None:
             document.pop("mining", None)
         if self.spring_daily_until is None:
@@ -321,6 +354,22 @@ class InferredSeasonPlan(BaseModel):
             if (not (1, 0, 2) <= day <= last_fishing_day or start and day < start or end and day > end
                     or goal.deadline and day > date_order(goal.deadline)):
                 raise ValueError("山湖单日须在第一年春二至春五，多日须在春二至春四，且符合计划范围及目标期限")
+        if self.fishing_income is not None:
+            combined = (*bookings, *self.fishing_income)
+            if (len({booking.outing_date for booking in combined}) != len(combined)
+                    or len({booking.goal_id for booking in combined}) != len(combined)):
+                raise ValueError("鱼获与鱼款行程的日期和目标 ID 均须各自唯一")
+            if any(date_order(booking.outing_date) > (1, 0, 4) for booking in combined):
+                raise ValueError("含鱼款的逐日组合行程限第一年春二至春四")
+            for booking in self.fishing_income:
+                goal = next((goal for goal in self.goals if goal.id == booking.goal_id), None)
+                date = date_order(booking.outing_date)
+                morning = (date[0], date[1], date[2] + 1)
+                if goal is None or len(goal.success) != 1 or not fishing_income_check(goal.success[0]):
+                    raise ValueError("鱼款行程须引用独立的正收入或明示金额目标")
+                if (date < (1, 0, 2) or start and date < start or end and morning > end
+                        or goal.deadline and morning > date_order(goal.deadline)):
+                    raise ValueError("鱼款行程须从第一年春二至春四安排，且计划与目标期限须覆盖次晨结算")
         if self.mining is not None:
             entry = [goal for goal in self.goals if any(check.metric == MINE_METRIC for check in goal.success)]
             goal = next((goal for goal in self.goals if goal.id == self.mining.materials_goal_id), None)
