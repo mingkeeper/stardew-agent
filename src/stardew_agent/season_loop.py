@@ -89,6 +89,12 @@ def _inventory_change(before: Data, after: Data, item_id: str, expected: int, qu
     return old is not None and new is not None and new - old == expected
 
 
+def _mature_parsnip(tile: Data) -> bool:
+    crop = tile.get("crop") or {}
+    return (_equivalent_item(crop.get("crop_id"), "(O)472") and crop.get("dead") is not True
+            and crop.get("fully_grown") is True)
+
+
 def _observed_effect(intent: Data, after: Data, records: list[Data] | None = None) -> bool:
     tool, args, before = (intent["evidence"][key] for key in ("tool", "arguments", "before"))
     target = args.get("target")
@@ -133,6 +139,12 @@ def _observed_effect(intent: Data, after: Data, records: list[Data] | None = Non
         delta = args["quantity"] * (1 if args["direction"] == "deposit" else -1)
         return (old_count is not None and new_count is not None and new_count - old_count == delta
                 and _inventory_change(before, after, item, -delta, quality))
+    if tool == "farm_harvest" and intent.get("metadata", {}).get("harvest_item_id") == "(O)24":
+        old, new = tile_at(before, target), tile_at(after, target)
+        old_count, new_count = (quantity(frame["inventory"]["items"], "(O)24") for frame in (before, after))
+        return (before["map_id"] == after["map_id"] == target["map_id"] and _mature_parsnip(old)
+                and "crop" in new and new["crop"] is None
+                and old_count is not None and new_count is not None and new_count > old_count)
     if tool in {"farm_till", "farm_plant", "farm_water", "farm_fill"}:
         old, new = tile_at(before, target), tile_at(after, target)
         if tool == "farm_till":
@@ -165,8 +177,10 @@ def _game_progress(state: Data) -> Data:
 
 
 def _source_matches(action: PlannedAction, state: Data) -> bool:
-    if action.tool == "farm_water" and state["game_date"] == "Spring 2, Year 1":
+    if action.tool == "farm_water":
         return tile_at(state, action.arguments["target"]).get("watered") is False
+    if action.tool == "farm_harvest" and action.metadata.get("harvest_item_id") == "(O)24":
+        return _mature_parsnip(tile_at(state, action.arguments["target"]))
     if action.tool not in {"chest_place", "chest_transfer"}:
         return True
     args = action.arguments
@@ -565,6 +579,7 @@ class SeasonLoop:
         if receipt and receipt.get("reason") in CONTROL_REASONS and not resume:
             raise SeasonPaused(receipt["reason"])
         gift = tool == "interact" and details["arguments"]["object_id"].startswith("starter_gift:")
+        parsnip_harvest = tool == "farm_harvest" and intent.get("metadata", {}).get("harvest_item_id") == "(O)24"
         tracked_wood_move = tool == "move_to" and bool(_wood_drop_id(intent))
         pickup = tracked_wood_move or (tool == "move_to" and bool(details["arguments"].get("pickup")))
         wait = overnight and (receipt is None or receipt.get("status") in {"unknown", "succeeded"})
@@ -591,7 +606,7 @@ class SeasonLoop:
         reason = receipt.get("reason") if receipt else None
         temporarily_blocked = (
             reason == "player_busy" and tool in {"travel_to", "farm_till", "farm_plant", "farm_water",
-                                                  "farm_clear", "farm_fill", "move_to", "farm_sleep"}
+                                                  "farm_clear", "farm_fill", "move_to", "farm_sleep", "farm_harvest"}
             or reason in {"source_changed", "slot_changed", "stale_menu"}
             and tool in {"chest_place", "chest_transfer"}
         )
@@ -609,12 +624,12 @@ class SeasonLoop:
                          tool=tool, target=target)
             return state
         partial_clear = tool == "farm_clear" and receipt and receipt.get("status") == "partial" and reason == "obstacle_remains"
-        requires_postcondition = (gift or tracked_wood_move or bool(details["arguments"].get("pickup"))
+        requires_postcondition = (gift or parsnip_harvest or tracked_wood_move or bool(details["arguments"].get("pickup"))
                                   or tool in {"farm_till", "farm_plant", "farm_water", "farm_sleep",
                                               "farm_craft", "chest_place", "chest_transfer", "shop_buy"})
         progressed = proved or _game_progress(before) != _game_progress(state)
         if not proved and (not same_control or requires_postcondition or (not receipted and not partial_clear)):
-            if receipted and not progressed and not (overnight or gift or tracked_wood_move):
+            if receipted and not progressed and not (overnight or gift or tracked_wood_move or parsnip_harvest):
                 self._append(records, state, "no_progress", intent=intent, after=state)
                 raise SeasonPaused("no_progress")
             raise SeasonPaused("effect_unverified")
