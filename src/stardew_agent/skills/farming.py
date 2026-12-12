@@ -21,7 +21,13 @@ async def run_action(
 ) -> dict[str, Any]:
     raw = arguments.get("target")
     fields = (FISHING_FIELDS | ECONOMY_FIELDS | HOMESTEAD_FIELDS | STORAGE_FIELDS | MINING_FIELDS | SOCIAL_FIELDS | QUEST_FIELDS | SPECIAL_FIELDS).get(command)
-    social_fields = SOCIAL_FIELDS.get(command, QUEST_FIELDS.get(command, {}))
+    normalized_fields = SOCIAL_FIELDS.get(command, QUEST_FIELDS.get(command, {}))
+    if command in {"fish_once", "crab_pot_bait"}:
+        # JSON Schema accepts integral floats as integers, while the bridge requires integer tokens.
+        normalized_fields = {
+            key: schema for key, schema in FISHING_FIELDS[command].items()
+            if isinstance(value := arguments.get(key), float) and value.is_integer()
+        }
     optional = ECONOMY_OPTIONAL_FIELDS.get(command, PICKUP_OPTIONAL_FIELDS.get(command, {}))
     request = ActionRequest(
         command,
@@ -33,7 +39,7 @@ async def run_action(
         arguments.get("object_id"),
         arguments.get("menu_id"),
         arguments.get("option_id"),
-        ({**{key: int(arguments[key]) if social_fields.get(key, {}).get("type") == "integer" else arguments[key]
+        ({**{key: int(arguments[key]) if normalized_fields.get(key, {}).get("type") == "integer" else arguments[key]
              for key in fields or ()}, **{key: arguments[key] for key in optional if key in arguments}}
          if fields is not None or any(key in arguments for key in optional) else None),
     )
