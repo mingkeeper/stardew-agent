@@ -246,7 +246,7 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
             if wrong_return:
                 assert state["position"] == {"map_id": "Farm", "x": 63, "y": 15}
         else:
-            assert disconnects.count(SPRING_13) == 2
+            assert disconnects.count(SPRING_13) == 3
             assert report["progress"]["spring13_festival"] == {
                 "date": SPRING_13, "status": "completed", "capacity": 2, "purchased": 2, "returned_at": 2200,
             }
@@ -255,10 +255,13 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
             assert day13[1]["evidence"]["arguments"]["target"] == {"map_id": "Farm", "x": 64, "y": 15}
             first_leg, = [row for row in day13 if SPRING13_PREPARED in row["metadata"]]
             settings = first_leg["metadata"]["spring13_festival"]
+            enters = [row for row in day13 if row["metadata"].get("festival_phase") == "enter"]
+            assert len(enters) == 1
             assert settings["entry_window"] == [900, 1400] and settings["return_by"] == 2330
             assert first_leg["metadata"][SPRING13_PREPARED]["finish_by"] == 2540
             entry = next(row["evidence"]["receipt"] for row in rows if row["status"] == "receipt"
                          and row["evidence"]["receipt"].get("reason") == "festival_entered")
+            assert entry["operation_id"] == enters[0]["operation_id"]
             assert entry["native_receipt"]["reason"] == "festival_redirected"
             final = rows[-1]["evidence"]["after"]
             handoff = spring13_farm_handoff(final, rows, round_id=spring13_round_id("spring5", "festival"))

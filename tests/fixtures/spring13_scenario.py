@@ -4,7 +4,7 @@ import json
 import os
 
 from spring5_scenario import Spring5
-from test_season_egg_festival import BUS, DAY, FARM, SEED, EggFestival
+from test_season_egg_festival import BUS, DAY, FARM, SEED, TOWN, EggFestival
 
 
 class Spring13(Spring5):
@@ -34,6 +34,14 @@ class Spring13(Spring5):
         if state["game_date"] != DAY:
             return state
         world = self.world
+        if "entry_observations" in world:
+            world["entry_observations"] += 1
+            lost = world["entry_observations"] == 2
+            if lost:
+                del world["entry_observations"]
+            self.path.write_text(json.dumps(world), encoding="utf-8")
+            if lost:
+                os._exit(0)  # The adapted entry receipt is durable, but its post-action read is lost.
         game = self.egg()
         visible = game.frame(targets)
         state["game_time"] = game.clock
@@ -87,6 +95,8 @@ class Spring13(Spring5):
                 pass
             world.update(position=game.position, wallet=game.money, festival_clock=game.clock,
                          at_festival=game.egg, festival_receipt=game.cached, menu=game.menu)
+            if tool == "travel_to" and target == TOWN and not self.problem:
+                world["entry_observations"] = 0
             world["pack"][SEED] = game.seeds
             world["writes"].extend([name, DAY] for name, _ in game.writes)
             world.setdefault("festival_queries", []).extend(query["operation_id"] for query in game.queries)

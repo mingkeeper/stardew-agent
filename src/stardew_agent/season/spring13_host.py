@@ -78,7 +78,13 @@ async def _wait_until_entry(state: Data, read: ReadTool) -> Data:
     end, idle = timer() + 180, timer() + 18
     while (remaining := min(end, idle) - timer()) > 0:
         await asyncio.sleep(min(1, remaining))
-        fresh = _mapping((await read("observe", {})).get("observation"))
+        if timer() >= min(end, idle):
+            break
+        # Let the transport finish its bounded read, but do not act on a late frame.
+        reply = await read("observe", {})
+        if timer() >= min(end, idle):
+            break
+        fresh = _mapping(reply.get("observation"))
         now = _clock_minutes(fresh.get("game_time"))
         event = _mapping(_mapping(fresh.get("social")).get("event_state"))
         if (not _newer(state, fresh) or now is None or now < clock or ref(fresh["player"]) != ref(state["player"])
