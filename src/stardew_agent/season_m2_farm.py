@@ -3,7 +3,7 @@
 from collections.abc import AsyncIterator
 
 from .contracts import TileRef
-from .season.contracts import SeasonPlan
+from .season.contracts import PURCHASED_CROPS_METRIC, SeasonPlan, purchased_crops_check
 from .season_loop import (
     COMPLETED_ACTION_STATUSES, Data, PlannedAction, ReadTool, SeasonLoop, SeasonPaused, _equivalent_item, _mature_parsnip,
     crop_targets, day_index, ref, tile_at,
@@ -135,7 +135,9 @@ async def decide_m2_farm(state: Data, plan: SeasonPlan, records: list[Data], rea
     for row in records:
         if row["status"] == "intent" and row["operation_id"] in verified_harvests:
             targets.pop(ref(row["evidence"]["arguments"]["target"]), None)
-    purchases = purchased_crop_targets(state, plan, records) if today > _SPRING_2 else {}
+    purchases = (purchased_crop_targets(state, plan, records) if today > _SPRING_2
+                 and any(check.metric == PURCHASED_CROPS_METRIC and purchased_crops_check(check)
+                         for goal in plan.goals for check in goal.success) else {})
     if not targets and not purchases:
         return None
 

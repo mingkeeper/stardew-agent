@@ -43,9 +43,11 @@ async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = 
     if scenario_name.startswith("spring13"):
         from spring13_scenario import Spring13
         scenario = Spring13(world, path, problem=scenario_name.removeprefix("spring13"))
-    elif scenario_name in {"spring5", "spring_daily"}:
+    elif scenario_name in {"spring5", "spring_daily"} or scenario_name.startswith("minimum_"):
         from spring5_scenario import Spring5
         scenario = Spring5(world, path, daily=scenario_name == "spring_daily")
+        if world["seq"] == 0 and scenario_name == "minimum_funds":
+            world["wallet"] = 120
     else:
         scenario = None
 
@@ -114,8 +116,15 @@ async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = 
             world["seq"] += 1
             path.write_text(json.dumps(world))
             snapshot = observe()
-            return {"ok": True, "backend": "fake", "observation": scenario.observe(snapshot, arguments.get("targets", ()))
-                    if scenario else snapshot}
+            observed = scenario.observe(snapshot, arguments.get("targets", ())) if scenario else snapshot
+            if scenario_name == "minimum_quote" and observed["menu"] == "ShopMenu":
+                entries = observed["menu_state"]["shop"]["entries"]
+                observed["menu_state"]["shop"]["entries"] = [row for row in entries if row["id"] != "cauliflower"]
+            if scenario_name == "minimum_price" and observed["menu"] == "ShopMenu" and world["purchases"]:
+                for offer in observed["menu_state"]["shop"]["entries"]:
+                    if offer["id"] == "cauliflower":
+                        offer["price"] += 1
+            return {"ok": True, "backend": "fake", "observation": observed}
         if scenario and (result := await scenario.call(name, arguments)) is not None:
             return result
         if name == "farm_details":
@@ -125,6 +134,8 @@ async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = 
             assert arguments == world["purchases"][-1]
             world["receipt_queries"].append(arguments["operation_id"])
             path.write_text(json.dumps(world))
+            if scenario_name == "minimum_receipt":
+                return {**world["last_receipt"], "status": "unknown"}
             return world["last_receipt"]
         target, pack = arguments.get("target"), world["pack"]
         result = {"status": "succeeded", "operation_id": arguments["operation_id"], "session_id": "fixture-session"}
@@ -191,7 +202,8 @@ async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = 
         elif name == "farm_sleep":
             day = int(world["date"].split()[1].rstrip(","))
             assert day < 5 and all(tile["watered"] for tile in world["fields"]
-                                   if tile["crop"] and (day <= 2 or tile["crop"]["crop_id"] == SEED))
+                                   if tile["crop"] and (tile["crop"]["crop_id"] == SEED
+                                                        or day <= 2 and scenario_name != "minimum_original"))
             world.update(date=f"Spring {day + 1}, Year 1", menu="ShippingMenu", water=40)
             for tile in world["fields"]:
                 if tile["crop"]:

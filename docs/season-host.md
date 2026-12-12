@@ -29,6 +29,12 @@ uv run --locked stardew-season progress spring-plan.json --game-date 'Spring 1, 
 
 `targets` 当前接受青豆种子 `(O)473`、花椰菜种子 `(O)474` 和马铃薯种子 `(O)475`。数量是包含已有库存的正整数背包目标。预算和最低保留金均使用非负整数金币。数量等信息含糊时，保留原文和 `unrecognized` 中的未定项，计划省略 `shopping`。旧计划也可省略该字段。采购调度按运行和目标派生稳定轮次 ID，交易操作仍由执行器单笔编号。当前 `run` 的执行范围见下节。
 
+明确采购的最低量可用 `minimum_mode: "buy"` 表示，`targets` 此时是实际买入量。明确允许采购以补足库存可用 `minimum_mode: "stock"`，只买现场背包缺额。仅设置库存目标不授权采购。两种模式都须有独立的 `shopping_targets_met eq true` 目标和明确春季期限。
+
+最低采购模式允许 `budget: null`，宿主根据同次观测的所购种子报价、背包容量、可用钱包与明示留款，先核实整单并锁定最低总额。明示上限和留款仍然生效。`reserve_gold: null` 只表示本轮没有留款要求，金额未定的本轮留款留在 `unrecognized`。报价、可用库存或资金无法支持整单时暂停。断线沿用原轮次与回执，已购买的数量不会被重复补足。
+
+明确要求将新购种子种下时，使用 `purchased_spring_crops_planted eq true`。若另有明确浇水要求，使用原来的 `purchased_spring_crops_planted_and_watered eq true`。采购仍由既有春二日程发起，目标期限是最晚执行界限。
+
 ## 只读购种预览
 
 运行 `uv run --locked stardew-season preview-shopping input.json`。这个命令读取本地 JSON，并把分配、预计支出与余额输出到标准输出。预览是可选步骤，现有计划和采购入口照常可用。

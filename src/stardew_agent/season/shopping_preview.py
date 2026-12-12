@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
-from ..host_economy import _inventory, _mapping, _newer, _number, _purchase_space, _rows, plan_purchase
+from ..host_economy import _inventory, _mapping, _newer, _number, _purchase_space, _rows, _simulate_purchase, plan_purchase
 from .contracts import SPRING_SHOPPING_SEEDS, SpringShopping, date_order
 
 _BEAN = "(O)473"
@@ -32,31 +32,6 @@ def _plots(farm: Mapping[str, Any], candidates: Any) -> dict[tuple[int, int], bo
                 and (tile.get("has_hoe_dirt") is True or tile["tillable"])):
             available[point] = available.get(point, False) or candidate.get("trellis") is True
     return available
-
-
-def _simulate_purchase(state: dict[str, Any], offer: dict[str, Any], quantity: int) -> None:
-    """Reserve shared slots and charge the copied wallet for the next preview line."""
-    bag = state["inventory"]
-    items = bag["items"]
-    remaining = quantity
-    for item in items:
-        if item["item_id"] == offer["item_id"] and item.get("quality") == offer["quality"]:
-            take = min(remaining, max(0, item["max_stack"] - item["quantity"]))
-            item["quantity"] += take
-            remaining -= take
-    occupied = {item["slot"] for item in items}
-    for slot in range(bag["capacity"]):
-        if not remaining:
-            break
-        if slot not in occupied:
-            take = min(remaining, _STACK)
-            items.append({"slot": slot, "item_id": offer["item_id"], "quantity": take,
-                          "quality": offer["quality"], "max_stack": _STACK})
-            remaining -= take
-    state["wallet"] -= quantity * offer["price"]
-    state["menu_state"]["shop"]["balance"] = state["wallet"]
-    if offer.get("infinite") is not True:
-        offer["stock"] -= quantity
 
 
 def _quote_shortfall(state: dict[str, Any], offer: dict[str, Any], floor: int, needed: int) -> str:
@@ -148,7 +123,7 @@ def preview_shopping(request: Mapping[str, Any]) -> dict[str, Any]:
                                                      for entry in entries):
                     reason = "quote_unavailable"
             if order:
-                _simulate_purchase(state, offer, bought)
+                _simulate_purchase(state, offer, bought, stack_limit=_STACK)
                 line["quotes"].append({"offer_id": order["offer_id"], "quantity": bought,
                                        "unit_price": order["expected_unit_price"]})
         line["existing"] += existing

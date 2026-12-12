@@ -8,7 +8,8 @@ from ..season_loop import SeasonPaused
 from ..season_spring_foraging import spring_foraging_completion
 from .community_center_progress import COMMUNITY_METRICS, community_center_evidence, community_center_goal
 from .contracts import (
-    MINE_MATERIAL_METRICS, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, SPRING_5_HARVEST_METRIC, SPRING_13_STRAWBERRY_METRIC,
+    MINE_MATERIAL_METRICS, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC,
+    SPRING_5_HARVEST_METRIC, SPRING_13_STRAWBERRY_METRIC,
     SPRING_FORAGING_METRIC, SUMMER_1, SUMMER_1_RELOAD_METRIC, SeasonGoal, SeasonPlan, date_order,
     purchased_crops_check, spring5_harvest_check,
 )
@@ -51,10 +52,10 @@ def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
         unsupported = [metric for metric in unsupported if metric != WILLY_ROD_METRIC]
     if all(spring5_harvest_check(check) for check in goal.success if check.metric == SPRING_5_HARVEST_METRIC):
         unsupported = [metric for metric in unsupported if metric != SPRING_5_HARVEST_METRIC]
-    if plan.shopping is not None and all(
-        purchased_crops_check(check) for check in goal.success if check.metric == PURCHASED_CROPS_METRIC
-    ):
-        unsupported = [metric for metric in unsupported if metric != PURCHASED_CROPS_METRIC]
+    if plan.shopping is not None:
+        for metric in (PURCHASED_PLANTING_METRIC, PURCHASED_CROPS_METRIC):
+            if all(purchased_crops_check(check) for check in goal.success if check.metric == metric):
+                unsupported = [name for name in unsupported if name != metric]
     if community_center_goal(goal):
         unsupported = [metric for metric in unsupported if metric not in COMMUNITY_METRICS]
     if first_mine_goal(goal):
@@ -282,7 +283,8 @@ def summarize_progress(
         if (plan.shopping is not None and shopping is not None
                 and (deadline is None or date_order(shopping["game_date"]) <= deadline)
                 and any(map(purchased_crops_check, goal.success))):
-            planted = purchased_crop_evidence(plan.shopping, shopping, shopping_records, goal.id)
+            water = any(check.metric == PURCHASED_CROPS_METRIC for check in goal.success)
+            planted = purchased_crop_evidence(plan.shopping, shopping, shopping_records, goal.id, water=water)
             if planted is not None:
                 metrics = planted["evidence"]["metrics"]
                 verified.setdefault(goal.id, []).append((date_order(planted["game_date"]), planted, metrics))
@@ -314,7 +316,7 @@ def summarize_progress(
                 and (check.metric != SPRING_13_STRAWBERRY_METRIC or entry[1] is festival_proof)
                 and (check.metric != SPRING_FORAGING_METRIC or entry[1] is foraging_proof)
                 and (check.metric not in COMMUNITY_METRICS or entry[1] is story)
-                and (check.metric != PURCHASED_CROPS_METRIC or entry[1] is planted)
+                and (check.metric not in {PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC} or entry[1] is planted)
                 and (check.metric != SPRING_5_HARVEST_METRIC or harvest is not None
                      and entry[1]["evidence"] is harvest["evidence"])
                 and (check.metric not in _SPRING_2_METRICS or entry[1]["game_date"] == _SPRING_2)
