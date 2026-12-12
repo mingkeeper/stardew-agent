@@ -6,7 +6,7 @@ from typing import Any
 from .contracts import TileRef
 from .season.contracts import M1_METRICS, SeasonPlan
 from .season_loop import (
-    COMPLETED_ACTION_STATUSES, Data, PlannedAction, ReadTool, SeasonLoop, SeasonPaused,
+    COMPLETED_ACTION_STATUSES, WOOD_PICKUP_MISSED, Data, PlannedAction, ReadTool, SeasonLoop, SeasonPaused,
     crop_targets, day_index, quantity, ref, spring2_watered_targets,
 )
 
@@ -23,6 +23,7 @@ PLACE = "wood_chests_placed"
 TRANSFER = "chest_round_trips"
 NEXT_DAY = "spring_2_reached"
 NATIVE_WOOD_DROP = "native_wood_drop"
+_MAX_WOOD_PICKUP_MISSES = 3
 
 
 def _distance(left: Data, right: Data) -> int:
@@ -286,11 +287,22 @@ def _chest_action(state: Data, records: list[Data], tiles: list[Data], blocked: 
             return action(craft_goal, "farm_craft", {"recipe": "Chest", "cooking": False}, CRAFT)
         native_drops = {row.get("metadata", {}).get(NATIVE_WOOD_DROP)
                         for row in records if row["status"] == "intent" and row["game_date"] == state["game_date"]}
+        missed: dict[str, set[TileRef]] = {}
+        for row in records:
+            details = row["evidence"]
+            if (row["status"] == WOOD_PICKUP_MISSED and row["game_date"] == state["game_date"]
+                    and details["after"]["session_id"] == state["session_id"]):
+                missed.setdefault(details["drop_id"], set()).add(ref(details["receipt"]["target"]))
+        stalled = False
         for drop in state.get("pickups") or ():
             if drop.get("item_id") != WOOD:
                 continue
             goal = drop.get("target")
             if goal and ("move_to", ref(goal)) not in blocked:
+                attempted = missed.get(drop["id"], ())
+                if ref(goal) in attempted or len(attempted) >= _MAX_WOOD_PICKUP_MISSES:
+                    stalled = True
+                    continue
                 if drop.get("chunk_count", 1) > 1 or drop["id"] in native_drops:
                     return PlannedAction(craft_goal, "move_to", {"target": goal},
                                          metadata={NATIVE_WOOD_DROP: drop["id"]})
@@ -300,6 +312,8 @@ def _chest_action(state: Data, records: list[Data], tiles: list[Data], blocked: 
         timber = next((tile for tile in tiles if tile.get("obstacle") in {"twig", "tree"}
                        and ("farm_clear", ref(tile)) not in blocked), None)
         if timber is None:
+            if stalled:
+                raise SeasonPaused("wood_pickup_replan_exhausted")
             return _explore(state, records, tiles, craft_goal)
         return action(craft_goal, "farm_clear", {"target": ref(timber).to_dict(), "obstacle": timber["obstacle"]})
     if PLACE not in goals and TRANSFER not in goals:
