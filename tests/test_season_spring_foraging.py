@@ -250,3 +250,42 @@ async def test_already_complete_native_bundle_does_not_claim_rewards(tmp_path):
     result = await world.run(tmp_path / "already.sqlite")
     assert result["status"] == "completed" and result["bundle_complete"]
     assert result["donations"] == [] and world.writes == []
+
+
+async def test_first_observation_of_completion_after_goal_deadline_is_not_on_time(tmp_path):
+    world = CraftsRoom()
+    world.place, world.menu, world.flags = CENTER, True, [True] * 4
+    world.day = "Spring 11, Year 1"  # the plan still runs through Spring 12
+    result = await world.run(tmp_path / "late-first.sqlite")
+    assert result["status"] == "paused" and result["reason"] == "spring_foraging_outside_dates", result
+    assert "bundle_complete" not in result and world.writes == []
+
+
+async def test_recovery_after_deadline_preserves_original_completion_without_replay(tmp_path):
+    world, path = CraftsRoom(), tmp_path / "on-time.sqlite"
+    world.day = GOALS["goals"][0]["deadline"]
+    initial = await world.run(path)
+    assert initial["status"] == "completed" and initial["bundle_complete"], initial
+    writes = list(world.writes)
+    world.day, world.menu, world.place = "Spring 11, Year 1", False, "Farm"
+
+    resumed = await world.run(path)
+    assert resumed["status"] == "completed" and resumed["bundle_complete"], resumed
+    assert resumed["game_date"] == world.day and resumed["completion_date"] == GOALS["goals"][0]["deadline"]
+    assert resumed["completion_ref"] == initial["completion_ref"]
+    assert resumed["donations"] == initial["donations"] and world.writes == writes
+
+
+async def test_legacy_late_completion_record_is_not_accepted_on_recovery(tmp_path):
+    world, path = CraftsRoom(), tmp_path / "legacy-late.sqlite"
+    world.place, world.menu, world.flags = CENTER, True, [True] * 4
+    world.day = "Spring 11, Year 1"
+
+    async def legacy_decide(*_):
+        return None
+
+    legacy = SeasonLoop(world.call, path, run_id="forage", decide=legacy_decide, observe_interval=0)
+    assert (await legacy.run(GOALS))["status"] == "completed"
+    result = await world.run(path)
+    assert result["status"] == "paused" and result["reason"] == "spring_foraging_outside_dates", result
+    assert "bundle_complete" not in result and world.writes == []

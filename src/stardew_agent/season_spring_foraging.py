@@ -4,7 +4,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 
 from .host_economy import _inventory, _mapping, _newer, _number, _rows
-from .season.contracts import date_order
+from .season.contracts import SeasonGoal, SeasonPlan, date_order
 from .season.shopping_progress import journal_snapshot
 from .season_community_scroll import _CENTER, _FIRST_SCROLL, _FIRST_SCROLL_ID
 from .season_fishing import _observed_route
@@ -197,20 +197,27 @@ def make_spring_foraging_policy(
             return bundle_id if complete else None
         return None
 
-    async def decide(state, plan, records, _read):
-        nonlocal planned
+    def authorized_goal(plan: SeasonPlan) -> SeasonGoal:
         goal = next((goal for goal in plan.goals if goal.id == goal_id), None)
         if not goal or not all(check.metric == SPRING_FORAGING_METRIC and check.operator == "eq"
                                and check.value is True for check in goal.success):
             raise SeasonPaused("spring_foraging_not_authorized")
-        _access(state)
-        donations = restored(state, records)
-        if complete_bundle(state, donations) is not None:
-            return None
-        today = date_order(state["game_date"])
+        return goal
+
+    def check_dates(game_date: str, plan: SeasonPlan, goal: SeasonGoal) -> None:
+        today = date_order(game_date)
         if (plan.start_date and today < date_order(plan.start_date)
                 or any(today > date_order(limit) for limit in (plan.end_date, goal.deadline) if limit)):
             raise SeasonPaused("spring_foraging_outside_dates")
+
+    async def decide(state, plan, records, _read):
+        nonlocal planned
+        goal = authorized_goal(plan)
+        _access(state)
+        donations = restored(state, records)
+        check_dates(state["game_date"], plan, goal)
+        if complete_bundle(state, donations) is not None:
+            return None
         event = _mapping(_mapping(state.get("social")).get("event_state"))
         if event.get("active") is not False:
             raise SeasonPaused("spring_foraging_control_unavailable")
@@ -255,15 +262,30 @@ def make_spring_foraging_policy(
                                                       "spring_foraging_not_authorized"}:
             return result
         try:
+            if result["status"] == "completed" or result.get("reason") == "date_mismatch":
+                completion = next((row for row in reversed(records) if row["status"] != "paused"), None)
+                if (completion is None or completion["status"] != "completed"
+                        or (completion["run_id"], completion["save_id"], completion["farmer_id"])
+                        != (run_id, latest["save_key"], latest["player"]["farmer_id"])
+                        or (result.get("reason") == "date_mismatch"
+                            and date_order(latest["game_date"]) <= date_order(completion["game_date"]))):
+                    raise SeasonPaused("spring_foraging_completion_unverified")
+                # A later observation cannot establish when an already-completed bundle was filled.
+                proved = journal_snapshot(completion, "after")
+                plan = SeasonPlan.model_validate(records[0]["evidence"]["goals"])
+                check_dates(proved["game_date"], plan, authorized_goal(plan))
+                _access(proved)
+                donations = restored(proved, records)
+                bundle_id = complete_bundle(proved, donations)
+                if bundle_id is None:
+                    raise SeasonPaused("spring_foraging_completion_unverified")
+                return {"status": "completed", "game_date": result["game_date"], "bundle_id": bundle_id,
+                        "bundle_complete": True, "completion_date": proved["game_date"],
+                        "completion_ref": completion["evidence"]["ref"], "donations": donations}
             donations = restored(latest, records)
             if result.get("reason") == "spring_foraging_missing_items":
                 _, bundle_id, ingredients, _ = _page(latest)
                 return {**result, "bundle_id": bundle_id, "missing": _assess(latest, ingredients)[1], "donations": donations}
-            if result["status"] == "completed":
-                bundle_id = complete_bundle(latest, donations)
-                if bundle_id is None:
-                    raise SeasonPaused("spring_foraging_completion_unverified")
-                return {**result, "bundle_id": bundle_id, "bundle_complete": True, "donations": donations}
             return {**result, "donations": donations}
         except SeasonPaused as error:
             if result.get("reason") in (None, "effect_unverified", "no_progress"):
