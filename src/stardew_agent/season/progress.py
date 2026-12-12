@@ -3,9 +3,10 @@
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from ..season_mine_outing import mine_outing_progress
 from .community_center_progress import COMMUNITY_METRICS, community_center_evidence, community_center_goal
 from .contracts import (
-    MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, SPRING_5_HARVEST_METRIC, SeasonGoal, SeasonPlan, date_order,
+    MINE_MATERIAL_METRICS, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, SPRING_5_HARVEST_METRIC, SeasonGoal, SeasonPlan, date_order,
     purchased_crops_check, spring5_harvest_check,
 )
 from .fishing_progress import fishing_progress
@@ -42,6 +43,8 @@ def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
         unsupported = [metric for metric in unsupported if metric not in COMMUNITY_METRICS]
     if first_mine_goal(goal):
         unsupported = [metric for metric in unsupported if metric != MINE_METRIC]
+    if plan.mining is not None and goal.id == plan.mining.materials_goal_id:
+        unsupported = [metric for metric in unsupported if metric not in MINE_MATERIAL_METRICS]
     if plan.fishing is not None and goal.id == plan.fishing.goal_id:
         unsupported = [metric for metric in unsupported if metric != MOUNTAIN_FISH_METRIC]
     if plan.shopping is None or goal.id != plan.shopping.goal_id:
@@ -150,6 +153,13 @@ def summarize_progress(
         for goal_id in mine_goals:
             verified.setdefault(goal_id, []).append((date_order(mine["game_date"]), {**mine, "goal_id": goal_id}, metrics))
         modes.add(_evidence_mode(mine, mine["evidence"]))
+    mining = materials = None
+    if plan.mining is not None:
+        mining, materials = mine_outing_progress(plan, mine_records, mine)
+        if materials is not None:
+            metrics = materials["evidence"]["metrics"]
+            verified.setdefault(materials["goal_id"], []).append((date_order(materials["game_date"]), materials, metrics))
+            modes.add(_evidence_mode(materials, materials["evidence"]))
     goals = []
     next_deadlines = []
     for goal in sorted(plan.goals, key=lambda goal: goal.priority):
@@ -182,6 +192,7 @@ def summarize_progress(
                 and (check.metric != WILLY_ROD_METRIC or entry[1] is received)
                 and (check.metric != MOUNTAIN_FISH_METRIC or entry[1] is fish)
                 and (check.metric != MINE_METRIC or mine is not None and entry[1]["evidence"] is mine["evidence"])
+                and (check.metric not in MINE_MATERIAL_METRICS or entry[1] is materials)
                 and (check.metric not in COMMUNITY_METRICS or entry[1] is story)
                 and (check.metric != PURCHASED_CROPS_METRIC or entry[1] is planted)
                 and (check.metric != SPRING_5_HARVEST_METRIC or harvest is not None
@@ -221,6 +232,8 @@ def summarize_progress(
     }
     if fishing is not None:
         result["fishing"] = fishing
+    if mining is not None:
+        result["mining"] = mining
     if plan.shopping is not None:
         due = plan.shopping_deadline
         status = "overdue" if today is not None and due is not None and today > date_order(due) else "pending"

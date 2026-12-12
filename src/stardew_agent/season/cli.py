@@ -26,13 +26,15 @@ from ..season_loop import TRANSPORT_ERRORS, SeasonLoop, SeasonPaused, day_index
 from ..season_m1_willy import make_m1_willy_shopping_decider
 from ..season_m2_fishing import make_m2_fishing_decider
 from ..season_m2_host import make_m2_farm_decider
+from ..season_mine_outing import make_mine_outing_policy, mine_outing_progress
 from .contracts import (
-    M1_METRICS, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, SPRING_5, SPRING_5_HARVEST_METRIC, SPRING_SHOPPING_SEEDS,
+    M1_METRICS, MINE_COAL_METRIC, MINE_COPPER_METRIC, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC,
+    SPRING_5, SPRING_5_HARVEST_METRIC, SPRING_SHOPPING_SEEDS,
     InferredSeasonPlan, SeasonPlan, date_order, purchased_crops_check, spring5_harvest_check,
 )
 from .fishing_progress import catch_proof, fishing_operation_id
 from .mine_host import make_first_mine_decider
-from .mine_progress import MINE_METRIC
+from .mine_progress import MINE_METRIC, first_mine_evidence
 from .progress import summarize_progress, unsupported_goal_metrics
 from .shopping_preview import preview_shopping
 from .story_permissions import can_close_day, can_close_day_for_wizard, can_wait_for_intro
@@ -45,7 +47,7 @@ def _inference_schema() -> dict[str, Any]:
     schema = InferredSeasonPlan.model_json_schema()
     # 结构化推理使用封闭对象。未指定的种子键由推理返回 null，落盘时省略。
     seeds = sorted(SPRING_SHOPPING_SEEDS)
-    for field in ("shopping", "fishing"):
+    for field in ("shopping", "fishing", "mining"):
         schema["required"].append(field)
         schema["properties"][field].pop("default", None)
     schema["$defs"]["SpringShopping"]["properties"]["targets"] = {
@@ -80,7 +82,10 @@ def _infer(source_text: str, game_date: str | None) -> SeasonPlan:
 明确要求应邀见巫师完成原版剧情并解读卷轴时，另建 {WIZARD_METRIC} eq true 目标并保留自身期限。
 开场、看卷轴和收到邀请只能证明各自的进度。献祭另列未支持目标，不用剧情或解读推断献祭。
 明确要求到达矿井首层时，单列 {MINE_METRIC} eq true，保留原期限。执行时核对原版初次剧情。
-只要求铜、煤或开采时，不推断首层目标；明确同时要求入矿与铜煤时，将铜煤另列未支持目标，不用入矿证明采到矿物。
+仅在原文明示首次在首层采集、铜矿石或煤的正数实收下限、采集期限、敲击总上限、最晚返大厅 HHMM 和体力留量时填写 mining。
+mining 的 entry_goal_id 指向首层目标，materials_goal_id 指向独立采集目标；其 success 使用 {MINE_COPPER_METRIC} 和/或 {MINE_COAL_METRIC} gte 正整数。
+max_hits、return_by、stamina_reserve 分别取明示敲击上限、最晚返大厅时钟和体力留量。仅有数量以外的限制、数量或任一界限未定时填 null，并保留原文和未定项。
+只要求铜、煤或开采且未明确首层时，不推断首层目标。不用入矿证明采到矿物；既有库存和节点消失也不能充当实收。
 无法用上面指标完整表达的条件保留为独立的未支持目标，使用以 unsupported_ 开头的指标。
 不能把其他年份、季节、作物或不同操作的目标映射为这些 M1 指标。
 同一目标的所有条件必须同时成立，优先级从 1 起，1 最高。
@@ -250,7 +255,32 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         loop.decide = make_community_center_wizard_decider(before_wizard, can_close_day=can_close_day_for_wizard)
     mine_ids = {goal.id for goal in plan.goals if any(check.metric == MINE_METRIC for check in goal.success)}
     if mine_ids:
-        loop.decide = make_first_mine_decider(farm, loop.decide if story_ids or wizard_ids else None, harvest=spring5)
+        outing = None
+        if (mine_booking := plan.mining) is not None:
+            targets = plan.mining_targets
+            decide_outing, loop.call_tool, _ = make_mine_outing_policy(
+                call_tool, plan, run_id=args.run_id, **mine_booking.model_dump(),
+                copper=targets.get(MINE_COPPER_METRIC, 0), coal=targets.get(MINE_COAL_METRIC, 0),
+            )
+            materials = next(goal for goal in plan.goals if goal.id == mine_booking.materials_goal_id)
+
+            async def outing(state, plan, records, read):
+                entered = first_mine_evidence(records, mine_ids)
+                if entered is None and date_order(state["game_date"]) > date_order(materials.deadline):
+                    raise SeasonPaused("mine_materials_deadline_passed")
+                progress, evidence = mine_outing_progress(plan, records, entered)
+                if evidence is not None:
+                    return None
+                if progress["returned_to_lobby"]:
+                    raise SeasonPaused(progress["reason"] or "mine_outing_return_unverified")
+                action = await decide_outing(state, plan, records, read)
+                if action is None:
+                    raise SeasonPaused("mine_outing_return_unverified")
+                return action
+
+        loop.decide = make_first_mine_decider(
+            farm, loop.decide if story_ids or wizard_ids else None, harvest=spring5, outing=outing,
+        )
     owner = _control_owner(journal, args.run_id, fresh=fresh) if mode == "live" else None
     if mode == "live" and owner is None:
         execution = _paused("control_owner_unavailable")
@@ -291,6 +321,11 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         elif mine_ids and any(goal["id"] in mine_ids and goal["evidence"] is None for goal in progress["goals"]):
             execution = {**execution, "status": "paused", "reason": "mine_completion_unverified",
                          "operation_id": None}
+        elif plan.mining is not None and any(
+            goal["id"] == plan.mining.materials_goal_id and goal["status"] != "achieved" for goal in progress["goals"]
+        ):
+            execution = {**execution, "status": "paused", "reason": "mine_materials_completion_unverified",
+                         "operation_id": None}
         elif story_ids and any(goal["id"] in story_ids and goal["evidence"] is None for goal in progress["goals"]):
             execution = {**execution, "status": "paused", "reason": "community_center_completion_unverified",
                          "operation_id": None}
@@ -304,6 +339,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         scope = "community_center_wizard"
     elif story_ids:
         scope = "community_center"
+    elif plan.mining is not None:
+        scope = "mine_outing"
     elif mine_ids:
         scope = "first_mine"
     elif booking is not None:

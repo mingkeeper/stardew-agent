@@ -7,14 +7,14 @@ from pathlib import Path
 from typing import Literal
 
 from .host_economy import _mapping, _newer, _number, _rows
-from .season.contracts import SeasonPlan, date_order
+from .season.contracts import MINE_COAL_METRIC, MINE_COPPER_METRIC, SeasonPlan, date_order
 from .season.mine_host import _return_from_mine
 from .season.mine_progress import first_mine_evidence, first_mine_goal
 from .season.shopping_progress import journal_snapshot
 from .season_first_mine import _FIRST_FLOOR, _LOBBY, decide_first_mine_entry
 from .season_fishing import _clock_minutes
 from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, SeasonLoop, SeasonPaused
-from .season_mine_materials import _ACTION_MINUTES, _mine_materials_policy, _stock
+from .season_mine_materials import _ACTION_MINUTES, _COAL, _COPPER, _MARKER, _mine_materials_policy, _restore, _stock
 
 _RETURN = "mine_outing_return"
 _RETREAT = {"mine_materials_deadline_passed", "mine_materials_time_limit", "mine_materials_energy_limit",
@@ -34,15 +34,14 @@ def _lobby_visit(state: Mapping) -> str | None:
     return None
 
 
-def _return_frame(records: list[Data], intent: Data, settings: Data, current: Data) -> Mapping | None:
-    marker = intent["metadata"][_RETURN]
+def _return_frame(records: list[Data], intent: Data, settings: Data, current: Data | None = None) -> Mapping | None:
     key = intent["operation_id"]
     receipt = next((row for row in records if row["status"] == "receipt" and row["operation_id"] == key), None)
     done = next((row for row in records if row["status"] in COMPLETED_ACTION_STATUSES
                  and row["operation_id"] == key), None)
-    if marker["settings"] != settings or not receipt or not done:
-        return None
     try:
+        if intent["metadata"][_RETURN]["settings"] != settings or not receipt or not done:
+            return None
         before, after = journal_snapshot(intent, "before"), journal_snapshot(done, "after")
         ticket = _mapping(receipt["evidence"].get("receipt"))
         arrived = _mapping(ticket.get("after"))
@@ -54,7 +53,7 @@ def _return_frame(records: list[Data], intent: Data, settings: Data, current: Da
             and intent["evidence"]["tool"] == "mine_transition" and args["destination_level"] == 0
             and before.get("map_id") == _mapping(before.get("player")).get("map_id") == _FIRST_FLOOR
             and _number(mine.get("floor")) == 1 and mine.get("visit_id") == args["visit_id"]
-            and bool(visit) and visit != args["visit_id"] and visit == _lobby_visit(current)
+            and bool(visit) and visit != args["visit_id"] and (current is None or visit == _lobby_visit(current))
             and _newer(before, after)
             and any(portal.get("kind") == "exit" and portal.get("id") == args["target_id"]
                     and portal.get("target") == args["target"] and _number(portal.get("destination_level")) == 0
@@ -69,6 +68,89 @@ def _return_frame(records: list[Data], intent: Data, settings: Data, current: Da
         return None
 
 
+def _work_clock(return_minutes: int) -> int:
+    hours, minutes = divmod(return_minutes - _ACTION_MINUTES, 60)
+    return hours * 100 + minutes
+
+
+def mine_outing_progress(plan: SeasonPlan, records: list[Data], entry: Data | None) -> tuple[Data, Data | None]:
+    """Read the verified gains and lobby handoff from an already scoped journal."""
+    booking = plan.mining
+    assert booking is not None
+    targets = plan.mining_targets
+    required = {_COPPER: targets.get(MINE_COPPER_METRIC, 0), _COAL: targets.get(MINE_COAL_METRIC, 0)}
+    deadline = _clock_minutes(booking.return_by)
+    settings = {"required": required, "max_hits": booking.max_hits, "finish_by": _work_clock(deadline),
+                "stamina_reserve": booking.stamina_reserve}
+    exit_settings = {**booking.model_dump(), "copper": required[_COPPER], "coal": required[_COAL]}
+    material_rows = [row for row in records if row.get("goal_id") == booking.materials_goal_id]
+    ledger = _restore([], booking.materials_goal_id, settings)
+    try:
+        if entry is not None:
+            entered = journal_snapshot(entry, "after")
+            visit = _mapping(entered["mining"]).get("visit_id")
+            operations = set()
+            for row in material_rows:
+                if row.get("mode") != entry.get("mode"):
+                    raise SeasonPaused("mine_materials_receipt_unverified")
+                if _MARKER not in _mapping(row.get("metadata")):
+                    continue
+                status = row.get("status")
+                if status == "intent":
+                    operation = row.get("operation_id")
+                    if not operation or operation in operations:
+                        raise SeasonPaused("mine_materials_receipt_unverified")
+                    operations.add(operation)
+                if status == "intent" or status in COMPLETED_ACTION_STATUSES:
+                    frame = journal_snapshot(row, "before" if status == "intent" else "after")
+                    if (frame["game_date"] != entered["game_date"]
+                            or _mapping(frame["mining"]).get("visit_id") != visit):
+                        raise SeasonPaused("mine_materials_receipt_unverified")
+            ledger = _restore(material_rows, booking.materials_goal_id, settings)
+    except (KeyError, TypeError, ValueError, SeasonPaused):
+        ledger.pause = "mine_materials_receipt_unverified"
+    collected = {item: ledger.collected[item] for item in required}
+    missing = {item: max(0, quantity - collected[item]) for item, quantity in required.items()}
+    summary = {"goal_id": booking.materials_goal_id, "collected": collected, "missing": missing,
+               "hits_confirmed": ledger.hits, "hit_budget": booking.max_hits, "returned_to_lobby": False,
+               "reason": ledger.pause}
+    exits = [row for row in material_rows if row.get("status") == "intent" and _RETURN in _mapping(row.get("metadata"))]
+    if len(exits) != 1 or entry is None:
+        return summary, None
+    exit_row = exits[0]
+    # Entries, mining operations and both sides of the return must share one evidence mode.
+    if any(row.get("mode") != entry.get("mode") for row in material_rows):
+        return summary, None
+    arrived = _return_frame(material_rows, exit_row, exit_settings)
+    if arrived is None:
+        return summary, None
+    summary["returned_to_lobby"] = True
+    try:
+        before = journal_snapshot(exit_row, "before")
+        entered = journal_snapshot(entry, "after")
+        goal_deadline = next(goal.deadline for goal in plan.goals if goal.id == booking.materials_goal_id)
+        if (before["game_date"] != entered["game_date"] or ledger.hits > booking.max_hits
+                or _mapping(before["mining"]).get("visit_id") != _mapping(entered["mining"]).get("visit_id")
+                or ledger.expected is not None and _stock(before) != ledger.expected
+                or _stock(before) != _stock(arrived)):
+            raise SeasonPaused("mine_outing_return_unverified")
+        if date_order(arrived["game_date"]) > date_order(goal_deadline):
+            raise SeasonPaused("mine_materials_deadline_passed")
+        arrived_at = _clock_minutes(arrived.get("game_time"))
+        if arrived_at is None or arrived_at > deadline:
+            raise SeasonPaused("mine_outing_return_time_unverified" if arrived_at is None else "mine_outing_return_late")
+        reason = summary["reason"] or exit_row["metadata"][_RETURN]["shortfall"]
+        if reason or any(missing.values()):
+            raise SeasonPaused(reason or "mine_materials_completion_unverified")
+    except (KeyError, TypeError, ValueError, SeasonPaused) as error:
+        summary["reason"] = str(error) if isinstance(error, SeasonPaused) else "mine_outing_return_unverified"
+        return summary, None
+    done = next(row for row in material_rows if row["status"] in COMPLETED_ACTION_STATUSES
+                and row["operation_id"] == exit_row["operation_id"])
+    metrics = {metric: collected[item] for metric, item in ((MINE_COPPER_METRIC, _COPPER), (MINE_COAL_METRIC, _COAL))}
+    return summary, {**done, "evidence": {**done["evidence"], "metrics": metrics}}
+
+
 def make_mine_outing_policy(
     call_tool: CallTool, plan: SeasonPlan, *, run_id: str,
     entry_goal_id: str, materials_goal_id: str, copper: int, coal: int, max_hits: int, return_by: int,
@@ -80,7 +162,7 @@ def make_mine_outing_policy(
     if entry is None or entry_goal_id == materials_goal_id or deadline is None or deadline < 360 + _ACTION_MINUTES:
         raise ValueError("需指定独立的矿井进入及采集目标，并为返回大厅保留时间")
     latest_work = deadline - _ACTION_MINUTES
-    finish_by = latest_work // 60 * 100 + latest_work % 60
+    finish_by = _work_clock(deadline)
     settings = {"entry_goal_id": entry_goal_id, "materials_goal_id": materials_goal_id, "copper": copper,
                 "coal": coal, "max_hits": max_hits, "return_by": return_by, "stamina_reserve": stamina_reserve}
     latest = None

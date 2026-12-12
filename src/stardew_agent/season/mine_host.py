@@ -41,7 +41,7 @@ def _return_from_mine(state: Data) -> PlannedAction | None:
     raise SeasonPaused("mine_return_route_unavailable")
 
 
-def make_first_mine_decider(farm: Decide, followup: Decide | None, *, harvest: bool) -> Decide:
+def make_first_mine_decider(farm: Decide, followup: Decide | None, *, harvest: bool, outing: Decide | None = None) -> Decide:
     async def decide(state: Data, plan: SeasonPlan, records: list[Data], read: ReadTool) -> PlannedAction | None:
         goals = [goal for goal in plan.goals if any(check.metric == MINE_METRIC for check in goal.success)]
         if not goals or not all(map(first_mine_goal, goals)):
@@ -60,6 +60,10 @@ def make_first_mine_decider(farm: Decide, followup: Decide | None, *, harvest: b
                         or harvest and spring5_harvest_evidence(scoped) is None
                         or _early_phase_requested(state, plan, scoped, today)))
         if first_mine_evidence(scoped, goal_ids) is not None:
+            if outing is not None:
+                action = await outing(state, plan, scoped, read)
+                if action is not None:
+                    return action
             if followup is None and not farm_pending:
                 return None
             action = _return_from_mine(state)
@@ -95,6 +99,8 @@ def make_first_mine_decider(farm: Decide, followup: Decide | None, *, harvest: b
                         if action is None:
                             raise SeasonPaused(INTRO_OBSERVATION_ADVANCED)
                         return action
+        if outing is not None:
+            return await outing(state, plan, scoped, read)
         action = await decide_first_mine_entry(state, records, read, goal_id=goals[0].id)
         if action is None:
             raise SeasonPaused("mine_completion_unverified")
