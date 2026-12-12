@@ -412,6 +412,94 @@ async def test_mcp_retries_same_operation_after_lost_reply():
     assert len(requests) == 2 and requests[0] == requests[1]
 
 
+@pytest.mark.parametrize("arguments", [("--backend", "fake"), ("--bridge", "stardojo")])
+async def test_exit_to_title_is_agentcontrol_only(arguments):
+    async with connect(*arguments) as client:
+        assert "exit_to_title" not in {tool.name for tool in (await client.list_tools()).tools}
+
+
+async def test_exit_to_title_requires_confirmation_and_uses_original_receipt_across_connections():
+    identity = {"save_key": "isolated-save", "farmer_id": "Lab", "map_id": "Farm"}
+    action = {
+        "session_id": "old-session", "control_epoch": 2, "operation_id": "exit-once",
+        **identity, "confirm_discard_unsaved": True,
+    }
+    outcome = {
+        "schema": 1, "status": "succeeded", "reason": "returned_to_title",
+        "operation_id": "exit-once", "session_id": "old-session", "control_epoch": 2,
+        "after": {"title_reached": True, "session_invalidated": True},
+    }
+    requests = []
+    current_session = "old-session"
+    owner = "1" * 32
+
+    async def game_bridge(reader, writer):
+        nonlocal current_session
+        try:
+            request = json.loads(await reader.readline())
+            requests.append(request)
+            if len(requests) == 1:
+                current_session = None
+                return  # Lose the response to the accepted native exit.
+            if len(requests) == 2:
+                payload = {"schema": 1, "status": "running", "reason": "exit_in_progress"}
+            elif request["op"] == "observe" and current_session is None:
+                payload = {"schema": 1, "ok": False, "error": "save_not_loaded"}
+            elif request["op"] == "observe":
+                payload = {
+                    "schema": 1, "ok": True, "bridge": "AgentControl 0.10.0",
+                    "save_key": identity["save_key"], "session_id": current_session, "seq": 1,
+                    "player": {"map_id": "Farm", "x": 4, "y": 4, "farmer_id": "Lab"},
+                    "inventory": [], "tiles": [],
+                }
+            elif current_session == "incomplete-evidence":
+                payload = {**outcome, "after": None}
+            elif current_session is not None:
+                payload = {"schema": 1, "status": "failed", "reason": "stale_session"}
+            else:
+                payload = outcome
+            writer.write(json.dumps(payload).encode() + b"\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(game_bridge, "127.0.0.1", 0) as listener:
+        env = {
+            "STARDEW_BRIDGE_PORT": str(listener.sockets[0].getsockname()[1]),
+            "STARDEW_MCP_CONTROL_OWNER": owner,
+        }
+        async with connect("--backend", "live", "--bridge", "agentcontrol", env=env) as client:
+            tool = next(tool for tool in (await client.list_tools()).tools if tool.name == "exit_to_title")
+            assert tool.annotations.destructiveHint and tool.annotations.idempotentHint
+            for invalid in ({**action, "confirm_discard_unsaved": False},
+                            {key: value for key, value in action.items() if key != "confirm_discard_unsaved"},
+                            {**action, "confirm_discard_unsaved": "true"}):
+                assert (await client.call_tool(tool.name, invalid)).isError
+            assert requests == []
+            result = await client.call_tool(tool.name, action)
+            assert not result.isError
+            assert result.structuredContent == {"backend": "live", **outcome}
+            assert requests[0] == requests[1]
+            assert requests[2] == {**requests[0], "poll": True}
+            assert requests[0]["owner"] == owner
+            assert requests[0]["action_args"] == {**identity, "confirm_discard_unsaved": True}
+            title = await client.call_tool("observe", {})
+            assert title.isError and title.structuredContent["reason"] == "save_not_loaded"
+
+        async with connect("--backend", "live", "--bridge", "agentcontrol", env=env) as client:
+            replay = await client.call_tool(tool.name, action)
+            assert replay.structuredContent == result.structuredContent
+            current_session = "new-session"  # Simulate the operator manually reloading the same save.
+            stale = await client.call_tool(tool.name, action)
+            assert stale.isError and stale.structuredContent["reason"] == "stale_session"
+            observed = (await client.call_tool("observe", {})).structuredContent["observation"]
+            assert observed["session_id"] == current_session and observed["save_key"] == identity["save_key"]
+            current_session = "incomplete-evidence"
+            incomplete = await client.call_tool(tool.name, action)
+            assert incomplete.isError and incomplete.structuredContent["status"] == "unknown"
+
+
 async def test_mcp_exposes_starter_gift_interaction_and_claim_evidence():
     target = {"map_id": "FarmHouse", "x": 3, "y": 7}
     gift = {"id": "starter_gift:3:7", "kind": "starter_gift", "target": target, "available": True}

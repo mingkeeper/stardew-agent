@@ -28,6 +28,8 @@ internal sealed partial class Control
     internal MenuState Menus { get; } = new();
     public int Epoch { get; private set; }
     internal object? FishingActivity => active?.Fishing?.Evidence();
+    internal bool HasUnfinishedAction => active is not null || receipts.Values.Any(entry => entry.Receipt.status == "unknown");
+    internal bool HasReceipt(string owner, string id) => receipts.ContainsKey((owner, id));
 
     internal static bool Supports(string? command)
         => command is not null && (command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water"
@@ -878,13 +880,13 @@ internal sealed partial class Control
     private static bool InBounds(GameLocation location, Point point)
         => point.X >= 0 && point.Y >= 0 && point.X < location.Map.Layers[0].LayerWidth && point.Y < location.Map.Layers[0].LayerHeight;
 
-    private static bool ReadInt(JToken? token, out int value)
+    internal static bool ReadInt(JToken? token, out int value)
     {
         value = 0;
         return token?.Type == JTokenType.Integer && int.TryParse(token.ToString(), out value);
     }
 
-    private static string? ReadId(JToken? token)
+    internal static string? ReadId(JToken? token)
         => token?.Type == JTokenType.String && (string?)token is { Length: > 0 and <= 128 } value ? value : null;
 
     private sealed record Request(string Owner, string Id, string Session, int Epoch, string Command, string? Map, Point Target, string? Seed, string? ObjectId, string? MenuId, string? OptionId, string? ActionArgs)

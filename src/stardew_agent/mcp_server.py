@@ -18,11 +18,11 @@ from . import __version__
 from .backends import BRIDGES, DEFAULT_BRIDGE, AgentControlBackend, create_backend
 from .backends.agentcontrol import BRIDGE_ENV
 from .contracts import (
-    ActionBackend, BackendError, CapabilityStatus, DoctorStatus, FISHING_COMMANDS, GameBackend,
+    ActionBackend, ActionRequest, BackendError, CapabilityStatus, DoctorStatus, FISHING_COMMANDS, GameBackend,
     MINING_COMMANDS, SOCIAL_COMMANDS, SPECIAL_COMMANDS, TileRef, WRITE_COMMANDS,
     build_observation_envelope,
 )
-from .skills.farming import action_request, run_action, run_batch
+from .skills.farming import action_request, run_action, run_action_request, run_batch
 from .skills.fishing import FISHING_FIELDS, FISHING_TARGETS
 from .skills.homestead import BATCH_ACTIONS, HOMESTEAD_FIELDS, HOMESTEAD_OPTIONAL_FIELDS, MENU_COMMANDS, TARGETLESS_COMMANDS
 from .skills.inventory import ECONOMY_FIELDS, ECONOMY_OPTIONAL_FIELDS
@@ -102,12 +102,15 @@ FARM_DETAILS_TOOLS = (
 )
 
 
+ACTION_ID_FIELDS = {
+    "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "control_epoch": {"type": "integer", "minimum": 0, "maximum": 2147483647},
+    "operation_id": {"type": "string", "minLength": 1, "maxLength": 128},
+}
+
+
 def _action_tool(name: str, description: str) -> types.Tool:
-    properties = {
-        "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
-        "control_epoch": {"type": "integer", "minimum": 0, "maximum": 2147483647},
-        "operation_id": {"type": "string", "minLength": 1, "maxLength": 128},
-    }
+    properties = dict(ACTION_ID_FIELDS)
     if (
         name in HOMESTEAD_FIELDS and name not in TARGETLESS_COMMANDS
         or name in MINING_FIELDS or name in SOCIAL_TARGETS or name in SPECIAL_TARGETS
@@ -156,6 +159,23 @@ SHOP_BUY_RECEIPT_TOOL = types.Tool(
     description="只查询原购种请求的回执，传入原 shop_buy 的完整参数。取得回执后重读钱包和库存核对结果。",
     inputSchema=_action_tool("shop_buy", "").inputSchema,
     annotations=types.ToolAnnotations(readOnlyHint=True, idempotentHint=True),
+)
+
+EXIT_TO_TITLE_FIELDS = {
+    **{key: {"type": "string", "minLength": 1, "maxLength": 128} for key in ("save_key", "farmer_id", "map_id")},
+    "confirm_discard_unsaved": {"type": "boolean", "const": True},
+}
+EXIT_TO_TITLE_TOOL = types.Tool(
+    name="exit_to_title",
+    description="仅供明确授权的隔离单人档测试。丢弃未保存进度并返回游戏标题。"
+    "从最近一次 observe 复制存档、农夫、地图、会话和控制代次。查询同一次操作时沿用原编号和全部原参数。",
+    inputSchema={
+        "type": "object",
+        "properties": {**ACTION_ID_FIELDS, **EXIT_TO_TITLE_FIELDS},
+        "required": [*ACTION_ID_FIELDS, *EXIT_TO_TITLE_FIELDS],
+        "additionalProperties": False,
+    },
+    annotations=types.ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True),
 )
 
 
@@ -355,7 +375,7 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
         return [*TOOLS, NPC_INFO_TOOL, FARM_SNAPSHOT_TOOL, *farm_details_tools, *social_tools(),
                 *(tool for tool in ACTION_TOOLS
                   if offers_fishing or tool.name not in STORAGE_FIELDS and tool.name not in {"farm_scythe", "chest_place"}),
-                *((SHOP_BUY_RECEIPT_TOOL, *FISHING_TOOLS, *STORAGE_TOOLS, *MINING_TOOLS, *SPECIAL_TOOLS)
+                *((EXIT_TO_TITLE_TOOL, SHOP_BUY_RECEIPT_TOOL, *FISHING_TOOLS, *STORAGE_TOOLS, *MINING_TOOLS, *SPECIAL_TOOLS)
                   if offers_fishing else ())]
 
     @server.call_tool()
@@ -365,6 +385,22 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                 "backend": backend_name, "ok": False, "status": "config_invalid",
                 "message": config_error,
             }, is_error=name != "doctor")
+        if name == EXIT_TO_TITLE_TOOL.name:
+            if not isinstance(backend, AgentControlBackend):
+                return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
+            request = ActionRequest(
+                name, arguments["session_id"], int(arguments["control_epoch"]), arguments["operation_id"],
+                action_args={key: arguments[key] for key in EXIT_TO_TITLE_FIELDS},
+            )
+            receipt = await run_action_request(backend, request)
+            if receipt["status"] == "succeeded" and (
+                any(receipt.get(key) != arguments[key] for key in ACTION_ID_FIELDS)
+                or receipt.get("reason") != "returned_to_title"
+                or not isinstance(after := receipt.get("after"), dict)
+                or after.get("title_reached") is not True or after.get("session_invalidated") is not True
+            ):
+                receipt = {"status": "unknown", "reason": "title_unconfirmed", "operation_id": request.operation_id}
+            return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
         if name == "shop_buy_receipt":
             if not isinstance(backend, AgentControlBackend):
                 return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
