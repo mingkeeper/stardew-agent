@@ -1,7 +1,8 @@
 from pathlib import Path
 
 from stardew_agent.season.contracts import (
-    MINE_COAL_METRIC, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, SPRING_12, SPRING_13, SPRING_13_STRAWBERRY_METRIC,
+    MINE_COAL_METRIC, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC, SPRING_12, SPRING_13,
+    SPRING_13_STRAWBERRY_METRIC,
     SPRING_28, SPRING_FORAGING_METRIC, STRAWBERRY_ROUNDS_METRIC, SUMMER_1, SUMMER_1_RELOAD_METRIC, SeasonPlan,
 )
 from stardew_agent.season.preflight import preflight_season
@@ -25,9 +26,9 @@ def plan(goals, **options):
     })
 
 
-def test_original_guide_keeps_23_goals_and_surfaces_spring2_income_first():
+def original_guide_plan():
     guide = Path(__file__).parent / "fixtures" / "spring5_original_guide.txt"
-    original = plan([
+    return plan([
         goal("gift", "parsnip_seeds_claimed", spring(1), 15),
         goal("plant", "parsnip_tiles_planted", spring(1), 15),
         goal("water", "parsnip_tiles_watered", spring(1), 15),
@@ -54,6 +55,10 @@ def test_original_guide_keeps_23_goals_and_surfaces_spring2_income_first():
     ], source_text=guide.read_text(encoding="utf-8"),
         constraints=["每种作物、鱼和采集物至少保留一份"],
         unrecognized=["钓鱼收益标准、地点与鱼获数量未定，未授权出售", "春种预算和最低留款未定"])
+
+
+def test_original_guide_keeps_23_goals_and_surfaces_spring2_income_first():
+    original = original_guide_plan()
     before = original.model_dump()
     result = preflight_season(original, game_date=spring(1))
     assert original.model_dump() == before
@@ -88,8 +93,6 @@ def test_missing_bookings_distinguish_derived_values_and_user_decisions():
     assert all(row["status"] == "needs_input" for row in rows.values())
     assert rows["stock"]["inputs"] == rows["plant"]["inputs"] == [
         {"field": "shopping.targets", "source": "plan_or_shopping_preview"},
-        {"field": "shopping.budget", "source": "user_decision"},
-        {"field": "shopping.reserve_gold", "source": "user_decision"},
     ]
     assert rows["fish"]["inputs"] == [{"field": "fishing.outing_date", "source": "user_decision"}]
     assert "shipping" not in str(rows["fish"])
@@ -121,6 +124,20 @@ def test_explicit_plan_uses_runtime_conditions_without_new_authorization():
     assert stages["spring_closeout"]["through"] == SPRING_28
     assert "wallet" in stages["summer1_reload"]["runtime_reads"]
     assert result["season_completion"] == "not_evaluated"
+
+
+def test_minimum_purchase_and_planting_only_are_runtime_checks():
+    document = plan([
+        goal("stock", "shopping_targets_met", spring(4)),
+        goal("plant", PURCHASED_PLANTING_METRIC, spring(4), priority=2),
+    ], shopping={"goal_id": "stock", "targets": {"(O)473": 1}, "budget": None,
+                 "reserve_gold": None, "minimum_mode": "buy"})
+    result = preflight_season(document)
+    assert result["first_gap"] is None
+    assert all(row["status"] == "runtime_check" and row["inputs"] == [] for row in result["goals"])
+    stages = {row["id"]: row for row in result["stages"]}
+    assert stages["spring_farm"]["goal_ids"] == ["plant"]
+    assert stages["shopping"]["minimum_mode"] == "buy"
 
 
 def test_missing_and_unsupported_conditions_coexist_without_executing_a_partial_goal():
