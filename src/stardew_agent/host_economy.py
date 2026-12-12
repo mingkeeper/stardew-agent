@@ -1,11 +1,16 @@
 """宿主侧资源核算。输入为 MCP 结构化结果中的 observation 和动作回执。"""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from hashlib import sha256
 from typing import Any
+
+from mcp.shared.exceptions import McpError
 
 from .contracts import Inventory, InventoryItem, TileRef
 
 _WOOD = "(O)388"
+_SPRING_SEEDS = {"(O)475", "(O)474", "(O)473"}  # Potato, Cauliflower, Bean Starter
+_ToolCall = Callable[[str, dict[str, Any]], Awaitable[Mapping[str, Any] | None]]
 
 
 def _number(value: Any) -> int | None:
@@ -48,6 +53,11 @@ def _same_context(first: Mapping[str, Any], second: Mapping[str, Any]) -> bool:
     context = _context(first)
     return (all(isinstance(value, str) and value for value in context[:-1])
             and _number(context[-1]) is not None and context == _context(second))
+
+
+def _newer(before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
+    first, last = _number(before.get("seq")), _number(after.get("seq"))
+    return first is not None and last is not None and first < last and _same_context(before, after)
 
 
 def _chest_inventory(observation: Mapping[str, Any], chest: TileRef) -> Any:
@@ -182,8 +192,7 @@ def verify_purchase(
     before: Mapping[str, Any], after: Mapping[str, Any], item_id: str, arguments: Mapping[str, Any],
 ) -> bool | None:
     """对单次采购窗口核对全部品质的入包净增和钱包净扣；无法比较时返回 None。"""
-    first, last = _number(before.get("seq")), _number(after.get("seq"))
-    if not _same_context(before, after) or first is None or last is None or last <= first:
+    if not _newer(before, after):
         return None
     cost_each = _number(arguments.get("expected_unit_price"))
     quantity = _number(arguments.get("quantity"))
@@ -218,3 +227,166 @@ def shipping_surplus(
             return None
         retained += quantity
     return min(backpack, max(0, backpack + retained - 1))
+
+
+async def _call(tool: _ToolCall, name: str, args: dict[str, Any]) -> Mapping[str, Any]:
+    try:
+        return _mapping(await tool(name, args))
+    except (McpError, OSError):
+        return {}
+
+
+async def _observe(read: _ToolCall) -> Mapping[str, Any]:
+    return _mapping((await _call(read, "observe", {})).get("observation"))
+
+
+def _action_args(observation: Mapping[str, Any], operation_id: str) -> dict[str, Any]:
+    return {"operation_id": operation_id, "session_id": observation["session_id"],
+            "control_epoch": observation["control_epoch"]}
+
+
+async def purchase_spring_seeds(
+    read: _ToolCall, execute: _ToolCall, targets: Mapping[str, int], *,
+    budget: int, operation_id: str, reserve_gold: int = 0, opening_wallet: int | None = None,
+) -> dict[str, Any]:
+    """在已打开的商店里按调用方顺序补足土豆、花椰菜和青豆种子目标库存。
+
+    read 返回 MCP 结构化读数。execute 沿用宿主的单笔写入与持久回执记录，
+    回执丢失时可返回 None，MCP 或通信异常也会触发对账。调用方应串行执行，先处理未结操作再重启流程。
+    首笔写入前由调用方持久记录 opening_wallet、budget、reserve_gold 和 operation_id，
+    恢复时使用同一组值。同一轮的钱包变化须来自该轮采购。已有背包库存计入 targets，
+    verified_spent 只统计本次调用已核实的支出。
+    """
+    if (not operation_id or _number(budget) is None or _number(reserve_gold) is None
+            or (opening_wallet is not None and _number(opening_wallet) is None)
+            or any(item not in _SPRING_SEEDS or _number(goal) is None for item, goal in targets.items())):
+        raise ValueError("采购目标须为支持的种子 ID 和非负数量，且需要有效预算与操作编号")
+
+    state = await _observe(read)
+    wallet = _number(state.get("wallet"))
+    evidence = []
+    spent = 0
+
+    def result(status: str, reason: str) -> dict[str, Any]:
+        inventory = state.get("inventory")
+        remaining = {item: None if (count := _quantity(inventory, item)) is None else max(0, goal - count)
+                     for item, goal in targets.items()}
+        return {"status": status, "reason": reason, "operation_id": operation_id, "verified_spent": spent,
+                "remaining": remaining, "evidence": evidence}
+
+    if opening_wallet is None:
+        return result("blocked", "opening_wallet_unknown")
+    if wallet is None or not _same_context(state, state) or _number(state.get("seq")) is None:
+        return result("blocked", "observation_unavailable")
+    floor = max(opening_wallet - budget, reserve_gold)
+    for item, goal in targets.items():
+        count = _quantity(state.get("inventory"), item)
+        if count is None:
+            return result("partial" if evidence else "blocked", "inventory_unknown")
+        while count < goal:
+            quote = plan_purchase(state, item, goal - count, stack_limit=999, reserve_gold=floor)
+            if quote is None:
+                break
+            digest = sha256(f"{operation_id}:{item}:{count}".encode()).hexdigest()
+            args = {**_action_args(state, f"buy:{digest}"), **quote}
+            receipt = await _call(execute, "shop_buy", args)
+            after = await _observe(read)
+            matched = verify_purchase(state, after, item, quote)
+            status = receipt.get("status")
+            evidence.append({"item_id": item, "operation_id": args["operation_id"], "arguments": args,
+                             "receipt": status, "verified": matched, "before_seq": state.get("seq"),
+                             "after_seq": after.get("seq"), "wallet_before": state.get("wallet"),
+                             "wallet_after": after.get("wallet"), "inventory_before": count,
+                             "inventory_after": _quantity(after.get("inventory"), item)})
+            state = after
+            if matched is not True or status not in (None, "unknown", "succeeded"):
+                return result("unknown", "purchase_unverified")
+            spent += quote["quantity"] * quote["expected_unit_price"]
+            count += quote["quantity"]
+
+    summary = result("succeeded", "target_met")
+    if any(summary["remaining"].values()):
+        summary.update(status="partial" if evidence else "blocked", reason="target_unmet")
+    return summary
+
+
+def _bin_quantity(details: Mapping[str, Any], item_id: str, quality: int) -> int | None:
+    data = _mapping(details.get("data"))
+    inventory = _inventory({"items": data.get("items")})
+    if details.get("section") != "shipping" or data.get("pending_settlement") is not False or inventory is None:
+        return None
+    return inventory.quantity_of(item_id, quality=quality)
+
+
+async def ship_surplus_once(
+    read: _ToolCall, execute: _ToolCall, item_id: str, *, operation_id: str,
+    audit_chests: Callable[[], Awaitable[Mapping[TileRef, Mapping[str, Any] | None] | None]] | None = None,
+) -> dict[str, Any]:
+    """最多出货一个背包栏位的盈余，出货后用背包与出货箱双向对账。
+
+    可选盘点回调须在本次调用内逐箱打开读取并关菜单，从读到每个箱子起不得再变更其内容。
+    回调由持有控制权的宿主串行运行，旧读数或未核实的箱子无法承担留存。
+    read 和 execute 的约定同 purchase_spring_seeds。
+    """
+    if not item_id or not operation_id:
+        raise ValueError("出货需要稳定物品 ID 和操作编号")
+    anchor = await _observe(read)
+    state = anchor
+    chests = {}
+    if audit_chests is not None:
+        try:
+            chests = await audit_chests() or {}
+        except (McpError, OSError):
+            pass
+        state = await _observe(read)
+        if not _newer(anchor, state):
+            return {"status": "blocked", "reason": "audit_context_changed"}
+    if (not _same_context(state, state) or state.get("menu") is not None or state.get("menu_state") is not None):
+        return {"status": "blocked", "reason": "observation_unavailable"}
+
+    if any(reading is None or not _newer(anchor, reading) for reading in chests.values()):
+        chests = {}
+    surplus = shipping_surplus(state, item_id, chests)
+    if surplus is None and chests:
+        chests = {}
+        surplus = shipping_surplus(state, item_id, chests)
+    if not surplus:
+        return {"status": "blocked", "reason": "inventory_unknown" if surplus is None else "keep_one"}
+
+    inventory = _inventory(state.get("inventory"))
+    if inventory is None:
+        return {"status": "blocked", "reason": "inventory_unknown"}
+    stack = next((item for item in inventory.items if item.item_id == item_id and item.quantity
+                  and item.quality is not None and item.quality <= 4 and item.slot is not None and item.slot <= 255), None)
+    if stack is None:
+        return {"status": "blocked", "reason": "source_slot_unknown"}
+    details = await _call(read, "farm_details", {"section": "shipping"})
+    target = _mapping(_mapping(details.get("data")).get("shipping_bin"))
+    day = _number(details.get("day"))
+    shipped = _bin_quantity(details, item_id, stack.quality)
+    before_count = inventory.quantity_of(item_id, quality=stack.quality)
+    if (day is None or shipped is None or before_count is None or target.get("map_id") != "Farm"
+            or details.get("map_id") != "Farm" or _number(target.get("x")) is None or _number(target.get("y")) is None):
+        return {"status": "blocked", "reason": "shipping_unavailable"}
+
+    quantity = min(stack.quantity, surplus, 999)
+    args = {**_action_args(state, operation_id), "target": target, "day": day, "expected_shipped": shipped,
+            "item_id": item_id, "quality": stack.quality, "source_slot": stack.slot, "quantity": quantity}
+    receipt = await _call(execute, "farm_ship", args)
+    details_after = await _call(read, "farm_details", {"section": "shipping"})
+    after = await _observe(read)
+    new_inventory = _inventory(after.get("inventory"))
+    new_count = None if new_inventory is None else new_inventory.quantity_of(item_id, quality=stack.quality)
+    new_shipped = _bin_quantity(details_after, item_id, stack.quality)
+    status = receipt.get("status")
+    verified = (_newer(state, after) and _number(details_after.get("day")) == day
+                and _mapping(details_after.get("data")).get("shipping_bin") == target
+                and new_count == before_count - quantity and new_shipped == shipped + quantity
+                and status in (None, "unknown", "succeeded"))
+    return {"status": "succeeded" if verified else "unknown",
+            "reason": "shipped" if verified else "shipping_unverified", "operation_id": operation_id,
+            "quantity": quantity if verified else None,
+            "evidence": {"arguments": args, "receipt": status, "before_seq": state.get("seq"),
+                         "after_seq": after.get("seq"), "inventory_before": before_count, "inventory_after": new_count,
+                         "shipped_before": shipped, "shipped_after": new_shipped,
+                         "chest_seqs": [reading["seq"] for reading in chests.values()]}}
