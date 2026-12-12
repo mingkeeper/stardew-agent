@@ -1,0 +1,469 @@
+"""Host-side daily execution over the existing MCP tool boundary."""
+
+import asyncio
+import json
+import sqlite3
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+from uuid import uuid4
+
+from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
+from mcp import McpError
+from mcp.types import CallToolResult
+
+from .contracts import Inventory, InventoryItem, TileRef
+from .host_economy import reconcile_wood, verify_purchase
+from .season.contracts import SeasonPlan, date_order
+
+
+Data = dict[str, Any]
+CallTool = Callable[[str, Data], Awaitable[CallToolResult | Data]]
+ReadTool = Callable[[str, Data], Awaitable[Data]]
+TRANSPORT_ERRORS = (OSError, McpError, EndOfStream, BrokenResourceError, ClosedResourceError)
+CONTROL_REASONS = {"player_takeover", "control_expired", "stopped", "stale_control", "control_busy"}
+BLOCKED_TILE_REASONS = {"unreachable", "out_of_bounds", "obstacle_mismatch", "tool_level_low", "occupied",
+                        "not_tillable", "placement_blocked"}
+SAVING_REASONS = {"save_not_loaded", "sample_timeout", "player_unavailable"}
+
+
+@dataclass(frozen=True)
+class PlannedAction:
+    goal_id: str | None
+    tool: str
+    arguments: Data
+    metric: str | None = None
+
+
+Decide = Callable[[Data, SeasonPlan, list[Data], ReadTool], Awaitable[PlannedAction | None]]
+
+
+class SeasonPaused(Exception):
+    """A planner or game observation lacks a prerequisite for a safe write."""
+
+
+def day_index(game_date: str) -> int:
+    try:
+        year, season, day = date_order(game_date)
+    except ValueError as error:
+        raise SeasonPaused("invalid_game_date") from error
+    return (year - 1) * 112 + season * 28 + day
+
+
+def ref(row: Data) -> TileRef:
+    return TileRef(row["map_id"], row["x"], row["y"])
+
+
+def tile_at(state: Data, target: Data) -> Data:
+    return next((tile for tile in state["tiles"]
+                 if tile.get("same_frame") is True and ref(tile) == ref(target)), {})
+
+
+def crop_targets(records: list[Data]) -> list[Data]:
+    verified = {row["operation_id"] for row in records if row["status"] == "verified"}
+    return [row["evidence"]["arguments"]["target"] for row in records
+            if row["status"] == "intent" and row["evidence"]["tool"] in {"farm_till", "farm_plant"}
+            and row["operation_id"] in verified]
+
+
+def quantity(items: list[Data], item_id: str, quality: int | None = None) -> int | None:
+    inventory = Inventory(tuple(InventoryItem(
+        row.get("item_id"), row.get("name", ""), row.get("quantity"), quality=row.get("quality"),
+    ) for row in items))
+    return inventory.quantity_of(item_id, quality=quality)
+
+
+def _equivalent_item(item_id: str | None, expected: str) -> bool:
+    return isinstance(item_id, str) and item_id.removeprefix("(O)") == expected.removeprefix("(O)")
+
+
+def _inventory_change(before: Data, after: Data, item_id: str, expected: int, quality: int | None = None) -> bool:
+    old = quantity(before["inventory"]["items"], item_id, quality)
+    new = quantity(after["inventory"]["items"], item_id, quality)
+    return old is not None and new is not None and new - old == expected
+
+
+def _observed_effect(intent: Data, after: Data) -> bool:
+    tool, args, before = (intent["evidence"][key] for key in ("tool", "arguments", "before"))
+    target = args.get("target")
+    if tool == "farm_sleep":
+        time = after.get("game_time")
+        return (day_index(after["game_date"]) == day_index(before["game_date"]) + 1
+                and (after.get("menu") == "ShippingMenu" or isinstance(time, int) and 600 <= time < 900))
+    if tool in {"farm_settle", "menu_close"}:
+        return (before.get("menu_state") or {}).get("id") == args["menu_id"] and after.get("menu") is None
+    if tool == "move_to" and args.get("pickup"):
+        old = quantity(before["inventory"]["items"], "(O)388")
+        new = quantity(after["inventory"]["items"], "(O)388")
+        return isinstance(old, int) and isinstance(new, int) and new > old
+    if tool in {"move_to", "travel_to"}:
+        return ref(after["player"]) == ref(target)
+    if tool == "interact" and args["object_id"].startswith("starter_gift:"):
+        old, new = before.get("interactions"), after.get("interactions")
+        gift = args["object_id"]
+        return (before["map_id"] == after["map_id"] and isinstance(old, list) and isinstance(new, list)
+                and any(row["id"] == gift for row in old) and all(row["id"] != gift for row in new)
+                and _inventory_change(before, after, "(O)472", 15))
+    if tool == "farm_craft" and args["recipe"] == "Chest" and not args["cooking"]:
+        return (_inventory_change(before, after, "(O)388", -50)
+                and _inventory_change(before, after, "(BC)130", 1))
+    if tool == "farm_clear":
+        new = tile_at(after, target)
+        return (tile_at(before, target).get("obstacle") == args["obstacle"]
+                and bool(new) and new.get("obstacle") != args["obstacle"])
+    if tool == "chest_place":
+        old, new = before.get("interactions"), after.get("interactions")
+        return (isinstance(old, list) and isinstance(new, list)
+                and all(row["target"] != target for row in old if row["kind"] == "chest")
+                and any(row["target"] == target for row in new if row["kind"] == "chest")
+                and _inventory_change(before, after, args["item_id"], -1))
+    if tool == "chest_transfer":
+        old_menu, new_menu = before.get("menu_state") or {}, after.get("menu_state") or {}
+        old_box, new_box = old_menu.get("container") or {}, new_menu.get("container") or {}
+        if (old_menu.get("id") != args["menu_id"] or old_box.get("target") != target
+                or new_box.get("target") != target):
+            return False
+        item, quality = args["item_id"], args["quality"]
+        old_count = quantity(old_box["items"], item, quality)
+        new_count = quantity(new_box["items"], item, quality)
+        delta = args["quantity"] * (1 if args["direction"] == "deposit" else -1)
+        return (old_count is not None and new_count is not None and new_count - old_count == delta
+                and _inventory_change(before, after, item, -delta, quality))
+    if tool in {"farm_till", "farm_plant", "farm_water", "farm_fill"}:
+        old, new = tile_at(before, target), tile_at(after, target)
+        if tool == "farm_till":
+            return old.get("has_hoe_dirt") is False and new.get("has_hoe_dirt") is True
+        if tool == "farm_water":
+            return old.get("watered") is False and new.get("watered") is True
+        if tool == "farm_fill":
+            left = before["player"].get("watering_can_water")
+            remaining = after["player"].get("watering_can_water")
+            return isinstance(left, int) and isinstance(remaining, int) and remaining > left
+        seed = args["seed_id"]
+        return (bool(old) and old.get("crop") is None
+                and _equivalent_item((new.get("crop") or {}).get("crop_id"), seed)
+                and _inventory_change(before, after, seed, -1))
+    if tool == "shop_buy":
+        menu = before.get("menu_state") or {}
+        shop = menu.get("shop") or {}
+        if menu.get("id") != args["menu_id"] or shop.get("currency") != 0:
+            return False
+        offer = next((row for row in shop.get("entries", []) if row.get("id") == args["offer_id"]), {})
+        price = args["expected_unit_price"]
+        return (offer.get("price") == price and not offer.get("trade_item")
+                and isinstance(offer.get("item_id"), str)
+                and verify_purchase(before, after, offer["item_id"], args) is True)
+    return False
+
+
+def _game_progress(state: Data) -> Data:
+    return {key: state.get(key) for key in ("map_id", "player", "wallet", "inventory", "menu_state", "pickups")}
+
+
+def _metrics(intent: Data, state: Data, records: list[Data]) -> Data:
+    metric = intent["evidence"].get("metric")
+    prior = {}
+    for row in records:
+        if row["status"] == "verified" and row["goal_id"] == intent["goal_id"]:
+            prior.update(row["evidence"].get("metrics", {}))
+            if row["game_date"] != state["game_date"]:
+                prior.pop("parsnip_tiles_watered", None)
+    if metric in {"parsnip_tiles_planted", "parsnip_tiles_watered", "spring_2_parsnip_tiles_watered"}:
+        return {**prior, metric: sum(
+            _equivalent_item((tile.get("crop") or {}).get("crop_id"), "(O)472")
+            and tile.get("same_frame") is True
+            and (metric == "parsnip_tiles_planted" or tile.get("watered") is True)
+            for tile in state["tiles"]
+        )}
+    if metric == "parsnip_seeds_claimed":
+        return {**prior, metric: 15}
+    if metric == "spring_2_reached":
+        return {**prior, metric: True}
+    if metric:
+        return {**prior, metric: prior.get(metric, 0) + 1}
+    return {}
+
+
+def _wood_accounting(records: list[Data], state: Data) -> Data | None:
+    box = (state.get("menu_state") or {}).get("container") or {}
+    if not box.get("target"):
+        return None
+    craft = next((row for row in reversed(records) if row["status"] == "intent"
+                  and row["evidence"].get("metric") == "wood_chests_crafted"), None)
+    place = next((row for row in reversed(records) if row["status"] == "intent"
+                  and row["evidence"].get("metric") == "wood_chests_placed"), None)
+    if not craft or not place or box["target"] != place["evidence"]["arguments"]["target"]:
+        return None
+    receipt = next((row["evidence"]["receipt"] for row in records if row["status"] == "receipt"
+                    and row["operation_id"] == craft["operation_id"]), None)
+    gathering = [row["evidence"]["before" if row["status"] == "intent" else "after"]
+                 for row in records[:records.index(craft)] if row["game_date"] == craft["game_date"]
+                 and (row["status"] == "started" or row["status"] in {"intent", "verified"}
+                      and row["evidence"].get("tool") in {"farm_clear", "move_to"})]
+    gathering.append(craft["evidence"]["before"])
+    return reconcile_wood(gathering, state, ref(box["target"]), receipt)["evidence"]
+
+
+class _JournalChanged(Exception):
+    pass
+
+
+class SeasonLoop:
+    """Run an observed daily policy with a durable, single-run SQLite journal.
+
+    The default policy covers the Spring 1–2 opening. A caller can inject another policy
+    or bind a replacement MCP session on restart using the same path and run ID.
+    """
+
+    def __init__(self, call_tool: CallTool, journal_path: Path, *, run_id: str,
+                 mode: Literal["live", "synthetic"] = "synthetic",
+                 decide: Decide | None = None, observe_interval: float = 0.5):
+        if decide is None:
+            from .season_m1 import decide_m1
+            decide = decide_m1
+        self.call_tool = call_tool
+        self.path = journal_path.resolve()
+        self.run_id = run_id
+        if mode not in {"live", "synthetic"}:
+            raise ValueError("mode must be live or synthetic")
+        self.mode = mode
+        self.decide = decide
+        self.observe_interval = observe_interval
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS journal (seq INTEGER PRIMARY KEY, record TEXT NOT NULL)")
+
+    def records(self) -> list[Data]:
+        with closing(sqlite3.connect(self.path)) as db:
+            return [json.loads(row[0]) for row in db.execute("SELECT record FROM journal ORDER BY seq")]
+
+    def _append(self, records: list[Data], state: Data, status: str, *, intent: Data | None = None,
+                **evidence: Any) -> Data:
+        evidence["ref"] = f"{self.path}#journal:{len(records) + 1}"
+        record = {
+            "mode": self.mode, "run_id": self.run_id, "save_id": state["save_key"],
+            "farmer_id": state["player"]["farmer_id"],
+            "game_date": state["game_date"], "goal_id": intent["goal_id"] if intent else None,
+            "operation_id": intent["operation_id"] if intent else None, "status": status, "evidence": evidence,
+        }
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT COALESCE(MAX(seq), 0) FROM journal").fetchone()[0] != len(records):
+                raise _JournalChanged
+            db.execute("INSERT INTO journal(record) VALUES (?)", (json.dumps(record, ensure_ascii=False),))
+        records.append(record)
+        return record
+
+    async def _call(self, tool: str, args: Data) -> Data:
+        response = await self.call_tool(tool, args)
+        payload = response if isinstance(response, dict) else response.structuredContent
+        if not isinstance(payload, dict):
+            raise SeasonPaused("missing_structured_result")
+        return payload
+
+    async def _read(self, tool: str, args: Data) -> Data:
+        payload = await self._call(tool, args)
+        if payload.get("ok") is not True:
+            raise SeasonPaused(payload.get("reason") or "observation_unavailable")
+        return payload
+
+    async def _observe(self, targets: list[Data] | None = None) -> Data:
+        payload = await self._read("observe", {"targets": targets} if targets else {})
+        if self.mode == "live" and (payload.get("backend") != "live"
+                                    or not (payload.get("capabilities") or {}).get("bridge_build")):
+            raise SeasonPaused("live_source_unverified")
+        state = payload["observation"]
+        if (not all(state.get(key) for key in ("save_key", "session_id", "game_date"))
+                or not state.get("player", {}).get("farmer_id")
+                or not isinstance(state.get("control_epoch"), int)
+                or not isinstance(state.get("seq"), int)):
+            raise SeasonPaused("observation_incomplete")
+        day_index(state["game_date"])
+        return state
+
+    async def _observe_after_sleep(self) -> Data:
+        for attempt in range(100):
+            try:
+                return await self._observe()
+            except SeasonPaused as error:
+                if str(error) not in SAVING_REASONS or attempt == 99:
+                    raise
+                await asyncio.sleep(self.observe_interval)
+
+    @staticmethod
+    def _guard(previous: Data, current: Data, *, overnight: bool = False, resume: bool = False) -> None:
+        if (previous["save_key"] != current["save_key"]
+                or previous["player"]["farmer_id"] != current["player"]["farmer_id"]):
+            raise SeasonPaused("save_mismatch")
+        delta = day_index(current["game_date"]) - day_index(previous["game_date"])
+        if delta < 0 or delta > int(overnight):
+            raise SeasonPaused("date_mismatch")
+        old_time, new_time = previous.get("game_time"), current.get("game_time")
+        if (not overnight and previous.get("menu") != "ShippingMenu" and delta == 0
+                and isinstance(old_time, int) and isinstance(new_time, int) and new_time < old_time):
+            raise SeasonPaused("game_time_rollback")
+        if previous["session_id"] != current["session_id"]:
+            if not resume:
+                raise SeasonPaused("session_changed")
+        else:
+            if previous["control_epoch"] != current["control_epoch"] and not resume:
+                raise SeasonPaused("control_changed")
+            if current["seq"] <= previous["seq"]:
+                raise SeasonPaused("stale_observation")
+
+    async def _targeted(self, state: Data, targets: list[Data], *, overnight: bool = False) -> Data:
+        missing = list({ref(target): target for target in targets
+                        if target["map_id"] == state["map_id"] and not tile_at(state, target)}.values())
+        if not missing:
+            return state
+        same_map = list({ref(target): target for target in targets if target["map_id"] == state["map_id"]}.values())
+        sampled = await self._observe(same_map[:16])
+        self._guard(state, sampled, overnight=overnight)
+        return sampled
+
+    async def _finish_intent(self, records: list[Data], intent: Data, state: Data, receipt: Data | None,
+                             *, resume: bool) -> Data:
+        details = intent["evidence"]
+        before = details["before"]
+        tool = details["tool"]
+        overnight = tool == "farm_sleep"
+        self._guard(before, state, overnight=overnight, resume=resume)
+        if receipt and receipt.get("reason") in CONTROL_REASONS and not resume:
+            raise SeasonPaused(receipt["reason"])
+        gift = tool == "interact" and details["arguments"]["object_id"].startswith("starter_gift:")
+        wait = overnight and (receipt is None or receipt.get("status") in {"unknown", "succeeded"})
+        if wait or gift:
+            for _ in range(100 if overnight else 12):
+                if _observed_effect(intent, state):
+                    break
+                await asyncio.sleep(self.observe_interval)
+                try:
+                    state = await self._observe()
+                except SeasonPaused as error:
+                    if str(error) in SAVING_REASONS:
+                        continue
+                    raise
+                self._guard(before, state, overnight=overnight, resume=resume)
+        target = details["arguments"].get("target")
+        targets = ([target] if target else []) + crop_targets(records)
+        state = await self._targeted(state, list({ref(tile): tile for tile in targets}.values()), overnight=overnight)
+        proved = _observed_effect(intent, state)
+        receipted = receipt is not None and receipt.get("status") == "succeeded"
+        reason = receipt.get("reason") if receipt else None
+        if (receipt and receipt.get("status") == "failed" and reason in BLOCKED_TILE_REASONS
+                and target and tool in {"farm_clear", "farm_till", "farm_fill", "move_to", "chest_place"}):
+            self._append(records, state, "blocked", intent=intent, after=state, reason=reason,
+                         tool=tool, target=target)
+            return state
+        partial_clear = tool == "farm_clear" and receipt and receipt.get("status") == "partial" and reason == "obstacle_remains"
+        requires_postcondition = (gift or bool(details["arguments"].get("pickup"))
+                                  or tool in {"farm_till", "farm_plant", "farm_water", "farm_sleep",
+                                              "farm_craft", "chest_place", "chest_transfer", "shop_buy"})
+        progressed = proved or _game_progress(before) != _game_progress(state)
+        if not proved and (requires_postcondition or (not receipted and not partial_clear)):
+            if receipted and not progressed and not (overnight or gift):
+                self._append(records, state, "no_progress", intent=intent, after=state)
+                raise SeasonPaused("no_progress")
+            raise SeasonPaused("effect_unverified")
+        wood = _wood_accounting(records, state)
+        if wood is not None and wood["unaccounted_wood"] != 0:
+            raise SeasonPaused("wood_accounting_unverified")
+        self._append(records, state, "verified" if progressed else "no_progress", intent=intent,
+                     after=state, verified_by="observation" if proved else "receipt",
+                     metrics=_metrics(intent, state, records) if proved else {},
+                     tool=tool, wood_accounting=wood)
+        if not progressed:
+            raise SeasonPaused("no_progress")
+        return state
+
+    async def run(self, goals: SeasonPlan | Mapping[str, Any], *, resume_control: bool = False) -> Data:
+        """Run until the policy finishes, or return a pause reason with the journal intact."""
+        plan = goals if isinstance(goals, SeasonPlan) else SeasonPlan.model_validate(goals)
+        goal_document = plan.model_dump(mode="json")
+        records = self.records()
+        state = None
+        pending = None
+        anchor = None
+        try:
+            if records and records[0]["run_id"] != self.run_id:
+                raise SeasonPaused("run_mismatch")
+            if records and records[0]["mode"] != self.mode:
+                raise SeasonPaused("mode_mismatch")
+            if records and records[0]["evidence"]["goals"] != goal_document:
+                raise SeasonPaused("goals_mismatch")
+            state = await self._observe()
+            if not records:
+                self._append(records, state, "started", goals=goal_document, after=state)
+                anchor = state
+            else:
+                last = next(row for row in reversed(records) if row["status"] != "paused")
+                if last["status"] in {"intent", "receipt"}:
+                    pending = next(row for row in reversed(records)
+                                   if row["status"] == "intent" and row["operation_id"] == last["operation_id"])
+                    anchor = pending["evidence"]["before"]
+                    receipt = last["evidence"].get("receipt")
+                    state = await self._finish_intent(records, pending, state, receipt, resume=resume_control)
+                    verified = state
+                    state = await self._observe()
+                    self._guard(verified, state)
+                    self._append(records, state, "resumed", intent=pending, before=verified, after=state)
+                    pending = None
+                else:
+                    previous = last["evidence"]["after"]
+                    anchor = previous
+                    self._guard(previous, state, resume=resume_control)
+                    if last["status"] == "completed":
+                        return {"status": "completed", "game_date": state["game_date"]}
+                    if last["status"] == "no_progress":
+                        raise SeasonPaused("no_progress")
+                    self._append(records, state, "resumed", before=previous, after=state)
+            anchor = state
+            for _ in range(192):
+                state = await self._targeted(state, crop_targets(records))
+                for attempt in range(12):
+                    try:
+                        action = await self.decide(state, plan, records, self._read)
+                        break
+                    except SeasonPaused as error:
+                        if str(error) not in {"menu_not_ready", "settlement_not_ready"} or attempt == 11:
+                            raise
+                        await asyncio.sleep(self.observe_interval)
+                        observed = await self._observe()
+                        self._guard(state, observed)
+                        state = observed
+                if action is None:
+                    self._append(records, state, "completed", after=state)
+                    return {"status": "completed", "game_date": state["game_date"]}
+                target = action.arguments.get("target")
+                observed = await self._observe()
+                self._guard(state, observed)
+                state = await self._targeted(observed, crop_targets(records) + ([target] if target else []))
+                args = {**action.arguments, "operation_id": uuid4().hex,
+                        "session_id": state["session_id"], "control_epoch": state["control_epoch"]}
+                anchor = state
+                pending = self._append(records, state, "intent",
+                                       intent={"goal_id": action.goal_id, "operation_id": args["operation_id"]},
+                                       before=state, tool=action.tool, arguments=args, metric=action.metric)
+                receipt = await self._call(action.tool, args)
+                if receipt.get("operation_id") != args["operation_id"]:
+                    raise SeasonPaused("receipt_mismatch")
+                self._append(records, state, "receipt", intent=pending, receipt=receipt)
+                observed = await (self._observe_after_sleep() if action.tool == "farm_sleep" else self._observe())
+                state = await self._finish_intent(records, pending, observed, receipt, resume=False)
+                anchor = state
+                pending = None
+            raise SeasonPaused("action_limit")
+        except _JournalChanged:
+            reason = "journal_changed"
+        except TRANSPORT_ERRORS:
+            reason = "disconnected"
+        except SeasonPaused as error:
+            reason = str(error)
+        if anchor is not None and reason != "journal_changed":
+            try:
+                self._append(records, anchor, "paused", intent=pending, reason=reason, observed=state)
+            except _JournalChanged:
+                reason = "journal_changed"
+        return {"status": "paused", "reason": reason, "game_date": state["game_date"] if state else None,
+                "operation_id": pending["operation_id"] if pending else None}
