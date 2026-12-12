@@ -6,6 +6,7 @@ from .season_loop import (
     COMPLETED_ACTION_STATUSES, Data, PlannedAction, ReadTool, SeasonLoop, SeasonPaused, _equivalent_item, _mature_parsnip,
     crop_targets, day_index, ref, tile_at,
 )
+from .season_farm_plots import _access_blockers, _neighbors
 from .season_m1 import _menu_action, _parsnip, _travel, _water_source, decide_m1
 from .season_purchased_crops import purchased_crop_targets
 
@@ -29,24 +30,42 @@ async def _refill(state: Data, records: list[Data], read: ReadTool) -> Data:
     return ref(source).to_dict()
 
 
+async def _purchased_observe(state: Data, targets: list[TileRef], read: ReadTool) -> Data:
+    latest = (await read("observe", {"targets": [target.to_dict() for target in targets]}))["observation"]
+    SeasonLoop._guard(state, latest)
+    if latest["map_id"] != "Farm":
+        raise SeasonPaused("map_changed")
+    if latest.get("menu") is not None or latest.get("menu_state"):
+        raise SeasonPaused("spring_planting_player_busy")
+    return latest
+
+
+async def _purchased_approach(state: Data, target: TileRef, blocked: set[TileRef], read: ReadTool) -> TileRef:
+    neighbors = [TileRef("Farm", x, y) for x, y in _neighbors((target.x, target.y)) if x >= 0 and y >= 0]
+    latest = await _purchased_observe(state, neighbors, read)
+    protected = _access_blockers(latest)
+    for stand in neighbors:
+        tile = tile_at(latest, stand.to_dict())
+        passable = tile.get("route_passable", tile.get("walkable"))
+        if (passable is True and tile.get("in_bounds") is True and (stand.x, stand.y) not in protected
+                and not tile.get("crop") and not tile.get("obstacle") and tile.get("kind") not in {"obstacle", "water"}
+                and stand not in blocked and stand != ref(latest["player"])):
+            return stand
+    raise SeasonPaused("spring_plot_unreachable")
+
+
 async def _purchased_water(state: Data, targets: dict[TileRef, str], records: list[Data], read: ReadTool) -> PlannedAction | None:
     pending = list(targets)
-    blocked = {ref(row["evidence"]["target"]) for row in records
+    initial_tiles = {ref(tile) for tile in state["tiles"] if tile.get("same_frame") is True}
+    blocked = {(row["evidence"]["tool"], ref(row["evidence"]["target"])) for row in records
                if row["status"] == "blocked" and row["game_date"] == state["game_date"]
-               and row["evidence"]["tool"] == "farm_water"}
+               and row["evidence"]["tool"] in {"farm_water", "move_to"}}
     blocked_dry = False
     while pending:
         visible = [target for target in pending if tile_at(state, target.to_dict())]
         if not visible:
-            batch = pending[:16]
-            latest = (await read("observe", {"targets": [target.to_dict() for target in batch]}))["observation"]
-            SeasonLoop._guard(state, latest)
-            if latest["map_id"] != "Farm":
-                raise SeasonPaused("map_changed")
-            if latest.get("menu") is not None or latest.get("menu_state"):
-                raise SeasonPaused("spring_planting_player_busy")
-            state = latest
-            visible = batch
+            visible = pending[:16]
+            state = await _purchased_observe(state, visible, read)
         for target in visible:
             tile = tile_at(state, target.to_dict())
             if tile.get("in_bounds") is not True or "crop" not in tile:
@@ -59,14 +78,20 @@ async def _purchased_water(state: Data, targets: dict[TileRef, str], records: li
                 continue
             if tile.get("watered") is not False:
                 raise SeasonPaused("spring_plot_water_unknown")
-            if target in blocked:
+            if ("farm_water", target) in blocked:
                 blocked_dry = True
                 continue
             left = state["player"].get("watering_can_water")
             if type(left) is not int or left < 0:
                 raise SeasonPaused("spring_watering_can_unknown")
-            tool = "farm_water" if left else "farm_fill"
-            destination = target.to_dict() if left else await _refill(state, records, read)
+            if not left:
+                tool, destination = "farm_fill", await _refill(state, records, read)
+            elif target not in initial_tiles:
+                # Put the crop in the normal observation radius before the executor's preflight.
+                stand = await _purchased_approach(state, target, {spot for tool, spot in blocked if tool == "move_to"}, read)
+                tool, destination = "move_to", stand.to_dict()
+            else:
+                tool, destination = "farm_water", target.to_dict()
             return PlannedAction(None, tool, {"target": destination}, metadata={_PHASE: "purchased_care"})
         pending = [target for target in pending if target not in visible]
     if blocked_dry:
