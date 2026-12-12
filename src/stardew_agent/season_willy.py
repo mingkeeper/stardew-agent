@@ -1,12 +1,16 @@
 """A single-step host decision for Willy's original Bamboo Pole event."""
 
+import asyncio
+
 from .contracts import Inventory
 from .host_economy import _inventory, _mapping, _newer, _number, _rows
-from .season_loop import Data, PlannedAction, SeasonPaused, ref
+from .season_loop import Data, PlannedAction, ReadTool, SeasonPaused, ref
 
 _LETTER = "spring_2_1"
 _EVENT = "739330"
 _ROD = "(T)BambooPole"
+_PAGE_WAIT_SECONDS = 10
+_PAGE_POLL_SECONDS = 0.25
 
 
 def _require_free_slot(inventory: Inventory) -> None:
@@ -120,3 +124,33 @@ def decide_willy_intro(
     if target is None:
         raise SeasonPaused("willy_beach_route_unavailable")
     return PlannedAction(goal_id, "travel_to", {"target": target})
+
+
+async def decide_willy_intro_with_wait(
+    state: Data, read: ReadTool, *, goal_id: str | None = None,
+    beach_route_observation: Data | None = None,
+) -> PlannedAction | None:
+    """Allow a native Willy animation to settle using read-only observations."""
+    try:
+        async with asyncio.timeout(_PAGE_WAIT_SECONDS):
+            while True:
+                try:
+                    return decide_willy_intro(state, goal_id=goal_id, beach_route_observation=beach_route_observation)
+                except SeasonPaused as error:
+                    event = _mapping(_mapping(state.get("social")).get("event_state"))
+                    if (str(error) != "willy_event_waiting" or state.get("menu") not in (None, "DialogueBox")
+                            or any(option.get("id") != "continue" and option.get("available") is True
+                                   for option in _rows(event.get("options")) or ())):
+                        raise
+
+                await asyncio.sleep(_PAGE_POLL_SECONDS)
+                reply = await read("observe", {})
+                refreshed = reply.get("observation") if reply.get("ok") is True else None
+                if not isinstance(refreshed, dict) or not _newer(state, refreshed):
+                    raise SeasonPaused("willy_wait_context_changed")
+                event = _mapping(_mapping(refreshed.get("social")).get("event_state"))
+                if refreshed.get("map_id") != "Beach" or event.get("active") is not True or event.get("event_id") != _EVENT:
+                    raise SeasonPaused("willy_wait_event_changed")
+                state = refreshed
+    except TimeoutError as error:
+        raise SeasonPaused("willy_event_waiting") from error

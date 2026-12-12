@@ -5,8 +5,9 @@ import json
 
 import pytest
 
+from stardew_agent import season_willy
 from stardew_agent.season_loop import SeasonPaused
-from stardew_agent.season_willy import decide_willy_intro
+from stardew_agent.season_willy import decide_willy_intro, decide_willy_intro_with_wait
 
 from test_mcp_server import anyio_backend, connect
 
@@ -253,3 +254,56 @@ def test_willy_keeps_advancing_after_rod_fills_last_slot(ready_to_visit):
     }
     action = decide_willy_intro(ready_to_visit)
     assert (action.tool, action.arguments) == ("event_choose", {"page_id": "willy:end", "choice_id": "continue"})
+
+
+@pytest.fixture
+def waiting_for_willy(ready_to_visit, monkeypatch):
+    monkeypatch.setattr(season_willy, "_PAGE_POLL_SECONDS", 0)
+    ready_to_visit["map_id"] = "Beach"
+    ready_to_visit["social"]["event_state"] = {"active": True, "event_id": EVENT, "options": []}
+    return ready_to_visit
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"control_epoch": 1}, "willy_wait_context_changed"),
+    ({"session_id": "reload"}, "willy_wait_context_changed"),
+    ({"seq": 8}, "willy_wait_context_changed"),
+    ({"map_id": "Town"}, "willy_wait_event_changed"),
+    ({"social": {"event_state": {"active": True, "event_id": "another-event"}}}, "willy_wait_event_changed"),
+    ({"social": {"event_state": {"active": False}}}, "willy_wait_event_changed"),
+    ({"menu": "ItemGrabMenu"}, "willy_reward_overflow"),
+])
+async def test_willy_wait_pauses_if_observation_changes(waiting_for_willy, change, reason):
+    calls = []
+
+    async def read(tool, arguments):
+        calls.append((tool, arguments))
+        return {"ok": True, "observation": {**waiting_for_willy, "seq": 9, **change}}
+
+    with pytest.raises(SeasonPaused, match=reason):
+        await decide_willy_intro_with_wait(waiting_for_willy, read)
+    assert calls == [("observe", {})]
+
+
+async def test_willy_wait_has_a_deadline_even_if_sampling_hangs(waiting_for_willy, monkeypatch):
+    monkeypatch.setattr(season_willy, "_PAGE_WAIT_SECONDS", 0.02)
+    calls = []
+
+    async def read(tool, arguments):
+        calls.append((tool, arguments))
+        await asyncio.Future()
+
+    with pytest.raises(SeasonPaused, match="willy_event_waiting"):
+        await decide_willy_intro_with_wait(waiting_for_willy, read)
+    assert calls == [("observe", {})]
+
+
+async def test_willy_wait_preserves_an_unrecognized_choice(waiting_for_willy):
+    waiting_for_willy["menu"] = "DialogueBox"
+    waiting_for_willy["social"]["event_state"]["options"] = [{"id": "response:0", "available": True}]
+
+    async def read(tool, arguments):
+        pytest.fail(f"Unexpected read of {tool}")
+
+    with pytest.raises(SeasonPaused, match="willy_event_waiting"):
+        await decide_willy_intro_with_wait(waiting_for_willy, read)

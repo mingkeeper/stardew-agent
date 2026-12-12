@@ -7,8 +7,9 @@ from uuid import uuid4
 
 import pytest
 
+from stardew_agent import season_willy
 from stardew_agent.season_loop import SeasonLoop
-from stardew_agent.season_willy import decide_willy_intro
+from stardew_agent.season_willy import decide_willy_intro_with_wait
 
 from test_mcp_server import anyio_backend, connect
 from test_season_loop import GOALS
@@ -18,7 +19,8 @@ pytestmark = pytest.mark.anyio
 
 
 @pytest.mark.parametrize("restart_at", ["completed", "after_receipt", "before_receipt", "first_page_waiting"])
-async def test_willy_loop_defers_entry_advances_pages_and_does_not_replay(tmp_path, restart_at):
+async def test_willy_loop_defers_entry_advances_pages_and_does_not_replay(tmp_path, restart_at, monkeypatch):
+    monkeypatch.setattr(season_willy, "_PAGE_POLL_SECONDS", 0)
     town = {"map_id": "Town", "x": 54, "y": 109}
     landing = {"map_id": "Beach", "x": 38, "y": 0}
     dock = {"map_id": "Beach", "x": 42, "y": 36}
@@ -28,20 +30,23 @@ async def test_willy_loop_defers_entry_advances_pages_and_does_not_replay(tmp_pa
     calls = []
     submitted = []
     reward_poll = asyncio.Event()
+    first_page_samples = 0
+    wait_calls = []
 
     async def bridge(reader, writer):
-        nonlocal page
+        nonlocal page, first_page_samples
         try:
             request = json.loads(await reader.readline())
             command = request["op"]
             calls.append(command)
             position = town if page == 0 else dock if page == 3 else landing
             if command == "observe":
+                first_page_samples += int(page == 1)
                 if page == 3 and restart_at == "after_receipt" and not restarted:
                     reply = {"schema": 1, "ok": False, "error": "sample_timeout"}
                 else:
                     active = page in (1, 2)
-                    page_ready = active and (restart_at != "first_page_waiting" or restarted or page != 1)
+                    page_ready = active and (restart_at != "first_page_waiting" or page != 1 or first_page_samples >= 5)
                     dialogue = {"id": f"page:{page}", "kind": "dialogue"} if page_ready else None
                     reply = {
                         "schema": 1, "ok": True, "action_protocol": 1, "extra_actions": ["event_choose"],
@@ -90,7 +95,11 @@ async def test_willy_loop_defers_entry_advances_pages_and_does_not_replay(tmp_pa
             await writer.wait_closed()
 
     async def decide(state, plan, records, read):
-        return decide_willy_intro(state, goal_id="willy")
+        async def track_read(tool, args):
+            wait_calls.append((tool, args))
+            return await read(tool, args)
+
+        return await decide_willy_intro_with_wait(state, track_read, goal_id="willy")
 
     path = tmp_path / "run.sqlite"
     async with await asyncio.start_server(bridge, "127.0.0.1", 0) as listener:
@@ -110,15 +119,12 @@ async def test_willy_loop_defers_entry_advances_pages_and_does_not_replay(tmp_pa
                 assert loop.records()[-1]["status"] == "intent"
             else:
                 initial = await loop.run(GOALS)
-                assert initial["status"] == ("completed" if restart_at == "completed" else "paused")
+                assert initial["status"] == ("paused" if restart_at == "after_receipt" else "completed")
                 if restart_at == "after_receipt":
                     assert initial["reason"] == "sample_timeout"
                     assert loop.records()[-2]["status"] == "receipt"
-                elif restart_at == "first_page_waiting":
-                    assert initial["reason"] == "willy_event_waiting"
-                    assert [request["op"] for request in submitted] == ["travel_to"]
 
-        assert page == (1 if restart_at == "first_page_waiting" else 3)
+        assert page == 3
         before_restart = len(calls)
         restarted = True
         async with connect("--bridge", "agentcontrol", env=env) as second:
@@ -126,10 +132,8 @@ async def test_willy_loop_defers_entry_advances_pages_and_does_not_replay(tmp_pa
             final = await resumed.run(GOALS)
 
     assert [request["op"] for request in submitted] == ["travel_to", "event_choose", "event_choose"]
-    if restart_at == "first_page_waiting":
-        assert [op for op in calls[before_restart:] if op != "observe"] == ["event_choose", "event_choose"]
-    else:
-        assert calls[before_restart:] and set(calls[before_restart:]) == {"observe"}
+    assert calls[before_restart:] and set(calls[before_restart:]) == {"observe"}
+    assert wait_calls == ([("observe", {})] * 3 if restart_at == "first_page_waiting" else [])
     records = resumed.records()
     deferred, = [row for row in records if row["status"] == "deferred"]
     assert deferred["evidence"]["reason"] == "player_busy"
