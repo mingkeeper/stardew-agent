@@ -16,14 +16,18 @@ pytestmark = pytest.mark.anyio
 
 @pytest.mark.parametrize(("fault", "reason"), [
     (None, "purchased"),
+    ("reordered_args", "purchased"),
     ("wrong_owner", "operation_missing"),
     ("default_owner", "operation_missing"),
     ("stale_session", "stale_session"),
+    ("reloaded_current_session", "operation_missing"),
     ("stale_control", "stale_control"),
     ("cached_before_takeover", "purchased"),
     ("wallet_mismatch", "purchased"),
     ("unknown_id", "operation_missing"),
     ("different_args", "operation_conflict"),
+    ("in_progress", "in_progress"),
+    ("in_progress_conflict", "operation_conflict"),
     ("query_disconnected", "disconnected"),
 ])
 async def test_spring13_restarted_stdio_client_never_resubmits_payment(fault, reason):
@@ -37,10 +41,16 @@ async def test_spring13_restarted_stdio_client_never_resubmits_payment(fault, re
     restarted = False
     owner = uuid4().hex
     current_epoch = int(fault in {"stale_control", "cached_before_takeover"})
-    current_session = "new-game-session" if fault == "stale_session" else purchase["session_id"]
+    reloaded = fault in {"stale_session", "reloaded_current_session"}
+    current_session = "new-game-session" if reloaded else purchase["session_id"]
+    pending_purchase = fault in {"in_progress", "in_progress_conflict"}
+    lease_deadline = None
+
+    def compact_args(request):
+        return json.dumps(request["action_args"], separators=(",", ":"), ensure_ascii=False)
 
     async def bridge(reader, writer):
-        nonlocal wallet, seeds
+        nonlocal wallet, seeds, lease_deadline
         try:
             request = json.loads(await reader.readline())
             calls.append(request)
@@ -48,7 +58,8 @@ async def test_spring13_restarted_stdio_client_never_resubmits_payment(fault, re
                 reply = {
                     "schema": 1, "ok": True, "action_protocol": 1, "extra_actions": ["shop_buy"],
                     "session_id": current_session if restarted else purchase["session_id"],
-                    "control_epoch": current_epoch if restarted else 0, "seq": len(calls),
+                    "control_epoch": current_epoch if restarted else 0,
+                    "seq": 1 if restarted and reloaded else len(calls),
                     "save_key": "festival-fixture",
                     "wallet": wallet + (10 if restarted and fault == "wallet_mismatch" else 0),
                     "game_date": {"year": 1, "season": "spring", "day": 13}, "game_time": 1000,
@@ -59,8 +70,11 @@ async def test_spring13_restarted_stdio_client_never_resubmits_payment(fault, re
                 }
             elif not restarted:
                 if not request["poll"]:
-                    wallet -= 200
-                    seeds += 2
+                    if pending_purchase:
+                        lease_deadline = 2500
+                    else:
+                        wallet -= 200
+                        seeds += 2
                 else:
                     waiting_for_receipt.set()
                 reply = {
@@ -77,18 +91,25 @@ async def test_spring13_restarted_stdio_client_never_resubmits_payment(fault, re
                 key = ("owner", "operation_id")
                 if request["session_id"] != current_session:
                     status, detail = "failed", "stale_session"
-                elif all(request[field] == submitted[field] for field in key):
-                    if request == {**submitted, "poll": True}:
-                        status, detail = "succeeded", "purchased"
-                    else:
+                elif not reloaded and all(request[field] == submitted[field] for field in key):
+                    same_args = (request == {**submitted, "poll": True}
+                                 and compact_args(request) == compact_args(submitted))
+                    if not same_args:
                         status, detail = "failed", "operation_conflict"
+                    elif pending_purchase:
+                        # Model an active job at simulated time 1000 ms, without completing it.
+                        lease_deadline = 1000 + 2500
+                        status, detail = "running", "in_progress"
+                    else:
+                        status, detail = "succeeded", "purchased"
                 elif request["control_epoch"] != current_epoch:
                     status, detail = "failed", "stale_control"
                 else:
                     status, detail = "unknown", "operation_missing"
                 reply = {
                     "schema": 1, "status": status, "reason": detail,
-                    **{key: request[key] for key in ("operation_id", "session_id", "control_epoch")},
+                    "operation_id": request["operation_id"], "session_id": current_session,
+                    "control_epoch": submitted["control_epoch"] if status == "succeeded" else current_epoch,
                 }
                 if status == "succeeded":
                     reply["after"] = {"wallet": wallet, "inventory": seeds, "total": 200}
@@ -120,9 +141,15 @@ async def test_spring13_restarted_stdio_client_never_resubmits_payment(fault, re
         query = dict(purchase)
         if fault in {"unknown_id", "stale_control"}:
             query["operation_id"] = "not-submitted"
-        elif fault == "different_args":
+        elif fault in {"different_args", "in_progress_conflict"}:
             query["quantity"] = 1
+        elif fault == "reloaded_current_session":
+            query["session_id"] = current_session
+        elif fault == "reordered_args":
+            query = json.loads(json.dumps(purchase, sort_keys=True))
+            assert list(query) != list(purchase)
         recovery_start = len(calls)
+        original_deadline = lease_deadline
         restarted = True
         async with connect("--bridge", "agentcontrol", env=restart_env) as client:
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
@@ -136,12 +163,20 @@ async def test_spring13_restarted_stdio_client_never_resubmits_payment(fault, re
             result = await client.call_tool("shop_buy_receipt", query)
             after = (await client.call_tool("observe")).structuredContent["observation"]
 
-    assert [before["wallet"], after["wallet"]] == [500, 310 if fault == "wallet_mismatch" else 300]
+    paid_wallet = 500 if pending_purchase else 300
+    observed_wallet = 310 if fault == "wallet_mismatch" else paid_wallet
+    assert [before["wallet"], after["wallet"]] == [500, observed_wallet]
     assert before["inventory"]["items"] == []
-    assert [(row["item_id"], row["quantity"]) for row in after["inventory"]["items"]] == [("(O)745", 2)]
+    expected_items = [] if pending_purchase else [("(O)745", 2)]
+    assert [(row["item_id"], row["quantity"]) for row in after["inventory"]["items"]] == expected_items
     receipt = result.structuredContent
     assert receipt["reason"] == reason
     assert result.isError is (reason != "purchased")
+    if fault != "query_disconnected":
+        assert receipt["session_id"] == current_session
+        assert receipt["control_epoch"] == (purchase["control_epoch"] if reason == "purchased" else current_epoch)
+    if reloaded:
+        assert before["session_id"] != after["session_id"] and after["seq"] == 1
     assert all("owner" not in payload for payload in (before, receipt, after))
     assert owner not in json.dumps([before, receipt, after])
     verified = (
@@ -149,10 +184,13 @@ async def test_spring13_restarted_stdio_client_never_resubmits_payment(fault, re
         and verify_purchase(before, after, "(O)745", purchase) is True
     )
     recovery_status = "verified" if verified else "paused"
-    assert recovery_status == ("verified" if fault is None else "paused")
+    assert recovery_status == ("verified" if fault in {None, "reordered_args"} else "paused")
     purchases = [request for request in calls if request["op"] == "shop_buy"]
     submitted = [request for request in purchases if not request["poll"]]
-    assert len(submitted) == 1 and len(purchases) >= 3 and (wallet, seeds) == (300, 2)
+    assert len(submitted) == 1 and len(purchases) >= 3 and (wallet, seeds) == (paid_wallet, 0 if pending_purchase else 2)
+    assert lease_deadline == (3500 if fault == "in_progress" else original_deadline)
+    if fault == "reordered_args":
+        assert compact_args(purchases[-1]) == compact_args(submitted[0])
     assert purchases[0]["owner"] == owner
     assert all(request == {**submitted[0], "poll": True} for request in purchases[1:-1])
     if fault == "default_owner":

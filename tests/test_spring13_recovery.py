@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -19,6 +20,7 @@ pytestmark = pytest.mark.anyio
     ("receipt_lost_again", "purchase_receipt_unverified"),
     ("receipt_missing", "purchase_receipt_unverified"),
     ("owner_changed", "purchase_receipt_unverified"),
+    ("reordered_action_args", "purchase_receipt_unverified"),
     ("cash_mismatch", "purchase_state_unverified"),
     ("seed_mismatch", "purchase_state_unverified"),
     ("session_changed", "purchase_receipt_unverified"),
@@ -49,7 +51,8 @@ async def test_spring13_recovers_without_resubmitting_payment(fault, reason):
                 session = "reload" if submissions and fault == "session_changed" else request.session_id
                 reply = {
                     "schema": 1, "ok": True, "session_id": session, "control_epoch": 0,
-                    "save_key": "festival-fixture", "seq": len(calls), "wallet": reported_wallet,
+                    "save_key": "festival-fixture", "seq": 1 if session == "reload" else len(calls),
+                    "wallet": reported_wallet,
                     "game_date": {"year": 1, "season": "spring", "day": 13}, "game_time": 1000,
                     "player": {"farmer_id": "Fixture", "map_id": "Temp", "x": 20, "y": 54},
                     "special": {"festival": {"id": "festival_spring13", "activity": "eggFestival"}},
@@ -71,13 +74,25 @@ async def test_spring13_recovers_without_resubmitting_payment(fault, reason):
                 seeds += 2
                 return  # Purchase committed. Close the connection before delivering the receipt.
             elif fault == "session_changed":
-                reply = {**original_receipt, "status": "failed", "reason": "stale_session"}
+                reply = {
+                    "schema": 1, "operation_id": payload["operation_id"], "session_id": "reload",
+                    "control_epoch": 0, "status": "failed", "reason": "stale_session",
+                }
             elif fault == "receipt_lost_again":
                 return
-            elif fault == "receipt_missing" or payload["owner"] != submissions[0]["owner"]:
-                reply = {**original_receipt, "status": "unknown", "reason": "operation_missing"}
             else:
-                reply = original_receipt
+                submitted = submissions[0]
+                if fault == "receipt_missing" or payload["owner"] != submitted["owner"]:
+                    status, detail = "unknown", "operation_missing"
+                elif (json.dumps(payload["action_args"], separators=(",", ":"))
+                      != json.dumps(submitted["action_args"], separators=(",", ":"))):
+                    status, detail = "failed", "operation_conflict"
+                else:
+                    status, detail = "succeeded", "purchased"
+                reply = original_receipt if status == "succeeded" else {
+                    "schema": 1, "operation_id": payload["operation_id"], "session_id": request.session_id,
+                    "control_epoch": request.control_epoch, "status": status, "reason": detail,
+                }
             writer.write(json.dumps(reply).encode() + b"\n")
             await writer.drain()
         finally:
@@ -94,7 +109,12 @@ async def test_spring13_recovers_without_resubmitting_payment(fault, reason):
 
         owner = "replacement-owner" if fault == "owner_changed" else client.owner
         reconnected = AgentControlBackend(config=config, owner=owner)
-        recovered = await asyncio.to_thread(recover_spring13_purchase, reconnected, request, before)
+        query = request
+        if fault == "reordered_action_args":
+            restored = json.loads(json.dumps(request.action_args, sort_keys=True))
+            assert list(restored) != list(request.action_args)
+            query = replace(request, action_args=restored)
+        recovered = await asyncio.to_thread(recover_spring13_purchase, reconnected, query, before)
 
     assert recovered["operation_id"] == request.operation_id
     assert recovered["status"] == ("verified" if fault is None else "paused")
@@ -103,9 +123,14 @@ async def test_spring13_recovers_without_resubmitting_payment(fault, reason):
     if fault != "observation_missing":
         assert evidence["wallet"] == [500, 310 if fault == "cash_mismatch" else 300]
         assert evidence["seeds"] == [0, 1 if fault == "seed_mismatch" else 2]
-        assert evidence["seqs"] == [1, 4]
+        assert evidence["seqs"] == [1, 1 if fault == "session_changed" else 4]
     if fault in (None, "cash_mismatch", "seed_mismatch", "observation_missing"):
         assert evidence["receipt"] == original_receipt
+    elif fault == "session_changed":
+        assert evidence["receipt"]["reason"] == "stale_session" and evidence["receipt"]["session_id"] == "reload"
+    elif fault == "reordered_action_args":
+        assert evidence["receipt"]["reason"] == "operation_conflict"
+        assert list(calls[2]["action_args"]) == list(query.action_args)
     assert len(submissions) == 1 and (wallet, seeds) == (300, 2)
     assert [call["op"] for call in calls] == ["observe", "shop_buy", "shop_buy", "observe"]
     assert calls[2] == {**calls[1], "owner": owner, "poll": True}
