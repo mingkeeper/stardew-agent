@@ -159,6 +159,18 @@ public sealed class Fixture : Mod
                 Game1.timeOfDay = 1000;
                 Game1.warpFarmer("Town", 9, 56, false);
                 break;
+            case "spring13_farm":
+                Game1.season = Season.Spring;
+                Game1.dayOfMonth = 13;
+                Game1.timeOfDay = 1000;
+                var farm = Game1.getFarm();
+                foreach (var plot in new[] { new Vector2(63, 18), new Vector2(64, 18) })
+                {
+                    farm.Objects.Remove(plot);
+                    farm.terrainFeatures.Remove(plot);
+                }
+                Game1.warpFarmer("Farm", 64, 15, false);
+                break;
             case "fair_start" or "egg_start":
                 if (Game1.currentLocation.Name == "Town" && !Game1.isFestival()
                     && Event.tryToLoadFestival(action == "fair_start" ? "fall16" : "spring13", out var festival))
