@@ -41,7 +41,8 @@ def make_m1_shopping_decider(run_id: str) -> Decide:
         if today > day_index(goal.deadline):
             raise SeasonPaused("purchase_deadline_passed")
         action = decide_spring_shopping(state, records, shopping.targets, budget=shopping.budget,
-                                        reserve_gold=shopping.reserve_gold, operation_id=round_id, goal_id=goal.id)
+                                        reserve_gold=shopping.reserve_gold, operation_id=round_id, goal_id=goal.id,
+                                        minimum_mode=shopping.minimum_mode)
         if action is None:
             return None
         # 首个已观察的采购行程动作持久标记交接，后续在镇上不再重新安排浇水。

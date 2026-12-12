@@ -5,7 +5,7 @@ from typing import Any
 
 from ..host_economy import _context, _mapping, _newer, _number, _rows
 from ..season_loop import SeasonPaused
-from ..season_purchase import _checkpoint, _restore_round
+from ..season_purchase import _checkpoint, _purchase_terms, _restore_round
 from .contracts import SeasonPlan, date_order
 
 # Exact legacy names emitted before the plan prompt had a canonical shopping check.
@@ -79,7 +79,7 @@ def shopping_evidence(
         wallet, stock = _checkpoint(final)
         counts = {seed: sum(count for (item, _), count in stock.items() if item == seed)
                   for seed in shopping.targets.keys() | _SEED_METRICS.values()}
-        if wallet < shopping.reserve_gold or any(counts[seed] < target for seed, target in shopping.targets.items()):
+        if wallet < (shopping.reserve_gold or 0) or any(counts[seed] < target for seed, target in shopping.targets.items()):
             return None
         round_id = f"{completion['run_id']}:shopping:{shopping.goal_id}"
         phases: dict[str, dict[str, Mapping[str, Any]]] = {"intent": {}, "verified": {}}
@@ -109,10 +109,18 @@ def shopping_evidence(
                 return None
             round_data = {"operation_id": round_id, "targets": shopping.targets, "budget": shopping.budget,
                           "reserve_gold": shopping.reserve_gold, "opening_wallet": opening}
+            if shopping.minimum_mode is not None:
+                round_data = _purchase_terms(journal_snapshot(first, "before"), shopping.targets, operation_id=round_id,
+                                             budget=shopping.budget, reserve_gold=shopping.reserve_gold,
+                                             minimum_mode=shopping.minimum_mode)
+                if any(counts[seed] < target for seed, target in round_data["targets"].items()):
+                    return None
             for operation_id, intent in intents.items():
                 _verify_window(intent, verified[operation_id], final)
             _restore_round(final, list(verified.values()), ordered, round_data, shopping.goal_id)
         else:
+            if shopping.minimum_mode == "buy":
+                return None
             # Existing stock must be evidenced before the run and still present at completion.
             first = records[0]
             if (first.get("status") != "started" or first.get("mode") != completion.get("mode")

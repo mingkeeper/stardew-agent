@@ -53,6 +53,30 @@ def _manifest(rows: object) -> Counter[tuple[str, int]]:
     return result
 
 
+def _attribute_fish_income(
+    rows: object, *, total: int, evening: Counter[tuple[str, int]], shipped: Counter[tuple[str, int]],
+) -> tuple[int | None, str]:
+    try:
+        settled = _manifest(rows)
+        if not settled or evening - settled:
+            return None, "settlement_items_unverified"
+        amounts: Counter[tuple[str, int]] = Counter()
+        for row in _rows(rows):
+            amount = _number(row.get("amount"))
+            if amount is None:
+                return None, "settlement_items_unverified"
+            amounts[row["item_id"], row["quality"]] += amount
+        if sum(amounts.values()) != total:
+            return None, "settlement_items_unverified"
+    except (KeyError, TypeError, ValueError, SeasonPaused):
+        return None, "settlement_items_unverified"
+    # The native menu consolidates stacks. If it includes more of a variant
+    # than this outing shipped, those units no longer have separate origins.
+    if any(evening[key] != count or settled[key] != count for key, count in shipped.items()):
+        return None, "shipping_source_ambiguous"
+    return sum(amounts[key] for key in shipped), "native_settlement_items"
+
+
 def _morning(records: Sequence[Data], sleep: Data) -> Data:
     before = sleep["evidence"]["before"]
     after = _finished(records, sleep)
@@ -67,9 +91,8 @@ def _morning(records: Sequence[Data], sleep: Data) -> Data:
 def reconcile_fishing_settlement(records: Sequence[Data], *, operation_id: str) -> Data | None:
     """Read one settled night from the journal. Upsert by settlement_id on replay.
 
-    shipping_income is the verified wallet delta for the overnight batch.
-    The bridge exposes the aggregate menu total. Other shipping bins can
-    join that batch overnight, so fish_income remains unknown.
+    shipping_income is the verified overnight batch total. fish_income uses
+    complete native menu lines when every shipped variant has a unique source.
     """
     settle = _stage(records, operation_id, "farm_settle")
     if settle is None or (after := _finished(records, settle)) is None:
@@ -108,11 +131,15 @@ def reconcile_fishing_settlement(records: Sequence[Data], *, operation_id: str) 
         raise SeasonPaused("fishing_settlement_manifest_unverified")
     key = json.dumps([evening["save_key"], evening["player"]["farmer_id"], evening["game_date"]],
                      ensure_ascii=False, separators=(",", ":"))
-    return {"settlement_id": key, "shipping_date": evening["game_date"], "settlement_date": after["game_date"],
-            "wallet_before": opening, "wallet_after": closing, "shipping_income": total,
-            "fish_income": None,
-            "fish_shipped": [{"item_id": item, "quality": quality, "quantity": count}
-                             for (item, quality), count in sorted(fish.items())]}
+    report = {"settlement_id": key, "shipping_date": evening["game_date"], "settlement_date": after["game_date"],
+              "wallet_before": opening, "wallet_after": closing, "shipping_income": total,
+              "fish_income": None,
+              "fish_shipped": [{"item_id": item, "quality": quality, "quantity": count}
+                               for (item, quality), count in sorted(fish.items())]}
+    if (itemized := settle["metadata"].get("settlement_items")) is not None:
+        value, reason = _attribute_fish_income(itemized, total=total, evening=manifest, shipped=fish)
+        report.update(fish_income=value, fish_income_reason=reason)
+    return report
 
 
 async def plan_fishing_settlement(
@@ -166,8 +193,10 @@ async def plan_fishing_settlement(
             raise SeasonPaused("fishing_settlement_menu_unverified")
         if data.get("settlement_ready") is not True:
             raise SeasonPaused("settlement_not_ready")
-        return PlannedAction(goal_id, "farm_settle", {"day": day, "menu_id": menu},
-                             metadata={**metadata, "shipping_total": total})
+        metadata["shipping_total"] = total
+        if data.get("settlement_items") is not None:
+            metadata["settlement_items"] = data["settlement_items"]
+        return PlannedAction(goal_id, "farm_settle", {"day": day, "menu_id": menu}, metadata=metadata)
 
     _require_fishing_control(fresh)
     bed = _mapping(data.get("bed"))

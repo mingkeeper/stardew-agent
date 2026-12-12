@@ -135,6 +135,7 @@ def make_m1_willy_shopping_decider(run_id: str) -> Decide:
             return decide_spring_shopping(
                 observation, records, shopping.targets, budget=shopping.budget, reserve_gold=shopping.reserve_gold,
                 operation_id=f"{run_id}:shopping:{shopping.goal_id}", goal_id=shopping.goal_id,
+                minimum_mode=shopping.minimum_mode,
             )
 
         try:

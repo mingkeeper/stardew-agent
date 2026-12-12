@@ -34,7 +34,7 @@ from ..season_spring_care import decide_spring_crop_day
 from ..season_spring_daily import make_spring_daily_decider
 from ..season_spring_foraging import make_spring_foraging_policy
 from .contracts import (
-    M1_METRICS, MINE_COAL_METRIC, MINE_COPPER_METRIC, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC,
+    M1_METRICS, MINE_COAL_METRIC, MINE_COPPER_METRIC, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC,
     SPRING_5, SPRING_5_HARVEST_METRIC, SPRING_13, SPRING_13_STRAWBERRY_METRIC, SPRING_28, SPRING_FORAGING_METRIC, SPRING_SHOPPING_SEEDS,
     STRAWBERRY_QUANTITY_METRIC, STRAWBERRY_ROUNDS_METRIC, SUMMER_1, SUMMER_1_RELOAD_METRIC,
     InferredSeasonPlan, SeasonPlan, date_order, purchased_crops_check, spring5_harvest_check,
@@ -69,6 +69,8 @@ def _inference_schema() -> dict[str, Any]:
         "required": seeds,
         "additionalProperties": False,
     }
+    schema["$defs"]["SpringShopping"]["required"].append("minimum_mode")
+    schema["$defs"]["SpringShopping"]["properties"]["minimum_mode"].pop("default", None)
     return schema
 
 
@@ -105,12 +107,13 @@ max_hits、return_by、stamina_reserve 分别取明示敲击上限、最晚返�
 不能把其他年份、季节、作物或不同操作的目标映射为这些 M1 指标。
 同一目标的所有条件必须同时成立，优先级从 1 起，1 最高。
 写明前置条件和攻略允许的替代方案。预算、保留物品、禁止事项等保存在 constraints。
-春季杂货店采购可额外填 shopping。只在用户明确给出目标背包数量、单轮金币预算、最低保留金币和春季期限时填写。
+春季杂货店 shopping 仅用于明确授权采购且有春季期限的原文。旧式预算采购 minimum_mode 填 null，按明示目标背包量、预算和最低留款执行。
 targets 使用青豆种子 (O)473、花椰菜种子 (O)474、马铃薯种子 (O)475，未指定的种子键为 null。
-目标背包数量包含已有库存。只给购买增量且无法确定目标库存时，不转换数量。
-budget 和 reserve_gold 是非负整数金币，禁止默认取 0。goal_id 指向已有采购目标，期限取该目标的 deadline。
+明确买入至少各 N 颗时，minimum_mode 填 buy，targets 填最低实际买入量。明确允许采购以补足背包时，minimum_mode 填 stock，targets 填包含已有库存的背包量。仅给库存目标不授权采购。
+两种最低采购模式均只执行最低量，budget 仅填用户明确上限，否则为 null，由完整现场报价算出最低预算。reserve_gold 填明示适用于本轮的金额，无本轮留款要求时填 null。适用于本轮但金额未定时省略 shopping，保留未定项。将来日期的留款要求保留为独立条件，无须假定本轮金额。禁止默认取 0。
+goal_id 指向已有采购目标，期限取该目标的 deadline。
 该目标用 shopping_targets_met 等于 true 表达已完整核实的 targets、budget 与 reserve_gold。独立条件保留在 success 中。
-仅在原文明确要求种下并浇湿同一轮新购春种，且填写了有效 shopping 时，另建目标使用 {PURCHASED_CROPS_METRIC} eq true。
+有有效 shopping 时，明确要求种下同一轮新购春种用 {PURCHASED_PLANTING_METRIC} eq true。另有明确浇湿要求时用 {PURCHASED_CROPS_METRIC} eq true。既有作物的浇水目标不授权给新购春种浇水。
 原文明示从春五交接、逐日照料已播的新购春种并按需收成熟作物时，spring_daily_until 填第一年春六至春十二内明确的最后一日。
 只有远期目标或单独期限时 spring_daily_until 填 null，不能推断连续照料或过夜。无需为日程新造鱼获、采购或整季达成目标。
 仅在明确春十二日程后参加第一年春十三彩蛋节、按当晚容量买草莓种并返场全部播浇，且给出预算与最低留款时，填 spring13_festival。
@@ -121,8 +124,8 @@ spring13_festival 的 goal_id 引用期限为第一年春十三的独立 {SPRING
 晚春明确到春二十八时，只读盘点已验证收获、箱位及实际余额。summer_seed_reserve_gold 仅填写原文明示的夏种留款金额，否则填 null。春末盘点不授权跨季。
 仅当原文明确授权春二十八完成当日事项后正常睡到第一年夏一，并要求玩家手动重载后只读核验，且计划明确包含春二十八日程并覆盖夏一时，填 summer1_reload_goal_id。
 该字段引用截止第一年夏一的独立 {SUMMER_1_RELOAD_METRIC} eq true 目标。只提夏一目标、计划截止或留夏种资金时填 null，保留未定项，不推断跨季，不要求程序重载或在夏一执行游戏动作。
-仅要求达到背包库存、只提到播种或只提到浇水时，不使用该指标。保留目标原有期限；不能推断需要续跑到春 5。
-种子、数量含糊或预算、保留金、期限任一未定时，shopping 填 null，并在 unrecognized 保留对应原文片段和未定项。
+仅要求达到背包库存、单独播种或单独浇水且未明确关联购买时，不使用新购春种指标。保留目标原有期限。
+采购授权、种子、数量或期限含糊时，shopping 填 null，并在 unrecognized 保留对应原文片段和未定项。
 只在攻略明确指定第一年春 2 至春 5 的某天去山湖，并说明要钓到多少条鱼时，建立独立 {MOUNTAIN_FISH_METRIC} gte 正整数目标。
 fishing 填该目标的 goal_id 和确切 outing_date，只有明确要求出货多余鱼获才将 ship_surplus 设为 true。
 如果明确安排第一年春 2 至春 4 的两个或三个不同日期，且每一天都明示山湖鱼获数量，改用 fishing_itinerary，每天用不同目标 ID 及该日独立的出货授权，fishing 填 null。

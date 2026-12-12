@@ -21,6 +21,7 @@ SPRING_13_STRAWBERRY_METRIC = "spring13_strawberries_planted_and_watered"
 STRAWBERRY_ROUNDS_METRIC = "strawberry_harvest_rounds"
 STRAWBERRY_QUANTITY_METRIC = "strawberry_harvest_quantity"
 PURCHASED_CROPS_METRIC = "purchased_spring_crops_planted_and_watered"
+PURCHASED_PLANTING_METRIC = "purchased_spring_crops_planted"
 SPRING_5_HARVEST_METRIC = "spring_5_original_parsnips_harvested"
 MINE_METRIC = "mine_first_floor_entered"
 MINE_COPPER_METRIC = "mine_copper_ore_collected"
@@ -77,7 +78,7 @@ class GoalCheck(BaseModel):
 
 
 def purchased_crops_check(check: GoalCheck) -> bool:
-    return check.metric == PURCHASED_CROPS_METRIC and check.operator == "eq" and check.value is True
+    return check.metric in {PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC} and check.operator == "eq" and check.value is True
 
 
 def spring5_harvest_check(check: GoalCheck) -> bool:
@@ -144,9 +145,23 @@ class SpringShopping(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     targets: Annotated[dict[str, Annotated[int, Field(ge=1)]], Field(min_length=1)]
-    budget: Annotated[int, Field(ge=0)]
-    reserve_gold: Annotated[int, Field(ge=0)]
+    budget: Annotated[int, Field(ge=0)] | None
+    reserve_gold: Annotated[int, Field(ge=0)] | None
     goal_id: Identifier
+    minimum_mode: Literal["buy", "stock"] | None = None
+
+    @model_validator(mode="after")
+    def validate_funding(self) -> Self:
+        if self.minimum_mode is None and (self.budget is None or self.reserve_gold is None):
+            raise ValueError("旧式背包目标采购需要明示预算和最低留款")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_shopping(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        document = handler(self)
+        if self.minimum_mode is None:
+            document.pop("minimum_mode", None)
+        return document
 
     @field_validator("targets")
     @classmethod
@@ -284,6 +299,11 @@ class InferredSeasonPlan(BaseModel):
         deadline = self.shopping_deadline
         if self.shopping is not None and (deadline is None or date_order(deadline)[1] != _SEASONS.index("Spring")):
             raise ValueError("采购目标须引用具有明确春季期限的目标 ID")
+        if self.shopping is not None and self.shopping.minimum_mode is not None:
+            goal = next(goal for goal in self.goals if goal.id == self.shopping.goal_id)
+            if not any(check.metric == "shopping_targets_met" and check.operator == "eq" and check.value is True
+                       for check in goal.success):
+                raise ValueError("最低采购须引用明确的购物目标")
         if self.fishing is not None and self.fishing_itinerary is not None:
             raise ValueError("单日 fishing 与多日 fishing_itinerary 不能同时指定")
         bookings = self.fishing_bookings
