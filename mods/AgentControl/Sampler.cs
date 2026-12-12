@@ -236,7 +236,9 @@ internal static class Sampler
 
         var clump = location.resourceClumps.FirstOrDefault(candidate => candidate.occupiesTile(x, y));
         Point point = new(x, y);
-        bool? routePassable = location is Farm or MineShaft ? Control.RoutePassable(location, player, point) : null;
+        // The native collision predicate can squeeze a mounted horse at a fence.
+        bool? routePassable = location is (Farm or MineShaft) && !player.isRidingHorse() && !Game1.eventUp
+            ? Control.RoutePassable(location, player, point) : null;
         return new
         {
             map_id = location.NameOrUniqueName,

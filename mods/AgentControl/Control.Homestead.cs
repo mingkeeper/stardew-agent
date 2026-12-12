@@ -43,7 +43,8 @@ internal static class Homestead
     {
         var point = target.ToVector2();
         var bounds = Control.RouteBounds(player, target);
-        if (location is not Farm || obj is null || obj.GetType() != typeof(SObject)
+        if (location is not Farm || player.isRidingHorse() || Game1.eventUp
+            || obj is null || obj.GetType() != typeof(SObject)
             || obj.isPassable() || !obj.GetBoundingBox().Intersects(bounds)
             || terrain is not null || clump is not null
             || !location.isTilePassable(bounds, Game1.viewport) || Control.RoutePassable(location, player, target)
