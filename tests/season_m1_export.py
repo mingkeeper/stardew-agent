@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from season_m1_acceptance import PHASES, WOOD_PICKUP, parsnip, ref, require, snapshot_key, text, tiles, validate_record
+from season_m1_acceptance import PHASES, WOOD_MISSED, WOOD_PICKUP, parsnip, ref, require, snapshot_key, text, tiles, validate_record
 from stardew_agent.season.contracts import SeasonPlan
 
 
@@ -120,6 +120,15 @@ def export_record(journal, capture):
                 require(op is None and goal in (None, source_intent["goal_id"]), "自然入包观测的操作编号或目标无效")
                 goal = source_intent["goal_id"]
                 before_ref = {"journal_ref": details["ref"], "field": "before"}
+                if "incidental_move_operation_id" in details:
+                    additions["incidental_move"] = _incidental_move(journal, intents, details)
+                else:
+                    require(not any(
+                        other["evidence"]["tool"] == "move_to"
+                        and other["evidence"]["before"] == details["before"]
+                        and any((other.get("metadata") or {}).get(key) for key in ("wood_drop_id", "native_wood_drop"))
+                        for other in intents.values()
+                    ), "移动窗口的附带实收缺少与未拾移动配对")
             else:
                 move = move_intent["evidence"]
                 selected_drop = metadata.get("wood_drop_id") or metadata.get("native_wood_drop")
@@ -198,11 +207,44 @@ def export_record(journal, capture):
         "ingress": capture["ingress"], "interventions": capture["interventions"], "records": records,
     }
     validate_record(export)
+    accounted_moves = {row["evidence"]["incidental_move"]["operation_id"] for row in records
+                       if "incidental_move" in row["evidence"]}
+    require(accounted_moves == {row["operation_id"] for row in journal if row["status"] == WOOD_MISSED},
+            "缺少与未拾移动配对的附带实收检查点")
     crop = next(row["evidence"] for row in records if row["evidence"]["phase"] == "crop")
     resume = next(row["evidence"] for row in records if row["evidence"]["phase"] == "resume")
     previous_crop = tiles(crop["after"]).get(ref(resume["target"]))
     require(previous_crop and parsnip(previous_crop), "春2 浇水操作目标不在春1 已种田地")
     return export
+
+
+def _incidental_move(journal, intents, details):
+    op = details["incidental_move_operation_id"]
+    require(text(op) and op in intents, "附带实收缺少原移动意图")
+    intent = intents[op]
+    rows = [row for row in journal if row["operation_id"] == op]
+    misses = [row for row in rows if row["status"] == WOOD_MISSED]
+    receipts = [row for row in rows if row["status"] == "receipt"]
+    require(len(misses) == len(receipts) == 1 and not any(
+        row["status"] in ("observed", "verified") for row in rows
+    ), "附带实收需要唯一的未拾终态和原移动回执")
+    missed, received = misses[0]["evidence"], receipts[0]["evidence"]
+    move = intent["evidence"]
+    metadata = intent.get("metadata") or {}
+    selected = metadata.get("wood_drop_id") or metadata.get("native_wood_drop")
+    require(move["tool"] == missed.get("tool") == "move_to"
+            and text(selected) and selected == missed.get("drop_id")
+            and misses[0]["goal_id"] == intent["goal_id"]
+            and move["before"] == missed.get("before") == details["before"]
+            and missed.get("after") == details["after"]
+            and missed.get("receipt") == received["receipt"]
+            and move["arguments"]["control_epoch"] == details["before"]["control_epoch"],
+            "附带实收、未拾移动与原意图或回执不一致")
+    return {
+        "operation_id": op, "drop_id": selected, "target": move["arguments"]["target"],
+        "next_target": missed["next_target"], "receipt": received["receipt"],
+        "ref": missed["ref"], "intent_ref": move["ref"], "receipt_ref": received["ref"],
+    }
 
 
 def main():

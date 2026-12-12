@@ -13,6 +13,7 @@ SEED = "(O)472"
 WOOD = "(O)388"
 CHEST = "(BC)130"
 WOOD_PICKUP = "wood_pickup_observed"
+WOOD_MISSED = "wood_pickup_missed"
 WOOD_ORIGINS = {"tree": "tree", "twig": "branch"}
 STARTER_TOOLS = {"(T)Axe", "(T)Hoe", "(T)Pickaxe", "(T)WateringCan", "(W)47"}
 PHASES = ("start", "claim", "claim_retry", "crop", "wood", "craft", "place", "deposit", "withdraw", "sleep", "resume")
@@ -133,6 +134,26 @@ def validate_wood_pickup(evidence, identity):
     ), "原生实收的木材 GUID、农夫、数量或清障来源不符")
     drop_ids = {event["drop_id"] for event in arrivals}
     require(drop_id in drop_ids, "原生实收的木材 GUID 未包含选中的目标")
+    if "incidental_move" in evidence:
+        move = evidence["incidental_move"]
+        receipt = move["receipt"]
+        selected = move["drop_id"]
+        require(text(move["operation_id"]) and all(text(move.get(key)) for key in ("ref", "intent_ref", "receipt_ref"))
+                and receipt.get("operation_id") == move["operation_id"]
+                and receipt.get("session_id") == identity[2] and receipt.get("control_epoch") == epoch
+                and receipt.get("status") == "succeeded" and receipt.get("reason") == "arrived"
+                and receipt.get("target") == receipt.get("position") == move["target"]
+                and (receipt.get("after") or {}).get("pending_items") in (None, []),
+                "附带实收缺少已结束的原移动回执")
+        require(text(selected) and selected not in drop_ids and drop_id == arrivals[0]["drop_id"],
+                "附带实收必须排除未拾目标并以首条真实实收 GUID 为准")
+        for frame, target in ((before, move["target"]), (after, move["next_target"])):
+            matching = [drop for drop in frame.get("pickups") or () if drop.get("id") == selected]
+            require(len(matching) == 1 and ref(target).map_id == "Farm"
+                    and all(matching[0].get(key) == value for key, value in {
+                        "item_id": WOOD, "quality": quality, "target": target, "source_operation_id": source_op,
+                        "source_target": source["target"], "origin": evidence["origin"],
+                    }.items()), "附带实收的未拾目标前后必须可定位且来源一致")
     require(all(item.get("id") not in drop_ids for item in source_before.get("pickups") or ()),
             "原清障前已可见相同木材 GUID")
     for frame in (before, after):
@@ -185,6 +206,10 @@ def index_evidence(run):
         op = row["operation_id"]
         if natural:
             require(op is None and text(evidence.get("drop_id")), "自然入包的掉落 GUID 或操作编号无效")
+            if "incidental_move" in evidence:
+                missed_op = evidence["incidental_move"]["operation_id"]
+                require(text(missed_op) and missed_op not in operations, "未拾移动与其他操作重复")
+                operations.add(missed_op)
         elif phase == "start":
             require(op is None and evidence["before"] is None and previous_after == 0, "开局记录必须在首位")
         elif phase == "claim_retry":
@@ -192,6 +217,7 @@ def index_evidence(run):
         else:
             require(text(op) and op not in operations, f"{phase} 操作编号缺失或与其他操作重复")
             operations.add(op)
+        require(natural or "incidental_move" not in evidence, "附带实收必须单列为无操作编号的观测")
         before, after = evidence["before"], evidence["after"]
         date = DAY2 if phase in ("sleep", "resume") else DAY1
         after_seq = snapshot_key(after, identity, date)
