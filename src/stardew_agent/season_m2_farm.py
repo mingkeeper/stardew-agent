@@ -153,11 +153,9 @@ async def decide_m2_farm(state: Data, plan: SeasonPlan, records: list[Data], rea
     crops = [tile_at(state, target) for target in targets.values()]
     if not all(_parsnip(tile) for tile in crops):
         raise SeasonPaused("m2_original_parsnips_not_observed")
+    mature = None
     if today == _SPRING_5:
         mature = next((tile for tile in crops if _mature_parsnip(tile)), None)
-        if mature:
-            return PlannedAction(None, "farm_harvest", {"target": ref(mature).to_dict()},
-                                 metadata={_PHASE: "care", "harvest_item_id": "(O)24"})
     else:
         growing = [tile for tile in crops if not _mature_parsnip(tile)]
         dry = next((tile for tile in growing if tile.get("watered") is False), None)
@@ -167,11 +165,15 @@ async def decide_m2_farm(state: Data, plan: SeasonPlan, records: list[Data], rea
             return farm_action("farm_water", {"target": ref(dry).to_dict()})
         if any(tile.get("watered") is not True for tile in growing):
             raise SeasonPaused("parsnip_water_state_unknown")
-    if purchases:
+    # The story and mine hosts may take over as soon as the last harvest is verified.
+    if purchases and (mature is None or len(targets) == 1):
         water = await _purchased_water(state, purchases, records, read)
         if water:
             return water
     if today == _SPRING_5:
+        if mature:
+            return PlannedAction(None, "farm_harvest", {"target": ref(mature).to_dict()},
+                                 metadata={_PHASE: "care", "harvest_item_id": "(O)24"})
         if targets:
             raise SeasonPaused("parsnip_harvest_not_ready")
         return None

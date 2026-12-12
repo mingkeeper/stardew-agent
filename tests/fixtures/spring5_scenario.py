@@ -104,7 +104,7 @@ class Spring5:
         pack = world["pack"]
         target = args.get("target")
         if world["date"] == DAY5:
-            world["elapsed"] += {"travel_to": 60, "farm_harvest": 10, "mine_transition": 20}.get(tool, 0)
+            world["elapsed"] += {"travel_to": 60, "farm_harvest": 10, "farm_water": 10, "mine_transition": 20}.get(tool, 0)
         if tool == "farm_details":
             details = {"bed": HOUSE, "settlement_ready": True, "pending_settlement": world["menu"] == "ShippingMenu"}
             return {"ok": True, "section": "shipping", "map_id": world["position"]["map_id"],
