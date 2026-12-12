@@ -184,6 +184,40 @@ def _source_matches(action: PlannedAction, state: Data) -> bool:
                for item in items)
 
 
+def _pickup_ids(state: Data) -> set[str]:
+    return {row["id"] for row in state.get("pickups") or () if isinstance(row.get("id"), str)}
+
+
+def _wood_pickup_source(records: list[Data], state: Data, drop_id: str) -> tuple[str | None, str | None]:
+    # Bind the first sighting of this GUID to a clearance bracketed by observations.
+    sighting = next((row for row in records if any(drop_id in _pickup_ids(row["evidence"].get(field) or {})
+                     for field in ("before", "after", "observed"))), None)
+    if (not sighting or sighting["status"] not in COMPLETED_ACTION_STATUSES
+            or sighting["evidence"]["tool"] != "farm_clear"):
+        return None, None
+    operation_id = sighting["operation_id"]
+    intent = next(row["evidence"] for row in records if row["status"] == "intent" and row["operation_id"] == operation_id)
+    receipt = next((row["evidence"]["receipt"] for row in records if row["status"] == "receipt"
+                    and row["operation_id"] == operation_id), {})
+    origin = {"tree": "tree", "twig": "branch"}.get(intent["arguments"]["obstacle"])
+    before, after = intent["before"], sighting["evidence"]["after"]
+    scope = ("save_key", "session_id", "control_epoch", "game_date", "map_id")
+    if (not origin or receipt.get("status") not in {"succeeded", "partial"}
+            or any(before[key] != state[key] or after[key] != state[key] for key in scope)
+            or before["player"]["farmer_id"] != state["player"]["farmer_id"]
+            or after["player"]["farmer_id"] != state["player"]["farmer_id"]
+            or ref(before["player"]) != ref(after["player"])
+            or not before["seq"] < after["seq"] <= state["seq"]
+            or any(not isinstance(frame.get("pickups"), list) for frame in (before, after))):
+        return None, None
+    old_ids, new_ids = _pickup_ids(before), _pickup_ids(after)
+    added = new_ids - old_ids
+    if (old_ids <= new_ids and drop_id in added
+            and (receipt.get("after") or {}).get("new_debris") == len(added)):
+        return origin, operation_id
+    return None, None
+
+
 def _metrics(intent: Data, state: Data, records: list[Data]) -> Data:
     metric = intent["evidence"].get("metric")
     if metric in {"spring_2_reached", "spring_2_parsnip_tiles_watered"} and (
@@ -230,10 +264,16 @@ def _wood_accounting(records: list[Data], state: Data) -> Data | None:
         return None
     receipt = next((row["evidence"]["receipt"] for row in records if row["status"] == "receipt"
                     and row["operation_id"] == craft["operation_id"]), None)
-    gathering = [row["evidence"]["before" if row["status"] == "intent" else "after"]
-                 for row in records[:records.index(craft)] if row["game_date"] == craft["game_date"]
-                 and (row["status"] == "started" or row["status"] in COMPLETED_ACTION_STATUSES | {"intent"}
-                      and row["evidence"].get("tool") in {"farm_clear", "move_to"})]
+    gathering = []
+    for row in records[:records.index(craft)]:
+        if row["game_date"] != craft["game_date"]:
+            continue
+        status, evidence = row["status"], row["evidence"]
+        if status == "wood_pickup_observed":
+            gathering.extend((evidence["before"], evidence["after"]))
+        elif status == "started" or (status in COMPLETED_ACTION_STATUSES | {"intent"}
+                                     and evidence.get("tool") in {"farm_clear", "move_to"}):
+            gathering.append(evidence["before" if status == "intent" else "after"])
     gathering.append(craft["evidence"]["before"])
     return reconcile_wood(gathering, state, ref(box["target"]), receipt)["evidence"]
 
@@ -387,6 +427,25 @@ class SeasonLoop:
         self._guard(state, sampled, overnight=overnight)
         return sampled
 
+    def _record_natural_wood_pickup(self, records: list[Data], before: Data, after: Data,
+                                    drop_id: str, target: Data) -> None:
+        if (before["map_id"] != after["map_id"] or not isinstance(after.get("pickups"), list)
+                or drop_id in _pickup_ids(after)):
+            return
+        previous = {drop["id"]: drop for drop in before.get("pickups") or () if drop.get("item_id") == "(O)388"}
+        candidate = previous.pop(drop_id, None)
+        old = quantity(before["inventory"]["items"], "(O)388")
+        new = quantity(after["inventory"]["items"], "(O)388")
+        if not candidate or candidate.get("target") != target or old is None or new is None or new <= old:
+            return
+        remaining = {drop["id"]: drop.get("quantity") for drop in after["pickups"] if drop.get("item_id") == "(O)388"}
+        origin, source = None, None
+        if (new - old == candidate.get("quantity")
+                and remaining == {key: drop.get("quantity") for key, drop in previous.items()}):
+            origin, source = _wood_pickup_source(records, before, drop_id)
+        self._append(records, after, "wood_pickup_observed", before=before, after=after, drop_id=drop_id,
+                     origin=origin, source_operation_id=source, target=target)
+
     async def _finish_intent(self, records: list[Data], intent: Data, state: Data, receipt: Data | None,
                              *, resume: bool) -> Data:
         details = intent["evidence"]
@@ -524,9 +583,17 @@ class SeasonLoop:
                     self._append(records, state, "completed", after=state)
                     return {"status": "completed", "game_date": state["game_date"]}
                 target = action.arguments.get("target")
+                planned_from = state
                 observed = await self._observe()
                 self._guard(state, observed)
                 state = await self._targeted(observed, crop_targets(records) + ([target] if target else []))
+                if action.tool == "move_to":
+                    drop_id = action.metadata.get("wood_drop_id") or action.metadata.get("native_wood_drop")
+                    if drop_id and not any(drop.get("id") == drop_id and drop.get("target") == target
+                                           and drop.get("item_id") == "(O)388" for drop in state.get("pickups") or ()):
+                        self._record_natural_wood_pickup(records, planned_from, state, drop_id, target)
+                        anchor = state
+                        continue
                 if not _source_matches(action, state):
                     continue
                 args = {**action.arguments, "operation_id": uuid4().hex,
