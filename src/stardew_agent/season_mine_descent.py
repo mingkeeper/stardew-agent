@@ -1,0 +1,341 @@
+"""Bounded lower-mine collection and descent over observed native MCP actions."""
+
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, replace
+from math import isfinite
+
+from .host_economy import _inventory, _mapping, _newer, _number, _purchase_space, _rows
+from .route_cost import Clearance, Point, compare_route, neighbors
+from .season_fishing import _clock_minutes
+from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, PlannedAction, SeasonPaused, tile_at
+from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
+from .season_mine_route import _point
+
+_MARKER = "mine_descent"
+_VALUABLE_NODES = _COPPER_NODES | _COAL_NODES | {
+    f"(O){item}" for item in (2, 4, 6, 8, 10, 12, 14, 44, 46, 75, 76, 77, 95, 290, 764, 765)
+}
+_VALUABLE_DROPS = frozenset(
+    f"(O){item}" for item in (*range(60, 75, 2), 80, 82, 84, 86, 378, 380, 382, 384, 386, 535, 536, 537, 749)
+)
+_SEARCH_STONES = _MINE_STONES | {f"(O){item}" for item in (48, 50, 52, 54, 56, 58, 668, 670, 760, 762)}
+_VISIT_TOOLS = {"mine_node", "mine_pickup", "mine_reward", "mine_transition"}
+
+
+@dataclass(frozen=True)
+class MineDescentLimits:
+    start_floor: int
+    finish_floor: int
+    finish_by: int
+    max_actions: int
+    max_hits: int
+    min_health: int
+    stamina_reserve: int
+
+
+def _distance(left: Point, right: Point) -> int:
+    return abs(left[0] - right[0]) + abs(left[1] - right[1])
+
+
+def _safety(state: Data, limits: MineDescentLimits) -> tuple[Point, set[Point], float, int]:
+    player = _mapping(state.get("player"))
+    start = _point(player, state["map_id"])
+    event = _mapping(_mapping(state.get("social")).get("event_state"))
+    survival = _mapping(state.get("mine_survival"))
+    if survival and (survival.get("enabled") is not True or survival.get("state") != "watching"
+                     or not _number(survival.get("remaining_ms"))):
+        raise SeasonPaused("mine_survival_interrupted")
+    if (start is None or event.get("active") is not False or event.get("controllable") is not True
+            or state.get("menu") is not None or state.get("menu_state")):
+        raise SeasonPaused("mine_descent_control_unverified")
+    health, energy = player.get("health"), player.get("energy")
+    if any(type(value) not in (int, float) or not isfinite(value) for value in (health, energy)):
+        raise SeasonPaused("mine_descent_resources_unverified")
+    if health <= limits.min_health:
+        raise SeasonPaused("mine_descent_health_limit")
+    monsters = _rows(_mapping(state.get("mining")).get("monsters"))
+    if monsters is None:
+        raise SeasonPaused("mine_descent_risk_unverified")
+    points = set()
+    for row in monsters:
+        point = _point(_mapping(row.get("target")), state["map_id"])
+        if point is None or _number(row.get("health")) is None:
+            raise SeasonPaused("mine_descent_risk_unverified")
+        if row["health"] > 0:
+            points.add(point)
+    if any(_distance(start, point) <= 3 for point in points):
+        raise SeasonPaused("mine_descent_nearby_monster")
+    clock = _clock_minutes(state.get("game_time"))
+    if clock is None:
+        raise SeasonPaused("mine_descent_clock_unverified")
+    return start, points, energy - limits.stamina_reserve, (_clock_minutes(limits.finish_by) - clock) // _ACTION_MINUTES
+
+
+def _pickaxe(state: Data) -> tuple[int, int] | None:
+    pickaxe = _mapping(state["mining"].get("pickaxe"))
+    damage, cost, slot = (_number(pickaxe.get(key)) for key in ("hit_damage", "stamina_per_hit_upper_bound", "slot"))
+    if (not damage or cost is None or cost > 2 or slot is None or not pickaxe.get("item_id")
+            or not any(item.get("slot") == slot and item.get("item_id") == pickaxe["item_id"]
+                       for item in _rows(_mapping(state.get("inventory")).get("items")) or ())):
+        return None
+    return damage, cost
+
+
+def _target_action(tool: str, row: Data, visit: str, **arguments) -> PlannedAction:
+    return PlannedAction(None, tool, {"target": row["target"], "visit_id": visit, "target_id": row["id"], **arguments})
+
+
+def _choose(
+    state: Data, limits: MineDescentLimits, tools: frozenset[str],
+    *, actions_left: int, hits_left: int, tried: set[tuple[str, str]],
+) -> PlannedAction | None:
+    floor, visit = _site(state)
+    start, monsters, energy, actions_until_deadline = _safety(state, limits)
+    budget = min(actions_left, actions_until_deadline)
+    inventory = _inventory(state.get("inventory"))
+    mining = state["mining"]
+    nodes, drops, transitions = (_rows(mining.get("nodes")), _rows(state.get("pickups")), _rows(mining.get("transitions")))
+    if inventory is None or any(rows is None for rows in (nodes, drops, transitions)):
+        raise SeasonPaused("mine_descent_targets_unverified")
+
+    location = state["map_id"]
+    tiles = {point: row for row in _rows(state.get("tiles")) or ()
+             if row.get("same_frame") is True and row.get("in_bounds") is True and (point := _point(row, location)) is not None}
+    passable = {point for point, row in tiles.items() if row.get("route_passable") is True
+                and all(_distance(point, monster) > 2 for monster in monsters)}
+    blocked = {point for point, row in tiles.items() if row.get("route_passable") is False
+               and all(_distance(point, monster) > 2 for monster in monsters)}
+    wielding_blade = any(item.item_id.startswith("(W)") and item.quantity == 1 for item in inventory.items)
+    weeds = {point for point in blocked if tiles[point].get("obstacle") == "weed"}
+    can_clear_weed = "farm_clear" in tools and wielding_blade
+    pickaxe = _pickaxe(state)
+    strikes, blockers = {}, {}
+    for node in nodes:
+        point = _point(_mapping(node.get("target")), location)
+        durability = _number(node.get("remaining_durability"))
+        if point is None or durability is None or not node.get("id") or (visit, node["id"]) in tried or pickaxe is None:
+            continue
+        damage, per_hit = pickaxe
+        count = max(1, (durability + damage - 1) // damage)
+        strikes[node["id"]] = (count, count * per_hit)
+        if point in blocked and "mine_node" in tools and count <= min(hits_left, 12) and count * per_hit <= energy:
+            blockers[point] = (_target_action("mine_node", node, visit, max_hits=count), Clearance(1.2 + .3 * (count - 1), count * per_hit))
+    for point in weeds:
+        target = {key: tiles[point][key] for key in ("map_id", "x", "y")}
+        blockers[point] = (PlannedAction(None, "farm_clear", {"target": target, "obstacle": "weed"}), Clearance(1.2, 0))
+
+    def route_for(action: PlannedAction, *, known_weeds: bool = can_clear_weed):
+        target = _point(_mapping(action.arguments.get("target")), location)
+        if target is None:
+            return None
+        stands = set(neighbors(target))
+        if action.tool == "mine_reward":
+            stands = {_point(action.metadata["reward_approach"], location)}
+        elif action.tool == "mine_pickup":
+            stands.add(target)
+        walkable = passable if action.tool == "mine_pickup" else passable - {target}
+        clearances = {point: cost for point, (_, cost) in blockers.items()
+                      if point not in (start, target) and (known_weeds or point not in weeds)}
+        comparison = compare_route(start, stands & (walkable | {start} | clearances.keys()), walkable,
+                                   clearances, energy_budget=max(0, energy), allow_blocked_route=True)
+        route = comparison.around or comparison.shortcut
+        if route is None:
+            return None
+        if route.clears:
+            total_hits = sum(blockers[point][0].arguments.get("max_hits", 0) for point in route.clears)
+            if total_hits > hits_left or len(route.clears) >= budget:
+                return None
+        return route
+
+    def select(candidates: Sequence[PlannedAction]) -> PlannedAction | None:
+        accessible = [(action, route) for action in candidates if (route := route_for(action)) is not None]
+        if not accessible:
+            return None
+        action, route = min(accessible, key=lambda pair: (pair[1].seconds, str(pair[0].arguments)))
+        if budget <= 0:
+            raise SeasonPaused("mine_descent_action_budget" if actions_left <= 0 else "mine_descent_time_limit")
+        if action.tool not in tools:
+            raise SeasonPaused("mine_descent_reward_capability_unavailable" if action.tool == "mine_reward"
+                               else "mine_descent_tool_unavailable")
+        if action.tool == "mine_node":
+            cost = strikes.get(action.arguments["target_id"])
+            if cost is None:
+                raise SeasonPaused("mine_descent_pickaxe_unverified")
+            hits, needed = cost
+            clear_hits = sum(blockers[point][0].arguments.get("max_hits", 0) for point in route.clears)
+            if hits > 12 or hits + clear_hits > hits_left:
+                raise SeasonPaused("mine_descent_hit_budget")
+            if needed + sum(blockers[point][1].energy for point in route.clears) > energy:
+                raise SeasonPaused("mine_descent_stamina_limit")
+            action = replace(action, arguments={**action.arguments, "max_hits": hits})
+        return blockers[route.clears[0]][0] if route.clears else action
+
+    rewards = [replace(_target_action("mine_reward", row, visit), metadata={"reward_approach": row["approach"]})
+               for row in _rows(mining.get("rewards")) or () if row.get("state") == "available"
+               and row.get("kind") in {"chest", "coal_bag"} and isinstance(row.get("id"), str) and row["id"]
+               and _point(_mapping(row.get("target")), location) is not None
+               and _point(_mapping(row.get("approach")), location) is not None]
+    if action := select(rewards):
+        return action
+    worthwhile_drops = []
+    for row in drops:
+        item, quality, quantity = row.get("item_id"), _number(row.get("quality")), _number(row.get("quantity"))
+        if item not in _VALUABLE_DROPS or not _guid(row.get("id")) or quality is None or not quantity:
+            continue
+        space = _purchase_space(inventory, item, quality, 999)
+        if space is None or space < quantity:
+            if route_for(_target_action("mine_pickup", row, visit)) is not None:
+                raise SeasonPaused("mine_descent_inventory_unavailable")
+            continue
+        worthwhile_drops.append(_target_action("mine_pickup", row, visit))
+    if action := select(worthwhile_drops):
+        return action
+    valuable = [_target_action("mine_node", row, visit) for row in nodes if row.get("item_id") in _VALUABLE_NODES
+                and row.get("id") and (visit, row["id"]) not in tried]
+    if action := select(valuable):
+        return action
+    if floor == limits.finish_floor:
+        return None
+
+    ladders = [_target_action("mine_transition", row, visit, destination_level=floor + 1) for row in transitions
+               if row.get("kind") == "ladder_down" and row.get("destination_level") == floor + 1 and row.get("id")]
+    if ladders:
+        if action := select(ladders):
+            return action
+        if not can_clear_weed and any(route_for(ladder, known_weeds=True) is not None for ladder in ladders):
+            raise SeasonPaused("mine_descent_weed_clearance_unavailable")
+        raise SeasonPaused("mine_descent_ladder_route_unverified")
+    ordinary = [_target_action("mine_node", row, visit) for row in nodes if row.get("item_id") in _SEARCH_STONES
+                and row.get("id") and (visit, row["id"]) not in tried]
+    if action := select(ordinary):
+        return action
+    raise SeasonPaused("mine_descent_no_verified_route")
+
+
+def _prove_reward(before: Data, after: Data, args: Data, proof: Data) -> bool:
+    def original(frame, status):
+        matches = [row for row in _rows(frame["mining"].get("rewards")) or () if row.get("state") == status
+                   and row.get("id") == args["target_id"] and row.get("target") == args["target"]]
+        return matches[0].get("kind") if len(matches) == 1 else None
+
+    outcome = _mapping(proof.get("after"))
+    if (proof.get("status") != "succeeded" or proof.get("target") != args["target"]
+            or outcome.get("reward_state") != "consumed" or args["visit_id"] != _site(before)[1]):
+        return False
+    kind = original(before, "available")
+    if kind not in {"chest", "coal_bag"} or original(after, "consumed") != kind:
+        return False
+    rows = _rows(outcome.get("picked_up"))
+    if not rows or any(not isinstance(row.get("item_id"), str) for row in rows):
+        return False
+    items = frozenset(row["item_id"] for row in rows)
+    received = _totals(rows, items=items)
+    old, new = _stock(before, items=items), _stock(after, items=items)
+    return bool(received and not old - new and new - old == received)
+
+
+def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, set[tuple[str, str]]]:
+    site = _site(state)
+    expected = None
+    tried = set()
+    actions = hits = 0
+    receipts = {row["operation_id"]: row["evidence"].get("receipt") for row in records if row["status"] == "receipt"}
+    settled = {row["operation_id"]: row["evidence"]["after"] for row in records if row["status"] in COMPLETED_ACTION_STATUSES}
+    for intent in records:
+        if intent["status"] != "intent" or _MARKER not in intent["metadata"]:
+            continue
+        operation = intent["operation_id"]
+        proof, after = _mapping(receipts.get(operation)), settled.get(operation)
+        if intent["metadata"][_MARKER] != terms:
+            raise SeasonPaused("mine_descent_limits_changed")
+        if proof.get("reason") == "mine_survival_interrupted":
+            raise SeasonPaused("mine_survival_interrupted")
+        if after is None or not proof:
+            raise SeasonPaused("mine_descent_operation_unverified")
+        tool, args, before = (intent["evidence"][key] for key in ("tool", "arguments", "before"))
+        origin, destination = _site(before), _site(after)
+        if (not _newer(before, after) or any(proof.get(key) != args[key] for key in ("operation_id", "session_id", "control_epoch"))
+                or (origin != expected if expected is not None else origin[0] != terms["limits"]["start_floor"])):
+            raise SeasonPaused("mine_descent_evidence_mismatch")
+        if tool == "mine_transition":
+            landed = _mapping(proof.get("after"))
+            if (proof.get("status") != "succeeded" or proof.get("reason") != "mine_arrived" or proof.get("target") != args["target"]
+                    or destination[0] != origin[0] + 1 or destination[0] != args.get("destination_level")
+                    or destination != (landed.get("floor"), landed.get("visit_id")) or destination[1] == origin[1]):
+                raise SeasonPaused("mine_descent_landing_unverified")
+        elif origin != destination:
+            raise SeasonPaused("mine_descent_visit_changed")
+        elif tool in {"mine_node", "mine_pickup"}:
+            _, count = _reconcile(intent, proof, after, items=_VALUABLE_DROPS)
+            hits += count
+            if tool == "mine_node" and proof.get("status") == "succeeded":
+                tried.add((origin[1], args["target_id"]))
+        elif tool == "farm_clear":
+            if (proof.get("status") != "succeeded" or _mapping(proof.get("after")).get("cleared") is not True
+                    or tile_at(before, args["target"]).get("obstacle") != "weed"
+                    or tile_at(after, args["target"]).get("obstacle") == "weed"):
+                raise SeasonPaused("mine_descent_clearance_unverified")
+        elif tool != "mine_reward" or not _prove_reward(before, after, args, proof):
+            raise SeasonPaused("mine_descent_reward_unverified")
+        actions += 1
+        expected = destination
+    if (site != expected if expected is not None else site[0] != terms["limits"]["start_floor"]):
+        raise SeasonPaused("mine_descent_visit_changed")
+    return actions, hits, tried
+
+
+def make_mine_descent_policy(
+    call_tool: CallTool, limits: MineDescentLimits, *, tools: frozenset[str] = frozenset(_VISIT_TOOLS),
+) -> tuple[Decide, CallTool]:
+    """Supply these callbacks to one SeasonLoop, retaining its journal across restarts."""
+    if (not 1 <= limits.start_floor <= limits.finish_floor <= 120 or _clock_minutes(limits.finish_by) is None
+            or not 1 <= limits.max_actions <= 192 or limits.max_hits < 0 or limits.min_health < 1 or limits.stamina_reserve < 0):
+        raise ValueError("invalid mine descent limits")
+    terms = {"limits": asdict(limits)}
+    planned = latest = None
+    live = False
+    capabilities = {}
+
+    def propose(state: Data, records: list[Data]) -> PlannedAction | None:
+        if live:
+            survival = _mapping(state.get("mine_survival"))
+            if survival.get("enabled") is not True:
+                raise SeasonPaused("mine_survival_required")
+            if (_number(survival.get("remaining_ms")) or 0) < 26_000:
+                raise SeasonPaused("mine_survival_lease_short")
+            if (_number(survival.get("min_health")) or 0) < limits.min_health:
+                raise SeasonPaused("mine_survival_threshold_unverified")
+            if _rows(_mapping(state.get("mining")).get("rewards")) is None:
+                raise SeasonPaused("mine_descent_reward_capability_unavailable")
+        usable = frozenset(tool for tool in tools if capabilities.get(tool, "available") == "available")
+        actions, hits, tried = _ledger(state, records, terms)
+        return _choose(state, limits, usable, actions_left=limits.max_actions - actions,
+                       hits_left=limits.max_hits - hits, tried=tried)
+
+    async def decide(state, _plan, records, _read):
+        nonlocal planned
+        action = propose(state, records)
+        planned = (state, list(records), action) if action is not None else None
+        return replace(action, metadata={**action.metadata, _MARKER: terms}) if action is not None else None
+
+    async def call(tool, args):
+        nonlocal planned, latest, live, capabilities
+        if tool != "observe":
+            if planned is None:
+                raise SeasonPaused("mine_descent_action_unplanned")
+            before, records, action = planned
+            planned = None
+            if (latest is None or not _newer(before, latest) or tool != action.tool
+                    or any(args.get(key) != value for key, value in action.arguments.items())
+                    or propose(latest, records) != action):
+                raise SeasonPaused("mine_descent_preflight_changed")
+        response = await call_tool(tool, args)
+        if tool == "observe":
+            payload = response if isinstance(response, dict) else response.structuredContent
+            latest = payload.get("observation") if isinstance(payload, dict) and payload.get("ok") is True else None
+            if latest is not None:
+                live = payload.get("backend") == "live"
+                capabilities = _mapping(_mapping(payload.get("capabilities")).get("commands"))
+        return response
+
+    return decide, call
