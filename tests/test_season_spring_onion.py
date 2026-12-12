@@ -127,6 +127,7 @@ class Grove:
         assert self.busy_samples == 0
         tile = next(tile for tile in self.tiles if all(tile[k] == v for k, v in args["target"].items()))
         assert tile["crop"]["forage_crop_id"] == "1"
+        before = sum(row["quantity"] for row in self.state["inventory"]["items"] if row["item_id"] == ONION)
         tile["crop"] = None
         self.picked += 1
         if self.case != "debris":
@@ -136,8 +137,8 @@ class Grove:
         if self.case == "lost":
             raise ConnectionError("harvest changed the bag before the receipt arrived")
         self.busy_samples = 3
-        return {**receipt, "before": {"item_id": ONION, "quantity": 3 + self.picked, "mature": True},
-                "after": {"item_id": ONION, "quantity": 4 + self.picked, "mature": False,
+        return {**receipt, "before": {"item_id": ONION, "quantity": before, "mature": True},
+                "after": {"item_id": ONION, "quantity": before + 1, "mature": False,
                           "new_debris": int(self.case == "debris")}}
 
 

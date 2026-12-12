@@ -175,21 +175,31 @@ async def test_unknown_purchase_with_only_debit_stays_paused(tmp_path, fault, re
     assert len(world.lookups) == lookups
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(("natural_pickup", "wrong_water_row"), [
-    pytest.param(False, False, id="delayed-pickup"),
-    pytest.param(True, False, id="natural-pickup-before-dispatch"),
-    pytest.param(True, True, id="same-column-watering-does-not-verify"),
+@pytest.mark.parametrize(("natural_pickup", "wrong_water_row", "onion_outing"), [
+    pytest.param(False, False, None, id="delayed-pickup"),
+    pytest.param(True, False, None, id="natural-pickup-before-dispatch"),
+    pytest.param(True, True, None, id="same-column-watering-does-not-verify"),
+    pytest.param(False, False, "target", id="spring-onion-target"),
+    pytest.param(False, False, "attempt", id="spring-onion-partial-attempt"),
+    pytest.param(False, False, "required", id="spring-onion-required-shortfall"),
+    pytest.param(False, False, "late", id="spring-onion-time-budget"),
+    pytest.param(False, False, "no_time", id="spring-onion-no-time-to-depart"),
+    pytest.param(False, False, "pick_lost", id="spring-onion-lost-pick-receipt"),
+    pytest.param(False, False, "sleep_lost", id="spring-onion-lost-sleep-receipt"),
 ])
-async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natural_pickup, wrong_water_row):
+async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natural_pickup, wrong_water_row, onion_outing):
     from mcp.types import CallToolResult
 
+    from stardew_agent.contracts import TileRef
     from stardew_agent.season.contracts import SeasonPlan
     from stardew_agent.season.progress import summarize_progress
     from stardew_agent.season_m1 import decide_m1
+    from stardew_agent.season_m1_spring_onion import SpringOnionOuting, make_m1_spring_onion_decider
+    from test_season_spring_onion import StandardForest
 
     day1, day2 = "Spring 1, Year 1", "Spring 2, Year 1"
     plan = SeasonPlan.model_validate({
-        "source_text": "领取礼盒，种好并浇湿15格，制箱放置并存取，睡觉后春2浇一格。",
+        "source_text": "领取礼盒，种好并浇湿15格，采木制箱放置并存取。大葱行程另行授权，睡觉后春2浇一格。",
         "start_date": day1, "end_date": day2, "constraints": [], "unrecognized": [],
         "goals": [
             {"id": name, "priority": priority, "deadline": deadline, "prerequisites": [], "alternatives": [],
@@ -206,6 +216,13 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natura
     })
     world = World()
     state = world.state
+    forest = StandardForest(
+        {"pick_lost": "lost", "late": "late_auto"}.get(onion_outing, "auto"), TileRef("Forest", 72, 70),
+    )
+    forest.state = state
+    if onion_outing:
+        state["game_time"] = 2030 if onion_outing == "no_time" else 900
+        state["player"]["energy"] = 100
     bed = {"map_id": "FarmHouse", "x": 8, "y": 4}
     gift = {"map_id": "FarmHouse", "x": 7, "y": 4}
     gift_id = "starter_gift:7:4"
@@ -253,6 +270,8 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natura
         state["player"].update(position)
         state["exits"] = [{"available": True, "destination": bed if position["map_id"] == "Farm" else farm_entry}]
         if position["map_id"] == "Farm":
+            state["exits"].append({"available": True, "target": TileRef("Farm", 41, 65).to_dict(),
+                                   "destination": forest.entry.to_dict()})
             state["interactions"] = [] if chest_target is None else [{
                 "id": "chest:placed", "kind": "chest", "available": True, "target": chest_target,
             }]
@@ -273,7 +292,7 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natura
     def find_tile(tiles, target):
         return next(tile for tile in tiles if all(tile[key] == target[key] for key in ("map_id", "x", "y")))
 
-    async def decide(snapshot, goals, records, read):
+    async def farm(snapshot, goals, records, read):
         nonlocal natural_pickup_pending
         action = await decide_m1(snapshot, goals, records, read)
         if action and action.metadata.get("wood_drop_id") == stale_drop["id"]:
@@ -281,12 +300,24 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natura
             natural_pickup_pending = True
         return action
 
+    outing = SpringOnionOuting(
+        operation_id="spring1:onion", target_count=2 if onion_outing in {"attempt", "required"} else 1,
+        required=onion_outing not in {"attempt", "late", "no_time"},
+        return_by=2400, return_reserve_minutes=240, stamina_reserve=10,
+    ) if onion_outing else None
+    decide = make_m1_spring_onion_decider(farm, outing=outing)
+
     enter(bed)
     state["player"]["watering_can_water"] = 5
 
     async def call(tool, args):
         nonlocal claimed, chest_target, gift_animation, wood_in_flight, noticed_occupied, placement_attempts, waking
         nonlocal natural_pickup_pending
+        if state["map_id"] == "Forest" or tool == "travel_to" and args["target"] == forest.entry.to_dict():
+            response = await forest.call(tool, args)
+            if state["map_id"] == "Farm":
+                enter(state["player"])
+            return response
         if tool == "observe":
             if gift_animation:
                 gift_animation -= 1
@@ -425,6 +456,8 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natura
             farm_tiles[0]["watered"] = True
             farm_tiles.insert(0, other_row)
             state.update(game_date=day2, menu="ShippingMenu", menu_state={"id": "shipping"})
+            if onion_outing == "sleep_lost":
+                raise ConnectionError("overnight landed before the receipt")
         else:
             pytest.fail(f"unexpected MCP tool {tool}")
         return {"status": "succeeded", "operation_id": args["operation_id"]}
@@ -436,7 +469,52 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path, natura
         assert (paused["status"], paused["reason"]) == ("paused", "disconnected")
     loop = SeasonLoop(call, path, run_id="m1", mode="synthetic", decide=decide, observe_interval=0)
     result = await loop.run(plan)
+    if onion_outing in {"sleep_lost", "pick_lost"}:
+        assert result["reason"] == "disconnected"
+        loop = SeasonLoop(call, path, run_id="m1", decide=decide, observe_interval=0)
+        result = await loop.run(plan)
     rows = loop.records()
+    if onion_outing:
+        from stardew_agent.season_closeout_evidence import derive_spring_closeout_inputs
+
+        ledger = derive_spring_closeout_inputs(rows, run_id="m1", save_id="save", farmer_id="farmer")
+        expected_pick = onion_outing not in {"late", "no_time"}
+        assert ("(O)399" in ledger["retain_item_ids"]) == (expected_pick and onion_outing != "pick_lost")
+        picks = [row for row in rows if row["status"] == "intent" and row["evidence"]["tool"] == "farm_harvest"]
+        if not expected_pick:
+            assert not picks
+        else:
+            pick, = picks
+            assert all(rows.index(row) < rows.index(pick) for row in rows
+                       if row["status"] == "intent" and row["game_date"] == day1
+                       and row["evidence"]["tool"] in {"farm_plant", "farm_water", "farm_clear", "farm_craft", "chest_place", "chest_transfer"})
+        sleeps = [row for row in rows if row["status"] == "intent" and row["evidence"]["tool"] == "farm_sleep"]
+        if onion_outing in {"required", "pick_lost"}:
+            assert not sleeps and result["status"] == "paused"
+            assert result["reason"] == ("spring_onion_search_exhausted" if onion_outing == "required" else "effect_unverified")
+            assert state["map_id"] == ("Farm" if onion_outing == "required" else "Forest")
+            assert (await loop.run(plan))["reason"] == result["reason"]
+            assert len([op for op, _ in forest.writes if op == "farm_harvest"]) == 1
+            return
+        sleep, = sleeps
+        handoff, = (row for row in rows if row["status"] == "intent" and "m1_spring_onion_handoff" in row["metadata"])
+        assert rows.index(handoff) <= rows.index(sleep)
+        if onion_outing == "no_time":
+            assert not forest.writes
+        else:
+            home, = (row for row in rows if row["status"] in {"verified", "observed"}
+                     and row["game_date"] == day1 and row["evidence"].get("tool") == "travel_to"
+                     and row["evidence"]["after"]["map_id"] == "Farm"
+                     and row["metadata"].get("return_reason"))
+            assert rows.index(home) < rows.index(handoff)
+        stop_reason = {"late": "spring_onion_time_reserved", "no_time": "spring_onion_time_reserved",
+                       "attempt": "spring_onion_search_exhausted"}
+        assert handoff["metadata"]["m1_spring_onion_handoff"] == {
+            "picked": int(expected_pick), "target_count": outing.target_count,
+            "reason": stop_reason.get(onion_outing, "target_met"),
+        }
+    else:
+        assert not forest.writes
     spring2_water, = (row for row in rows if row["status"] == "intent" and row["game_date"] == day2
                       and row["evidence"]["tool"] == "farm_water")
     watered_target = spring2_water["evidence"]["arguments"]["target"]
