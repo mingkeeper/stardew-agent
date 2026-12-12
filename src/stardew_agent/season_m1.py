@@ -2,8 +2,10 @@
 
 from typing import Any
 
-from .season.contracts import SeasonPlan
-from .season_loop import Data, PlannedAction, ReadTool, SeasonPaused, day_index, quantity, ref
+from .season.contracts import M1_METRICS, SeasonPlan
+from .season_loop import (
+    COMPLETED_ACTION_STATUSES, Data, PlannedAction, ReadTool, SeasonPaused, crop_targets, day_index, quantity, ref,
+)
 
 
 SEED = "(O)472"
@@ -17,7 +19,6 @@ CRAFT = "wood_chests_crafted"
 PLACE = "wood_chests_placed"
 TRANSFER = "chest_round_trips"
 NEXT_DAY = "spring_2_reached"
-M1_METRICS = {GIFT, PLANT, WATER, CRAFT, PLACE, TRANSFER, NEXT_DAY, NEXT_WATER}
 
 
 def _distance(left: Data, right: Data) -> int:
@@ -59,6 +60,8 @@ async def decide_m1(state: Data, plan: SeasonPlan, records: list[Data],
     for goal in sorted(plan.goals, key=lambda row: (
         day_index(row.deadline) if row.deadline else end, row.priority,
     )):
+        if goal.unsupported_metrics:
+            continue
         for check in goal.success:
             metric = check.metric
             if metric in M1_METRICS and (not goal.deadline or day_index(goal.deadline) >= today):
@@ -69,7 +72,7 @@ async def decide_m1(state: Data, plan: SeasonPlan, records: list[Data],
                 goals.setdefault(metric, (goal.id, check.value))
     if not goals and today == first:
         raise SeasonPaused("no_supported_m1_goal")
-    verified = [row for row in records if row["status"] == "verified"]
+    verified = [row for row in records if row["status"] in COMPLETED_ACTION_STATUSES]
     evidence = {metric: value for row in verified for metric, value in row["evidence"].get("metrics", {}).items()}
     blocked = {(row["evidence"]["tool"], ref(row["evidence"]["target"]))
                for row in records if row["status"] == "blocked" and row["game_date"] == state["game_date"]}
@@ -85,7 +88,10 @@ async def decide_m1(state: Data, plan: SeasonPlan, records: list[Data],
         shipping = await read("farm_details", {"section": "shipping"})
         if not shipping["data"].get("settlement_ready") or not shipping.get("menu_id"):
             raise SeasonPaused("settlement_not_ready")
-        return PlannedAction(goal_id(NEXT_DAY), "farm_settle", {"day": shipping["day"], "menu_id": shipping["menu_id"]})
+        slept = any(row["game_date"] == state["game_date"] and row["evidence"].get("tool") == "farm_sleep"
+                    for row in verified)
+        return PlannedAction(goal_id(NEXT_DAY), "farm_settle", {"day": shipping["day"], "menu_id": shipping["menu_id"]},
+                             NEXT_DAY if slept else None)
 
     need_gift = first_day and (GIFT in goals or PLANT in goals or WATER in goals)
     need_chest = first_day and bool({CRAFT, PLACE, TRANSFER} & goals.keys())
@@ -116,6 +122,9 @@ async def decide_m1(state: Data, plan: SeasonPlan, records: list[Data],
     tiles = sorted((tile for tile in state["tiles"] if tile.get("in_bounds") is True and tile.get("same_frame") is True),
                    key=lambda tile: (_distance(tile, player), tile["y"], tile["x"]))
     crops = [tile for tile in tiles if _parsnip(tile)]
+    if not first_day:
+        planted_targets = {ref(target) for target in crop_targets(records, planted_only=True)}
+        crops = [tile for tile in crops if ref(tile) in planted_targets]
 
     def tile_action(metric: str, tool: str, tile: Data, **args: Any) -> PlannedAction:
         return PlannedAction(goal_id(metric), tool, {"target": ref(tile).to_dict(), **args},
@@ -125,7 +134,7 @@ async def decide_m1(state: Data, plan: SeasonPlan, records: list[Data],
         if menu and not (need_chest and menu.get("kind") == "container"):
             return _menu_action(menu, goal_id(PLACE))
         dry = next((tile for tile in crops if tile.get("watered") is False), None)
-        remaining = next_water_count is None or sum(tile.get("watered") is True for tile in crops) < next_water_count
+        remaining = next_water_count is None or evidence.get(NEXT_WATER, 0) < next_water_count
         if dry and (need_water or need_plant) and (first_day or remaining) and not menu:
             if player.get("watering_can_water") == 0:
                 source = next((tile for tile in tiles if tile.get("water_source") is True

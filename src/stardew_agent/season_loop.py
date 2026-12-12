@@ -27,6 +27,7 @@ CONTROL_REASONS = {"player_takeover", "control_expired", "stopped", "stale_contr
 BLOCKED_TILE_REASONS = {"unreachable", "out_of_bounds", "obstacle_mismatch", "tool_level_low", "occupied",
                         "not_tillable", "placement_blocked"}
 SAVING_REASONS = {"save_not_loaded", "sample_timeout", "player_unavailable"}
+COMPLETED_ACTION_STATUSES = {"observed", "verified"}
 
 
 @dataclass(frozen=True)
@@ -62,10 +63,12 @@ def tile_at(state: Data, target: Data) -> Data:
                  if tile.get("same_frame") is True and ref(tile) == ref(target)), {})
 
 
-def crop_targets(records: list[Data]) -> list[Data]:
-    verified = {row["operation_id"] for row in records if row["status"] == "verified"}
+def crop_targets(records: list[Data], *, planted_only: bool = False) -> list[Data]:
+    verified = {row["operation_id"] for row in records if row["status"] in COMPLETED_ACTION_STATUSES}
+    tools = {"farm_plant"} if planted_only else {"farm_till", "farm_plant"}
     return [row["evidence"]["arguments"]["target"] for row in records
-            if row["status"] == "intent" and row["evidence"]["tool"] in {"farm_till", "farm_plant"}
+            if row["status"] == "intent" and row["evidence"]["tool"] in tools
+            and (not planted_only or row["game_date"] == "Spring 1, Year 1")
             and row["operation_id"] in verified]
 
 
@@ -165,13 +168,23 @@ def _game_progress(state: Data) -> Data:
 
 def _metrics(intent: Data, state: Data, records: list[Data]) -> Data:
     metric = intent["evidence"].get("metric")
+    if metric in {"spring_2_reached", "spring_2_parsnip_tiles_watered"} and (
+        state["game_date"] != "Spring 2, Year 1" or state.get("menu") is not None
+    ):
+        return {}
     prior = {}
     for row in records:
         if row["status"] == "verified" and row["goal_id"] == intent["goal_id"]:
             prior.update(row["evidence"].get("metrics", {}))
             if row["game_date"] != state["game_date"]:
                 prior.pop("parsnip_tiles_watered", None)
-    if metric in {"parsnip_tiles_planted", "parsnip_tiles_watered", "spring_2_parsnip_tiles_watered"}:
+    if metric == "spring_2_parsnip_tiles_watered":
+        target = intent["evidence"]["arguments"].get("target")
+        if (intent["evidence"]["tool"] != "farm_water" or target not in crop_targets(records, planted_only=True)
+                or not _equivalent_item((tile_at(state, target).get("crop") or {}).get("crop_id"), "(O)472")):
+            return {}
+        return {**prior, metric: prior.get(metric, 0) + 1}
+    if metric in {"parsnip_tiles_planted", "parsnip_tiles_watered"}:
         return {**prior, metric: sum(
             _equivalent_item((tile.get("crop") or {}).get("crop_id"), "(O)472")
             and tile.get("same_frame") is True
@@ -201,7 +214,7 @@ def _wood_accounting(records: list[Data], state: Data) -> Data | None:
                     and row["operation_id"] == craft["operation_id"]), None)
     gathering = [row["evidence"]["before" if row["status"] == "intent" else "after"]
                  for row in records[:records.index(craft)] if row["game_date"] == craft["game_date"]
-                 and (row["status"] == "started" or row["status"] in {"intent", "verified"}
+                 and (row["status"] == "started" or row["status"] in COMPLETED_ACTION_STATUSES | {"intent"}
                       and row["evidence"].get("tool") in {"farm_clear", "move_to"})]
     gathering.append(craft["evidence"]["before"])
     return reconcile_wood(gathering, state, ref(box["target"]), receipt)["evidence"]
@@ -333,6 +346,7 @@ class SeasonLoop:
         tool = details["tool"]
         overnight = tool == "farm_sleep"
         self._guard(before, state, overnight=overnight, resume=resume)
+        same_control = (before["session_id"], before["control_epoch"]) == (state["session_id"], state["control_epoch"])
         if receipt and receipt.get("reason") in CONTROL_REASONS and not resume:
             raise SeasonPaused(receipt["reason"])
         gift = tool == "interact" and details["arguments"]["object_id"].startswith("starter_gift:")
@@ -343,12 +357,14 @@ class SeasonLoop:
                     break
                 await asyncio.sleep(self.observe_interval)
                 try:
-                    state = await self._observe()
+                    observed = await self._observe()
                 except SeasonPaused as error:
                     if str(error) in SAVING_REASONS:
                         continue
                     raise
-                self._guard(before, state, overnight=overnight, resume=resume)
+                self._guard(before, observed, overnight=overnight, resume=resume)
+                self._guard(state, observed, overnight=overnight)
+                state = observed
         target = details["arguments"].get("target")
         targets = ([target] if target else []) + crop_targets(records)
         state = await self._targeted(state, list({ref(tile): tile for tile in targets}.values()), overnight=overnight)
@@ -365,7 +381,7 @@ class SeasonLoop:
                                   or tool in {"farm_till", "farm_plant", "farm_water", "farm_sleep",
                                               "farm_craft", "chest_place", "chest_transfer", "shop_buy"})
         progressed = proved or _game_progress(before) != _game_progress(state)
-        if not proved and (requires_postcondition or (not receipted and not partial_clear)):
+        if not proved and (not same_control or requires_postcondition or (not receipted and not partial_clear)):
             if receipted and not progressed and not (overnight or gift):
                 self._append(records, state, "no_progress", intent=intent, after=state)
                 raise SeasonPaused("no_progress")
@@ -373,7 +389,8 @@ class SeasonLoop:
         wood = _wood_accounting(records, state)
         if wood is not None and wood["unaccounted_wood"] != 0:
             raise SeasonPaused("wood_accounting_unverified")
-        self._append(records, state, "verified" if progressed else "no_progress", intent=intent,
+        status = ("verified" if intent["goal_id"] is not None else "observed") if progressed else "no_progress"
+        self._append(records, state, status, intent=intent,
                      after=state, verified_by="observation" if proved else "receipt",
                      metrics=_metrics(intent, state, records) if proved else {},
                      tool=tool, wood_accounting=wood)
@@ -406,6 +423,7 @@ class SeasonLoop:
                     pending = next(row for row in reversed(records)
                                    if row["status"] == "intent" and row["operation_id"] == last["operation_id"])
                     anchor = pending["evidence"]["before"]
+                    # Future receipt lookup must validate the current context before reconciling the pending intent.
                     receipt = last["evidence"].get("receipt")
                     state = await self._finish_intent(records, pending, state, receipt, resume=resume_control)
                     verified = state

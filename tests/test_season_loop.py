@@ -114,6 +114,8 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path):
                 ("crops", day1, [("parsnip_tiles_planted", 15), ("parsnip_tiles_watered", 15)]),
                 ("storage", day1, [("wood_chests_crafted", 1), ("wood_chests_placed", 1), ("chest_round_trips", 1)]),
                 ("next_day", day2, [("spring_2_reached", True), ("spring_2_parsnip_tiles_watered", 1)]),
+                ("unknown", day2, [("unknown_metric", 1)]),
+                ("wrong_type", day2, [("spring_2_reached", 1)]),
             ], 1)
         ],
     })
@@ -219,6 +221,7 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path):
             for tile in farm_tiles:
                 if tile["crop"]:
                     tile["watered"] = False
+            farm_tiles[0]["watered"] = True
             state.update(game_date=day2, menu="ShippingMenu", menu_state={"id": "shipping"})
         else:
             pytest.fail(f"unexpected MCP tool {tool}")
@@ -242,10 +245,24 @@ async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path):
     assert any((row["evidence"].get("wood_accounting") or {}).get("unaccounted_wood") == 0 for row in rows)
     summary = summarize_progress(plan, rows, run_id="m1", save_id="save", farmer_id="farmer", game_date=day2)
     assert summary["achieved"] == 4
+    assert summary["evidence_mode"] == "synthetic"
+    assert summary["live_acceptance"] == "not_evaluated"
+    goals = {goal["id"]: goal for goal in summary["goals"]}
+    assert goals["next_day"]["evidence"]["game_date"] == day2
+    assert goals["next_day"]["evidence"]["evidence"]["metrics"]["spring_2_parsnip_tiles_watered"] == 1
+    assert goals["unknown"]["status"] == goals["wrong_type"]["status"] == "unsupported"
+    assert not any("spring_2_reached" in row["evidence"].get("metrics", {}) for row in rows
+                   if row["evidence"].get("tool") == "farm_sleep")
+    first_day = summarize_progress(plan, rows, run_id="m1", save_id="save", farmer_id="farmer", game_date=day1)
+    assert first_day["achieved"] == 3
+    next_day = next(goal for goal in first_day["goals"] if goal["id"] == "next_day")
+    assert next_day["status"] == "pending" and next_day["evidence"] is None
+    assert first_day["evidence_mode"] == "synthetic"
 
 
 @pytest.mark.anyio
-async def test_control_and_save_mismatch_pause_before_another_write(tmp_path):
+@pytest.mark.parametrize("changed_identity", ["save_key", "farmer_id"])
+async def test_control_and_save_mismatch_pause_before_another_write(tmp_path, changed_identity):
     world = World()
 
     async def decide(state, goals, records, read):
@@ -258,8 +275,43 @@ async def test_control_and_save_mismatch_pause_before_another_write(tmp_path):
     loop = SeasonLoop(world.call, tmp_path / "run.sqlite", run_id="run", decide=decide)
     assert (await loop.run(GOALS))["reason"] == "control_changed"
     assert (await loop.run(GOALS))["reason"] == "control_changed"
-    world.state["save_key"] = "other"
+    identity = world.state if changed_identity == "save_key" else world.state["player"]
+    identity[changed_identity] = "other"
     assert (await loop.run(GOALS, resume_control=True))["reason"] == "save_mismatch"
+    assert len(world.writes) == 1
+
+
+@pytest.mark.anyio
+async def test_resume_control_does_not_authorize_a_later_takeover(tmp_path):
+    world = World()
+    bed = {"map_id": "FarmHouse", "x": 1, "y": 2}
+    world.state["map_id"] = "FarmHouse"
+    world.state["player"].update(bed)
+    observes = 0
+    reconnecting = False
+
+    async def decide(state, goals, records, read):
+        return PlannedAction("sleep", "farm_sleep", {"target": bed, "day": 0})
+
+    def disconnect(tool, args):
+        world.state["control_epoch"] = 1
+        raise ConnectionError("lost while the game was saving")
+
+    async def call(tool, args):
+        nonlocal observes
+        if tool == "observe" and reconnecting:
+            observes += 1
+            if observes == 2:
+                world.state["control_epoch"] = 2
+        return await world.call(tool, args)
+
+    world.apply = disconnect
+    path = tmp_path / "run.sqlite"
+    loop = SeasonLoop(call, path, run_id="run", decide=decide, observe_interval=0)
+    assert (await loop.run(GOALS))["reason"] == "disconnected"
+    reconnecting = True
+    resumed = SeasonLoop(call, path, run_id="run", decide=decide, observe_interval=0)
+    assert (await resumed.run(GOALS, resume_control=True))["reason"] == "control_changed"
     assert len(world.writes) == 1
 
 
