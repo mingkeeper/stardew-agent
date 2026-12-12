@@ -16,7 +16,7 @@ internal static class MineWorld
     private static int? lastFloor;
     private static string? visit;
     private static ConditionalWeakTable<object, TargetIdentity> targets = new();
-    private static ConditionalWeakTable<Debris, Pickup> pickups = new();
+    private static ConditionalWeakTable<Debris, PickupBatch> pickups = new();
 
     private sealed class TargetIdentity
     {
@@ -26,7 +26,14 @@ internal static class MineWorld
     internal sealed record Transition(string Id, string Kind, Point Tile, int? Destination);
 
     internal sealed record Pickup(string ItemId, int Quality, int Quantity);
-    private sealed record PickupCheck(string ItemId, int Quality, int Expected, int Before);
+    private sealed record PickupSource(string Visit, long FarmerId, Guid DropId, string ItemId, int Quality);
+    private sealed record PickupCheck(PickupSource Source, GameLocation Location, Chunk Chunk, int Expected, int Before);
+    private sealed class PickupBatch(PickupSource source)
+    {
+        internal PickupSource Source { get; } = source;
+        internal HashSet<Chunk> Chunks { get; } = new(ReferenceEqualityComparer.Instance);
+        internal int Quantity { get; set; }
+    }
 
     private sealed record CollectionCheck(PickupCheck? Mine, WoodProvenance.Pickup? Wood, int WoodBefore);
 
@@ -40,16 +47,26 @@ internal static class MineWorld
     private static int Count(Farmer farmer, string id, int quality)
         => farmer.Items.Where(item => item?.QualifiedItemId == id && item.Quality == quality).Sum(item => item.Stack);
 
+    internal static Item? PickupItem(Debris drop)
+        => !drop.isSinking.Value && (drop.Chunks.Count == 1
+            || drop.Chunks.Count > 1 && drop.debrisType.Value == Debris.DebrisType.RESOURCE && drop.item is null)
+            ? BackpackPickup.Identify(drop) : null;
+
     private static void BeforePickup(Debris __instance, Farmer __0, Chunk? __1, out CollectionCheck? __state)
     {
         __state = null;
         if (__0 != Game1.player || __0.currentLocation is not { } location)
             return;
 
-        var mine = Floor(location) is > 0 && __instance.Chunks.Count == 1
-            && BackpackPickup.Identify(__instance) is { } item
-            ? new PickupCheck(item.QualifiedItemId, item.Quality, item.Stack, Count(__0, item.QualifiedItemId, item.Quality))
-            : null;
+        PickupCheck? mine = null;
+        if (Floor(location) is > 0 && PickupItem(__instance) is { } item
+            && location.debris.GuidOf(__instance) is var id && id != Guid.Empty
+            && (__1 ?? (__instance.Chunks.Count == 1 ? __instance.Chunks[0] : null)) is { } chunk
+            && __instance.Chunks.Contains(chunk))
+        {
+            var source = new PickupSource(Visit(location)!, __0.UniqueMultiplayerID, id, item.QualifiedItemId, item.Quality);
+            mine = new PickupCheck(source, location, chunk, item.Stack, Count(__0, item.QualifiedItemId, item.Quality));
+        }
         var wood = Context.IsMultiplayer ? null : WoodProvenance.InspectPickup(location, __instance, __1);
         if (mine is not null || wood is not null)
             __state = new CollectionCheck(mine, wood, wood is null ? 0 : Count(__0, WoodProvenance.WoodId, wood.Quality));
@@ -61,14 +78,25 @@ internal static class MineWorld
             WoodProvenance.RecordPickup(wood, __0.Name, __result,
                 Count(__0, WoodProvenance.WoodId, wood.Quality) - __state.WoodBefore);
 
-        if (__result && __state?.Mine is { } check && Count(__0, check.ItemId, check.Quality) - check.Before == check.Expected)
+        if (__result && __state?.Mine is { } check && ReferenceEquals(__0.currentLocation, check.Location)
+            && check.Source.Visit == Visit(check.Location) && check.Source.FarmerId == __0.UniqueMultiplayerID
+            && check.Location.debris.GuidOf(__instance) == check.Source.DropId
+            && check.Expected > 0 && Count(__0, check.Source.ItemId, check.Source.Quality) - check.Before == check.Expected)
         {
-            pickups.Remove(__instance);
-            pickups.Add(__instance, new Pickup(check.ItemId, check.Quality, check.Expected));
+            if (!pickups.TryGetValue(__instance, out var batch) || batch.Source != check.Source)
+            {
+                pickups.Remove(__instance);
+                pickups.Add(__instance, batch = new PickupBatch(check.Source));
+            }
+            if (batch.Chunks.Add(check.Chunk))
+                batch.Quantity += check.Expected;
         }
     }
 
-    internal static Pickup? Collected(Debris drop) => pickups.TryGetValue(drop, out var pickup) ? pickup : null;
+    internal static Pickup? Collected(Debris drop, Guid id, string visitId, long farmerId)
+        => pickups.TryGetValue(drop, out var batch) && batch.Source.DropId == id
+            && batch.Source.Visit == visitId && batch.Source.FarmerId == farmerId
+            ? new Pickup(batch.Source.ItemId, batch.Source.Quality, batch.Quantity) : null;
 
     internal static int? Floor(GameLocation location) => location switch
     {

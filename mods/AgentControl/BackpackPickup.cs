@@ -207,7 +207,7 @@ internal sealed class BackpackPickup(Farmer farmer, GameLocation location, JObje
 
     internal static Vector2 GroundPosition(Debris drop) => GroundPosition(drop.Chunks[0]);
 
-    private static Vector2 GroundPosition(Chunk chunk) => chunk.position.Value + new Vector2(32);
+    internal static Vector2 GroundPosition(Chunk chunk) => chunk.position.Value + new Vector2(32);
 
     internal static bool InPickupRange(Farmer player, Debris drop)
     {
@@ -248,7 +248,7 @@ internal sealed class BackpackPickup(Farmer farmer, GameLocation location, JObje
             .Select(drop => drop.Snapshot(location));
 
     internal static IEnumerable<DropObservation> ObserveDrops(GameLocation location, Farmer player)
-        => ObserveDrops(location, player.StandingPixel.ToVector2(), includeResourceBatches: false);
+        => ObserveDrops(location, player.StandingPixel.ToVector2(), includeResourceBatches: true);
 
     private static IEnumerable<DropObservation> ObserveDrops(GameLocation location, Vector2 origin, bool includeResourceBatches,
         bool includeWoodSource = false)
