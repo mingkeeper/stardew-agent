@@ -51,6 +51,16 @@ STARDEW_M1_LIVE=starter_crops uv run --locked pytest -m live tests/live/test_sta
 
 本次同档运行完成礼盒恢复和 15 格浇湿，在 15 木暂停。日志 309–311 的移动回执为 `arrived`，所选 GUID 在观测 510→512 从 `(70,22)` 移到 `(69,24)`，一直留在地面至观测 536。两条同源、不同 GUID 的原生事件 14 和 15 各记 1 木，对应背包 13→15。离线对账可证明附带实收，原实机日志仍保留暂停状态。制箱、放箱、存取、过夜和春 2 浇水待实机验证。
 
+### 农舍转场暂停诊断
+
+`e905acf` 的隔离重载从春 1 06:00 恢复礼盒后，农夫到达农舍 `(3,11)` 并面朝下。原版日志记录 `Warping to Farm`，观测从 195 起仍在原格且 `ready=false`。约六秒后，原操作返回 `exit_blocked`，出口 `(3,12)` 指向农场 `(64,15)`，已完成跨图段为空。失败案与此前成功案均进入原版 Warp 申请，失败案仍待确认淡变为什么未完成。
+
+在 SMAPI 本地日志中按 `Travel exit` 及原操作编号查找 Trace 行。`approach_unreachable` 表示未能接近出口，`warp_collision_rejected` 表示原版 Warp 碰撞核对未通过。比较 `before_exit` 与 `exit_invoked` 的原生状态，确认调用后是否设置 `is_warping` 与目标 `location_request`。`transition_timeout` 表示该次调用后等待期间未观测到跨图，`destination_observed` 表示桥已见目标地图。日志记录原版激活位、暂停选项、淡变标志及数值、地图、格、朝向和时钟。`game_mode`、`loader_present` 与 `request_has_location` 是各自的原版状态位，资源加载的完成仍要由转场后态确认。回执和等待期限沿用原契约。
+
+隔离副本的 `startup_preferences`、`default_options` 和主存档均记载 `pauseWhenOutOfFocus=true`。原版 `SaveGame` 在加载时用主档 `Options` 替换当前 `Game1.options`，缺失才读默认选项。发行版单人 `Game1.Update` 会在未激活且启用失焦暂停时提前返回，淡变因此可能没有机会推进。桌面窗口焦点和 SMAPI 采样序号只能作为旁证。实机判断以桥当时读取的游戏激活位和淡变状态为准。
+
+恢复时保留原 SQLite 日志。用 `uv run --locked pytest -q tests/test_season_loop.py -k pending_farmhouse_warp` 回放失败回执和丢回执两种情况。农夫仍在原门前时，两种情况都继续暂停，随后在同一会话观察到指定目标格才可认领原动作。MCP 若在收到首个回执之前遇到传输故障，可能以相同编号再次提交。同会话的桥按 owner 和操作号匹配原任务或缓存，收到运行中回执后只轮询。后续如需支持等待中的原生 Warp 恢复，建议优先按原编号只读对账。缺回执、角色只跨到中间地图或控制权变更时继续暂停，避免创建新操作替代待确认的转场。
+
 ## 导出与采证
 
 将原始材料放在工作树外。保留从创建新档到结束的连续录像、完整宿主输入与动作日志、SMAPI 加载日志、版本和整合分支 SHA。验收人员根据这些材料导出一个 UTF-8 JSON 给 [验收器](../../tests/season_m1_acceptance.py)。导出只供验收，可从现有宿主日志投影，保留日志原件。

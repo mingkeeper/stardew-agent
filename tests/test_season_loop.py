@@ -44,6 +44,61 @@ class World:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("receipt_lost", [False, True], ids=["exit-blocked", "receipt-lost"])
+async def test_pending_farmhouse_warp_is_not_reissued_on_resume(tmp_path, receipt_lost):
+    world = World()
+    house = {"map_id": "FarmHouse", "x": 4, "y": 7}
+    approach = {**house, "x": 3, "y": 11}
+    farm = {"map_id": "Farm", "x": 64, "y": 15}
+    world.state["map_id"] = house["map_id"]
+    world.state["player"].update(house)
+    world.state["special"] = {"position": {"ready": True}}
+
+    async def decide(state, goals, records, read):
+        if state["map_id"] == "FarmHouse":
+            return PlannedAction(None, "travel_to", {"target": farm})
+
+    async def call(tool, args):
+        if tool == "observe":
+            return await world.call(tool, args)
+        assert tool == "travel_to" and not world.writes
+        world.writes.append((tool, args))
+        world.state["player"].update(approach)
+        world.state["special"]["position"]["ready"] = False
+        if receipt_lost:
+            raise ConnectionError("lost after native Warp request")
+        return {
+            "operation_id": args["operation_id"], "session_id": args["session_id"],
+            "control_epoch": args["control_epoch"], "status": "failed", "reason": "exit_blocked",
+            "position": approach, "route": [], "target": farm,
+            "after": {"id": "exit:3:12", "target": {**approach, "y": 12},
+                      "destination": farm, "approach": approach, "kind": "warp", "available": True},
+        }
+
+    journal = tmp_path / "travel.sqlite"
+
+    def host():
+        return SeasonLoop(call, journal, run_id="warp-replay", decide=decide, observe_interval=0)
+
+    first = await host().run(GOALS)
+    assert first["reason"] == ("disconnected" if receipt_lost else "effect_unverified")
+    restarted = await host().run(GOALS)
+    assert restarted["reason"] == "effect_unverified"
+    assert restarted["operation_id"] == first["operation_id"]
+
+    # Hypothetical later native completion, with no additional tool call.
+    world.state["map_id"] = farm["map_id"]
+    world.state["player"].update(farm)
+    world.state["special"]["position"]["ready"] = True
+    assert (await host().run(GOALS))["status"] == "completed"
+    rows = [row for row in host().records() if row["operation_id"] == first["operation_id"]]
+    assert [row["status"] for row in rows].count("intent") == 1
+    assert [row["status"] for row in rows].count("observed") == 1
+    assert rows[-2]["evidence"]["verified_by"] == "observation"
+    assert len(world.writes) == 1
+
+
+@pytest.mark.anyio
 async def test_reconnect_reconciles_purchase_without_replay(tmp_path):
     world = World()
     world.state["menu_state"] = {"id": "shop", "shop": {
