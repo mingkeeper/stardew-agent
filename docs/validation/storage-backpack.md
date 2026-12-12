@@ -38,3 +38,18 @@ LAN 场景分别运行房主的 `storage_fixture peer_take`、帮手的 `storage
 `storage_fixture save_reload` 通过游戏保存并重载专用存档。用 `storage_fixture blocked` 验证制作后落点被占，设置 `STARDEW_STORAGE_FIXTURE_REQUEST` 供测试清除阻挡。钓鱼和接管沿用 P8 文件请求夹具。[P8 夹具说明](p8-fishing.md)
 
 地面换物覆盖能由原版掉落集合唯一指认的单实体。Windows 实机与分屏副画面仍待验证。
+
+## 批量资源掉落观测
+
+`observe.pickups` 对可识别的原版资源掉落按实体 GUID 返回一条记录。批量掉落有 `chunk_count > 1`，`quantity` 是该实体的剩余碎块数，`target` 指向离农夫最近的碎块。至少一个碎块在 16 格内时才观察到该实体。同一实体跨帧保持相同 `id`，统计曾见掉落时按 ID 的最大数量合并。单块物品堆的 `quantity` 仍是原堆叠数量。
+
+批量掉落使用 `move_to` 走到其目标附近，让原版游戏拾取，再以同一会话内的背包净增确认入包。自动换物、联机认领与 `mine_pickup` 仍要求单块。地面掉落缩减或消失无法单独证明入包。
+
+用与游戏程序集架构一致的 .NET 6 运行时可执行无界面专项。它构造原版 `Debris` 和 `Chunk` 实例，不加载存档或启动游戏窗口。
+
+```sh
+dotnet build mods/AgentControl/AgentControl.csproj -c Release -p:GamePath="$STARDEW_GAME_DIR" -p:EnableModDeploy=false -p:EnableModZip=false
+dotnet build tests/bridge/GroundDrops/GroundDrops.csproj -c Release -p:GamePath="$STARDEW_GAME_DIR"
+dotnet tests/bridge/GroundDrops/bin/Release/net6.0/GroundDrops.dll "$STARDEW_GAME_DIR" mods/AgentControl/bin/Release/net6.0/AgentControl.dll
+uv run --locked pytest tests/test_host_economy.py -k wood
+```

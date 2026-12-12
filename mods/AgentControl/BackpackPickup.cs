@@ -205,7 +205,10 @@ internal sealed class BackpackPickup(Farmer farmer, GameLocation location, JObje
         return waiting;
     }
 
-    internal static Vector2 GroundPosition(Debris drop) => new(drop.Chunks[0].position.X + 32, drop.Chunks[0].position.Y + 32);
+    internal static Vector2 GroundPosition(Debris drop) => GroundPosition(drop.Chunks[0]);
+
+    private static Vector2 GroundPosition(Chunk chunk) => chunk.position.Value + new Vector2(32);
+
     internal static bool InPickupRange(Farmer player, Debris drop)
     {
         Vector2 offset = player.StandingPixel.ToVector2() - GroundPosition(drop);
@@ -228,28 +231,50 @@ internal sealed class BackpackPickup(Farmer farmer, GameLocation location, JObje
         return Ordinary(result) ? result : null;
     }
 
-    internal sealed record DropObservation(Guid DropId, Point Tile, string ItemId, int Quality, int Quantity)
+    internal sealed record DropObservation(Guid DropId, Point Tile, string ItemId, int Quality, int Quantity, int ChunkCount)
     {
         internal object Snapshot(GameLocation location) => new
         {
             id = DropId.ToString("N"), target = Navigation.Reference(location.NameOrUniqueName, Tile),
             mine_level = (location as MineShaft)?.mineLevel, item_id = ItemId, quality = Quality, quantity = Quantity,
+            chunk_count = ChunkCount,
         };
     }
 
-    internal static IEnumerable<object> Observe(GameLocation location, Farmer player)
-        => ObserveDrops(location, player).Select(drop => drop.Snapshot(location));
+    internal static IEnumerable<object> Observe(GameLocation location, Point origin)
+        => ObserveDrops(location, origin.ToVector2(), includeResourceBatches: true).Select(drop => drop.Snapshot(location));
 
     internal static IEnumerable<DropObservation> ObserveDrops(GameLocation location, Farmer player)
+        => ObserveDrops(location, player.StandingPixel.ToVector2(), includeResourceBatches: false);
+
+    private static IEnumerable<DropObservation> ObserveDrops(GameLocation location, Vector2 origin, bool includeResourceBatches)
     {
         foreach (var drop in location.debris)
         {
-            if (drop.Chunks.Count != 1
-                || Vector2.DistanceSquared(player.StandingPixel.ToVector2(), GroundPosition(drop)) > 16 * 16 * 64 * 64
-                || Identify(drop) is not { } item)
+            int chunks = drop.Chunks.Count;
+            // Native resource debris represents one item per chunk only when it has no separate item stack.
+            if (chunks == 0 || chunks > 1 && (!includeResourceBatches || drop.debrisType.Value != Debris.DebrisType.RESOURCE
+                                                || drop.item is not null))
                 continue;
-            var tile = (GroundPosition(drop) / 64).ToPoint();
-            yield return new DropObservation(location.debris.GuidOf(drop), tile, item.QualifiedItemId, item.Quality, item.Stack);
+
+            var position = Vector2.Zero;
+            float distance = float.PositiveInfinity;
+            foreach (var chunk in drop.Chunks)
+            {
+                var candidate = GroundPosition(chunk);
+                float candidateDistance = Vector2.DistanceSquared(origin, candidate);
+                if (candidateDistance < distance)
+                {
+                    position = candidate;
+                    distance = candidateDistance;
+                }
+            }
+            if (distance > 16 * 16 * 64 * 64 || Identify(drop) is not { } item)
+                continue;
+
+            var tile = (position / 64).ToPoint();
+            yield return new DropObservation(location.debris.GuidOf(drop), tile, item.QualifiedItemId, item.Quality,
+                chunks == 1 ? item.Stack : chunks, chunks);
         }
     }
 }
