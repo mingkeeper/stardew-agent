@@ -1,5 +1,8 @@
 import asyncio
 
+import pytest
+from jsonschema import ValidationError, validate
+
 from stardew_agent.backends.agentcontrol import _build_observation
 from stardew_agent.mcp_server import MINING_TOOLS
 from stardew_agent.skills.farming import run_action
@@ -45,3 +48,34 @@ def test_mine_retry_keeps_visit_target_and_explicit_hit_limit():
     (submitted, first_poll), (retried, second_poll) = bridge.requests
     assert submitted == retried and (first_poll, second_poll) == (False, True)
     assert submitted.to_dict()["action_args"] == {"visit_id": "old-floor", "target_id": "stone", "max_hits": 3}
+
+
+@pytest.mark.parametrize("destination, valid", [(0, True), (0.0, True), (0.5, False), (False, False)])
+def test_mine_exit_sends_an_integer_destination_to_agentcontrol(destination, valid):
+    class Bridge:
+        def action(self, request, *, poll=False):
+            level = request.to_dict()["action_args"]["destination_level"]
+            # AgentControl's ReadInt requires a JSON integer token.
+            if type(level) is not int:
+                return {"status": "failed", "reason": "invalid_destination_level"}
+            assert level == 0
+            return {"status": "succeeded", "reason": "mine_arrived", "after": {"floor": level}}
+
+    arguments = {
+        "session_id": "save", "control_epoch": 2, "operation_id": "exit-mine", "visit_id": "floor-2",
+        "target_id": "exit-ladder", "destination_level": destination,
+        "target": {"map_id": "UndergroundMine2", "x": 10, "y": 6},
+    }
+    schema = next(tool.inputSchema for tool in MINING_TOOLS if tool.name == "mine_transition")
+    if valid:
+        validate(arguments, schema)
+    else:
+        with pytest.raises(ValidationError):
+            validate(arguments, schema)
+    result = asyncio.run(run_action(Bridge(), "mine_transition", arguments))
+    if valid:
+        assert result["reason"] == "mine_arrived"
+        assert result["after"]["floor"] == 0
+    else:
+        assert result["reason"] == "invalid_destination_level"
+    assert arguments["destination_level"] is destination
