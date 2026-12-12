@@ -6,6 +6,7 @@ import pytest
 
 from stardew_agent.contracts import InventoryItem, TileRef
 from stardew_agent.season_loop import SeasonLoop, SeasonPaused
+from stardew_agent.season_m1_shopping import make_m1_shopping_decider
 from stardew_agent.season_purchase import decide_spring_shopping
 
 
@@ -24,8 +25,9 @@ def anyio_backend():
 
 
 class ShopWorld:
-    def __init__(self, *, opened=True):
+    def __init__(self, *, opened=True, stock=20):
         self.opened = opened
+        self.stock = stock
         self.actions = []
         self.state = {
             "save_key": "save", "session_id": "session", "control_epoch": 0, "seq": 0,
@@ -62,7 +64,7 @@ class ShopWorld:
             self.state.update(menu="ShopMenu", menu_state={
                 "id": "live-menu", "kind": "shop", "closable": True, "object_id": "counter:8:17",
                 "shop": {"currency": 0, "balance": self.state["wallet"], "entries": [
-                    {"id": "live-offer", "item_id": POTATO, "price": 60, "quality": 0, "stock": 20,
+                    {"id": "live-offer", "item_id": POTATO, "price": 60, "quality": 0, "stock": self.stock,
                      "available": True, "supported": True},
                 ]},
             })
@@ -70,9 +72,15 @@ class ShopWorld:
             assert args["menu_id"] == "live-menu" and args["offer_id"] == "live-offer"
             assert args["expected_unit_price"] == 60
             quantity = args["quantity"]
+            assert quantity <= self.stock
+            self.stock -= quantity
             self.state["wallet"] -= 60 * quantity
-            self.state["menu_state"]["shop"]["balance"] = self.state["wallet"]
-            self.state["inventory"]["items"] = [InventoryItem(POTATO, "Potato Seeds", quantity, 0, 0, 999).to_dict()]
+            shop = self.state["menu_state"]["shop"]
+            shop["balance"] = self.state["wallet"]
+            shop["entries"][0]["stock"] = self.stock
+            items = self.state["inventory"]["items"]
+            current = items[0]["quantity"] if items else 0
+            items[:] = [InventoryItem(POTATO, "Potato Seeds", current + quantity, 0, 0, 999).to_dict()]
         else:
             assert name == "menu_close" and args["menu_id"] == "live-menu"
             self.state.update(menu=None, menu_state=None)
@@ -86,20 +94,45 @@ def loop(world, path, targets, *, budget):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(("target", "budget", "bought"), [(2, 250, 2), (3, 70, 1), (3, 500, 2)])
-async def test_shop_uses_observed_gate_counter_quote_budget_and_exit(tmp_path, target, budget, bought):
-    world = ShopWorld()
+@pytest.mark.parametrize(("target", "budget", "stock", "bought"), [
+    (2, 250, 20, 2), (3, 70, 20, 1), (3, 500, 20, 2), (3, 500, 1, 1), (2, 30, 20, 0), (2, 500, 0, 0),
+], ids=["met", "partial-budget", "partial-reserve", "partial-stock", "zero-budget", "zero-stock"])
+async def test_shop_uses_observed_gate_counter_quote_budget_and_exit(tmp_path, target, budget, stock, bought):
+    world = ShopWorld(stock=stock)
+    path = tmp_path / "run.sqlite"
+    plan = {**GOALS, "goals": [{
+        "id": "buy", "deadline": "Spring 2, Year 1", "priority": 1, "prerequisites": [], "alternatives": [],
+        "success": [{"metric": "potato_seeds_in_backpack", "operator": "gte", "value": target}],
+    }], "shopping": {"targets": {POTATO: target}, "budget": budget, "reserve_gold": 350, "goal_id": "buy"}}
+    run = SeasonLoop(world.call, path, run_id="test", decide=make_m1_shopping_decider("test"))
 
-    result = await loop(world, tmp_path / "run.sqlite", {POTATO: target}, budget=budget).run(GOALS)
+    result = await run.run(plan)
 
-    assert result["status"] == "completed"
-    assert [name for name, _ in world.actions] == ["travel_to", "interact", "shop_buy", "menu_close", "travel_to"]
-    assert world.actions[2][1]["quantity"] == bought
+    expected_status = "completed" if target == bought else "paused"
+    assert result["status"] == expected_status
+    assert [name for name, _ in world.actions] == [
+        "travel_to", "interact", *(["shop_buy"] if bought else []), "menu_close", "travel_to",
+    ]
+    assert sum(args["quantity"] for name, args in world.actions if name == "shop_buy") == bought
     assert world.state["wallet"] == 500 - 60 * bought
     assert world.state["map_id"] == "Town"
+    assert sum(item["quantity"] for item in world.state["inventory"]["items"]) == bought
+    close = next(row for row in run.records() if row["status"] == "intent" and row["evidence"]["tool"] == "menu_close")
+    assert close["metadata"]["purchase_remaining"] == {POTATO: target - bought}
     if target == bought:
         assert decide_spring_shopping(world.observe()["observation"], [], {POTATO: target},
                                       budget=budget, operation_id="new-round") is None
+    else:
+        assert result["reason"] == "purchase_targets_unmet"
+        assert all(row["status"] != "completed" for row in run.records())
+    actions = list(world.actions)
+    resumed = SeasonLoop(world.call, path, run_id="test", decide=make_m1_shopping_decider("test"))
+    assert (await resumed.run(plan))["status"] == expected_status
+    assert world.actions == actions
+    if target != bought:
+        world.state["inventory"]["items"] = [InventoryItem(POTATO, "Potato Seeds", target, 0, 0, 999).to_dict()]
+        assert (await resumed.run(plan))["status"] == "completed"
+        assert world.actions == actions
 
 
 @pytest.mark.anyio

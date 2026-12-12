@@ -129,7 +129,7 @@ def decide_spring_shopping(
     """在春 2 调度中提出一笔前往皮埃尔杂货店、采购或离店的动作。
 
     targets 是显式背包目标。调度方选择采购时段、截止日和轮次编号；关店时可在新观察后重排。
-    一轮购买结束后关闭商店菜单，离店到镇上，交回调度。
+    一轮购买结束后关闭商店菜单，离店后按背包数量确认目标。仍有缺额时暂停。
     """
     if not targets:
         return None
@@ -138,14 +138,18 @@ def decide_spring_shopping(
         return None
 
     _, stock = _checkpoint(state)
-    met = all(sum(count for (item, _), count in stock.items() if item == seed) >= target
-              for seed, target in targets.items())
+    remaining = {seed: max(0, target - sum(count for (item, _), count in stock.items() if item == seed))
+                 for seed, target in targets.items()}
+    met = not any(remaining.values())
     departing = any(row["status"] in COMPLETED_ACTION_STATUSES and row.get("game_date") == state.get("game_date")
                     and row["evidence"].get("tool") == "menu_close"
                     and _mapping(row.get("metadata")).get("purchase_departure") == operation_id for row in records)
     location = state.get("map_id")
-    if location != "SeedShop" and (met or departing):
-        return None
+    if location != "SeedShop":
+        if met:
+            return None
+        if departing:
+            raise SeasonPaused("purchase_targets_unmet")
 
     menu = _mapping(state.get("menu_state"))
     if location == "SeedShop":
@@ -161,7 +165,7 @@ def decide_spring_shopping(
             if menu.get("closable") is not True or not menu.get("id"):
                 raise SeasonPaused("purchase_shop_menu_not_ready")
             return PlannedAction(None, "menu_close", {"menu_id": menu["id"]},
-                                 metadata={"purchase_departure": operation_id})
+                                 metadata={"purchase_departure": operation_id, "purchase_remaining": remaining})
         if state.get("menu") is not None:
             raise SeasonPaused("purchase_shop_menu_not_ready")
         if met or departing:
