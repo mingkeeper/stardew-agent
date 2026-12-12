@@ -13,6 +13,10 @@ MOUNTAIN_FISH_METRIC = "mountain_lake_fish_caught"
 SPRING_5 = "Spring 5, Year 1"
 PURCHASED_CROPS_METRIC = "purchased_spring_crops_planted_and_watered"
 SPRING_5_HARVEST_METRIC = "spring_5_original_parsnips_harvested"
+MINE_METRIC = "mine_first_floor_entered"
+MINE_COPPER_METRIC = "mine_copper_ore_collected"
+MINE_COAL_METRIC = "mine_coal_collected"
+MINE_MATERIAL_METRICS = {MINE_COPPER_METRIC, MINE_COAL_METRIC}
 
 _SEASONS = ("Spring", "Summer", "Fall", "Winter")
 _DATE = re.compile(r"(Spring|Summer|Fall|Winter) ([1-9][0-9]?), Year ([1-9][0-9]*)")
@@ -106,6 +110,25 @@ class MountainFishing(BaseModel):
     ship_surplus: bool
 
 
+class MiningOuting(BaseModel):
+    """One explicitly bounded collection outing on the first mine floor."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    entry_goal_id: Identifier
+    materials_goal_id: Identifier
+    max_hits: Annotated[int, Field(ge=0)]
+    return_by: Annotated[int, Field(ge=640, le=2600)]
+    stamina_reserve: Annotated[int, Field(ge=0)]
+
+    @field_validator("return_by")
+    @classmethod
+    def validate_clock(cls, value: int) -> int:
+        if value % 100 >= 60:
+            raise ValueError("返厅时刻须使用有效的游戏 HHMM")
+        return value
+
+
 class SpringShopping(BaseModel):
     """一轮春种采购的背包目标与消费上限。"""
 
@@ -136,6 +159,14 @@ class InferredSeasonPlan(BaseModel):
     unrecognized: list[Nonempty]
     shopping: SpringShopping | None = None
     fishing: MountainFishing | None = None
+    mining: MiningOuting | None = None
+
+    @property
+    def mining_targets(self) -> dict[str, int]:
+        if self.mining is None:
+            return {}
+        return {check.metric: check.value for goal in self.goals if goal.id == self.mining.materials_goal_id
+                for check in goal.success if type(check.value) is int}
 
     @property
     def shopping_deadline(self) -> str | None:
@@ -154,6 +185,8 @@ class InferredSeasonPlan(BaseModel):
             document.pop("shopping", None)  # 旧 SQLite 日志按完整计划比对。
         if self.fishing is None:
             document.pop("fishing", None)
+        if self.mining is None:
+            document.pop("mining", None)
         return document
 
     @model_validator(mode="after")
@@ -185,6 +218,17 @@ class InferredSeasonPlan(BaseModel):
             if (not (1, 0, 2) <= day <= (1, 0, 5) or start and day < start or end and day > end
                     or goal.deadline and day > date_order(goal.deadline)):
                 raise ValueError("山湖行程须在第一年春二至春五，且符合计划范围及目标期限")
+        if self.mining is not None:
+            entry = [goal for goal in self.goals if any(check.metric == MINE_METRIC for check in goal.success)]
+            goal = next((goal for goal in self.goals if goal.id == self.mining.materials_goal_id), None)
+            targets = self.mining_targets
+            if (len(entry) != 1 or entry[0].id != self.mining.entry_goal_id
+                    or any(check.metric != MINE_METRIC or check.operator != "eq" or check.value is not True
+                           for check in entry[0].success)
+                    or goal is None or goal.id == entry[0].id or goal.deadline is None
+                    or len(targets) != len(goal.success) or targets.keys() - MINE_MATERIAL_METRICS
+                    or any(check.operator != "gte" or check.value <= 0 for check in goal.success)):
+                raise ValueError("矿井行程须引用独立首层目标及具有期限的正数铜煤实收下限目标")
         return self
 
 

@@ -9,13 +9,14 @@ from mcp import StdioServerParameters
 
 from stardew_agent import season_community_center_defer
 from stardew_agent.season import cli
-from stardew_agent.season.contracts import SPRING_5_HARVEST_METRIC
+from stardew_agent.season.contracts import MINE_COAL_METRIC, MINE_COPPER_METRIC, SPRING_5_HARVEST_METRIC, SeasonPlan
 from stardew_agent.season.mine_progress import MINE_METRIC
 from stardew_agent.season_community_center_flow import INTRO_METRIC, SCROLL_METRIC
 from stardew_agent.season_community_wizard_flow import WIZARD_METRIC
 from stardew_agent.season_loop import SeasonLoop
 
 from test_season_community_center_flow import goal, plan_for
+from test_season_mine_shortcut import BLOCKER
 
 DAY1 = "Spring 1, Year 1"
 DAY5 = "Spring 5, Year 1"
@@ -125,3 +126,127 @@ def test_first_mine_cli(tmp_path, monkeypatch, capsys, case, date, final_reason)
         observation = completion["evidence"]["after"]
         observation["player"]["farmer_id"] = "another-farmer"
         assert next(row for row in query()["goals"] if row["id"] == "mine")["status"] != "achieved"
+
+
+@pytest.mark.parametrize(("case", "target", "reason"), [
+    ("mine_materials_sunny", 2, None),
+    ("mine_materials_shortfall", 3, "mine_materials_no_source"),
+    ("mine_materials_missing_receipt", 2, "effect_unverified"),
+])
+def test_mine_materials_cli(tmp_path, monkeypatch, capsys, case, target, reason):
+    entry = goal("mine", MINE_METRIC, DAY5)
+    materials = goal("materials", MINE_COPPER_METRIC, DAY5)
+    materials["success"] = [{"metric": MINE_COPPER_METRIC, "operator": "gte", "value": target}]
+    goals = [entry, materials]
+    if case.endswith("sunny"):
+        materials["success"].append({"metric": MINE_COAL_METRIC, "operator": "gte", "value": 1})
+        goals.extend([goal("intro", INTRO_METRIC, DAY5), goal("scroll", SCROLL_METRIC, DAY5),
+                      goal("wizard", WIZARD_METRIC, DAY6)])
+    plan = SeasonPlan.model_validate({**plan_for(*goals).model_dump(), "mining": {
+        "entry_goal_id": "mine", "materials_goal_id": "materials",
+        "max_hits": 4, "return_by": 1800, "stamina_reserve": 10,
+    }})
+    source = tmp_path / "plan.json"
+    source.write_text(plan.model_dump_json(), encoding="utf-8")
+    journal = tmp_path / "journal.sqlite"
+    world = tmp_path / "world.json"
+    fixture = Path(__file__).parent / "fixtures" / "season_story_permits_stdio.py"
+    monkeypatch.setattr(cli, "_mcp_parameters", lambda backend, owner: StdioServerParameters(
+        command=sys.executable, args=[str(fixture), str(world), case],
+    ))
+
+    args = ["run", "--backend", "fake", "--run-id", "materials", "--journal", str(journal)]
+    command = [*args, str(source)]
+    interruptions = 0
+    for _ in range(4):
+        code = cli.main(command)
+        report = json.loads(capsys.readouterr().out)
+        if report["execution"].get("reason") != "disconnected":
+            break
+        interruptions += 1
+        command = args
+    assert interruptions == (2 if case.endswith("missing_receipt") else 1), report["execution"]
+    assert code == (3 if reason else 0), report["execution"]
+    assert report["execution"].get("reason") == reason
+    date = DAY5 if reason else DAY6
+    assert report["execution"]["game_date"] == date
+    progress = report["progress"]
+    assert {row["id"]: row["status"] for row in progress["goals"]} == (
+        {"mine": "achieved", "materials": "pending"} if reason
+        else {key: "achieved" for key in ("mine", "materials", "intro", "scroll", "wizard")}
+    )
+    counts = progress["mining"]
+    if case.endswith("missing_receipt"):
+        assert counts["collected"]["(O)378"] == 0
+        assert not counts["returned_to_lobby"]
+    else:
+        assert counts["collected"]["(O)378"] == 2 and counts["missing"]["(O)378"] == target - 2
+        assert counts["returned_to_lobby"]
+        assert counts["hits_confirmed"] == (3 if reason else 4)
+        if not reason:
+            assert counts["collected"]["(O)382"] == 1
+    rows = SeasonLoop(None, journal, run_id="materials").records()
+    intents = [row for row in rows if row["status"] == "intent"]
+    clears = [row for row in intents if row["metadata"].get("mine_shortcut")]
+    assert [row["evidence"]["arguments"]["target_id"] for row in clears] == [BLOCKER]
+    writes = json.loads(world.read_text())["writes"]
+    tools = [row[0] for row in writes]
+    assert tools.count("mine_transition") == (1 if case.endswith("missing_receipt") else 2)
+    assert tools.count("mine_pickup") == 1
+    if not reason:
+        assert max(i for i, tool in enumerate(tools) if tool == "mine_transition") < tools.index("farm_sleep")
+        opening = next(row for row in intents if row["goal_id"] == "intro" and row["evidence"]["tool"] == "event_choose")
+        assert intents.index(opening) < next(i for i, row in enumerate(intents) if row["goal_id"] == "mine")
+        assert opening["evidence"]["before"]["game_time"] <= 1300
+    else:
+        assert "farm_sleep" not in tools
+    assert sum(row["status"] == "completed" for row in rows) == int(reason is None)
+    assert cli.main(args) == code
+    assert json.loads(capsys.readouterr().out) == report
+    assert json.loads(world.read_text())["writes"] == writes
+
+    export = tmp_path / "progress.jsonl"
+
+    def query(records):
+        export.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+        assert cli.main(["progress", str(source), "--records", str(export), "--run-id", "materials",
+                         "--save-id", "permits-save", "--farmer-id", "permits-farmer", "--game-date", date]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    assert query(rows) == progress
+    if not reason:
+        pickup = next(row for row in intents if row["evidence"]["tool"] == "mine_pickup")
+        incomplete = query([row for row in rows if (row["status"], row["operation_id"]) != ("receipt", pickup["operation_id"])])
+        statuses = {row["id"]: row["status"] for row in incomplete["goals"]}
+        assert statuses["mine"] == "achieved" and statuses["materials"] == "overdue"
+        assert incomplete["mining"]["collected"]["(O)378"] == 0
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_mine_materials_plan_preserves_unstated_quantity(tmp_path, monkeypatch, capsys, explicit):
+    raw = ("春五首次下矿首层实收至少两个铜矿石，至多敲四次，十八点前返回大厅，至少保留十点体力。"
+           if explicit else "春五到矿井首层；有条件时收铜和煤。")
+    source = tmp_path / "guide.txt"
+    source.write_text(raw, encoding="utf-8")
+    material = goal("materials", MINE_COPPER_METRIC if explicit else "unsupported_mine_copper_and_coal", DAY5)
+    if explicit:
+        material["success"][0].update(operator="gte", value=2)
+    inferred = plan_for(goal("mine", MINE_METRIC, DAY5), material).model_dump(exclude={"source_text"})
+    inferred["unrecognized"] = [] if explicit else ["有条件时收铜和煤：数量和作业界限未定"]
+    inferred["mining"] = ({"entry_goal_id": "mine", "materials_goal_id": "materials", "max_hits": 4,
+                           "return_by": 1800, "stamina_reserve": 10} if explicit else None)
+
+    def fake_model(command, **kwargs):
+        schema = json.loads(Path(command[command.index("--output-schema") + 1]).read_text())
+        assert "mining" in schema["required"]
+        assert schema["$defs"]["MiningOuting"]["additionalProperties"] is False
+        assert MINE_COPPER_METRIC in kwargs["input"]
+        Path(command[command.index("-o") + 1]).write_text(json.dumps(inferred), encoding="utf-8")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_model)
+    assert cli.main(["plan", str(source)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["source_text"] == raw and result["unrecognized"] == inferred["unrecognized"]
+    assert result.get("mining") == inferred["mining"]
+    plan = SeasonPlan.model_validate(result)
+    assert plan.mining_targets == ({MINE_COPPER_METRIC: 2} if explicit else {})
