@@ -8,6 +8,7 @@ import pytest
 from stardew_agent import season_community_center
 from stardew_agent.season.contracts import SPRING_5_HARVEST_METRIC, SeasonPlan
 from stardew_agent.season.harvest_progress import spring5_harvest_evidence
+from stardew_agent.season_community_center_defer import make_community_center_defer_decider
 from stardew_agent.season_community_center_flow import INTRO_METRIC, SCROLL_METRIC, make_community_center_decider
 from stardew_agent.season_loop import SeasonLoop
 from stardew_agent.season_m1_willy import make_m1_willy_shopping_decider
@@ -22,6 +23,9 @@ pytestmark = pytest.mark.anyio
 FARM = {"map_id": "Farm", "x": 3, "y": 2}
 FARM_EXIT = {"target": {**FARM, "x": 80}, "destination": BUS, "available": True}
 CROP = {"crop_id": "(O)472", "fully_grown": True, "dead": False}
+HOUSE = {"map_id": "FarmHouse", "x": 4, "y": 6}
+BED = {**HOUSE, "x": 9}
+DAY6 = "Spring 6, Year 1"
 
 
 def goal(goal_id, metric, deadline=DAY):
@@ -38,31 +42,48 @@ def anyio_backend():
     return "asyncio"
 
 
-@pytest.mark.parametrize("scenario", ["normal", "rain", "early", "late_page", "resume_scroll", "intro_only"])
+@pytest.mark.parametrize("scenario", [
+    "normal", "rain", "early", "late", "late_page", "resume_scroll", "intro_only",
+    "overnight_rain", "overnight_late", "overnight_early", "overnight_unapproved",
+    "overnight_deadline", "overnight_sleep_lost", "overnight_entry_lost", "overnight_wrong_date",
+])
 async def test_harvest_and_story_share_one_durable_run(tmp_path, monkeypatch, scenario):
     monkeypatch.setattr(season_community_center, "_PAGE_POLL_SECONDS", 0.005)
     monkeypatch.setattr(season_community_center, "_PAGE_WAIT_SECONDS", 0.08 if scenario == "late_page" else 0.5)
-    story_goals = [goal("intro", INTRO_METRIC)]
+    overnight = scenario.startswith("overnight_")
+    deadline = DAY6 if overnight and scenario != "overnight_deadline" else DAY
+    story_goals = [goal("intro", INTRO_METRIC, deadline)]
     if scenario != "intro_only":
-        story_goals.append(goal("scroll", SCROLL_METRIC))
+        story_goals.append(goal("scroll", SCROLL_METRIC, deadline))
+    if scenario == "overnight_unapproved":
+        story_goals.append(goal("pending_fishing", "fish_caught"))
     plan = plan_for(goal("harvest", SPRING_5_HARVEST_METRIC), *story_goals)
     state = World().state
-    state.update(initial_state(), map_id="Farm", exits=[FARM_EXIT],
-                 game_time=750 if scenario == "early" else 900,
+    home_exit = {"target": {**FARM, "x": 6}, "destination": HOUSE, "available": True}
+    state.update(initial_state(), map_id="Farm", exits=[FARM_EXIT, home_exit],
+                 game_time={"early": 750, "overnight_early": 750, "late": 1310, "overnight_late": 1310}.get(scenario, 900),
                  tiles=[{**FARM, "crop": CROP, "same_frame": True, "in_bounds": True}])
     state["player"].update(FARM)
     progress = state["social"]["progression"]
-    progress.update(community_center_town_raining=scenario == "rain", community_center_scroll_seen=False,
-                    community_center_wizard_letter="none")
+    progress.update(
+        community_center_town_raining=scenario in {
+            "rain", "overnight_rain", "overnight_unapproved", "overnight_deadline",
+            "overnight_sleep_lost", "overnight_entry_lost", "overnight_wrong_date",
+        },
+        community_center_scroll_seen=False, community_center_wizard_letter="none",
+    )
     page = 0
     writes = []
     waiting_on_page = False
     delayed_reads = 0
     scroll_receipt = False
     resumed = False
+    entry_lost = False
+    permissions = []
+    weather_samples = []
 
     async def call(tool, arguments):
-        nonlocal page, delayed_reads, scroll_receipt
+        nonlocal page, delayed_reads, scroll_receipt, entry_lost
         if tool == "observe":
             if scroll_receipt and not resumed and scenario == "resume_scroll":
                 return {"ok": False, "reason": "sample_timeout"}
@@ -70,10 +91,18 @@ async def test_harvest_and_story_share_one_durable_run(tmp_path, monkeypatch, sc
                 delayed_reads += 1
                 await asyncio.sleep(0.1)
             state["seq"] += 1
+            weather_samples.append((state["game_date"], progress["community_center_town_raining"]))
             if waiting_on_page and page == 1:
                 state["social"]["event_state"].update(page_id="intro:1", options=[{"id": "continue", "available": True}])
                 state.update(menu="DialogueBox", menu_state={"id": "intro:1", "kind": "dialogue"})
             return {"ok": True, "observation": deepcopy(state)}
+
+        if tool == "farm_details":
+            assert arguments == {"section": "shipping"} and state["map_id"] == "FarmHouse"
+            shipping = state["menu"] == "ShippingMenu"
+            return {"ok": True, "section": "shipping", "day": 4 if state["game_date"] == DAY else 5,
+                    "map_id": "FarmHouse", "menu_id": "shipping" if shipping else None,
+                    "data": {"bed": BED, "pending_settlement": shipping, "settlement_ready": shipping}}
 
         writes.append((tool, deepcopy(arguments)))
         event = state["social"]["event_state"]
@@ -87,16 +116,35 @@ async def test_harvest_and_story_share_one_durable_run(tmp_path, monkeypatch, sc
             target = arguments["target"]
             state["player"].update(target)
             state.update(map_id=target["map_id"], tiles=[], exits=[])
-            if target == BUS:
+            if target == HOUSE:
+                state["exits"] = [{"target": HOUSE, "destination": FARM, "available": True}]
+            elif target == FARM:
+                state["exits"] = [FARM_EXIT, home_exit]
+            elif target == BUS:
                 state["exits"] = [ENTRY]
             elif target == TOWN:
                 page = 1
                 event.update(active=True, event_id="611439", controllable=False)
                 progress["community_center_available"] = True
                 status, reason = "failed", "player_busy"
+                if scenario == "overnight_entry_lost" and not entry_lost:
+                    entry_lost = True
+                    raise ConnectionError("lost Town entry reply after natural event triggered")
             else:
                 assert target == DOOR["destination"] and page == 3
                 state["interactions"] = [NOTE]
+        elif tool == "farm_sleep":
+            assert arguments["target"] == BED and arguments["day"] == 4 and state["game_date"] == DAY
+            state.update(game_date="Spring 7, Year 1" if scenario == "overnight_wrong_date" else DAY6,
+                         game_time=600, menu="ShippingMenu", menu_state={"id": "shipping"})
+            event["controllable"] = False
+            progress["community_center_town_raining"] = False
+            if scenario == "overnight_sleep_lost":
+                raise ConnectionError("lost sleep reply after advancing the date")
+        elif tool == "farm_settle":
+            assert arguments["day"] == 5 and arguments["menu_id"] == "shipping" and state["game_date"] == DAY6
+            state.update(menu=None, menu_state=None)
+            event["controllable"] = True
         elif tool == "event_choose":
             assert arguments["page_id"] == f"intro:{page}"
             page += 1
@@ -131,6 +179,13 @@ async def test_harvest_and_story_share_one_durable_run(tmp_path, monkeypatch, sc
         return {"operation_id": arguments["operation_id"], "status": status, "reason": reason}
 
     composed = make_community_center_decider(decide_m2_farm)
+    if overnight:
+        def can_close_day(state, plan, records):
+            permissions.append((state["game_date"], state["map_id"]))
+            assert spring5_harvest_evidence(records) is not None
+            return state["game_date"] == DAY and all(item.id != "pending_fishing" for item in plan.goals)
+
+        composed = make_community_center_defer_decider(composed, can_close_day=can_close_day)
 
     async def decide(state, plan, records, read):
         async def signal(tool, arguments):
@@ -164,6 +219,56 @@ async def test_harvest_and_story_share_one_durable_run(tmp_path, monkeypatch, sc
     loop._append(records, deepcopy(state), "resumed", after=deepcopy(state))
 
     result = await loop.run(plan)
+    if overnight:
+        nights = [tool for tool, _ in writes]
+        blocked = {
+            "overnight_early": "community_center_defer_outside_window",
+            "overnight_unapproved": "community_center_defer_rain",
+            "overnight_deadline": "community_center_defer_deadline_passed",
+            "overnight_wrong_date": "date_mismatch",
+        }
+        if scenario in blocked:
+            assert result["status"] == "paused" and result["reason"] == blocked[scenario]
+            assert nights == (
+                ["farm_harvest", "travel_to", "farm_sleep"] if scenario == "overnight_wrong_date" else ["farm_harvest"]
+            )
+            if scenario in {"overnight_early", "overnight_deadline"}:
+                assert permissions == []
+            return
+        if scenario == "overnight_sleep_lost":
+            assert result["reason"] == "disconnected" and nights[-1] == "farm_sleep"
+            loop = new_loop()
+            result = await loop.run(plan)
+        assert result == {"status": "paused", "reason": "community_center_defer_outside_window",
+                          "game_date": DAY6, "operation_id": None}
+        assert [tool for tool, _ in writes] == ["farm_harvest", "travel_to", "farm_sleep", "farm_settle"]
+        assert (DAY, scenario != "overnight_late") in weather_samples and (DAY6, False) in weather_samples
+        assert permissions == [(DAY, "Farm"), (DAY, "FarmHouse")]
+        state["game_time"] = 900  # Simulate the clock advancing naturally before the host resumes.
+        loop = new_loop()
+        result = await loop.run(plan)
+        if scenario == "overnight_entry_lost":
+            assert result["reason"] == "disconnected" and page == 1
+            loop = new_loop()
+            result = await loop.run(plan)
+        assert result == {"status": "completed", "game_date": DAY6}
+        assert [tool for tool, _ in writes] == [
+            "farm_harvest", "travel_to", "farm_sleep", "farm_settle", "travel_to", "travel_to", "travel_to",
+            "event_choose", "event_choose", "travel_to", "interact", "menu_close",
+        ]
+        assert [args["target"] for tool, args in writes if tool == "travel_to"] == [
+            HOUSE, FARM, BUS, TOWN, DOOR["destination"],
+        ]
+        assert await new_loop().run(plan) == result and len(writes) == 12
+        final = loop.records()[-1]["evidence"]["after"]["social"]["progression"]
+        assert final["community_center_scroll_seen"] is True and final["community_center_wizard_letter"] == "scheduled"
+        return
+
+    if scenario == "late":
+        assert result["reason"] == "community_center_defer_outside_window"
+        assert [tool for tool, _ in writes] == ["farm_harvest"]
+        return
+
     expected_pause = {"rain": "community_center_defer_rain", "early": "community_center_defer_outside_window",
                       "late_page": "community_center_event_waiting", "resume_scroll": "sample_timeout"}
     if scenario in expected_pause:
