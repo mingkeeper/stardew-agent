@@ -1,7 +1,7 @@
 """Observed return and planting handoff for the completed spring shopping round."""
 
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 
 from .host_economy import _inventory, _newer, _number
 from .season.contracts import SeasonPlan, date_order
@@ -50,6 +50,16 @@ def _left_shop(records: Sequence[Data], checkout: Data) -> bool:
     return False
 
 
+def seed_total(items: Counter[tuple[str, int]], seed: str) -> int:
+    return sum(count for (item, _), count in items.items() if item == seed)
+
+
+def net_purchased_seeds(
+    opening: Counter[tuple[str, int]], closing: Counter[tuple[str, int]], targets: Mapping[str, int],
+) -> dict[str, int]:
+    return {seed: added for seed in targets if (added := seed_total(closing, seed) - seed_total(opening, seed)) > 0}
+
+
 def decide_purchased_spring_crops(
     state: Data, plan: SeasonPlan, records: Sequence[Data], *, run_id: str, goal_id: str | None = None,
 ) -> PlannedAction | None:
@@ -96,16 +106,12 @@ def decide_purchased_spring_crops(
     _, closing = _checkpoint(after)
     _, stock = _checkpoint(state)
 
-    def total(items: Counter[tuple[str, int]], seed: str) -> int:
-        return sum(count for (item, _), count in items.items() if item == seed)
-
-    quantities = {seed: bought for seed in shopping.targets
-                  if (bought := total(closing, seed) - total(opening, seed)) > 0}
+    quantities = net_purchased_seeds(opening, closing, shopping.targets)
     batch_id = f"{round_id}:purchased-crops"
     _, planted = _planting_journal(state, scoped, batch_id, quantities)
     used = Counter(planted.values())
     if (any(seed in quantities and stock[seed, quality] < old for (seed, quality), old in opening.items())
-            or any(total(stock, seed) < total(closing, seed) - used[seed] for seed in quantities)):
+            or any(seed_total(stock, seed) < seed_total(closing, seed) - used[seed] for seed in quantities)):
         raise SeasonPaused("spring_purchased_seed_stock_changed")
 
     location = state.get("map_id")
