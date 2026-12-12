@@ -291,10 +291,11 @@ internal sealed partial class Control
         FaceTile(player, tile);
         player.CurrentToolIndex = slot;
         player.toolPower.Value = 0;
-        job.Invoked = true;
+        var beforeDrops = location.debris.Select(location.debris.GuidOf).ToHashSet();
         action.Hits++;
         action.NextAction = Environment.TickCount64 + 300;
-        var beforeDrops = location.debris.Select(location.debris.GuidOf).ToHashSet();
+        // MineNode never queues a tool-use event. Mark the synchronous native call before entering it.
+        job.Invoked = true;
         pickaxe.DoFunction(location, tile.X * 64 + 32, tile.Y * 64 + 32, 1, player);
         action.NodeBroken = !location.Objects.ContainsKey(tile.ToVector2());
         foreach (var drop in location.debris)

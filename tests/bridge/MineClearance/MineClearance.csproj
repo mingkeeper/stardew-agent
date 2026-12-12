@@ -11,5 +11,6 @@
     <Reference Include="MonoGame.Framework" HintPath="$(GamePath)/MonoGame.Framework.dll" />
     <Reference Include="StardewValley.GameData" HintPath="$(GamePath)/StardewValley.GameData.dll" />
     <Reference Include="xTile" HintPath="$(GamePath)/xTile.dll" />
+    <Reference Include="Newtonsoft.Json" HintPath="$(GamePath)/smapi-internal/Newtonsoft.Json.dll" />
   </ItemGroup>
 </Project>

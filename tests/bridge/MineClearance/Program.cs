@@ -4,7 +4,9 @@ using System.Runtime.Serialization;
 using System.Text.Json;
 using Microsoft.Xna.Framework;
 using Netcode;
+using Newtonsoft.Json.Linq;
 using StardewValley;
+using StardewValley.Characters;
 using StardewValley.GameData.Objects;
 using StardewValley.GameData.Tools;
 using StardewValley.GameData.Weapons;
@@ -192,7 +194,90 @@ var coverage = (HashSet<Point>)swingType.GetField("swept", BindingFlags.Instance
 Require(coverage.Contains(new Point(6, 4)) && coverage.Contains(new Point(7, 4)),
     "The native sweep was narrowed to its requested target.");
 Require(BeforeDamage(farmer) is null, "A missing object remained eligible for effect evidence.");
+CheckInterruptedNode();
 Console.WriteLine("Native mine rock and weed classification, tools, durability, visits and observed sweep effects passed.");
+
+void CheckInterruptedNode()
+{
+    var controlType = world.Assembly.GetType("AgentControl.Control", throwOnError: true)!;
+    var control = Activator.CreateInstance(controlType, nonPublic: true)!;
+    const BindingFlags members = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+    var jobType = controlType.GetNestedType("Job", BindingFlags.NonPublic)!;
+    var requestType = controlType.GetNestedType("Request", BindingFlags.NonPublic)!;
+    var miningJobType = controlType.GetNestedType("MiningJob", BindingFlags.NonPublic)!;
+    var finish = controlType.GetMethod("Finish", members)!;
+    var handle = controlType.GetMethod("Handle", members)!;
+
+    typeof(GameLocation).GetField("debris")!.SetValue(mine, new GameLocation().debris);
+    typeof(Farmer).GetField("uniqueMultiplayerID")!.SetValue(farmer, new NetLong(12L));
+    typeof(Farmer).GetField("usingTool")!.SetValue(farmer, new NetBool(false));
+    typeof(Farmer).GetField("netMount")!.SetValue(farmer, new NetRef<Horse>());
+    typeof(Farmer).GetField("netStamina", members)!.SetValue(farmer, new NetFloat(262f));
+    typeof(Character).GetField("sprite")!.SetValue(farmer, new NetRef<AnimatedSprite>(
+        (FarmerSprite)FormatterServices.GetUninitializedObject(typeof(FarmerSprite))));
+    ((NetString)typeof(GameLocation).GetField("name")!.GetValue(mine)!).Value = "UndergroundMine82";
+    var point = new Point(4, 10);
+    var testRock = new SObject { ItemId = "751", Name = "Stone", Category = -999, MinutesUntilReady = 2 };
+    objects.Add(point.ToVector2(), testRock);
+    var frame = Frame();
+    string visit = frame.GetProperty("visit_id").GetString()!;
+    string id = frame.GetProperty("nodes").EnumerateArray().Single(row => Number(row.GetProperty("target"), "x") == 4)
+        .GetProperty("id").GetString()!;
+    var arguments = new JObject { ["visit_id"] = visit, ["target_id"] = id, ["max_hits"] = 2 };
+
+    JObject Interrupted(string operation, bool invoked = false, bool usingTool = false, bool extraInventory = false,
+        bool changedVisit = false)
+    {
+        var request = Activator.CreateInstance(requestType, "fixture-owner", operation, "fixture-session", 0,
+            "mine_node", mine.NameOrUniqueName, point, null, null, null, null, arguments.ToString(Newtonsoft.Json.Formatting.None))!;
+        var job = Activator.CreateInstance(jobType, request)!;
+        var data = Activator.CreateInstance(miningJobType, mine, farmer, visit, id)!;
+        miningJobType.GetProperty("EffectTile")!.SetValue(data, point);
+        miningJobType.GetProperty("Node")!.SetValue(data, testRock);
+        jobType.GetProperty("Mining")!.SetValue(job, data);
+        jobType.GetProperty("Invoked")!.SetValue(job, invoked);
+        jobType.GetProperty("RouteAttempts")!.SetValue(job, 1);
+        farmer.Position = new Vector2(4, 5) * 64;
+        jobType.GetProperty("NavigationBefore")!.SetValue(job, miningJobType.GetMethod("Evidence")!
+            .Invoke(data, new object[] { mine, farmer }));
+        farmer.Position = new Vector2(5, 10) * 64;
+        farmer.UsingTool = usingTool;
+        if (extraInventory)
+            farmer.Items.Add(new SObject { ItemId = "751", Stack = 1 });
+        if (changedVisit)
+            mine.mineLevel = 83;
+        finish.Invoke(control, new object?[] { job, "unknown", "mine_survival_interrupted", null, null });
+        farmer.UsingTool = false;
+
+        var raw = new JObject
+        {
+            ["op"] = "mine_node", ["owner"] = "fixture-owner", ["operation_id"] = operation, ["session_id"] = "fixture-session",
+            ["control_epoch"] = 0, ["poll"] = true, ["action_args"] = arguments.DeepClone(),
+            ["target"] = new JObject { ["map_id"] = mine.NameOrUniqueName, ["x"] = point.X, ["y"] = point.Y },
+        };
+        var receipt = JObject.FromObject(handle.Invoke(control, new object[] { raw, "fixture-session" })!);
+        Require((string?)receipt["status"] == "unknown" && (string?)receipt["operation_id"] == operation,
+            "The actual cached interruption must retain its operation and unknown status.");
+        return receipt;
+    }
+
+    var moved = Interrupted("walked-no-hit");
+    Require((int?)moved["before"]?["position"]?["x"] == 4 && (int?)moved["after"]?["position"]?["x"] == 5,
+        "The interruption must preserve the movement evidence.");
+    Require((string?)moved["after"]?["node_strike"] == "not_invoked",
+        "A pre-strike interruption must prove no native call despite its movement and overall unknown status.");
+    Require(Interrupted("entered-native-call", invoked: true)["after"]?["node_strike"] is null,
+        "An entered native call is uncertain even if the receipt reports zero hits.");
+    Require(Interrupted("tool-still-pending", usingTool: true)["after"]?["node_strike"] is null,
+        "A pending tool use must suppress no-strike proof.");
+    var movedAndCollected = Interrupted("walked-with-inventory-gain", extraInventory: true)["after"]!;
+    Require((string?)movedAndCollected["node_strike"] == "not_invoked"
+        && movedAndCollected["inventory_gains"] is JArray { Count: 1 }
+        && movedAndCollected["picked_up"] is JArray { Count: 0 } && movedAndCollected["pickup_batches"] is JArray { Count: 0 },
+        "Movement can affect inventory without producing a pickup attributable to the requested node.");
+    Require(Interrupted("left-original-visit", changedVisit: true)["after"]?["node_strike"] is null,
+        "A stale visit must suppress no-strike proof.");
+}
 
 static int? Number(JsonElement row, string name) =>
     row.GetProperty(name) is { ValueKind: JsonValueKind.Number } value ? value.GetInt32() : null;

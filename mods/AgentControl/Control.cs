@@ -851,6 +851,16 @@ internal sealed partial class Control
 
     private void Finish(Job job, string status, string reason, object? after = null, int? receiptEpoch = null)
     {
+        // Movement may have collected items even when the native node strike never started.
+        bool nodeStrikeNotInvoked = reason == "mine_survival_interrupted"
+            && job is { Request.Command: "mine_node", Invoked: false, NavigationInvoked: false,
+                        Mining: { Hits: 0, Node: { } node } attemptedMine }
+            && !Game1.isWarping && Game1.currentLocation is { } interruptedLocation
+            && Game1.player is { UsingTool: false } interruptedFarmer
+            && ReferenceEquals(attemptedMine.Location, interruptedLocation)
+            && attemptedMine.FarmerId == interruptedFarmer.UniqueMultiplayerID
+            && attemptedMine.Visit == MineWorld.Visit(interruptedLocation)
+            && ReferenceEquals(node, MineWorld.Node(interruptedLocation, job.Request.Target));
         ReleaseRoute(job);
         if (job.SpecialArcade is not null)
             ArcadeInput.ReleaseKey();
@@ -871,7 +881,15 @@ internal sealed partial class Control
         {
             mining.ReleaseWeapon(current, farmer);
             if (!job.IsSurvival)
+            {
                 after = mining.Evidence(current, farmer);
+                if (nodeStrikeNotInvoked)
+                {
+                    var evidence = JObject.FromObject(after);
+                    evidence["node_strike"] = "not_invoked";
+                    after = evidence;
+                }
+            }
         }
         if (after is null && job.Request.Command == "island_depart" && job.Social is { } trip
             && Game1.currentLocation is { } islandLocation && Game1.player is { } islandPlayer)
