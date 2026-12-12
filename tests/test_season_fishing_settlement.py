@@ -6,11 +6,13 @@ import pytest
 
 from stardew_agent import season_fishing_settlement
 from stardew_agent.contracts import TileRef
+from stardew_agent.season.contracts import MOUNTAIN_FISH_METRIC, MountainFishing, SeasonGoal
+from stardew_agent.season.fishing_progress import fishing_operation_id, fishing_progress
 from stardew_agent.season_fishing_day import make_fishing_day_decider
 from stardew_agent.season_loop import COMPLETED_ACTION_STATUSES, SeasonLoop, SeasonPaused
 
 from test_season_fishing_outing import BACKWOODS, FARM, PLAN, exit_to
-from test_season_fishing_shipping import BIN, FISH, ShippingFarm, shipments
+from test_season_fishing_shipping import BIN, FISH, OTHER_FISH, ShippingFarm, shipments
 
 
 OUTING = "fish-and-settle"
@@ -87,9 +89,10 @@ class SettlementFarm(ShippingFarm):
         return response
 
 
-def overnight(farm, path, *, target=3, interrupt_after=None, outing_date="Spring 2, Year 1"):
+def overnight(farm, path, *, target=3, interrupt_after=None, outing_date="Spring 2, Year 1",
+              operation_id=OUTING, goal_id=None):
     production = make_fishing_day_decider(
-        operation_id=OUTING, outing_date=outing_date, target_catches=target,
+        operation_id=operation_id, outing_date=outing_date, target_catches=target, goal_id=goal_id,
         return_by=2400, return_reserve_minutes=240, finish_by=2400,
     )
 
@@ -100,6 +103,56 @@ def overnight(farm, path, *, target=3, interrupt_after=None, outing_date="Spring
         return await production(state, plan, records, read)
 
     return SeasonLoop(farm.call, path, run_id="fish-settlement", decide=policy, observe_interval=0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mini_bin_income", [0, 90])
+async def test_income_evidence_cannot_attribute_even_an_apparently_fish_only_bin(tmp_path, mini_bin_income):
+    date = "Spring 2, Year 1"
+    run_id = "fish-settlement"
+    booking = MountainFishing(goal_id="catch", outing_date=date, ship_surplus=True)
+    goal = SeasonGoal.model_validate({
+        "id": "catch", "deadline": date, "priority": 1, "prerequisites": [], "alternatives": [],
+        "success": [{"metric": MOUNTAIN_FISH_METRIC, "operator": "gte", "value": 3}],
+    })
+    operation_id = fishing_operation_id(run_id, goal.id)
+    farm = SettlementFarm(mini_bin_income=mini_bin_income)
+    path = tmp_path / "income.sqlite"
+
+    def runner(stop=None):
+        return overnight(farm, path, operation_id=operation_id, goal_id=goal.id, interrupt_after=stop)
+
+    def audit(loop):
+        return fishing_progress(loop.records(), booking, goal, run_id)[0]
+
+    before = runner("farm_ship")
+    assert (await before.run(PLAN))["reason"] == "disconnected"
+    waiting = audit(before)
+    assert waiting["verified_catches"] == 3 and waiting["settlement"] is None
+    assert waiting["income_evidence"]["shipment_status"] == "verified"
+    assert waiting["income_evidence"]["settlement_status"] == "pending"
+    assert len(waiting["income_evidence"]["shipment_refs"]) == 1
+    assert waiting["income_evidence"]["fish_income"] is None
+    assert farm.state["wallet"] == 500
+
+    farm.drop_sleep_receipt = True
+    assert (await runner().run(PLAN))["reason"] == "disconnected"
+    resumed = runner()
+    assert (await resumed.run(PLAN))["status"] == "completed"
+    report = audit(resumed)
+    evidence = report["income_evidence"]
+    assert report["settlement"]["shipping_income"] == 220 + mini_bin_income
+    assert report["verified_catches"] == 3
+    assert evidence["shipment_status"] == evidence["settlement_status"] == "verified"
+    assert evidence["settlement_id"] == report["settlement"]["settlement_id"]
+    assert evidence["attribution_reason"] == "complete_itemized_settlement_unavailable"
+    assert evidence["fish_income"] is None
+    assert evidence["shipped"] == [{"item_id": FISH, "quality": 1, "quantity": 2}]
+    assert evidence["retained"] == [{"item_id": FISH, "quantity": 5}, {"item_id": OTHER_FISH, "quantity": 1}]
+    assert len(evidence["shipment_refs"]) == 2
+    writes = list(farm.actions)
+    assert (await runner().run(PLAN))["status"] == "completed"
+    assert farm.actions == writes and audit(runner()) == report
 
 
 @pytest.mark.anyio

@@ -106,8 +106,16 @@ def test_scheduled_fishing_through_stdio(tmp_path, monkeypatch, capsys, case, da
         assert writes.count("farm_ship") == 2 and writes.count("farm_settle") == 1
         assert fishing["settlement"]["shipping_income"] == 330
         assert fishing["settlement"]["fish_income"] is None
+        income = fishing["income_evidence"]
+        assert income["shipment_status"] == "verified"
+        assert income["settlement_status"] == "verified"
+        assert income["attribution_reason"] == "mixed_shipping_manifest"
+        assert income["fish_income"] is None
+        assert sum(row["quantity"] for row in income["shipped"]) == 2
+        assert all(row["quantity"] >= 1 for row in income["retained"])
     else:
         assert not {"farm_ship", "farm_sleep", "farm_settle"} & set(writes)
+        assert fishing["income_evidence"]["shipment_status"] == "not_authorized"
     if case == "story":
         assert writes.index("farm_harvest") < writes.index("fish_once") < writes.index("event_choose")
         assert writes[-1] == "event_choose"
