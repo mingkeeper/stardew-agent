@@ -132,7 +132,9 @@ async def test_mine_preserves_native_detour_without_verified_affordable_savings(
 async def test_second_blocker_is_replanned_from_the_next_same_visit_frame(tmp_path):
     mine = Corridor(row=8, second=True)
     mine.harden_second = True
-    result = await mine.run(tmp_path / "dynamic.sqlite", max_hits=6)
+    mine.pickaxe["stamina_per_hit_upper_bound"] = 0
+    mine.mode = "only_blocker_changed"
+    result = await mine.run(tmp_path / "dynamic.sqlite", coal=0, max_hits=6)
     assert result["status"] == "completed", result
     assert targets(mine)[:2] == [BLOCKER, NODE] and SECOND not in targets(mine)
 
@@ -163,11 +165,73 @@ async def test_shortcut_restart_never_replays_the_original_clear(tmp_path, part)
         assert targets(mine).count(BLOCKER) == 1
 
 
-async def test_efficiency_only_node_change_retains_hits_in_executor_pause(tmp_path):
+@pytest.mark.parametrize("restart", ["inline", "pending_receipt", "legacy_no_progress"])
+async def test_efficiency_only_node_change_replans_without_charging_twice(tmp_path, restart):
     mine, path = Corridor(), tmp_path / "efficient.sqlite"
     mine.pickaxe["stamina_per_hit_upper_bound"] = 0
     mine.mode = "only_blocker_changed"
-    result = await mine.run(path, max_hits=4)
-    assert result["status"] == "paused" and result["reason"] == "no_progress", result
-    assert result["hits_confirmed"] == 1 and result["collected"][COAL] == 0
-    assert (await mine.run(path, max_hits=4))["hits_confirmed"] == 1 and targets(mine) == [BLOCKER]
+    settings = {"coal": 0, "max_hits": 4}
+    if restart != "inline":
+        mine.lost_clear = "observe"
+        paused = await mine.run(path, **settings)
+        assert paused["reason"] == "disconnected" and targets(mine) == [BLOCKER]
+    if restart == "legacy_no_progress":
+        loop = SeasonLoop(mine.call, path, run_id="mine-materials")
+        records = loop.records()
+        original = next(row for row in records if row["status"] == "intent")
+        after = (await mine.call("observe", {}))["observation"]
+        loop._append(records, after, "no_progress", intent=original, after=after, tool="mine_node",
+                     metrics={}, verified_by="receipt", wood_accounting=None)
+        loop._append(records, original["evidence"]["before"], "paused", intent=original, reason="no_progress",
+                     observed=original["evidence"]["before"])
+    result = await mine.run(path, **settings)
+    assert result["status"] == "completed" and result["hits_confirmed"] == 3, result
+    assert result["collected"] == {COPPER: 2, COAL: 0}
+    assert targets(mine)[:2] == [BLOCKER, NODE] and targets(mine).count(BLOCKER) == 1
+    rows = SeasonLoop(mine.call, path, run_id="mine-materials").records()
+    intent = next(row for row in rows if row["status"] == "intent")
+    verified, = (row for row in rows if row["status"] == "verified" and row["operation_id"] == intent["operation_id"])
+    assert verified["evidence"]["verified_by"] == "observation"
+    assert await mine.run(path, **settings) == result
+
+
+@pytest.mark.parametrize("fault", ["other_node", "clock_only", "replacement", "missing_nodes",
+                                  "visit", "receipt_target", "receipt_hits", "stale"])
+async def test_shortcut_needs_fresh_original_target_and_matching_receipt(tmp_path, fault):
+    class FaultyCorridor(Corridor):
+        async def call(self, tool, args):
+            original = next((dict(node) for node in self.nodes if node["id"] == BLOCKER), None)
+            result = await super().call(tool, args)
+            if tool == "mine_node":
+                assert args["target_id"] == BLOCKER
+                self.write_seq = self.seq
+                if fault in {"other_node", "clock_only"}:
+                    self.nodes.append(original)
+                    self.clock += 10
+                if fault == "other_node":
+                    self.nodes = [node for node in self.nodes if node["id"] != NODE]
+                    self.energy -= 1
+                if fault == "replacement":
+                    self.nodes.append({**original, "id": SECOND})
+                if fault == "visit":
+                    self.visit = "different-visit"
+                if fault == "receipt_target":
+                    result["target"] = tile(3)
+                if fault == "receipt_hits":
+                    result["after"].pop("hits")
+            if tool == "observe" and self.actions:
+                if fault == "missing_nodes":
+                    result["observation"]["mining"].pop("nodes")
+                if fault == "stale":
+                    result["observation"]["seq"] = self.write_seq
+            return result
+
+    mine, path = FaultyCorridor(), tmp_path / "unproved.sqlite"
+    mine.pickaxe["stamina_per_hit_upper_bound"] = 0
+    mine.mode = "only_blocker_changed"
+    for _ in range(2):
+        result = await mine.run(path, coal=0, max_hits=4)
+        assert result["status"] == "paused" and result["hits_confirmed"] == 0, result
+        assert result["collected"] == {COPPER: 0, COAL: 0}
+        assert result["reason"] == ("stale_observation" if fault == "stale" else "mine_materials_receipt_unverified")
+        assert targets(mine) == [BLOCKER]
