@@ -43,9 +43,10 @@ async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = 
     if scenario_name.startswith("spring13"):
         from spring13_scenario import Spring13
         scenario = Spring13(world, path, problem=scenario_name.removeprefix("spring13"))
-    elif scenario_name in {"spring5", "spring_daily"} or scenario_name.startswith("minimum_"):
+    elif scenario_name in {"spring5", "spring_daily"} or scenario_name.startswith(("minimum_", "optional_")):
         from spring5_scenario import Spring5
-        scenario = Spring5(world, path, daily=scenario_name == "spring_daily")
+        optional = scenario_name.removeprefix("optional_") if scenario_name.startswith("optional_") else None
+        scenario = Spring5(world, path, daily=scenario_name == "spring_daily" or optional is not None, optional=optional)
         if world["seq"] == 0 and scenario_name == "minimum_funds":
             world["wallet"] = 120
     else:
@@ -108,6 +109,8 @@ async def serve(path: Path, starting_potatoes: int = 0, interrupt_plant: bool = 
                  "farm_sleep", "farm_settle", "farm_harvest", "shop_buy", "shop_buy_receipt", "event_choose")
         if scenario:
             names += ("mine_transition", "fish_once", "special_open", "special_close", "special_choose", "move_to")
+        if scenario_name.startswith("optional_"):
+            names += ("mine_node",)
         return [Tool(name=name, inputSchema={"type": "object"}) for name in names]
 
     @server.call_tool()

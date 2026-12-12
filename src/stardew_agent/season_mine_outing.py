@@ -155,7 +155,7 @@ def make_mine_outing_policy(
     call_tool: CallTool, plan: SeasonPlan, *, run_id: str,
     entry_goal_id: str, materials_goal_id: str, copper: int, coal: int, max_hits: int, return_by: int,
     stamina_reserve: int = 10, _optional_window: Data | None = None,
-) -> tuple[Decide, CallTool, Callable[[Data, list[Data]], Data]]:
+) -> tuple[Decide, CallTool, Callable[..., Data]]:
     """Return the decision, guarded tool call and lobby-handoff report for one SeasonLoop."""
     entry = next((goal for goal in plan.goals if goal.id == entry_goal_id
                   and (_optional_window is not None or first_mine_goal(goal))), None)
@@ -245,9 +245,10 @@ def make_mine_outing_policy(
         return replace(exit_action, goal_id=materials_goal_id,
                        metadata={_RETURN: {"settings": settings, "shortfall": shortfall}})
 
-    def report(result: Data, records: list[Data]) -> Data:
+    def report(result: Data, records: list[Data], *, observed: Data | None = None) -> Data:
         progress = material_report(result, records, allow_shortfall=True)
-        relevant = scoped(records, latest) if latest is not None else []
+        state = observed if observed is not None else latest
+        relevant = scoped(records, state) if state is not None else []
         exit_row = return_intent(relevant)
         if _optional_window is not None:
             arrived = _return_frame(relevant, exit_row, settings) if exit_row else None
