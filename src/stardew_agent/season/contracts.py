@@ -9,6 +9,9 @@ from pydantic import (
 
 from ..host_economy import _SPRING_SEEDS as SPRING_SHOPPING_SEEDS
 
+SPRING_5 = "Spring 5, Year 1"
+SPRING_5_HARVEST_METRIC = "spring_5_original_parsnips_harvested"
+
 _SEASONS = ("Spring", "Summer", "Fall", "Winter")
 _DATE = re.compile(r"(Spring|Summer|Fall|Winter) ([1-9][0-9]?), Year ([1-9][0-9]*)")
 
@@ -56,6 +59,10 @@ class GoalCheck(BaseModel):
             return actual == self.value
         assert type(actual) is int and type(self.value) is int
         return actual >= self.value if self.operator == "gte" else actual <= self.value
+
+
+def spring5_harvest_check(check: GoalCheck) -> bool:
+    return check.metric == SPRING_5_HARVEST_METRIC and check.operator == "eq" and check.value is True
 
 
 class SeasonGoal(BaseModel):

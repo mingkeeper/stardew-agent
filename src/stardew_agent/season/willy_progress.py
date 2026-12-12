@@ -6,6 +6,7 @@ from typing import Any
 from ..host_economy import _context, _mapping, _newer, _quantity
 from ..season_loop import SeasonPaused
 from ..season_m1_willy import WILLY_ROD_METRIC
+from ..season_m2_farm import _PHASE as _M2_FARM_PHASE
 from ..season_willy import _EVENT, _ROD
 from .contracts import GoalCheck
 from .shopping_progress import journal_snapshot
@@ -59,9 +60,13 @@ def willy_evidence(goal_id: str, records: list[Mapping[str, Any]]) -> tuple[bool
 
     completed = next((row for row in reversed(records) if row.get("status") == "completed"), None)
     for reward, after in rewards:
-        # A completed run provides the latest control snapshot. During an ongoing run,
-        # the event's verified after-state can already prove that the reward settled.
-        checkpoint = completed or pages[-1]
+        # Keep the reward on its original day even after the farm phase advances the calendar.
+        day = reward["game_date"]
+        checkpoint = completed if completed and completed["game_date"] == day else next((
+            row for row in reversed(records)
+            if row["game_date"] == day and row["status"] in {"observed", "verified"}
+            and (row.get("metadata") or {}).get(_M2_FARM_PHASE)
+        ), pages[-1])
         try:
             final = journal_snapshot(checkpoint, "after")
         except SeasonPaused:
