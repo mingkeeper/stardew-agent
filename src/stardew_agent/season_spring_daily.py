@@ -1,4 +1,4 @@
-"""Compose an explicit Spring 6–12 schedule with the existing opening policy."""
+"""Compose an explicit daily schedule with the existing opening policy."""
 
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -15,7 +15,8 @@ from .season_loop import Data, Decide, PlannedAction, ReadTool, SeasonPaused, da
 
 
 _FIRST = day_index("Spring 6, Year 1")
-_LAST = day_index(SPRING_13)
+_FESTIVAL_DAY = day_index(SPRING_13)
+_LAST = day_index("Spring 28, Year 1")
 _NIGHT = "spring_daily_night"
 _RETURN = "spring_daily_return"
 _STORY_RETURN = "spring_daily_story_return"
@@ -65,13 +66,14 @@ def make_spring_daily_decider(
 
     Each scheduled policy returns a daytime action or confirms its day's work
     by returning None. Uncertain or unfinished work must raise SeasonPaused.
-    The wrapper owns return, sleep and next-morning settlement.
+    The Spring 13 policy also owns the festival and evening planting handoff.
+    The wrapper owns return, sleep and next-morning settlement through Spring 28.
     """
     days = {day_index(date): decide for date, decide in schedule.items()}
     if not days:
         return earlier
     if max(days) > _LAST or set(days) != set(range(_FIRST, max(days) + 1)):
-        raise ValueError("春季日程须从第一年春六起连续安排，最晚到春十三")
+        raise ValueError("春季日程须从第一年春六起连续安排，最晚到春二十八")
 
     async def decide(state: Data, plan: SeasonPlan, records: list[Data], read: ReadTool) -> PlannedAction | None:
         today = day_index(state["game_date"])
@@ -81,7 +83,7 @@ def make_spring_daily_decider(
             if action is None and plan.spring_daily_until is not None:
                 raise SeasonPaused("spring_daily_handoff_unreached")
             return action
-        festival_date = day_index(SPRING_13) if plan.spring13_festival is not None else None
+        festival_date = _FESTIVAL_DAY if plan.spring13_festival is not None else None
         end = max(day_index(through), festival_date or 0)
         festival_today = today == festival_date
         if today > end or plan.start_date is not None and today < day_index(plan.start_date):
@@ -90,10 +92,10 @@ def make_spring_daily_decider(
             if today not in days:
                 raise SeasonPaused("spring_daily_unscheduled")
             night = _night_checkpoint(state, records, _NIGHT)
-            story_night = story_pending is not None and any(
+            story_night = today <= _FESTIVAL_DAY and story_pending is not None and any(
                 _night_checkpoint(state, records, marker) for marker in (_INTRO_NIGHT, _WIZARD_NIGHT)
             )
-            if plan.spring_daily_until is not None and night is None and not story_night:
+            if (plan.spring_daily_until is not None or today > _FESTIVAL_DAY) and night is None and not story_night:
                 raise SeasonPaused("spring_daily_handoff_unverified")
             if state.get("menu") == "ShippingMenu":
                 if story_night:
@@ -120,7 +122,7 @@ def make_spring_daily_decider(
             if festival_today:
                 _require_due_work(state, plan, records, active_goal_id=plan.spring13_festival.goal_id)
                 action = await days[today](state, plan, records, read)
-            elif today < _FIRST or story_pending and story_pending(state, plan, records):
+            elif today < _FIRST or today < _FESTIVAL_DAY and story_pending and story_pending(state, plan, records):
                 action = await earlier(state, plan, records, read)
                 if action is not None and story_pending and today < end:
                     story_sleep = action.tool == "farm_sleep" and any(
