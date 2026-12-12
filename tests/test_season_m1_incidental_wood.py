@@ -28,7 +28,8 @@ PLAN = SeasonPlan.model_validate({
 @pytest.mark.anyio
 @pytest.mark.parametrize("case", ["confirmed", "before_pair", "after_pair", "atomic", "mixed_source",
                                   "gap", "missing_target", "wrong_receipt", "no_receipt", "missing_source",
-                                  "wrong_delta", "changed_target_quantity", "same_tile"])
+                                  "wrong_delta", "changed_target_quantity", "pending_items", "other_quality",
+                                  "other_farmer", "duplicated_target", "same_tile"])
 async def test_incidental_wood_after_arrival_replans_without_replaying_move(tmp_path, case):
     world = World()
     state = world.state
@@ -39,7 +40,7 @@ async def test_incidental_wood_after_arrival_replans_without_replaying_move(tmp_
     state["pickups"] = []
     ledger = {"dropped_through": 13, "events": []}
     state["wood_pickups"] = ledger
-    wood = {"item_id": WOOD, "slot": 0, "quantity": 13}
+    wood = {"item_id": WOOD, "slot": 0, "quantity": 13, "quality": 0}
     state["inventory"]["items"] = [wood]
     receipts = {}
     frames = {}
@@ -90,6 +91,15 @@ async def test_incidental_wood_after_arrival_replans_without_replaying_move(tmp_
                     wood["quantity"] = 16
                 if case == "changed_target_quantity":
                     selected["quantity"] = 2
+                if case == "pending_items":
+                    result["after"] = {"pending_items": [{"id": "selected"}]}
+                if case == "other_quality":
+                    wood["quantity"] = 13
+                    state["inventory"]["items"].append({"item_id": WOOD, "slot": 1, "quantity": 2, "quality": 2})
+                if case == "other_farmer":
+                    ledger["events"].append({**ledger["events"][-1], "event_id": 16, "farmer_id": "other-farmer"})
+                if case == "duplicated_target":
+                    state["pickups"].append({**selected, "target": REQUESTED})
             else:
                 [selected] = state["pickups"]
                 ledger["events"].append({**ledger["events"][-1], "event_id": 16, "drop_id": selected["id"]})
@@ -135,7 +145,7 @@ async def test_incidental_wood_after_arrival_replans_without_replaying_move(tmp_
     missed = [row for row in rows if row["status"] == "wood_pickup_missed"]
     incidental = [row for row in rows if row["status"] == "wood_pickup_observed"]
     if case in {"mixed_source", "gap", "missing_target", "wrong_receipt", "no_receipt", "missing_source",
-                "wrong_delta", "changed_target_quantity"}:
+                "wrong_delta", "changed_target_quantity", "pending_items", "other_quality", "other_farmer", "duplicated_target"}:
         assert result["status"] == "paused" and result["reason"] == "effect_unverified"
         assert not missed and not incidental and len(moves) == 1
         return

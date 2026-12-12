@@ -322,24 +322,48 @@ def _incidental_wood_evidence(records: list[Data], intent: Data, after: Data,
         "session_id": before["session_id"], "control_epoch": before["control_epoch"],
     }.items()):
         return None
-    candidate = _wood_candidate(before, drop_id, requested)
-    remaining = next((drop for drop in after.get("pickups") or () if drop.get("id") == drop_id
-                      and drop.get("item_id") == "(O)388"), None)
-    if (not candidate or not remaining or type(candidate.get("quantity")) is not int or candidate["quantity"] <= 0
+    details = receipt.get("after")
+    if details is not None and (not isinstance(details, dict) or details.get("pending_items") not in (None, [])):
+        return None
+    matches = [[drop for drop in frame.get("pickups") or () if drop.get("id") == drop_id] for frame in (before, after)]
+    if any(len(drops) != 1 for drops in matches):
+        return None
+    [candidate], [remaining] = matches
+    if (candidate.get("target") != requested or any(drop.get("item_id") != "(O)388" for drop in (candidate, remaining))
+            or type(candidate.get("quantity")) is not int or candidate["quantity"] <= 0
             or any(candidate.get(key) != remaining.get(key) for key in ("quantity", "quality", "chunk_count"))):
         return None
     next_target = remaining.get("target")
     if (not isinstance(next_target, dict) or next_target.get("map_id") != after["map_id"]
             or any(type(next_target.get(axis)) is not int or next_target[axis] < 0 for axis in ("x", "y"))):
         return None
-    events = _farmer_wood_events(before, after)
-    delta = _wood_delta(before, after)
-    if not events or delta <= 0 or any(event.get("drop_id") == drop_id for event in events):
+    if any(before[key] != after[key] for key in ("session_id", "control_epoch")):
         return None
-    first_drop = {"id": events[0].get("drop_id"), "quality": candidate.get("quality")}
+    events = _wood_pickup_events(before, after)
+    delta = _wood_delta(before, after)
+    quality = candidate.get("quality")
+    if (not events or delta <= 0 or type(quality) is not int or quality < 0
+            or any(event.get("drop_id") == drop_id or event.get("farmer_id") != before["player"]["farmer_id"]
+                   for event in events) or not _inventory_change(before, after, "(O)388", delta, quality)):
+        return None
+    first_drop = {"id": events[0].get("drop_id"), "quality": quality}
     source = _wood_pickup_origin(records, before, after, first_drop, events, delta)
     if (not source.get("source_operation_id") or any(frame.get(key) != source[key]
             for frame in (candidate, remaining) for key in ("source_operation_id", "source_target", "origin"))):
+        return None
+    source_rows = [row for row in records if row["operation_id"] == source["source_operation_id"]]
+    clearance = next(row["evidence"] for row in source_rows if row["status"] == "intent")
+    outcomes = [row["evidence"]["after"] for row in source_rows if row["status"] in COMPLETED_ACTION_STATUSES
+                and row["evidence"].get("tool") == "farm_clear"]
+    if len(outcomes) != 1:
+        return None
+    cleared = outcomes[0]
+    drop_ids = {event["drop_id"] for event in events}
+    if (not clearance["before"]["seq"] < cleared["seq"] <= before["seq"]
+            or any(cleared[key] != before[key] for key in ("save_key", "session_id", "control_epoch", "game_date", "map_id"))
+            or cleared["player"]["farmer_id"] != before["player"]["farmer_id"]
+            or tile_at(clearance["before"], source["source_target"]).get("obstacle") != clearance["arguments"]["obstacle"]
+            or any(drop.get("id") in drop_ids for drop in clearance["before"].get("pickups") or ())):
         return None
     frames = {"before": before, "after": after}
     missed = {**frames, "tool": "move_to", "drop_id": drop_id, "next_target": next_target, "receipt": receipt}
