@@ -19,6 +19,14 @@ uv run --locked pytest tests/test_season_community_scroll.py -q
 dotnet run --project tests/bridge/WizardLetter -c Release -- mods/AgentControl/bin/Release/net6.0/AgentControl.dll
 ```
 
+## 巫师邀请与解读
+
+`season_community_wizard.decide_community_center_wizard(state, read, goal_id=...)` 可作为宿主的独立剧情决策。次日邀请排在邮箱首封时才使用原版邮箱交互，打开邀请时原版自动登记信件和任务 1。邀请夹在其他邮件后时保留邮箱顺序，由宿主安排前序邮件。有附件或身份不匹配的菜单保留暂停。
+
+原版 `WizardHouse` 事件 `112` 要求已调查卷轴。策略还核对邀请已登记和森林门当前可用，按原版地图门禁 06:00 至 23:00 前的时段进入。过场就绪后只推进当前页。事件中途可能写入解读标记，验收要求过场结束、农夫恢复操控，并且 `community_center_wizard_intro_seen` 和 `community_center_scroll_deciphered` 同时为真。两个字段读取当前农夫的事件记录和与原版卷轴一致的 `canReadJunimoText` 标记。旧桥字段缺失保留未知。献祭仍须核对原版菜单和捐献后态。
+
+MCP 邮箱工具按执行时的首封打开，策略核对当前观测的首封。现有工具参数没有可原子核对的邮件 ID，宿主需保持邮箱操作串行。
+
 ## 玩家路径与证据
 
 | 阶段 | MCP 路径与通过条件 |
