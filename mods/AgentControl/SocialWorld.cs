@@ -16,6 +16,7 @@ internal static class SocialWorld
         => command is "talk_to" or "give_gift" or "quest_deliver" or "island_depart";
 
     internal static readonly string[] Projects = ["Vault", "BoilerRoom", "CraftsRoom", "Pantry", "FishTank"];
+    private const string CenterIntroEvent = "611439";
     internal static bool Joja => Game1.MasterPlayer.hasOrWillReceiveMail("JojaMember");
     internal static bool CenterDoorOpen => Game1.MasterPlayer.mailReceived.Contains("ccDoorUnlock")
         || Game1.MasterPlayer.mailReceived.Contains("JojaMember");
@@ -134,6 +135,11 @@ internal static class SocialWorld
 
     internal static object Snapshot(GameLocation location, Farmer player, MenuState.Snapshot? menu)
     {
+        // Read the same weather state as the native sunny precondition, without initializing a missing context.
+        var town = Game1.getLocationFromName("Town");
+        bool? townRaining = town is not null
+            && Game1.netWorldState.Value.LocationWeather.TryGetValue(town.GetLocationContextId(), out var weather)
+            ? weather?.IsRaining : null;
         var people = new Dictionary<string, object>(StringComparer.Ordinal);
         void ReadPeople(GameLocation map)
         {
@@ -175,6 +181,8 @@ internal static class SocialWorld
                 route = Joja ? "joja" : CenterComplete ? "community_center" : "undecided",
                 community_center_available = CenterDoorOpen && !Joja,
                 community_center_complete = CenterComplete, joja_member = Joja,
+                community_center_intro_seen = player.eventsSeen.Contains(CenterIntroEvent),
+                community_center_town_raining = townRaining,
                 projects = Projects.Select((id, index) => new
                 {
                     project_id = id, complete = Game1.MasterPlayer.hasOrWillReceiveMail($"cc{id}"),
