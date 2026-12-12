@@ -1,8 +1,10 @@
 using Microsoft.Xna.Framework;
 using Newtonsoft.Json;
+using StardewModdingAPI;
 using StardewValley;
 using StardewValley.Menus;
 using StardewValley.Buildings;
+using StardewValley.Locations;
 using StardewValley.Objects;
 
 namespace AgentControl;
@@ -12,6 +14,7 @@ internal static class Navigation
 {
     internal static readonly string[] Commands = ["travel_to", "interact", "menu_choose", "menu_close"];
     internal static readonly Point[] Directions = [new(0, -1), new(1, 0), new(0, 1), new(-1, 0)];
+    internal const string StarterGift = "starter_gift";
 
     internal sealed record Exit(GameLocation Location, Point Tile, string Destination, Point Entry, string? Action,
         int? Opens = null, int? Closes = null, string? Resident = null, int MinimumFriendship = 0, Building? Building = null)
@@ -161,10 +164,17 @@ internal static class Navigation
 
     internal static IEnumerable<Interaction> Interactions(GameLocation location)
     {
+        bool ownsFarmhouse = !Context.IsMultiplayer && location is FarmHouse { IsOwnedByCurrentPlayer: true };
         foreach (var pair in location.Objects.Pairs)
-            if (pair.Value is Chest chest && Economy.IsChest(chest))
-                yield return new Interaction($"chest:{(int)pair.Key.X}:{(int)pair.Key.Y}", "chest",
-                    pair.Key.ToPoint(), Chest: chest);
+        {
+            if (pair.Value is not Chest chest)
+                continue;
+            var tile = pair.Key.ToPoint();
+            if (ownsFarmhouse && chest.giftbox.Value && chest.giftboxIsStarterGift.Value)
+                yield return new Interaction($"{StarterGift}:{tile.X}:{tile.Y}", StarterGift, tile, Chest: chest);
+            else if (Economy.IsChest(chest))
+                yield return new Interaction($"chest:{tile.X}:{tile.Y}", "chest", tile, Chest: chest);
+        }
 
         foreach (var npc in location.characters)
             if (!npc.IsInvisible)

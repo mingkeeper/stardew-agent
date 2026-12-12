@@ -15,6 +15,7 @@
 | `observe` 出口、交互与菜单 | 杂货店门禁、各柜台格的 ID 与接近格、真实柜台和问答选项 | macOS 实机通过 |
 | `travel_to(target)` | 农场到杂货店往返、关门入口证据、目标受阻、途中停止、过场拒绝移动 | macOS 实机通过 |
 | `interact` | 走近杂货店柜台与背包升级展台，读回对应菜单 | macOS 实机通过 |
+| `interact`（`starter_gift`） | 通过 `observe` 发现自己农舍的开局礼盒。领取回执核对 15 粒 `(O)472` 入包和礼盒消失。领取动画结束后，读取并关闭原版对话再继续移动。 | MCP 协议离线通过，[隔离新档实机待验](../tests/live/test_starter_gift.py) |
 | `menu_choose`、`menu_close` | 无效与过期选项拒绝、原版取消选项、双页对话翻页、退出柜台 | macOS 实机通过 |
 | `observe` 背包与交易 | 品质、容量、装备、钱包、商店报价与库存、当前箱子 | macOS 实机通过 |
 | `inventory_move`、`inventory_equip`、`inventory_use` | 拆分与合并、格位和装备不匹配、正常穿戴与食用 | macOS 实机通过 |

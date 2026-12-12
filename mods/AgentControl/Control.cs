@@ -505,6 +505,11 @@ internal sealed partial class Control
         job.NavigationInvoked = true;
         if (interaction.Chest is { } chest)
         {
+            if (interaction.Kind == Navigation.StarterGift)
+            {
+                ClaimStarterGift(job, location, player, interaction.Tile, chest);
+                return;
+            }
             job.WaitUntil = Environment.TickCount64 + 1500;
             bool queued = Economy.ShowChest(chest, () => ReferenceEquals(active, job)
                 && ReferenceEquals(Game1.currentLocation, location) && Game1.activeClickableMenu is null
@@ -528,6 +533,33 @@ internal sealed partial class Control
             Finish(job, "succeeded", "menu_opened", menu);
         else
             job.WaitUntil = Environment.TickCount64 + 1500;
+    }
+
+    private void ClaimStarterGift(Job job, GameLocation location, Farmer player, Point tile, StardewValley.Objects.Chest gift)
+    {
+        const string seedId = "(O)472";
+        const int amount = 15;
+        if (gift.Items.Count != 1 || gift.Items[0] is not { QualifiedItemId: seedId, Stack: amount, Quality: 0 } seeds)
+        {
+            Finish(job, "failed", "starter_gift_contents_changed");
+            return;
+        }
+        if (AvailableSpace(player.Items, player.maxItems.Value, seeds) < amount)
+        {
+            Finish(job, "failed", "inventory_full");
+            return;
+        }
+
+        int before = Total(player.Items, seedId, quality: 0);
+        job.NavigationBefore = new { item_id = seedId, quantity = before, gift_present = true };
+        player.faceDirection(Array.IndexOf(Directions, tile - player.TilePoint));
+        gift.checkForAction(player);
+        int after = Total(player.Items, seedId, quality: 0);
+        bool present = location.Objects.TryGetValue(tile.ToVector2(), out var item) && ReferenceEquals(item, gift);
+        bool verified = !present && after - before == amount;
+        Finish(job, verified ? "succeeded" : "unknown",
+            verified ? "starter_gift_claimed" : "starter_gift_unverified",
+            new { item_id = seedId, quantity = after, gift_present = present });
     }
 
     private void TickMenu(Job job)
