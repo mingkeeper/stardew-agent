@@ -133,7 +133,7 @@ def test_cli_original_guide_from_spring1_to_spring5(tmp_path, monkeypatch, capsy
     args = ["run", "--backend", "fake", "--run-id", "spring5", "--journal", str(journal)]
     command = [*args, str(plan_path)]
     disconnects = []
-    for _ in range(9):
+    for _ in range(10):
         code = cli.main(command)
         report = json.loads(capsys.readouterr().out)
         if report["execution"].get("reason") != "disconnected":
