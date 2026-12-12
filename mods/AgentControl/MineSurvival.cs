@@ -16,6 +16,7 @@ internal sealed class MineSurvival
     internal string State { get; private set; } = "disabled";
     internal string? Reason { get; private set; }
     internal string? Interrupted { get; private set; }
+    private int? recoveredEpoch;
 
     internal bool Active => Owner is not null;
     internal bool Expired(long now) => Active && now >= ExpiresAt;
@@ -31,6 +32,7 @@ internal sealed class MineSurvival
         ExpiresAt = now + seconds * 1000L;
         Intervening = false;
         Interrupted = null;
+        recoveredEpoch = null;
         Set("watching", null);
     }
 
@@ -41,6 +43,7 @@ internal sealed class MineSurvival
         Owner = Session = null;
         ExpiresAt = 0;
         Intervening = false;
+        recoveredEpoch = null;
         Set("disabled", reason);
     }
 
@@ -70,11 +73,12 @@ internal sealed class MineSurvival
         return true;
     }
 
-    internal bool Calm()
+    internal bool Calm(int nextEpoch)
     {
         if (!Intervening)
             return false;
         Intervening = false;
+        recoveredEpoch = nextEpoch;
         Set("watching", null);
         return true;
     }
@@ -90,5 +94,6 @@ internal sealed class MineSurvival
         enabled = Active, state = State, reason = Reason, min_health = Active ? (int?)MinHealth : null,
         remaining_ms = Active ? Math.Max(0, ExpiresAt - now) : 0,
         interrupted_operation_id = Interrupted,
+        recovered_epoch = recoveredEpoch,
     };
 }

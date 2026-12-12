@@ -147,7 +147,7 @@ internal sealed partial class Control
         }
         if (response == MineSurvival.Response.Watch)
         {
-            if (mineSurvival.Calm())
+            if (mineSurvival.Calm(Epoch + 1))
             {
                 Epoch++;
                 survivalDodgeNext = false;
