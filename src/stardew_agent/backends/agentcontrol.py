@@ -412,6 +412,7 @@ def _build_observation(payload: Mapping[str, Any]) -> Observation:
         wood_pickups=payload["wood_pickups"] if isinstance(payload.get("wood_pickups"), dict) else None,
         special=payload["special"] if isinstance(payload.get("special"), dict) else None,
         mining=payload["mining"] if isinstance(payload.get("mining"), dict) else None,
+        mine_survival=payload["mine_survival"] if isinstance(payload.get("mine_survival"), dict) else None,
         social=payload["social"] if isinstance(payload.get("social"), dict) else None,
         wallet=_as_int(payload.get("wallet")),
     )

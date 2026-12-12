@@ -412,10 +412,59 @@ async def test_mcp_retries_same_operation_after_lost_reply():
     assert len(requests) == 2 and requests[0] == requests[1]
 
 
+async def test_stdio_mine_survival_is_explicit_and_preserves_original_arguments():
+    requests = []
+    activity = {"enabled": True, "state": "defending", "min_health": 30, "remaining_ms": 29600,
+                "interrupted_operation_id": "ore-once"}
+
+    async def game_bridge(reader, writer):
+        try:
+            request = json.loads(await reader.readline())
+            requests.append(request)
+            if request["op"] == "observe":
+                payload = {"schema": 1, "ok": True, "action_protocol": 1, "extra_actions": ["mine_survival"],
+                           "session_id": "mine-session", "control_epoch": 8, "seq": 11,
+                           "player": {"map_id": "UndergroundMine81", "farmer_id": "Test", "x": 13, "y": 5},
+                           "mine_survival": activity}
+            elif len(requests) == 1:
+                payload = {"schema": 1, "status": "running"}
+            else:
+                payload = {"schema": 1, "status": "succeeded", "reason": "mine_survival_enabled",
+                           "operation_id": request["operation_id"]}
+            writer.write(json.dumps(payload).encode("utf-8") + b"\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    action = {"session_id": "mine-session", "control_epoch": 7, "operation_id": "arm-once", "mode": "enable"}
+    async with await asyncio.start_server(game_bridge, "127.0.0.1", 0) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        async with connect(env={"STARDEW_BRIDGE_PORT": str(port)}) as client:
+            assert "mine_survival" in {tool.name for tool in (await client.list_tools()).tools}
+            assert (await client.call_tool("mine_survival", action)).isError
+            assert (await client.call_tool("mine_survival", {**action, "mode": "disable", "min_health": 30})).isError
+            reply = await client.call_tool("mine_survival", {**action, "min_health": 30.0, "lease_seconds": 30})
+            assert reply.structuredContent["reason"] == "mine_survival_enabled"
+            snapshot = (await client.call_tool("observe", {})).structuredContent
+            assert snapshot["capabilities"]["commands"]["mine_survival"] == "available"
+            assert snapshot["observation"]["mine_survival"] == activity
+            assert snapshot["observation"]["control_epoch"] == 8
+    submitted, polled, observed = requests
+    assert polled == {**submitted, "poll": True}
+    assert submitted["poll"] is False
+    assert submitted["control_epoch"] == 7
+    assert submitted["operation_id"] == "arm-once"
+    assert submitted["action_args"] == {"mode": "enable", "lease_seconds": 30, "min_health": 30}
+    assert type(submitted["action_args"]["min_health"]) is int
+    assert observed["op"] == "observe"
+
+
 @pytest.mark.parametrize("arguments", [("--backend", "fake"), ("--bridge", "stardojo")])
 async def test_exit_to_title_is_agentcontrol_only(arguments):
     async with connect(*arguments) as client:
-        assert "exit_to_title" not in {tool.name for tool in (await client.list_tools()).tools}
+        tools = {tool.name for tool in (await client.list_tools()).tools}
+        assert {"exit_to_title", "mine_survival"}.isdisjoint(tools)
 
 
 async def test_exit_to_title_requires_confirmation_and_uses_original_receipt_across_connections():
