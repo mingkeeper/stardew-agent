@@ -1,5 +1,7 @@
 """Wire the outing, shipping and native settlement contracts through SeasonLoop."""
 
+import asyncio
+import json
 from copy import deepcopy
 
 import pytest
@@ -13,6 +15,7 @@ from stardew_agent.season_loop import COMPLETED_ACTION_STATUSES, SeasonLoop, Sea
 
 from test_season_fishing_outing import BACKWOODS, FARM, PLAN, exit_to
 from test_season_fishing_shipping import BIN, FISH, OTHER_FISH, ShippingFarm, shipments
+from test_mcp_server import connect
 
 
 OUTING = "fish-and-settle"
@@ -26,6 +29,39 @@ def anyio_backend():
     return "asyncio"
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("native", [False, True])
+async def test_mcp_shipping_details_preserve_optional_native_amounts(tmp_path, native):
+    seen = []
+    items = [{"item_id": FISH, "quality": 1, "quantity": 2, "amount": 216}]
+
+    async def bridge(reader, writer):
+        try:
+            request = json.loads(await reader.readline())
+            seen.append(request)
+            assert request == {"op": "farm_details", "section": "shipping"}
+            data = {"shipping_income": 216}
+            if native:
+                data["settlement_items"] = items
+            reply = {"ok": True, "schema": 1, "section": "shipping", "day": 2, "map_id": "FarmHouse",
+                     "menu_id": "shipping", "data": data}
+            writer.write(json.dumps(reply).encode() + b"\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(bridge, "127.0.0.1", 0) as listener:
+        env = {"STARDEW_BRIDGE_PORT": str(listener.sockets[0].getsockname()[1]), "STARDEW_GAME_DIR": str(tmp_path)}
+        async with connect("--bridge", "agentcontrol", env=env) as client:
+            reads = [await client.call_tool("farm_details", {"section": "shipping"}) for _ in range(2)]
+            assert all(not reply.isError for reply in reads)
+            assert reads[0].structuredContent == reads[1].structuredContent
+            data = reads[0].structuredContent["data"]
+            assert data.get("settlement_items") == (items if native else None)
+    assert len(seen) == 2
+
+
 class SettlementFarm(ShippingFarm):
     def __init__(self, *, mixed=False, mini_bin_income=0):
         super().__init__()
@@ -37,6 +73,7 @@ class SettlementFarm(ShippingFarm):
         self.remove_shipment = False
         self.menu_missing = False
         self.menu_delay = 0
+        self.settlement_items = None
 
     async def call(self, tool, args):
         today = 1 if self.state["game_date"] == "Spring 2, Year 1" else 2
@@ -51,6 +88,7 @@ class SettlementFarm(ShippingFarm):
                     "data": {"bed": BED, "shipping_bin": BIN, "wallet": self.state["wallet"],
                              "pending_settlement": menu == "ShippingMenu", "settlement_ready": menu == "ShippingMenu",
                              "shipping_income": self.total if menu else None,
+                             "settlement_items": self.settlement_items if menu else None,
                              "items": [{"item_id": item, "quality": quality, "quantity": count}
                                        for (item, quality), count in self.bin_items.items()]}}
         if tool == "travel_to" and args["target"] == HOUSE.to_dict():
@@ -103,6 +141,69 @@ def overnight(farm, path, *, target=3, interrupt_after=None, outing_date="Spring
         return await production(state, plan, records, read)
 
     return SeasonLoop(farm.call, path, run_id="fish-settlement", decide=policy, observe_interval=0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("case", "expected"), [
+    ("fish_only", 220), ("distinct_mixed", 220), ("old_same_quality", None),
+    ("mini_bin_same_quality", None), ("missing_line", None), ("missing_zero_line", None), ("wrong_total", None),
+])
+async def test_native_settlement_items_attribute_only_unambiguous_outing_fish(tmp_path, case, expected):
+    farm = SettlementFarm()
+    related_count = 2 if case not in {"old_same_quality", "mini_bin_same_quality"} else 3
+    if case == "old_same_quality":
+        farm.bin_items[FISH, 1] = 1
+    mixed = case in {"distinct_mixed", "missing_line", "missing_zero_line"}
+    if mixed:
+        farm.bin_items[CROP, 0] = 2
+    if case == "distinct_mixed":
+        farm.bin_items[FISH, 0] = 1
+    farm.total = farm.actual_income = (related_count * 110 + (78 if mixed and case != "missing_zero_line" else 0)
+                                       + (50 if case == "distinct_mixed" else 0))
+    farm.settlement_items = [
+        {"item_id": FISH, "quality": 1, "quantity": related_count,
+         "amount": related_count * 110 - (1 if case == "wrong_total" else 0)},
+    ]
+    if case == "distinct_mixed":
+        farm.settlement_items.extend([
+            {"item_id": CROP, "quality": 0, "quantity": 2, "amount": 78},
+            {"item_id": FISH, "quality": 0, "quantity": 1, "amount": 50},
+        ])
+    farm.drop_settle_receipt = True
+    run_id, date = "fish-settlement", "Spring 2, Year 1"
+    goal_id = "catch"
+    operation = fishing_operation_id(run_id, goal_id)
+    path = tmp_path / "native-lines.sqlite"
+
+    def restart():
+        return overnight(farm, path, operation_id=operation, goal_id=goal_id)
+
+    first = restart()
+    assert (await first.run(PLAN))["reason"] == "disconnected"
+    assert season_fishing_settlement.reconcile_fishing_settlement(first.records(), operation_id=operation) is None
+    resumed = restart()
+    assert (await resumed.run(PLAN))["status"] == "completed"
+    settled = season_fishing_settlement.reconcile_fishing_settlement(resumed.records(), operation_id=operation)
+    assert settled["fish_income"] == expected
+    assert settled["shipping_income"] == farm.total
+    booking = MountainFishing(goal_id=goal_id, outing_date=date, ship_surplus=True)
+    goal = SeasonGoal.model_validate({
+        "id": goal_id, "deadline": date, "priority": 1, "prerequisites": [], "alternatives": [],
+        "success": [{"metric": MOUNTAIN_FISH_METRIC, "operator": "gte", "value": 3}],
+    })
+    report = fishing_progress(resumed.records(), booking, goal, run_id)[0]
+    assert report["income_evidence"]["fish_income"] == expected
+    assert report["income_evidence"]["attribution_reason"] == {
+        "old_same_quality": "shipping_source_ambiguous", "mini_bin_same_quality": "shipping_source_ambiguous",
+        "missing_line": "settlement_items_unverified", "missing_zero_line": "settlement_items_unverified",
+        "wrong_total": "settlement_items_unverified",
+    }.get(case, "native_settlement_items")
+    assert report["income_evidence"]["settlement_id"] == settled["settlement_id"]
+    writes = list(farm.actions)
+    assert [tool for tool, _ in writes].count("farm_settle") == 1
+    assert all("settlement_items" not in args for _, args in writes)
+    assert (await restart().run(PLAN))["status"] == "completed"
+    assert farm.actions == writes and fishing_progress(restart().records(), booking, goal, run_id)[0] == report
 
 
 @pytest.mark.anyio
