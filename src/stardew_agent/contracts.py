@@ -120,6 +120,8 @@ class Tile:
 
     obstacle: str | None = None
     water_source: bool | None = None
+    route_passable: bool | None = None
+    route_clearance: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -130,6 +132,8 @@ class Tile:
             "watered": self.watered,
             **({"obstacle": self.obstacle} if self.obstacle is not None else {}),
             **({"water_source": self.water_source} if self.water_source is not None else {}),
+            **({"route_passable": self.route_passable} if self.route_passable is not None else {}),
+            **({"route_clearance": self.route_clearance} if self.route_clearance is not None else {}),
             "crop": None if self.crop is None else self.crop.to_dict(),
             "placeable": self.placeable,
             "same_frame": self.same_frame,

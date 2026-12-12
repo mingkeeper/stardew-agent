@@ -4,6 +4,7 @@ from asyncio import sleep
 from typing import Any
 
 from .contracts import TileRef
+from .season_wood_route import wood_route
 from .season.contracts import M1_METRICS, SeasonPlan
 from .season_loop import (
     COMPLETED_ACTION_STATUSES, WOOD_PICKUP_MISSED, Data, PlannedAction, ReadTool, SeasonLoop, SeasonPaused,
@@ -294,6 +295,7 @@ def _chest_action(state: Data, records: list[Data], tiles: list[Data], blocked: 
                     and details["after"]["session_id"] == state["session_id"]):
                 missed.setdefault(details["drop_id"], set()).add(ref(details["receipt"]["target"]))
         stalled = False
+        drops = []
         for drop in state.get("pickups") or ():
             if drop.get("item_id") != WOOD:
                 continue
@@ -303,19 +305,30 @@ def _chest_action(state: Data, records: list[Data], tiles: list[Data], blocked: 
                 if ref(goal) in attempted or len(attempted) >= _MAX_WOOD_PICKUP_MISSES:
                     stalled = True
                     continue
-                if drop.get("chunk_count", 1) > 1 or drop["id"] in native_drops:
-                    return PlannedAction(craft_goal, "move_to", {"target": goal},
-                                         metadata={NATIVE_WOOD_DROP: drop["id"]})
-                return PlannedAction(craft_goal, "move_to", {"target": goal, "pickup": {"keep": [WOOD], "carry": [
-                    {"item_id": WOOD, "quality": drop["quality"], "quantity": drop["quantity"]},
-                ]}}, metadata={"wood_drop_id": drop["id"]})
-        timber = next((tile for tile in tiles if tile.get("obstacle") in {"twig", "tree"}
-                       and ("farm_clear", ref(tile)) not in blocked), None)
-        if timber is None:
+                drops.append(drop)
+        timber = [tile for tile in tiles if tile.get("obstacle") in {"twig", "tree"}
+                  and ("farm_clear", ref(tile)) not in blocked]
+        if not (drops or timber):
             if stalled:
                 raise SeasonPaused("wood_pickup_replan_exhausted")
             return _explore(state, records, tiles, craft_goal)
-        return action(craft_goal, "farm_clear", {"target": ref(timber).to_dict(), "obstacle": timber["obstacle"]})
+        index, clearance = wood_route(state, tiles, [drop["target"] for drop in drops] or timber,
+                                      blocked, timber=not drops)
+        if clearance:
+            kind = clearance["obstacle"]
+            return action(craft_goal, "farm_clear", {"target": ref(clearance).to_dict(),
+                                                     "obstacle": kind, "route_clearance": kind})
+        if drops:
+            drop = drops[index]
+            goal = drop["target"]
+            if drop.get("chunk_count", 1) > 1 or drop["id"] in native_drops:
+                return PlannedAction(craft_goal, "move_to", {"target": goal},
+                                     metadata={NATIVE_WOOD_DROP: drop["id"]})
+            return PlannedAction(craft_goal, "move_to", {"target": goal, "pickup": {"keep": [WOOD], "carry": [
+                {"item_id": WOOD, "quality": drop["quality"], "quantity": drop["quantity"]},
+            ]}}, metadata={"wood_drop_id": drop["id"]})
+        target = timber[index]
+        return action(craft_goal, "farm_clear", {"target": ref(target).to_dict(), "obstacle": target["obstacle"]})
     if PLACE not in goals and TRANSFER not in goals:
         return None
     if PLACE not in evidence:

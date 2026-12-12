@@ -24,7 +24,7 @@ from .contracts import (
 )
 from .skills.farming import action_request, run_action, run_batch
 from .skills.fishing import FISHING_FIELDS, FISHING_TARGETS
-from .skills.homestead import BATCH_ACTIONS, HOMESTEAD_FIELDS, MENU_COMMANDS, TARGETLESS_COMMANDS
+from .skills.homestead import BATCH_ACTIONS, HOMESTEAD_FIELDS, HOMESTEAD_OPTIONAL_FIELDS, MENU_COMMANDS, TARGETLESS_COMMANDS
 from .skills.inventory import ECONOMY_FIELDS, ECONOMY_OPTIONAL_FIELDS
 from .skills.mining import MINING_FIELDS
 from .skills.special import SPECIAL_FIELDS, SPECIAL_TARGETS, SPECIAL_DESCRIPTIONS
@@ -133,7 +133,7 @@ def _action_tool(name: str, description: str) -> types.Tool:
     properties.update(MINING_FIELDS.get(name, {}))
     properties.update(SPECIAL_FIELDS.get(name, {}))
     properties.update(SOCIAL_FIELDS.get(name, QUEST_FIELDS.get(name, {})))
-    optional = ECONOMY_OPTIONAL_FIELDS.get(name, PICKUP_OPTIONAL_FIELDS.get(name, {}))
+    optional = (ECONOMY_OPTIONAL_FIELDS | PICKUP_OPTIONAL_FIELDS | HOMESTEAD_OPTIONAL_FIELDS).get(name, {})
     if name == "farm_batch":
         properties["action"] = {"enum": list(BATCH_ACTIONS)}
         properties["targets"] = {

@@ -695,17 +695,40 @@ internal sealed partial class Control
                 Point next = point + offset;
                 if (visited.ContainsKey(next) || next == blocked || adjacent && next == target || !InBounds(location, next))
                     continue;
-                var bounds = player.GetBoundingBox();
-                bounds.Offset(next.X * 64 + 32 - bounds.Center.X, next.Y * 64 + 40 - bounds.Center.Y);
-                if (location.isCollidingWithWarpOrDoor(bounds, player) is not null
-                    || location.isCollidingPosition(bounds, Game1.viewport, true, 0, false, player,
-                        pathfinding: false, projectile: false, ignoreCharacterRequirement: false, skipCollisionEffects: true))
+                if (!RoutePassable(location, player, next))
                     continue;
                 visited.Add(next, point);
                 frontier.Enqueue(next);
             }
         }
         return null;
+    }
+
+    internal static Rectangle RouteBounds(Farmer player, Point tile)
+    {
+        var bounds = player.GetBoundingBox();
+        bounds.Offset(tile.X * 64 + 32 - bounds.Center.X, tile.Y * 64 + 40 - bounds.Center.Y);
+        return bounds;
+    }
+
+    internal static bool RoutePassable(GameLocation location, Farmer player, Point tile)
+    {
+        var bounds = RouteBounds(player, tile);
+        return location.isCollidingWithWarpOrDoor(bounds, player) is null
+            && !location.isCollidingPosition(bounds, Game1.viewport, true, 0, false, player,
+                pathfinding: false, projectile: false, ignoreCharacterRequirement: false, skipCollisionEffects: true);
+    }
+
+    internal static bool? ObserveRoutePassable(GameLocation location, Farmer player, Point tile, StardewValley.Object? obj)
+    {
+        // Native collision squeezes mounted horses at fences and repairs stale object bounds.
+        // Leave those cells unknown while sampling.
+        if (Game1.eventUp || location.currentEvent is not null || player.isRidingHorse())
+            return null;
+        if (obj is not null && (obj.TileLocation != tile.ToVector2()
+            || obj.boundingBox.Value.Location != new Point(tile.X * 64, tile.Y * 64)))
+            return null;
+        return RoutePassable(location, player, tile);
     }
 
     private bool CheckFarming(Job job, GameLocation location, Farmer player, out int slot)
