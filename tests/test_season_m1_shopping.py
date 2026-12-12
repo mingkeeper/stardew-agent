@@ -1,7 +1,6 @@
 from copy import deepcopy
 
 import pytest
-from pydantic import BaseModel
 
 from stardew_agent.season.contracts import SeasonPlan
 from stardew_agent.season_loop import SeasonPaused
@@ -15,21 +14,7 @@ BUS = {"map_id": "BusStop", "x": 0, "y": 23}
 SHOP = {"map_id": "SeedShop", "x": 6, "y": 29}
 
 
-class ShoppingFixture(BaseModel):
-    targets: dict[str, int]
-    budget: int
-    reserve_gold: int
-    goal_id: str
-
-
-class PlanFixture(SeasonPlan):
-    shopping: ShoppingFixture | None = None
-
-
-PURCHASE_PLAN_MODEL = SeasonPlan if "shopping" in SeasonPlan.model_fields else PlanFixture
-
-
-def make_plan(model=PURCHASE_PLAN_MODEL, *, targets=None, deadline=SPRING_2):
+def make_plan(*, targets=None, deadline=SPRING_2, explicit_null=False):
     def goal(goal_id, metric, value, due):
         return {"id": goal_id, "deadline": due, "priority": 1, "prerequisites": [], "alternatives": [],
                 "success": [{"metric": metric, "operator": "gte", "value": value}]}
@@ -39,7 +24,9 @@ def make_plan(model=PURCHASE_PLAN_MODEL, *, targets=None, deadline=SPRING_2):
                                             goal("buy", "potato_seeds_in_backpack", 2, deadline)]}
     if targets is not None:
         fields["shopping"] = {"targets": targets, "budget": 120, "reserve_gold": 350, "goal_id": "buy"}
-    return model.model_validate(fields)
+    elif explicit_null:
+        fields["shopping"] = None
+    return SeasonPlan.model_validate(fields)
 
 
 def farm_state(*, watered=False):
@@ -109,10 +96,10 @@ async def test_waters_before_shopping_and_resumes_its_phase_at_the_closed_gate()
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("model", [SeasonPlan, PlanFixture])
-async def test_legacy_or_unspecified_purchase_keeps_m1_decisions(model):
+@pytest.mark.parametrize("explicit_null", [False, True], ids=["legacy", "explicit-null"])
+async def test_legacy_or_unspecified_purchase_keeps_m1_decisions(explicit_null):
     policy = make_m1_shopping_decider("spring-run")
-    plan = make_plan(model)
+    plan = make_plan(explicit_null=explicit_null)
 
     assert (await policy(farm_state(), plan, crop_records(), no_read)).tool == "farm_water"
     assert await policy(farm_state(watered=True), plan, crop_records(watered=True), no_read) is None
