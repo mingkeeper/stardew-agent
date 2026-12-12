@@ -54,6 +54,7 @@ $serverPath = (Resolve-Path '.venv/Scripts/stardew-mcp.exe').Path
 | `inventory_equip`、`inventory_use` | 源格、物品 ID、品质，穿戴时另传装备槽 | 穿戴装备或食用一件可消耗品。 |
 | `chest_transfer` | 当前菜单 ID、箱子坐标、方向、源格、物品 ID、品质、数量 | 在背包与打开的箱子间存取，回执包含实际数量及两端差额。 |
 | `shop_buy`、`shop_sell` | 当前菜单 ID、交易数量、观测单价，另传报价 ID 或背包物品信息 | 在原版菜单按报价交易，核对金额、背包与有限库存。 |
+| `shop_buy_receipt` | AgentControl 原 `shop_buy` 请求的完整参数 | 查询原购种回执。stdio 重启须由宿主恢复原控制标识。[恢复约定](docs/validation/m4-spring13-recovery.md#mcp-stdio-重启) |
 | `farm_snapshot`、`crop_info` | 分页游标或种子 ID | 查询农场区域和作物资料。修改农场后从首页重读。 |
 | `farm_details` | `production`、`animals`、`recipes`、`orders` 或 `shipping` | 读取加工机、动物、配方、订单、床铺和出货。 |
 | `farm_clear`、`farm_fill`、`farm_fertilize`、`farm_harvest`、`farm_batch` | 同图目标格或明确地块清单 | 清理、装水、施肥、收获或有界批量照料。 |

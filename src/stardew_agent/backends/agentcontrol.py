@@ -478,7 +478,7 @@ class AgentControlBackend:
     control_supported: bool = False
     extra_actions: frozenset[str] = frozenset()
     allowed_actions: frozenset[str] | None = None
-    owner: str = field(default_factory=lambda: uuid4().hex)
+    owner: str = field(default_factory=lambda: uuid4().hex, repr=False)
 
     def action(self, request: ActionRequest, *, poll: bool = False) -> dict[str, Any]:
         response = self.transport.request({**request.to_dict(), "owner": self.owner, "poll": poll})
