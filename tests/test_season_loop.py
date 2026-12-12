@@ -1,0 +1,435 @@
+from copy import deepcopy
+
+import pytest
+
+from stardew_agent.season_loop import PlannedAction, SeasonLoop
+
+
+GOALS = {"source_text": "春一照料农场，春二继续", "goals": [], "start_date": None, "end_date": None,
+         "constraints": [], "unrecognized": ["照料农场"]}
+TILE = {"map_id": "Farm", "x": 2, "y": 2}
+
+
+class World:
+    def __init__(self):
+        self.writes = []
+        self.lookups = []
+        self.receipt_override = {}
+        self.apply = lambda tool, args: None
+        self.state = {
+            "save_key": "save", "session_id": "session", "control_epoch": 0, "seq": 0,
+            "game_date": "Spring 1, Year 1", "game_time": 600, "map_id": "Farm",
+            "wallet": 500, "menu": None, "menu_state": None,
+            "player": {"farmer_id": "farmer", "map_id": "Farm", "x": 1, "y": 2,
+                       "watering_can_water": 40},
+            "inventory": {"items": [], "capacity": 12},
+            "tiles": [{**TILE, "same_frame": True, "in_bounds": True, "tillable": True,
+                       "has_hoe_dirt": False, "crop": None, "watered": None}],
+        }
+
+    async def call(self, tool, args):
+        if tool == "observe":
+            self.state["seq"] += 1
+            return {"ok": True, "observation": deepcopy(self.state)}
+        if tool == "shop_buy_receipt":
+            self.lookups.append(args)
+            return {"status": "succeeded", "operation_id": args["operation_id"],
+                    "session_id": self.state["session_id"], "control_epoch": self.state["control_epoch"],
+                    "before": {"wallet": 500, "inventory": 0},
+                    "after": {"wallet": 460, "inventory": 2, "quantity": 2, "unit_price": 20, "total": 40},
+                    **self.receipt_override}
+        self.writes.append((tool, args))
+        self.apply(tool, args)
+        return {"status": "succeeded", "operation_id": args["operation_id"]}
+
+
+@pytest.mark.anyio
+async def test_reconnect_reconciles_purchase_without_replay(tmp_path):
+    world = World()
+    world.state["menu_state"] = {"id": "shop", "shop": {
+        "currency": 0, "entries": [{"id": "offer:0", "item_id": "(O)472", "price": 20}],
+    }}
+    path = tmp_path / "run.sqlite"
+    metadata = {"purchase_round": {"id": "first", "budget": 40, "opening_wallet": 500}}
+
+    async def decide(state, goals, records, read):
+        if not state["inventory"]["items"]:
+            return PlannedAction("buy", "shop_buy", {
+                "menu_id": "shop", "offer_id": "offer:0", "quantity": 2, "expected_unit_price": 20,
+            }, metadata=metadata)
+        intent = next(row for row in records if row["status"] == "intent")
+        assert intent["metadata"] == metadata
+        return None
+
+    def disconnect(tool, args):
+        saved = SeasonLoop(world.call, path, run_id="run").records()[-1]
+        assert saved["status"] == "intent"
+        assert saved["metadata"] == metadata
+        assert "metadata" not in args and "purchase_round" not in args
+        world.state["wallet"] -= 40
+        world.state["inventory"]["items"] = [{"item_id": "(O)472", "slot": 0, "quantity": 2}]
+        raise ConnectionError("lost after debit")
+
+    world.apply = disconnect
+    assert (await SeasonLoop(world.call, path, run_id="run", decide=decide).run(GOALS))["reason"] == "disconnected"
+    resumed = SeasonLoop(world.call, path, run_id="run", decide=decide)
+    assert (await resumed.run(GOALS))["status"] == "completed"
+    assert len(world.writes) == 1
+    assert world.lookups == [world.writes[0][1]]
+    assert list(world.lookups[0]) == list(world.writes[0][1])
+    applied = next(row for row in resumed.records() if row["status"] == "verified")
+    assert applied["operation_id"] == world.writes[0][1]["operation_id"]
+    assert applied["metadata"] == metadata
+    assert applied["evidence"]["after"]["wallet"] == 460
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("fault", "reason", "lookups"), [
+    ("no_inventory", "effect_unverified", 1),
+    ("current_epoch", "control_changed", 0),
+    ("receipt_epoch", "receipt_mismatch", 1),
+    ("running", "effect_unverified", 6),
+])
+async def test_unknown_purchase_with_only_debit_stays_paused(tmp_path, fault, reason, lookups):
+    world = World()
+    world.state["menu_state"] = {"id": "shop", "shop": {
+        "currency": 0, "entries": [{"id": "offer:0", "item_id": "(O)472", "price": 20}],
+    }}
+
+    async def decide(state, goals, records, read):
+        return PlannedAction("buy", "shop_buy", {
+            "menu_id": "shop", "offer_id": "offer:0", "quantity": 2, "expected_unit_price": 20,
+        })
+
+    def disconnect(tool, args):
+        world.state["wallet"] -= 40
+        raise ConnectionError("lost")
+
+    world.apply = disconnect
+    loop = SeasonLoop(world.call, tmp_path / "run.sqlite", run_id="run", decide=decide, observe_interval=0)
+    assert (await loop.run(GOALS))["reason"] == "disconnected"
+    if fault == "current_epoch":
+        world.state["control_epoch"] += 1
+    if fault == "receipt_epoch":
+        world.receipt_override = {"control_epoch": 1}
+    if fault == "running":
+        world.receipt_override = {"status": "running"}
+    assert (await loop.run(GOALS, resume_control=True))["reason"] == reason
+    assert world.state["wallet"] == 460
+    assert len(world.writes) == 1
+    assert len(world.lookups) == lookups
+
+@pytest.mark.anyio
+async def test_m1_observes_two_days_and_reconciles_starter_gift(tmp_path):
+    from mcp.types import CallToolResult
+
+    from stardew_agent.season.contracts import SeasonPlan
+    from stardew_agent.season.progress import summarize_progress
+
+    day1, day2 = "Spring 1, Year 1", "Spring 2, Year 1"
+    plan = SeasonPlan.model_validate({
+        "source_text": "领取礼盒，种好并浇湿15格，制箱放置并存取，睡觉后春2浇一格。",
+        "start_date": day1, "end_date": day2, "constraints": [], "unrecognized": [],
+        "goals": [
+            {"id": name, "priority": priority, "deadline": deadline, "prerequisites": [], "alternatives": [],
+             "success": [{"metric": metric, "operator": "eq", "value": count} for metric, count in checks]}
+            for priority, (name, deadline, checks) in enumerate([
+                ("gift", day1, [("parsnip_seeds_claimed", 15)]),
+                ("crops", day1, [("parsnip_tiles_planted", 15), ("parsnip_tiles_watered", 15)]),
+                ("storage", day1, [("wood_chests_crafted", 1), ("wood_chests_placed", 1), ("chest_round_trips", 1)]),
+                ("next_day", day2, [("spring_2_reached", True), ("spring_2_parsnip_tiles_watered", 1)]),
+                ("unknown", day2, [("unknown_metric", 1)]),
+                ("wrong_type", day2, [("spring_2_reached", 1)]),
+            ], 1)
+        ],
+    })
+    world = World()
+    state = world.state
+    bed = {"map_id": "FarmHouse", "x": 8, "y": 4}
+    gift = {"map_id": "FarmHouse", "x": 7, "y": 4}
+    gift_id = "starter_gift:7:4"
+    farm_entry = {"map_id": "Farm", "x": 1, "y": 2}
+    farm_tiles = [
+        {**TILE, "x": i, "same_frame": True, "in_bounds": True, "walkable": True,
+         "tillable": True, "has_hoe_dirt": False, "crop": None, "watered": None}
+        for i in (*range(2, 18), 19, 20, 21)
+    ]
+    obstacle = farm_tiles[2]
+    obstacle.update(kind="obstacle", walkable=False, tillable=True, obstacle="stone")
+    tree = {**farm_tiles[0], "x": 18, "walkable": False, "tillable": False, "obstacle": "tree"}
+    farm_tiles.append(tree)
+    water_sources = [{**farm_tiles[0], "x": x, "y": y, "water_source": True, "tillable": False}
+                     for x, y in [(0, 0), (3, 0), (0, 3), (12, 12)]]
+    water_queries = []
+    snapshot_pages = []
+    house_tile = {**bed, "same_frame": True}
+    chest_target = None
+    claimed = False
+    gift_animation = 0
+    wood_in_flight = 0
+    noticed_occupied = False
+    placement_attempts = 0
+    waking = True
+    drop = {"id": "drop", "target": {"map_id": "Farm", "x": 18, "y": 2},
+            "item_id": "(O)388", "quantity": 52, "quality": 0}
+
+    def enter(position):
+        state.update(map_id=position["map_id"], tiles=farm_tiles if position["map_id"] == "Farm" else [
+            house_tile, {**gift, "same_frame": True},
+        ])
+        state["player"].update(position)
+        state["exits"] = [{"available": True, "destination": bed if position["map_id"] == "Farm" else farm_entry}]
+        if position["map_id"] == "Farm":
+            state["interactions"] = [] if chest_target is None else [{
+                "id": "chest:placed", "kind": "chest", "available": True, "target": chest_target,
+            }]
+        else:
+            state["interactions"] = [] if claimed else [{
+                "id": gift_id, "kind": "starter_gift", "available": True, "target": gift,
+            }]
+
+    def inventory(item_id, count, slot=0):
+        items = state["inventory"]["items"]
+        items[:] = [item for item in items if item["item_id"] != item_id]
+        if count:
+            items.append({"item_id": item_id, "name": item_id, "quantity": count, "slot": slot, "quality": 0})
+
+    enter(bed)
+    state["player"]["watering_can_water"] = 5
+
+    async def call(tool, args):
+        nonlocal claimed, chest_target, gift_animation, wood_in_flight, noticed_occupied, placement_attempts, waking
+        if tool == "observe":
+            if gift_animation:
+                gift_animation -= 1
+                if not gift_animation:
+                    state.update(menu="DialogueBox", menu_state={
+                        "id": "intro", "kind": "dialogue", "options": [{"id": "continue", "available": True}],
+                    })
+            if wood_in_flight:
+                wood_in_flight -= 1
+                if not wood_in_flight:
+                    inventory("(O)388", 52)
+                    state["pickups"] = []
+            payload = await world.call(tool, args)
+            sample = payload["observation"]
+            targets = args.get("targets", [])
+            assert len(targets) <= 16
+            if state["map_id"] == "Farm":
+                coords = {(tile["x"], tile["y"]) for tile in targets}
+                if state["player"]["watering_can_water"] == 0 and coords:
+                    water_queries.append(coords)
+                sample["tiles"] = [deepcopy(tile) for tile in farm_tiles + water_sources if (
+                    abs(tile["x"] - state["player"]["x"]) <= 3 and abs(tile["y"] - state["player"]["y"]) <= 3
+                    or (tile["x"], tile["y"]) in coords
+                )]
+            return CallToolResult(content=[], structuredContent=payload)
+        if tool == "farm_snapshot":
+            cursor = args.get("cursor")
+            snapshot_pages.append(cursor)
+            return {"ok": True, "tiles": farm_tiles[8:] if cursor else farm_tiles[:8],
+                    "next_cursor": None if cursor else "next"}
+        if tool == "farm_details":
+            return {"ok": True, "day": 0 if state["game_date"] == day1 else 1,
+                    "menu_id": (state["menu_state"] or {}).get("id"),
+                    "data": {"bed": bed, "settlement_ready": True}}
+        world.writes.append((tool, deepcopy(args)))
+        target = args.get("target")
+        if tool == "interact" and args["object_id"] == gift_id:
+            assert not claimed
+            claimed = True
+            state["interactions"] = []
+            inventory("(O)472", 15)
+            gift_animation = 6
+            raise ConnectionError("lost after gift")
+        if tool == "travel_to":
+            assert not gift_animation and not state["menu"]
+            if state["game_date"] == day2 and waking:
+                waking = False
+                return {"status": "failed", "reason": "player_busy", "operation_id": args["operation_id"]}
+            enter(target)
+        elif tool in {"menu_choose", "menu_close", "farm_settle"}:
+            state.update(menu=None, menu_state=None)
+        elif tool in {"farm_till", "farm_plant", "farm_water"}:
+            tile = next(tile for tile in farm_tiles if tile["x"] == target["x"])
+            if tool == "farm_till":
+                assert tile is not obstacle
+                if tile["x"] == 5 and not noticed_occupied:
+                    noticed_occupied = True
+                    tile.update(walkable=False, obstacle="stone")
+                    return {"status": "failed", "reason": "occupied", "operation_id": args["operation_id"]}
+                tile.update(has_hoe_dirt=True, watered=False)
+            elif tool == "farm_plant":
+                tile["crop"] = {"crop_id": "472", "dead": False}
+                seeds = next(item["quantity"] for item in state["inventory"]["items"] if item["item_id"] == "(O)472")
+                inventory("(O)472", seeds - 1)
+            else:
+                assert state["player"]["watering_can_water"] > 0
+                state["player"]["watering_can_water"] -= 1
+                tile["watered"] = True
+        elif tool == "farm_fill":
+            if target != {"map_id": "Farm", "x": 12, "y": 12}:
+                return {"status": "failed", "reason": "unreachable", "operation_id": args["operation_id"]}
+            state["player"]["watering_can_water"] = 40
+            state["player"].update(target)
+        elif tool == "farm_clear":
+            assert args["obstacle"] == "tree"
+            tree.update(obstacle=None, walkable=True)
+            state["pickups"] = [drop]
+        elif tool == "move_to":
+            state["player"].update(target)
+            if args.get("pickup"):
+                assert target == drop["target"] and not wood_in_flight
+                wood_in_flight = 6
+                raise ConnectionError("arrived while wood was still moving")
+        elif tool == "farm_craft":
+            assert any(item["item_id"] == "(O)388" and item["quantity"] == 52
+                       for item in state["inventory"]["items"])
+            inventory("(O)388", 2)
+            inventory("(BC)130", 1, slot=1)
+            return {"status": "succeeded", "operation_id": args["operation_id"], "session_id": state["session_id"],
+                    "after": {"recipe": "Chest", "cooking": False, "item_id": "(BC)130",
+                              "gained": 1, "consumed": {"388": 50}}}
+        elif tool == "chest_place":
+            placement_attempts += 1
+            if placement_attempts == 1:
+                assert args["source_slot"] == 1
+                inventory("(BC)130", 1, slot=2)
+                return {"status": "failed", "reason": "source_changed", "operation_id": args["operation_id"]}
+            assert args["source_slot"] == 2
+            if placement_attempts == 2:
+                occupied = next(tile for tile in farm_tiles if tile["x"] == target["x"] and tile["y"] == target["y"])
+                occupied.update(walkable=False, obstacle="stone")
+                return {"status": "failed", "reason": "placement_blocked", "operation_id": args["operation_id"]}
+            inventory("(BC)130", 0)
+            chest_target = target
+            enter(state["player"])
+        elif tool == "interact":
+            state.update(menu="ItemGrabMenu", menu_state={"id": "box", "kind": "container", "closable": True,
+                         "container": {"target": target, "items": []}})
+        elif tool == "chest_transfer":
+            box = state["menu_state"]["container"]["items"]
+            if args["direction"] == "deposit":
+                inventory("(O)388", 1)
+                box.append({"item_id": "(O)388", "name": "木材", "quantity": 1, "slot": 0, "quality": 0})
+            else:
+                inventory("(O)388", 2)
+                box.clear()
+        elif tool == "farm_sleep":
+            for tile in farm_tiles:
+                if tile["crop"]:
+                    tile["watered"] = False
+            farm_tiles[0]["watered"] = True
+            state.update(game_date=day2, menu="ShippingMenu", menu_state={"id": "shipping"})
+        else:
+            pytest.fail(f"unexpected MCP tool {tool}")
+        return {"status": "succeeded", "operation_id": args["operation_id"]}
+
+    path = tmp_path / "m1.sqlite"
+    assert (await SeasonLoop(call, path, run_id="m1", observe_interval=0).run(plan))["reason"] == "disconnected"
+    assert (await SeasonLoop(call, path, run_id="m1", observe_interval=0).run(plan))["reason"] == "disconnected"
+    loop = SeasonLoop(call, path, run_id="m1", observe_interval=0)
+    assert await loop.run(plan) == {"status": "completed", "game_date": day2}
+    tools = [tool for tool, _ in world.writes]
+    assert sum(args.get("object_id") == gift_id for _, args in world.writes) == 1
+    assert tools.count("farm_till") == 16 and tools.count("farm_plant") == 15
+    assert tools.count("farm_water") == 16
+    assert tools.count("farm_sleep") == tools.count("farm_settle") == 1
+    assert sum(tool == "move_to" and bool(args.get("pickup")) for tool, args in world.writes) == 1
+    assert tools[-4:] == ["farm_settle", "travel_to", "travel_to", "farm_water"]
+    refills = [args["target"] for tool, args in world.writes if tool == "farm_fill"]
+    assert len(refills) == 4 and refills[-1] == {"map_id": "Farm", "x": 12, "y": 12}
+    assert len({(target["x"], target["y"]) for target in refills}) == 4
+    assert len(water_queries) > 1 and any((12, 12) in page for page in water_queries)
+    assert None in snapshot_pages and "next" in snapshot_pages
+    assert obstacle["obstacle"] == "stone" and not obstacle["has_hoe_dirt"]
+    assert placement_attempts == 3
+    rows = loop.records()
+    plant_before = next(row["evidence"]["before"] for row in rows
+                        if row["status"] == "intent" and row["evidence"]["tool"] == "farm_plant")
+    assert sum(tile["has_hoe_dirt"] and tile["crop"] is None for tile in plant_before["tiles"]) == 15
+    assert all(row["mode"] == "synthetic" and row["evidence"]["ref"] for row in rows)
+    assert any((row["evidence"].get("wood_accounting") or {}).get("unaccounted_wood") == 0 for row in rows)
+    summary = summarize_progress(plan, rows, run_id="m1", save_id="save", farmer_id="farmer", game_date=day2)
+    assert summary["achieved"] == 4
+    assert summary["evidence_mode"] == "synthetic"
+    assert summary["live_acceptance"] == "not_evaluated"
+    goals = {goal["id"]: goal for goal in summary["goals"]}
+    assert goals["next_day"]["evidence"]["game_date"] == day2
+    assert goals["next_day"]["evidence"]["evidence"]["metrics"]["spring_2_parsnip_tiles_watered"] == 1
+    assert goals["unknown"]["status"] == goals["wrong_type"]["status"] == "unsupported"
+    assert not any("spring_2_reached" in row["evidence"].get("metrics", {}) for row in rows
+                   if row["evidence"].get("tool") == "farm_sleep")
+    first_day = summarize_progress(plan, rows, run_id="m1", save_id="save", farmer_id="farmer", game_date=day1)
+    assert first_day["achieved"] == 3
+    next_day = next(goal for goal in first_day["goals"] if goal["id"] == "next_day")
+    assert next_day["status"] == "pending" and next_day["evidence"] is None
+    assert first_day["evidence_mode"] == "synthetic"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("changed_identity", ["save_key", "farmer_id"])
+async def test_control_and_save_mismatch_pause_before_another_write(tmp_path, changed_identity):
+    world = World()
+
+    async def decide(state, goals, records, read):
+        return PlannedAction("care", "farm_till", {"target": TILE})
+
+    def takeover(tool, args):
+        world.state["control_epoch"] += 1
+
+    world.apply = takeover
+    loop = SeasonLoop(world.call, tmp_path / "run.sqlite", run_id="run", decide=decide)
+    assert (await loop.run(GOALS))["reason"] == "control_changed"
+    assert (await loop.run(GOALS))["reason"] == "control_changed"
+    identity = world.state if changed_identity == "save_key" else world.state["player"]
+    identity[changed_identity] = "other"
+    assert (await loop.run(GOALS, resume_control=True))["reason"] == "save_mismatch"
+    assert len(world.writes) == 1
+
+
+@pytest.mark.anyio
+async def test_resume_control_does_not_authorize_a_later_takeover(tmp_path):
+    world = World()
+    bed = {"map_id": "FarmHouse", "x": 1, "y": 2}
+    world.state["map_id"] = "FarmHouse"
+    world.state["player"].update(bed)
+    observes = 0
+    reconnecting = False
+
+    async def decide(state, goals, records, read):
+        return PlannedAction("sleep", "farm_sleep", {"target": bed, "day": 0})
+
+    def disconnect(tool, args):
+        world.state["control_epoch"] = 1
+        raise ConnectionError("lost while the game was saving")
+
+    async def call(tool, args):
+        nonlocal observes
+        if tool == "observe" and reconnecting:
+            observes += 1
+            if observes == 2:
+                world.state["control_epoch"] = 2
+        return await world.call(tool, args)
+
+    world.apply = disconnect
+    path = tmp_path / "run.sqlite"
+    loop = SeasonLoop(call, path, run_id="run", decide=decide, observe_interval=0)
+    assert (await loop.run(GOALS))["reason"] == "disconnected"
+    reconnecting = True
+    resumed = SeasonLoop(call, path, run_id="run", decide=decide, observe_interval=0)
+    assert (await resumed.run(GOALS, resume_control=True))["reason"] == "control_changed"
+    assert len(world.writes) == 1
+
+
+@pytest.mark.anyio
+async def test_no_progress_stops_same_action(tmp_path):
+    world = World()
+
+    async def decide(state, goals, records, read):
+        return PlannedAction("care", "farm_till", {"target": TILE})
+
+    loop = SeasonLoop(world.call, tmp_path / "run.sqlite", run_id="run", decide=decide)
+    assert (await loop.run(GOALS))["reason"] == "no_progress"
+    assert (await loop.run(GOALS))["reason"] == "no_progress"
+    assert len(world.writes) == 1
