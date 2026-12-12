@@ -12,8 +12,9 @@ from .contracts import MOUNTAIN_FISH_METRIC, MountainFishing, SeasonGoal
 from .shopping_progress import journal_snapshot
 
 
-def fishing_operation_id(run_id: str, goal_id: str) -> str:
-    return f"{run_id}:mountain_fishing:{goal_id}"
+def fishing_operation_id(run_id: str, goal_id: str, outing_date: str | None = None) -> str:
+    operation = f"{run_id}:mountain_fishing:{goal_id}"
+    return f"{operation}:{day_index(outing_date)}" if outing_date else operation
 
 
 def catch_proof(
@@ -56,8 +57,9 @@ def catch_proof(
 
 def fishing_progress(
     records: Sequence[Mapping[str, Any]], booking: MountainFishing, goal: SeasonGoal, run_id: str | None,
+    *, itinerary: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    operation = fishing_operation_id(run_id, goal.id) if run_id else None
+    operation = fishing_operation_id(run_id, goal.id, booking.outing_date if itinerary else None) if run_id else None
     catches = catch_proof(records, booking, operation) if operation else []
     count = sum(row["quantity"] for row in catches)
     target = goal.success[0].value

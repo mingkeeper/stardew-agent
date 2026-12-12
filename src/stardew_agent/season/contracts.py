@@ -159,6 +159,7 @@ class InferredSeasonPlan(BaseModel):
     unrecognized: list[Nonempty]
     shopping: SpringShopping | None = None
     fishing: MountainFishing | None = None
+    fishing_itinerary: Annotated[list[MountainFishing], Field(min_length=2, max_length=3)] | None = None
     mining: MiningOuting | None = None
 
     @property
@@ -178,6 +179,12 @@ class InferredSeasonPlan(BaseModel):
     def fishing_goal(self) -> SeasonGoal | None:
         return next((goal for goal in self.goals if self.fishing and goal.id == self.fishing.goal_id), None)
 
+    @property
+    def fishing_bookings(self) -> tuple[MountainFishing, ...]:
+        if self.fishing_itinerary is not None:
+            return tuple(sorted(self.fishing_itinerary, key=lambda booking: date_order(booking.outing_date)))
+        return (self.fishing,) if self.fishing is not None else ()
+
     @model_serializer(mode="wrap")
     def serialize_plan(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         document = handler(self)
@@ -185,6 +192,8 @@ class InferredSeasonPlan(BaseModel):
             document.pop("shopping", None)  # 旧 SQLite 日志按完整计划比对。
         if self.fishing is None:
             document.pop("fishing", None)
+        if self.fishing_itinerary is None:
+            document.pop("fishing_itinerary", None)
         if self.mining is None:
             document.pop("mining", None)
         return document
@@ -208,16 +217,23 @@ class InferredSeasonPlan(BaseModel):
         deadline = self.shopping_deadline
         if self.shopping is not None and (deadline is None or date_order(deadline)[1] != _SEASONS.index("Spring")):
             raise ValueError("采购目标须引用具有明确春季期限的目标 ID")
-        if self.fishing is not None:
-            goal = self.fishing_goal
-            day = date_order(self.fishing.outing_date)
+        if self.fishing is not None and self.fishing_itinerary is not None:
+            raise ValueError("单日 fishing 与多日 fishing_itinerary 不能同时指定")
+        bookings = self.fishing_bookings
+        if (len({booking.outing_date for booking in bookings}) != len(bookings)
+                or len({booking.goal_id for booking in bookings}) != len(bookings)):
+            raise ValueError("逐日钓鱼日期和目标 ID 须各自唯一")
+        last_fishing_day = (1, 0, 4 if self.fishing_itinerary is not None else 5)
+        for booking in bookings:
+            goal = next((goal for goal in self.goals if goal.id == booking.goal_id), None)
+            day = date_order(booking.outing_date)
             if (goal is None or len(goal.success) != 1 or goal.success[0].metric != MOUNTAIN_FISH_METRIC
                     or goal.success[0].operator != "gte" or type(goal.success[0].value) is not int
                     or goal.success[0].value <= 0):
                 raise ValueError("山湖行程须引用单独的正数鱼获下限目标")
-            if (not (1, 0, 2) <= day <= (1, 0, 5) or start and day < start or end and day > end
+            if (not (1, 0, 2) <= day <= last_fishing_day or start and day < start or end and day > end
                     or goal.deadline and day > date_order(goal.deadline)):
-                raise ValueError("山湖行程须在第一年春二至春五，且符合计划范围及目标期限")
+                raise ValueError("山湖单日须在第一年春二至春五，多日须在春二至春四，且符合计划范围及目标期限")
         if self.mining is not None:
             entry = [goal for goal in self.goals if any(check.metric == MINE_METRIC for check in goal.success)]
             goal = next((goal for goal in self.goals if goal.id == self.mining.materials_goal_id), None)
