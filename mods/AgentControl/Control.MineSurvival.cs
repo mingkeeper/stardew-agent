@@ -90,6 +90,11 @@ internal sealed partial class Control
     {
         if (!mineSurvival.Active)
             return false;
+        if (mineSurvival.Expired(Environment.TickCount64))
+        {
+            Cancel("mine_survival_lease_expired", invalidateIdle: true);
+            return true;
+        }
         if (!Context.IsWorldReady || Game1.currentLocation is not { } location || Game1.player is not { } player
             || player.UniqueMultiplayerID != mineSurvival.Farmer || Context.IsMultiplayer)
         {
@@ -125,7 +130,8 @@ internal sealed partial class Control
             player.Items.Any(item => item is MeleeWeapon weapon && !weapon.isScythe()));
         if (survivalJob is { } current)
         {
-            if (current.Request.Command == "mine_engage" && response != MineSurvival.Response.Fight)
+            if (current.Request.Command == "mine_engage" && (response != MineSurvival.Response.Fight
+                || current.Mining?.Monster is { } target && TileDistance(target.TilePoint, player.TilePoint) > MineSurvival.ThreatDistance))
                 Finish(current, current.Invoked ? "unknown" : "cancelled", "mine_survival_recheck");
             else if (current.Request.Command == "move_to")
             {
@@ -220,7 +226,7 @@ internal sealed partial class Control
         args["visit_id"] = visit;
         args["target_id"] = targetId;
         var job = new Job(SurvivalRequest(location, target, command, args.ToString(Newtonsoft.Json.Formatting.None)))
-            { IsSurvival = true, Lease = mineSurvival.ExpiresAt };
+            { IsSurvival = true };
         survivalJob = job;
         mineSurvival.Set(state, null);
         TickMining(job, location, player);

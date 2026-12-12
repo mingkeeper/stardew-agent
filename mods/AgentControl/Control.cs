@@ -49,14 +49,15 @@ internal sealed partial class Control
         pickupUncertain = false;
     }
 
-    public void Cancel(string reason, bool invalidateIdle = false)
+    public void Cancel(string reason, bool invalidateIdle = false, bool keepMineSurvival = false)
     {
         if (active is null && !mineSurvival.Active && !invalidateIdle)
             return;
         var guarded = mineSurvival.Active;
         Epoch++;
         ArcadeInput.Release();
-        StopMineSurvival(reason);
+        if (!keepMineSurvival)
+            StopMineSurvival(reason);
         if (active is not null)
             Finish(active, MayHaveEffect(active) || guarded && active.RouteAttempts != 0 ? "unknown" : "cancelled", reason,
                 SpecialWorld.Commands.Contains(active.Request.Command) && Context.IsWorldReady
@@ -162,7 +163,7 @@ internal sealed partial class Control
         if (mineSurvival.Expired(now))
             Cancel("mine_survival_lease_expired", invalidateIdle: true);
         else if (active is not null && now >= active.Lease)
-            Cancel("control_expired");
+            Cancel("control_expired", keepMineSurvival: true);
     }
 
     public void Tick()
