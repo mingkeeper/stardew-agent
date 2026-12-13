@@ -82,6 +82,7 @@ Require(Dodge(start, new[] { left, up }, threatLeft, threatUp) is null,
 Require(Safe(start, right.Item2, threatLeft) && !Safe(start, right.Item2, threatLeft, Threat(right.Item2)),
     "Rechecking a selected step after a new actor occupies it must stop movement.");
 CheckFloor82Standoff();
+CheckFloor81Engagement();
 Console.WriteLine($"Floor 81 replay: {oldContactFrames} old / {holdContactFrames} hold overlaps at 515 ms. Floor 84 preserves the 80 px synthetic gap at 548 ms. Flight, crowd, and blocked steps passed.");
 
 void CheckFloor82Standoff()
@@ -100,19 +101,6 @@ void CheckFloor82Standoff()
     var guard = Activator.CreateInstance(guardType, nonPublic: true)!;
     guardType.GetMethod("Enable", instance)!.Invoke(guard, new object[] { "fixture", "session", 1L, 55, 120, 0L });
     guardType.GetMethod("Interrupt", instance)!.Invoke(guard, new object[] { "mine-node" });
-    guardType.GetMethod("Set", instance)!.Invoke(guard, new object[] { "defending", "holding_range" });
-    var due = guardType.GetMethod("ClearanceDue", instance);
-    long[] samples =
-    {
-        0, 33, 514, 998, 1480, 1964, 2448, 2934, 3414, 3898, 4379, 4859, 5342, 5827, 6308, 6793,
-        7277, 7758, 8242, 8727, 9210, 9692, 10184, 10666, 11143, 11637, 12110, 12592, 13078, 13558,
-        14042, 14527, 15009, 15492, 15978, 16459, 16943, 17428,
-    };
-    var requestAt = samples.Where(now => due?.Invoke(guard, new object[] { now }) is true).Select(now => (long?)now).FirstOrDefault();
-    Require(requestAt == 998, "Floor 82 remained in holding_range through the recorded stationary frames.");
-    guardType.GetMethod("Set", instance)!.Invoke(guard, new object[] { "blocked", "clearance_unreachable" });
-    Require(due!.Invoke(guard, new object[] { 1100L }) is false && due.Invoke(guard, new object[] { 1480L }) is true,
-        "An unchanged blocked route must not be searched on every update.");
     Rectangle? Observed(Point tile) => tile.X >= 0 && tile.X < 12 && tile.Y >= 4 && tile.Y < 15
         && rows[tile.Y - 4][tile.X] == '.' ? Body(tile.X, tile.Y) : null;
     Point[] directions = { new(0, -1), new(1, 0), new(0, 1), new(-1, 0) };
@@ -141,4 +129,43 @@ void CheckFloor82Standoff()
     Require(Response(4000) == "Hold" && Response(4449) == "Hold" && Response(4450) == "Watch",
         "Arriving outside the band must still require continuous clearance before resuming mining.");
     Console.WriteLine("Floor 82 replay: bounded seven-step clearance, occupied and missing routes rejected, recovery dwell retained.");
+}
+
+void CheckFloor81Engagement()
+{
+    // Floor 81 observation 11. Boxes and later motion are synthetic, original
+    // route_passable cells are used for the first approach.
+    var origin = new Point(9, 6);
+    var shaman = Threat(Body(14, 6));
+    Point[] directions = { new(0, -1), new(1, 0), new(0, 1), new(-1, 0) };
+    Rectangle? Corridor(Point tile) => tile.Y == 6 && tile.X is >= 9 and <= 14 ? Body(tile.X, tile.Y) : null;
+    Stack<Point>? Approach(Func<Point, Rectangle?> cells, params object[] threats)
+        => (Stack<Point>?)Call("EngagementRoute", origin, Body(9, 6), directions, cells, Body(14, 6), Pack(threats), null);
+    string[] recordedRows =
+    {
+        "#######...#######.", "##.........#.#####", "..#.....#...#..###",
+        ".......#.......###", "...............#.#", "#...#.##..#.....##",
+        "#...#######....###",
+    };
+    Rectangle? Recorded(Point tile) => tile.X is >= 2 and < 20 && tile.Y is >= 4 and <= 10
+        && recordedRows[tile.Y - 4][tile.X - 2] == '.' ? Body(tile.X, tile.Y) : null;
+    var recorded = Approach(Recorded, shaman);
+    Require(recorded is { Count: 6 } && recorded.Peek() == new Point(9, 5),
+        "The recorded 81st floor collision cells permit a bounded detour to the shaman.");
+    var route = Approach(Corridor, shaman);
+    Require(route is { Count: 4 } && route.Peek() == new Point(10, 6),
+        "A reachable shaman on floor 81 should trigger a bounded approach instead of only moving away.");
+    Require(Approach(tile => tile.X == 12 ? null : Corridor(tile), shaman) is null,
+        "A shaman behind a known wall must not make the farmer move through it.");
+    Require(Approach(Corridor, shaman, Threat(Body(11, 6), flying: true)) is null,
+        "An independent flying threat blocks the selected approach.");
+    var near = Body(10, 6);
+    Rectangle? Open(Point tile) => Body(tile.X, tile.Y);
+    var alternate = (Stack<Point>?)Call("EngagementRoute", origin, Body(9, 6), directions, (Func<Point, Rectangle?>)Open,
+        near, Pack(Threat(near)), origin);
+    Require(alternate is { Count: > 0 and <= 6 } && alternate.Last() != origin && alternate.All(tile => tile != new Point(10, 6)),
+        "A missed swing can move to a different stand without entering the monster's square.");
+    Require(Call("LineOpen", Body(9, 6), Body(10, 7), (Func<Point, Rectangle?>)(_ => null)) is false,
+        "A ranged threat across a blocked diagonal has no clear line.");
+    Console.WriteLine("Floor 81 local engagement replay: four-step approach, wall and flight rejection, alternate stand.");
 }

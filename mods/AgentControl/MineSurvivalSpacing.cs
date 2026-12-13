@@ -128,4 +128,57 @@ internal static class MineSurvivalSpacing
         bool horizontal = Math.Abs(delta.X) > Math.Abs(delta.Y);
         return horizontal ? delta.X > 0 ? 1 : 3 : delta.Y > 0 ? 2 : 0;
     }
+
+    internal static bool LineOpen(Rectangle source, Rectangle target, Func<Point, Rectangle?> passable)
+    {
+        var delta = target.Center - source.Center;
+        int steps = Math.Max(1, (Math.Max(Math.Abs(delta.X), Math.Abs(delta.Y)) + 15) / 16);
+        Point Cell(Point position) => new(position.X / 64, position.Y / 64);
+        var last = Cell(source.Center);
+        var end = Cell(target.Center);
+        for (int step = 1; step <= steps; step++)
+        {
+            var cell = Cell(source.Center + new Point(delta.X * step / steps, delta.Y * step / steps));
+            if (cell == last)
+                continue;
+            if (cell.X != last.X && cell.Y != last.Y
+                && passable(new Point(cell.X, last.Y)) is null && passable(new Point(last.X, cell.Y)) is null)
+                return false;
+            if (cell != end && passable(cell) is null)
+                return false;
+            last = cell;
+        }
+        return true;
+    }
+
+    internal static Stack<Point>? EngagementRoute(Point origin, Rectangle body, IReadOnlyList<Point> directions,
+        Func<Point, Rectangle?> passable, Rectangle target, IReadOnlyList<Threat> threats, Point? avoidStand)
+    {
+        var parents = new Dictionary<Point, Point> { [origin] = origin };
+        var frontier = new Queue<(Point Tile, Rectangle Bounds, int Steps)>();
+        frontier.Enqueue((origin, body, 0));
+        while (frontier.TryDequeue(out var current))
+        {
+            if (current.Tile != avoidStand && StrikeFacing(current.Bounds, target) is not null
+                && LineOpen(current.Bounds, target, passable))
+            {
+                var path = new Stack<Point>();
+                for (var tile = current.Tile; tile != origin; tile = parents[tile])
+                    path.Push(tile);
+                return path;
+            }
+            if (current.Steps == 6)
+                continue;
+            foreach (var direction in directions)
+            {
+                var next = current.Tile + direction;
+                if (parents.ContainsKey(next) || passable(next) is not { } bounds
+                    || !SafeStep(current.Bounds, bounds, threats))
+                    continue;
+                parents.Add(next, current.Tile);
+                frontier.Enqueue((next, bounds, current.Steps + 1));
+            }
+        }
+        return null;
+    }
 }

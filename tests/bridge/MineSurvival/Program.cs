@@ -28,6 +28,25 @@ Check(Equals(Call("Owns", "other", "session", 42L), false), "Owner fencing faile
 Check(Equals(Call("Owns", "owner", "new-session", 42L), false), "Session fencing failed");
 Check(Equals(Call("Owns", "owner", "session", 43L), false), "Farmer fencing failed");
 
+bool Track(long now, int hits) => Call("TrackEngagement", now, hits) is true;
+Check(!Track(0, 0) && !Track(2499, 0) && Track(2500, 0) && !Track(2501, 0),
+    "One missed engagement window should request one reposition, without relying on the host.");
+Check(!Track(6000, 1) && !Track(8499, 1) && Track(8500, 1),
+    "Only confirmed damage should postpone repositioning.");
+Check(!Track(14000, 1) && Select(100, false, clear: true, now: 14000) == "Retreat",
+    "A stalled encounter must retreat even when the selected monster steps out of range.");
+Call("ResetEngagement");
+Check(!Track(0, 1) && !Track(6000, 2) && !Track(12000, 3) && !Track(18000, 4)
+    && !Track(22000, 5) && Select(100, true, now: 22000) == "Retreat",
+    "Occasional hits must not create an unbounded pursuit.");
+Call("ResetEngagement");
+bool Food(int health, long now) => Call("ObserveFoodNeed", health, 100, now) is true;
+Check(!Food(61, 0) && Equals(Read("FoodTrigger"), 60), "Normal food threshold begins at sixty percent.");
+Check(Food(60, 5000) && Equals(Read("FoodTrigger"), 70), "Recent damage raises the warning line.");
+Check(Food(84, 10000) && Equals(Read("FoodTarget"), 85) && !Food(85, 10001),
+    "After food is triggered, stop new starts at the observed recovery target.");
+Check(!Food(30, 10002), "Food cannot replace the explicit hard retreat floor.");
+
 // Same initial layout as the reported floor-81 incident. Intermediate frames are
 // synthetic; the protection must react before the next host request, not at zero HP.
 Check(Select(100, false, clear: true) == "Watch", "A distant monster must not seize movement");

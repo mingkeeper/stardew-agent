@@ -17,7 +17,16 @@ internal sealed class MineSurvival
     internal string? Interrupted { get; private set; }
     private int? recoveredEpoch;
     private long? clearSince;
-    private long? nextClearanceAt;
+    private long? engagementStarted;
+    private long lastHitAt;
+    private int observedHits;
+    private bool repositioned;
+    internal bool EngagementExhausted { get; private set; }
+    private long recentDamageUntil;
+    private int previousHealth;
+    private bool needsFood;
+    internal int FoodTrigger { get; private set; }
+    internal int FoodTarget { get; private set; }
 
     internal bool Active => Owner is not null;
     internal bool Expired(long now) => Active && now >= ExpiresAt;
@@ -35,6 +44,10 @@ internal sealed class MineSurvival
         Interrupted = null;
         recoveredEpoch = null;
         clearSince = null;
+        ResetEngagement();
+        previousHealth = FoodTrigger = FoodTarget = 0;
+        recentDamageUntil = 0;
+        needsFood = false;
         Set("watching", null);
     }
 
@@ -47,6 +60,7 @@ internal sealed class MineSurvival
         Intervening = false;
         recoveredEpoch = null;
         clearSince = null;
+        ResetEngagement();
         Set("disabled", reason);
     }
 
@@ -60,7 +74,7 @@ internal sealed class MineSurvival
     {
         if (!Active || health <= 0)
             return Response.Watch;
-        if (health <= MinHealth)
+        if (health <= MinHealth || EngagementExhausted)
         {
             clearSince = null;
             return Response.Retreat;
@@ -91,6 +105,7 @@ internal sealed class MineSurvival
             return false;
         Intervening = false;
         clearSince = null;
+        ResetEngagement();
         recoveredEpoch = nextEpoch;
         Set("watching", null);
         return true;
@@ -98,19 +113,42 @@ internal sealed class MineSurvival
 
     internal void Set(string state, string? reason)
     {
-        if (reason is not ("holding_range" or "clearance_unreachable"))
-            nextClearanceAt = null;
         State = state;
         Reason = reason;
     }
 
-    internal bool ClearanceDue(long now)
+    internal void ResetEngagement()
     {
-        nextClearanceAt ??= now + 650;
-        if (now < nextClearanceAt)
+        engagementStarted = null;
+        EngagementExhausted = false;
+        repositioned = false;
+    }
+
+    internal bool TrackEngagement(long now, int confirmedHits)
+    {
+        if (engagementStarted is null || confirmedHits > observedHits)
+        {
+            engagementStarted ??= now;
+            lastHitAt = now;
+            observedHits = confirmedHits;
+            repositioned = false;
+        }
+        EngagementExhausted |= now - lastHitAt >= 8000 || now - engagementStarted.Value >= 22000;
+        if (EngagementExhausted || repositioned || now - lastHitAt < 2500)
             return false;
-        nextClearanceAt = now + 400;
+        repositioned = true;
         return true;
+    }
+
+    internal bool ObserveFoodNeed(int health, int maxHealth, long now)
+    {
+        if (previousHealth > health)
+            recentDamageUntil = now + 4000;
+        previousHealth = health;
+        FoodTrigger = (maxHealth * (now < recentDamageUntil ? 70 : 60) + 99) / 100;
+        FoodTarget = (maxHealth * 85 + 99) / 100;
+        needsFood = health < FoodTarget && (needsFood || health <= FoodTrigger);
+        return needsFood && health > MinHealth;
     }
 
     internal object Snapshot(long now, object? combat = null) => new
@@ -119,6 +157,9 @@ internal sealed class MineSurvival
         remaining_ms = Active ? Math.Max(0, ExpiresAt - now) : 0,
         interrupted_operation_id = Interrupted,
         recovered_epoch = recoveredEpoch,
+        clearance_supported = true,
+        food_trigger_health = Active && FoodTrigger > 0 ? (int?)FoodTrigger : null,
+        food_target_health = Active && FoodTarget > 0 ? (int?)FoodTarget : null,
         combat,
     };
 }

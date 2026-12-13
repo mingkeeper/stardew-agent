@@ -946,6 +946,7 @@ internal sealed partial class Control
     {
         public bool IsSurvival { get; init; }
         public bool IsSurvivalClearance { get; init; }
+        public bool IsSurvivalApproach { get; init; }
         public BackpackPickup? Pickup { get; set; }
         public SocialJob? Social { get; set; }
         public GameLocation? SocialOrigin { get; set; }
