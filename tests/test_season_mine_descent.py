@@ -10,7 +10,7 @@ from stardew_agent.season_mine_descent import (
     MineDescentLimits, MineDescentLoop, _interruption_threat_positions, _native_route_avoids_threats, make_mine_descent_policy,
 )
 from stardew_agent.season_loop import SeasonPaused
-from stardew_agent.season_mine_descent_evidence import _bag_gains, mine_hit_cancelled, mine_interrupted_break
+from stardew_agent.season_mine_descent_evidence import _bag_gains, mine_hit_cancelled, mine_interrupted_break, mine_interrupted_node
 
 from test_mcp_server import anyio_backend
 from test_season_loop import GOALS, World
@@ -973,6 +973,70 @@ def test_floor_82_bridge_attestation_is_distinct_from_zero_hits():
     assert not mine_hit_cancelled(before, current, args, receipt)
     receipt["after"]["node_strike"] = "not_invoked"
     assert mine_hit_cancelled(before, current, args, receipt)
+
+
+@pytest.mark.parametrize("fault", [None, "observed_drop", "mixed", "no_attestation", "no_native_frames", "monster_alive",
+                                  "wrong_kill_visit", "wrong_target", "wrong_visit", "takeover", "attributed_drop",
+                                  "different_durability", "ground_claim", "duplicate_food_debit"])
+def test_no_strike_keeps_unwitnessed_combat_inventory_out_of_mining_credit(fault):
+    before, current, args, receipt = floor_82_interruption()
+    intent = {"operation_id": args["operation_id"], "evidence": {"tool": "mine_node", "before": before, "arguments": args}}
+    if fault != "no_attestation":
+        receipt["after"]["node_strike"] = "not_invoked"
+    monster = {"id": "sludge", "health": 256, "target": tile(82, 8, 10)}
+    before["mining"]["monsters"] = [monster]
+    combat = {"confirmed_hits": 4, "native_damage_frames": 0 if fault == "no_native_frames" else 28,
+              "last_swing": {"floor": 82, "visit_id": "wrong-visit" if fault == "wrong_kill_visit" else "visit-82",
+                             "state": "finished", "native_damage_frames": 7, "target_id": "sludge",
+                             "hits": [{"target_id": "sludge", "health_before": 44, "health_after": 0}]}}
+    before["mine_survival"]["combat"] = {"confirmed_hits": 0, "native_damage_frames": 0}
+    current["mine_survival"]["combat"] = combat
+    sap, slime = stack("(O)92", slot=3), stack("(O)766", slot=4)
+    current["inventory"]["items"].extend((sap, slime))
+    drop = {**sap, "id": "e" * 32, "target": tile(82, 8, 10), "mine_level": 82}
+    samples = []
+    if fault == "observed_drop":
+        current["inventory"]["items"].remove(slime)
+    if fault in {"observed_drop", "mixed"}:
+        seen = deepcopy(before)
+        seen.update(seq=current["seq"] - 1, control_epoch=1, pickups=[drop])
+        seen["mine_survival"].update(state="rechecking", interrupted_operation_id=args["operation_id"], remaining_ms=59_000)
+        samples.append(seen)
+    if fault == "monster_alive":
+        current["mining"]["monsters"] = [monster]
+    if fault == "wrong_target":
+        receipt["after"]["target_id"] = "other-node"
+    if fault == "wrong_visit":
+        current["mining"]["visit_id"] = "other-visit"
+    if fault == "takeover":
+        current["mine_survival"].update(interrupted_operation_id=None, recovered_epoch=None)
+    if fault == "attributed_drop":
+        current["pickups"] = [{**drop, "source_operation_id": args["operation_id"]}]
+    if fault == "different_durability":
+        current["mining"]["nodes"][0]["remaining_durability"] = 3
+    if fault == "ground_claim":
+        receipt["after"]["ground"] = [drop]
+    if fault == "duplicate_food_debit":
+        food = {"food_allowlist": [{"item_id": "(O)194", "reserve": 1}], "consumption": []}
+        before["mine_survival"]["food"] = dict(food)
+        current["mine_survival"]["food"] = {**food, "consumption": [{"id": "same-serving"}] * 2}
+
+    if fault not in {None, "observed_drop", "mixed"}:
+        with pytest.raises(SeasonPaused, match="mine_descent_interrupted_node_unverified"):
+            mine_interrupted_node(intent, receipt, current, samples)
+        return
+    result = mine_interrupted_node(intent, receipt, current, samples)
+    assert result["reason"] == "mine_descent_cancelled_no_hit"
+    assert not ({"hits", "pickup_batches", "metrics"} & result.keys())
+
+    def compact(item):
+        return {key: item[key] for key in ("item_id", "quality", "quantity")}
+
+    if fault == "observed_drop":
+        assert result == {"reason": "mine_descent_cancelled_no_hit"}
+    else:
+        assert result["independent_inventory_gains"] == ([compact(sap)] if fault == "mixed" else [])
+        assert result["unattributed_inventory_gains"] == ([compact(slime)] if fault == "mixed" else [compact(slime), compact(sap)])
 
 
 @pytest.mark.parametrize("fault", [None, "missing_batch", "bad_guid", "duplicate_guid", "reported_item", "reported_quality",

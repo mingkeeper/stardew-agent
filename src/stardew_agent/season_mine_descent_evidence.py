@@ -416,8 +416,15 @@ def mine_interrupted_node(intent: Data, receipt: Data, current: Data, samples: S
         raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
     outcome = _mapping(receipt.get("after"))
     if not _number(outcome.get("hits")):
-        if not mine_hit_cancelled(before, current, args, receipt, samples=samples):
+        observed, unattributed = Counter(), Counter()
+        if not mine_hit_cancelled(before, current, args, receipt, samples=samples, external_pickups=(observed, unattributed)):
             raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
+        if unattributed:
+            audited = {key: [{"item_id": item, "quality": quality, "quantity": quantity}
+                             for (item, quality), quantity in sorted(amounts.items())]
+                       for key, amounts in (("independent_inventory_gains", observed),
+                                            ("unattributed_inventory_gains", unattributed))}
+            return {"reason": _NO_HIT, **audited}
         return {"reason": _NO_HIT}
     if outcome.get("node_present") is False:
         hits, batches = mine_interrupted_break(intent, receipt, current, samples)
@@ -529,8 +536,28 @@ def _ground_drops(state: Data, operation: str) -> dict | None:
     return drops
 
 
+def _native_combat_kill(previous: Data, frame: Data) -> bool:
+    old, new = (_mapping(_mapping(sample.get("mine_survival")).get("combat")) for sample in (previous, frame))
+    for key in ("confirmed_hits", "native_damage_frames"):
+        prior, latest = _number(old.get(key)), _number(new.get(key))
+        if prior is None or latest is None or latest <= prior:
+            return False
+    last_swing = _mapping(new.get("last_swing"))
+    if ((last_swing.get("floor"), last_swing.get("visit_id")) != _site(frame)
+            or last_swing.get("state") != "finished" or not _number(last_swing.get("native_damage_frames"))):
+        return False
+    target = last_swing.get("target_id")
+    old_monsters, new_monsters = (_rows(_mapping(sample.get("mining")).get("monsters")) for sample in (previous, frame))
+    return (isinstance(target, str) and bool(target) and old_monsters is not None and new_monsters is not None
+            and any(row.get("id") == target and _number(row.get("health")) for row in old_monsters)
+            and not any(row.get("id") == target for row in new_monsters)
+            and any(hit.get("target_id") == target and _number(hit.get("health_before")) and _number(hit.get("health_after")) == 0
+                    for hit in _rows(last_swing.get("hits")) or ()))
+
+
 def _observed_other_pickups(
-    before: Data, current: Data, samples: Sequence[Data], operation: str, native_gains: Counter,
+    before: Data, current: Data, samples: Sequence[Data], operation: str, native_gains: Counter, *,
+    external_pickups: tuple[Counter, Counter] | None = None,
 ) -> bool:
     context = _context(current)
     site = _site(current)
@@ -573,12 +600,22 @@ def _observed_other_pickups(
                 if count < amount:
                     reduced[stack] += amount - count
             if other != reduced:
-                return False
+                missing = other - reduced
+                # A verified kill can explain the gap in ground observations,
+                # without assigning the newly observed stacks to the kill or node.
+                if (external_pickups is None or reduced - other or not missing.keys().isdisjoint(reduced)
+                        or any(attributed and stack in missing for stack, _, attributed in (*old.values(), *new.values()))
+                        or not _native_combat_kill(previous, frame)):
+                    return False
+                external_pickups[1].update(missing)
+            if external_pickups is not None:
+                external_pickups[0].update(reduced)
         previous = frame
     return previous is current and not remaining_native
 
 
-def mine_hit_cancelled(before: Data, current: Data, args: Data, receipt: Data, *, samples: Sequence[Data] = ()) -> bool:
+def mine_hit_cancelled(before: Data, current: Data, args: Data, receipt: Data, *, samples: Sequence[Data] = (),
+                       external_pickups: tuple[Counter, Counter] | None = None) -> bool:
     """Check an original cancellation or explicit native proof that no strike ran."""
     attested = receipt.get("status") == "unknown" and _mapping(receipt.get("after")).get("node_strike") == "not_invoked"
     if (not attested and receipt.get("status") != "cancelled" or receipt.get("reason") != _INTERRUPTED
@@ -626,4 +663,10 @@ def mine_hit_cancelled(before: Data, current: Data, args: Data, receipt: Data, *
     if after.get("node_present") is not True or native_gains is None:
         return False
     listed = _totals(native_gains, items=frozenset(row["item_id"] for row in native_gains if isinstance(row.get("item_id"), str)))
-    return listed is not None and _observed_other_pickups(before, current, samples, args["operation_id"], listed)
+    # The fallback cannot reconcile a concurrent native claim or an original
+    # ground batch without its intervening observations.
+    auditable = external_pickups if (listed == Counter() and after.get("ground") == []
+                                     and _mapping(receipt.get("before")).get("ground") == []) else None
+    return listed is not None and _observed_other_pickups(
+        before, current, samples, args["operation_id"], listed, external_pickups=auditable,
+    )
