@@ -427,6 +427,12 @@ void CheckEngagementNodeOffer()
 
     var planMethod = control.GetMethod("PlanEngagementNode", fields)!;
     object? Plan() => planMethod.Invoke(bridge, new object[] { mine, farmer });
+    var collisionBounds = stone.boundingBox.Value;
+    var misplaced = collisionBounds;
+    misplaced.Offset(8, 0);
+    stone.boundingBox.Value = misplaced;
+    Require(Plan() is null, "A stone with unverified native collision position cannot be offered.");
+    stone.boundingBox.Value = collisionBounds;
     var plan = Plan();
     Require(plan is not null, "The isolated native corridor must offer its one needed engagement stone.");
     JObject Evidence(object route) => JObject.FromObject(control.GetMethod("EngagementEvidence", fields)!.Invoke(bridge, new[] { route })!);
@@ -477,6 +483,43 @@ void CheckEngagementNodeOffer()
     objects.Remove(second.TileLocation);
     brute.Position = new Vector2(4, 7) * 64;
     Require(Plan() is null, "A changed position within immediate strike range invalidates the offer.");
+    var sludge = new GreenSlime
+    {
+        Name = "Sludge", Health = 205, Position = new Vector2(4, 12) * 64, currentLocation = mine,
+        Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 32 }, willDestroyObjectsUnderfoot = false,
+    };
+    mine.characters.Clear();
+    mine.characters.Add(sludge);
+    var lookahead = control.GetMethod("EngagementLookahead", BindingFlags.Static | BindingFlags.NonPublic)!;
+    int Lookahead(Point start) => (int)lookahead.Invoke(null, new object[] { start, sludge, 12, false })!;
+    Require(Lookahead(new Point(4, 6)) == 12 && Lookahead(new Point(4, 5)) == 6,
+        "The quiet native slime uses the existing detour budget only when already inside the ordinary detection radius.");
+    sludge.readyToJump = 500;
+    Require(Lookahead(new Point(4, 6)) == 6, "A jumping slime cannot receive extra offensive reach.");
+    var probeMethod = control.GetMethod("PlanEngagementNodeCore", fields)!;
+    var probeField = control.GetField("engagementProbe", fields)!;
+    JObject Probe()
+    {
+        probeMethod.Invoke(bridge, new object[] { mine, farmer, true });
+        return JObject.FromObject(probeField.GetValue(bridge)!);
+    }
+    var unverified = Probe();
+    Require((string?)unverified["reason"] == "ground_state_unverified"
+        && (int?)unverified["target"]?["ready_to_jump"] == 500,
+        "The no-offer diagnostic must distinguish jump windup from unknown stone geometry.");
+    sludge.readyToJump = -1;
+    sludge.isCharging = true;
+    Require(Lookahead(new Point(4, 6)) == 6, "Charging still disables the quiet-ground detour.");
+    sludge.isCharging = false;
+    sludge.isGlider.Value = true;
+    Require(Lookahead(new Point(4, 6)) == 6, "Flying still disables the quiet-ground detour.");
+    sludge.isGlider.Value = false;
+    objects.Remove(cheaper.TileLocation);
+    var free = Probe();
+    Require((string?)free["reason"] == "free_route" && (int?)free["free_steps"] > 0
+        && (bool?)free["target"]?["ground_eligible"] == true, "The free route diagnostic must report the accepted movement budget.");
+    Console.WriteLine($"ENGAGEMENT_PROBE_GROUND {unverified.ToString(Newtonsoft.Json.Formatting.None)}");
+    Console.WriteLine($"ENGAGEMENT_PROBE_FREE {free.ToString(Newtonsoft.Json.Formatting.None)}");
     Console.WriteLine($"ENGAGEMENT_NODE_ROUTE {evidence.ToString(Newtonsoft.Json.Formatting.None)}");
     Console.WriteLine($"ENGAGEMENT_NODE_DOUBLE {twoStones.ToString(Newtonsoft.Json.Formatting.None)}");
     Console.WriteLine($"ENGAGEMENT_NODE_ALTERNATE {alternate.ToString(Newtonsoft.Json.Formatting.None)}");

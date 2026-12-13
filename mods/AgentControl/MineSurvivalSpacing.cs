@@ -211,8 +211,31 @@ internal static class MineSurvivalSpacing
         return null;
     }
 
+    internal static bool SafeEngagementStep(Rectangle from, Rectangle to, Rectangle target,
+        IReadOnlyList<Threat> threats, Func<Point, Rectangle?> passable, bool allowCloseStep)
+    {
+        if (!SafeStep(from, to, threats))
+            return false;
+        bool closeTarget = false;
+        foreach (var threat in threats)
+        {
+            if (GapSquared(from, threat.Sweep) > 24 * 24)
+                continue;
+            var stationary = threat.Body;
+            stationary.Inflate(4, 4);
+            if (!allowCloseStep || closeTarget || threat.Body != target || threat.Flying || threat.Sweep != stationary
+                || from.Intersects(threat.Sweep) || GapSquared(to, threat.Sweep) < GapSquared(from, threat.Sweep))
+                return false;
+            closeTarget = true;
+        }
+        // Close range permits the final safe lateral step only, never travel
+        // into contact or towards an approaching or flying threat.
+        return !closeTarget || CanStrike(to, target, passable);
+    }
+
     internal static Stack<Point>? EngagementRoute(Point origin, Rectangle body, IReadOnlyList<Point> directions,
-        Func<Point, Rectangle?> passable, Rectangle target, IReadOnlyList<Threat> threats, int maxSteps, IReadOnlySet<Point>? visited)
+        Func<Point, Rectangle?> passable, Rectangle target, IReadOnlyList<Threat> threats, int maxSteps, IReadOnlySet<Point>? visited,
+        bool allowCloseStep)
     {
         var parents = new Dictionary<Point, Point> { [origin] = origin };
         var frontier = new Queue<(Point Tile, Rectangle Bounds, int Steps)>();
@@ -232,7 +255,7 @@ internal static class MineSurvivalSpacing
             {
                 var next = current.Tile + direction;
                 if (parents.ContainsKey(next) || visited?.Contains(next) == true || passable(next) is not { } bounds
-                    || !SafeStep(current.Bounds, bounds, threats))
+                    || !SafeEngagementStep(current.Bounds, bounds, target, threats, passable, allowCloseStep))
                     continue;
                 parents.Add(next, current.Tile);
                 frontier.Enqueue((next, bounds, current.Steps + 1));
