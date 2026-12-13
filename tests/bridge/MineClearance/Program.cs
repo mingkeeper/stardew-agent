@@ -196,7 +196,7 @@ var coverage = (HashSet<Point>)swingType.GetField("swept", BindingFlags.Instance
 Require(coverage.Contains(new Point(6, 4)) && coverage.Contains(new Point(7, 4)),
     "The native sweep was narrowed to its requested target.");
 Require(BeforeDamage(farmer) is null, "A missing object remained eligible for effect evidence.");
-CheckInterruptedNode();
+CheckInterruptedMining();
 CheckSurvivalCombatEvidence();
 Console.WriteLine("Native mine rock and weed classification, tools, durability, visits and observed sweep effects passed.");
 
@@ -252,7 +252,7 @@ void CheckSurvivalCombatEvidence()
     Console.WriteLine($"Native damage replay: requests 1, damage frames 2, confirmed HP changes 1 (205 to {slime.Health}).");
 }
 
-void CheckInterruptedNode()
+void CheckInterruptedMining()
 {
     var controlType = world.Assembly.GetType("AgentControl.Control", throwOnError: true)!;
     var control = Activator.CreateInstance(controlType, nonPublic: true)!;
@@ -270,45 +270,85 @@ void CheckInterruptedNode()
     typeof(Farmer).GetField("netStamina", members)!.SetValue(farmer, new NetFloat(262f));
     typeof(Character).GetField("sprite")!.SetValue(farmer, new NetRef<AnimatedSprite>(
         (FarmerSprite)FormatterServices.GetUninitializedObject(typeof(FarmerSprite))));
-    ((NetString)typeof(GameLocation).GetField("name")!.GetValue(mine)!).Value = "UndergroundMine82";
+    typeof(Character).GetField("currentLocationRef", members)!.SetValue(farmer, new NetLocationRef());
+    ((NetString)typeof(GameLocation).GetField("name")!.GetValue(mine)!).Value = "UndergroundMine81";
+    mine.mineLevel = 81;
     var point = new Point(4, 10);
     var testRock = new SObject { ItemId = "751", Name = "Stone", Category = -999, MinutesUntilReady = 2 };
     objects.Add(point.ToVector2(), testRock);
+    var weedPoint = new Point(9, 10);
+    var testWeed = new SObject { ItemId = "316", Name = "Weeds", Category = -999, MinutesUntilReady = 2 };
+    objects.Add(weedPoint.ToVector2(), testWeed);
+    farmer.Items[1] = new MeleeWeapon("47");
     var frame = Frame();
     string visit = frame.GetProperty("visit_id").GetString()!;
     string id = frame.GetProperty("nodes").EnumerateArray().Single(row => Number(row.GetProperty("target"), "x") == 4)
         .GetProperty("id").GetString()!;
-    var arguments = new JObject { ["visit_id"] = visit, ["target_id"] = id, ["max_hits"] = 2 };
+    string weedId = frame.GetProperty("weeds").EnumerateArray().Single().GetProperty("id").GetString()!;
 
     JObject Interrupted(string operation, bool invoked = false, bool usingTool = false, bool extraInventory = false,
-        bool changedVisit = false)
+        bool changedVisit = false, bool scythe = false, bool replaced = false, bool swept = false,
+        string reason = "mine_survival_interrupted")
     {
+        string command = scythe ? "mine_scythe" : "mine_node";
+        Point target = scythe ? weedPoint : point;
+        string targetId = scythe ? weedId : id;
+        var arguments = new JObject { ["visit_id"] = visit, ["target_id"] = targetId };
+        if (scythe)
+        {
+            arguments["tool_slot"] = 1;
+            arguments["tool_item_id"] = "(W)47";
+        }
+        else
+            arguments["max_hits"] = 2;
         var request = Activator.CreateInstance(requestType, "fixture-owner", operation, "fixture-session", 0,
-            "mine_node", mine.NameOrUniqueName, point, null, null, null, null, arguments.ToString(Newtonsoft.Json.Formatting.None))!;
+            command, mine.NameOrUniqueName, target, null, null, null, null, arguments.ToString(Newtonsoft.Json.Formatting.None))!;
         var job = Activator.CreateInstance(jobType, request)!;
-        var data = Activator.CreateInstance(miningJobType, mine, farmer, visit, id)!;
-        miningJobType.GetProperty("EffectTile")!.SetValue(data, point);
-        miningJobType.GetProperty("Node")!.SetValue(data, testRock);
+        var data = Activator.CreateInstance(miningJobType, mine, farmer, visit, targetId)!;
+        miningJobType.GetProperty("EffectTile")!.SetValue(data, target);
+        if (scythe)
+        {
+            var binding = controlType.GetNestedType("MineWeedSwing", BindingFlags.NonPublic)!;
+            jobType.GetProperty("MineWeed")!.SetValue(job, Activator.CreateInstance(binding, testWeed, 1, "(W)47"));
+        }
+        else
+            miningJobType.GetProperty("Node")!.SetValue(data, testRock);
         jobType.GetProperty("Mining")!.SetValue(job, data);
         jobType.GetProperty("Invoked")!.SetValue(job, invoked);
         jobType.GetProperty("RouteAttempts")!.SetValue(job, 1);
-        farmer.Position = new Vector2(4, 5) * 64;
+        farmer.Position = (scythe ? new Vector2(10, 4) : new Vector2(4, 5)) * 64;
         jobType.GetProperty("NavigationBefore")!.SetValue(job, miningJobType.GetMethod("Evidence")!
             .Invoke(data, new object[] { mine, farmer }));
-        farmer.Position = new Vector2(5, 10) * 64;
+        farmer.Position = (scythe ? new Vector2(9, 7) : new Vector2(5, 10)) * 64;
         farmer.UsingTool = usingTool;
         if (extraInventory)
             farmer.Items.Add(new SObject { ItemId = "751", Stack = 1 });
         if (changedVisit)
             mine.mineLevel = 83;
-        finish.Invoke(control, new object?[] { job, "unknown", "mine_survival_interrupted", null, null });
+        if (replaced)
+            objects[target.ToVector2()] = new SObject { ItemId = "316", Name = "Weeds", Category = -999 };
+        if (swept)
+        {
+            var scytheTool = (MeleeWeapon)farmer.Items[1];
+            var tracker = Activator.CreateInstance(swingType, mine, farmer, scytheTool, target, testWeed)!;
+            jobType.GetProperty("Scythe")!.SetValue(job, tracker);
+            jobType.GetProperty("Invoked")!.SetValue(job, true);
+            scytheTool.mostRecentArea = new Rectangle(target.X * 64 + 1, target.Y * 64 + 1, 32, 32);
+            object?[] state = { scytheTool, mine, farmer, null };
+            swingType.GetMethod("BeforeDamage")!.Invoke(null, state);
+            objects.Remove(target.ToVector2());
+            swingType.GetMethod("TrackDamage")!.Invoke(null, state);
+        }
+        finish.Invoke(control, new object?[] { job, "unknown", reason, null, null });
         farmer.UsingTool = false;
+        if (replaced || swept)
+            objects[target.ToVector2()] = testWeed;
 
         var raw = new JObject
         {
-            ["op"] = "mine_node", ["owner"] = "fixture-owner", ["operation_id"] = operation, ["session_id"] = "fixture-session",
+            ["op"] = command, ["owner"] = "fixture-owner", ["operation_id"] = operation, ["session_id"] = "fixture-session",
             ["control_epoch"] = 0, ["poll"] = true, ["action_args"] = arguments.DeepClone(),
-            ["target"] = new JObject { ["map_id"] = mine.NameOrUniqueName, ["x"] = point.X, ["y"] = point.Y },
+            ["target"] = new JObject { ["map_id"] = mine.NameOrUniqueName, ["x"] = target.X, ["y"] = target.Y },
         };
         var receipt = JObject.FromObject(handle.Invoke(control, new object[] { raw, "fixture-session" })!);
         Require((string?)receipt["status"] == "unknown" && (string?)receipt["operation_id"] == operation,
@@ -330,6 +370,27 @@ void CheckInterruptedNode()
         && movedAndCollected["inventory_gains"] is JArray { Count: 1 }
         && movedAndCollected["picked_up"] is JArray { Count: 0 } && movedAndCollected["pickup_batches"] is JArray { Count: 0 },
         "Movement can affect inventory without producing a pickup attributable to the requested node.");
+    var walkedToWeed = Interrupted("walked-no-swing", scythe: true, extraInventory: true);
+    Require((int?)walkedToWeed["before"]?["position"]?["x"] == 10
+        && (int?)walkedToWeed["after"]?["position"]?["x"] == 9
+        && walkedToWeed["after"]?["inventory_gains"] is JArray { Count: 1 },
+        "The scythe interruption must retain movement and unattributed inventory effects.");
+    Require((string?)walkedToWeed["after"]?["scythe_swing"] == "not_invoked",
+        "The floor-81 protection interruption lacks strictly scoped native no-swing evidence.");
+    Require(Interrupted("already-invoked-scythe", invoked: true, scythe: true)["after"]?["scythe_swing"] is null,
+        "A submitted swing cannot be ruled out merely because its coverage is unavailable.");
+    Require(Interrupted("pending-tool-in-scythe-job", usingTool: true, scythe: true)["after"]?["scythe_swing"] is null,
+        "Pending tool use must suppress no-swing proof.");
+    Require(Interrupted("takeover-scythe", scythe: true, reason: "player_takeover")["after"]?["scythe_swing"] is null,
+        "A player takeover must not gain a survival recovery marker.");
+    Require(Interrupted("replaced-weed", scythe: true, replaced: true)["after"]?["scythe_swing"] is null,
+        "An identical-looking replacement must not count as the original target.");
+    var completedSweep = Interrupted("cut-before-interrupt", scythe: true, swept: true)["after"]!;
+    Require(completedSweep["scythe_swing"] is null && (bool?)completedSweep["target_cleared"] == true
+        && completedSweep["cleared"] is JArray { Count: 1 } && completedSweep["swept_tiles"] is JArray { Count: > 0 },
+        "An interrupted original sweep must preserve the verified change and actual coverage.");
+    Require(Interrupted("left-weed-visit", changedVisit: true, scythe: true)["after"]?["scythe_swing"] is null,
+        "A stale visit must suppress no-swing proof.");
     Require(Interrupted("left-original-visit", changedVisit: true)["after"]?["node_strike"] is null,
         "A stale visit must suppress no-strike proof.");
 }

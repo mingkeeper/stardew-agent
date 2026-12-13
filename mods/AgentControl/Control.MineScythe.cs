@@ -12,7 +12,8 @@ internal sealed partial class Control
     private void MineScythe(Job job, MiningJob action, GameLocation location, Farmer player, JObject args)
     {
         var target = job.Request.Target;
-        if (MineWorld.Weed(location, target) is not { } weed || MineWorld.Id(weed) != action.TargetId)
+        if (MineWorld.Weed(location, target) is not { } weed || MineWorld.Id(weed) != action.TargetId
+            || job.MineWeed is { } original && !ReferenceEquals(weed, original.Weed))
         {
             Finish(job, "failed", "weed_changed");
             return;
@@ -24,6 +25,7 @@ internal sealed partial class Control
             Finish(job, "failed", "scythe_changed");
             return;
         }
+        job.MineWeed ??= new MineWeedSwing(weed, slot, toolId);
         if (!ApproachMine(job, action, location, player, target, adjacent: true))
             return;
         if (weed.shakeTimer > 0 && weed.MinutesUntilReady > 0)
@@ -32,7 +34,6 @@ internal sealed partial class Control
             return;
         }
 
-        job.MineWeed = new MineWeedSwing(weed, slot, toolId);
         job.NavigationBefore = new
         {
             visit_id = action.Visit, target_id = action.TargetId, item_id = weed.QualifiedItemId,
@@ -41,6 +42,12 @@ internal sealed partial class Control
         FaceTile(player, target);
         SwingScythe(job, location, player, slot, scythe);
     }
+
+    private static bool SameUnswungWeed(Job job, GameLocation location, Farmer player)
+        => job is { Scythe: null, MineWeed: { } target }
+            && ReferenceEquals(target.Weed, MineWorld.Weed(location, job.Request.Target))
+            && At(player.Items, target.ToolSlot) is MeleeWeapon scythe && MineWorld.IsNativeScythe(scythe)
+            && scythe.QualifiedItemId == target.ToolItemId;
 
     private void FinishMineScythe(Job job, GameLocation location, ScytheSwing swing)
     {
