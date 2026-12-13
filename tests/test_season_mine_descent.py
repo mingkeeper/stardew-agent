@@ -312,6 +312,98 @@ async def test_floor_81_rechecks_original_geometry_after_each_native_sweep(tmp_p
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("fault", [None, "legacy", "swing_started", "wrong_receipt_target", "wrong_visit",
+                                  "weed_changed", "tool_changed", "bag_changed", "takeover", "budget", "walk_pickup"])
+async def test_floor_81_scythe_interruption_resumes_only_with_native_no_swing_proof(tmp_path, fault):
+    world = DescentWorld()
+    world.reenter(81)
+    state = world.state
+    mine = state["mining"]
+    state["player"].update(tile(81, 4, 0))
+    state["tiles"] = [terrain(81, x, 0, "w" if x == 7 else ".") for x in range(12)]
+    mine["weeds"].clear()
+    world.weed(7, 0, durability=0)
+    mine["transitions"][0]["target"] = tile(81, 10, 1)
+    mine["monsters"] = [{"id": "same-sludge", "health": 205, "target": tile(81, 9, 5)}]
+    watch = state["mine_survival"]
+    watch.update(min_health=55, interrupted_operation_id=None, recovered_epoch=None, reason=None)
+    native_call = world.call
+    calls = []
+
+    async def call(tool, args):
+        calls.append(tool)
+        if tool != "mine_scythe" or world.writes:
+            return await native_call(tool, args)
+        world.writes.append((81, tool, deepcopy(args)))
+        state["control_epoch"] = 1
+        watch.update(state="defending", interrupted_operation_id=args["operation_id"], remaining_ms=59_500)
+        state["player"].update(tile(81, 6, 0))
+        shared = {"floor": 81, "visit_id": args["visit_id"], "target_id": args["target_id"],
+                  "picked_up": [], "pickup_batches": [], "inventory_gains": [], "ground": []}
+        after = {**shared, "position": tile(81, 6, 0)}
+        if fault != "legacy":
+            after["scythe_swing"] = "invoked" if fault == "swing_started" else "not_invoked"
+        if fault == "wrong_receipt_target":
+            after["target_id"] = "another-weed"
+        if fault == "walk_pickup":
+            world.gain("(O)771", 1)
+            after["inventory_gains"] = [stack("(O)771")]
+        return {"operation_id": args["operation_id"], "session_id": args["session_id"], "control_epoch": 0,
+                "target": args["target"], "status": "unknown", "reason": "mine_survival_interrupted",
+                "before": {**shared, "position": tile(81, 4, 0)}, "after": after}
+
+    world.call = call
+    journal = tmp_path / "scythe-interrupted.sqlite"
+    limits = replace(LIMITS, start_floor=81, finish_floor=82, max_actions=2 if fault == "budget" else 4, max_hits=1)
+    loop = host(world, journal, limits)
+    first = await loop.run(GOALS)
+    operation = first["operation_id"]
+    assert world.writes[0][1] == "mine_scythe" and operation == world.writes[0][2]["operation_id"]
+    reason = "mine_descent_scythe_unverified"
+    assert first["reason"] == (reason if fault in {"legacy", "swing_started"} else "mine_survival_interrupted")
+    if fault in {None, "walk_pickup"}:
+        active = await host(world, journal, limits).run(GOALS, resume_control=True)
+        assert active["reason"] == "mine_survival_interrupted" and active["operation_id"] == operation
+
+    state["control_epoch"] = 2
+    state["player"].update(tile(81, 4, 0))
+    watch.update(state="watching", recovered_epoch=None if fault == "takeover" else 2, remaining_ms=58_000)
+    mine["monsters"][0]["target"] = tile(81, 10, 5)
+    world.node("safe-ore", "(O)764", 4, 1)
+    if fault == "wrong_visit":
+        mine["visit_id"] = "revisited-81"
+    if fault == "weed_changed":
+        mine["weeds"][0]["remaining_durability"] = 1
+    if fault == "tool_changed":
+        mine["scythe"]["slot"] = 1
+    if fault == "bag_changed":
+        world.gain("(O)771", 1)
+    count = len(calls)
+    resumed = await host(world, journal, limits).run(GOALS, resume_control=True)
+    original = [row for row in loop.records() if row["operation_id"] == operation]
+    if fault not in {None, "budget", "walk_pickup"}:
+        assert resumed["reason"] == reason and resumed["operation_id"] == operation
+        assert calls[count:] == ["observe"] and len(world.writes) == 1
+        assert not any(row["status"] == "deferred" for row in original)
+        return
+
+    assert resumed["reason"] == "mine_descent_threat_route_unverified"
+    assert [tool for _, tool, _ in world.writes] == ["mine_scythe", "mine_node"]
+    assert world.writes[-1][2]["target_id"] == "safe-ore"
+    assert mine["weeds"][0]["id"] == "weed-7-0" and mine["weeds"][0]["remaining_durability"] == 0
+    assert [row["evidence"]["reason"] for row in original if row["status"] == "deferred"] == ["mine_descent_cancelled_no_swing"]
+    assert not any(row["status"] in {"observed", "verified"} for row in original)
+    mine["monsters"][0]["target"] = tile(81, 18, 9)
+    final = await host(world, journal, limits).run(GOALS)
+    if fault == "budget":
+        assert final["status"] == "paused" and len(world.writes) == 2
+    else:
+        assert final["status"] == "completed"
+        assert [tool for _, tool, _ in world.writes] == ["mine_scythe", "mine_node", "mine_scythe", "mine_transition"]
+        assert all(args["operation_id"] != operation and args["control_epoch"] == 2 for _, _, args in world.writes[1:])
+
+
+@pytest.mark.anyio
 async def test_sweep_can_clear_the_source_without_proving_the_ladder_route(tmp_path):
     world = DescentWorld()
     world.reenter(81)

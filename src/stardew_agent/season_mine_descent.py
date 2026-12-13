@@ -12,9 +12,10 @@ from .season_fishing import _clock_minutes
 from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, PlannedAction, SeasonLoop, SeasonPaused
 from .season_mine_descent_evidence import (
     _DEFENSE_PENDING, _DEFENSE_STATES, _DEFENSE_UNVERIFIED, _INTERRUPTED,
-    _INTERRUPTED_BROKEN, _INTERRUPTED_UNVERIFIED, _MARKER, _NO_HIT, _STALE_REJECTED,
+    _INTERRUPTED_BROKEN, _INTERRUPTED_UNVERIFIED, _MARKER, _NO_HIT, _NO_SWING, _SCYTHE_UNVERIFIED, _STALE_REJECTED,
     mine_defense_phase, mine_defense_recovered, mine_hit_cancelled, mine_interrupt_observations,
-    mine_interrupted_break, mine_node_before_defense, mine_node_stale_rejected, scythe_proved,
+    mine_interrupted_break, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
+    scythe_not_invoked, scythe_proved,
 )
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
 from .season_mine_route import _point
@@ -51,21 +52,25 @@ def _near_threat(point: Point, threat: Point) -> bool:
     return (point[0] - threat[0]) ** 2 + (point[1] - threat[1]) ** 2 <= 36
 
 
-def _interruption_threat_present(state: Data, receipt: Data, recovered: Data, target: Data) -> bool:
+def _interruption_threat_present(state: Data, receipt: Data, recovered: Data, target: Data, *,
+                                 approach_from: Data | None = None) -> bool:
     location = state["map_id"]
     stopped = _point(_mapping(_mapping(receipt.get("after")).get("position")), location)
     goal = _point(target, location)
     if stopped is None or goal is None or _context(state)[:-1] != _context(recovered)[:-1] or _site(state) != _site(recovered):
         return False
-    old, current = (_rows(_mapping(frame.get("mining")).get("monsters")) for frame in (recovered, state))
-    tracked = {row["id"] for row in old or () if isinstance(row.get("id"), str) and row["id"]
+    earlier = (recovered,) if approach_from is None else (approach_from, recovered)
+    tracked = {row["id"] for frame in earlier for row in _rows(_mapping(frame.get("mining")).get("monsters")) or ()
+               if isinstance(row.get("id"), str) and row["id"]
                and (point := _point(_mapping(row.get("target")), location)) is not None and _near_threat(stopped, point)}
     if not tracked:
         return False
+    current = _rows(_mapping(state.get("mining")).get("monsters"))
     if current is None or any(not isinstance(row.get("id"), str) or not row["id"] for row in current):
         raise SeasonPaused(_THREAT_ROUTE)
+    approach = (stopped, goal) if approach_from is None else (stopped, goal, *neighbors(goal))
     return any(row["id"] in tracked and (point := _point(_mapping(row.get("target")), location)) is not None
-               and (_near_threat(stopped, point) or _near_threat(goal, point)) for row in current)
+               and any(_near_threat(tile, point) for tile in approach) for row in current)
 
 
 def _native_route_avoids_threats(start: Point, target: Point, tiles: dict[Point, Data], monsters: set[Point]) -> bool:
@@ -316,7 +321,7 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
     receipts = {row["operation_id"]: row["evidence"].get("receipt") for row in records if row["status"] == "receipt"}
     settled = {row["operation_id"]: row["evidence"] for row in records if row["status"] in COMPLETED_ACTION_STATUSES}
     interruptions = {row["operation_id"]: row["evidence"] for row in records if row["status"] == "deferred"
-                     and row["evidence"].get("reason") in {_NO_HIT, _INTERRUPTED_BROKEN, _STALE_REJECTED}}
+                     and row["evidence"].get("reason") in {_NO_HIT, _NO_SWING, _INTERRUPTED_BROKEN, _STALE_REJECTED}}
     for intent in records:
         if intent["status"] != "intent" or _MARKER not in intent["metadata"]:
             continue
@@ -339,6 +344,16 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
             continue
         if proof.get("reason") == _INTERRUPTED:
             resolution = interruptions.get(operation)
+            if tool == "mine_scythe":
+                samples = mine_interrupt_observations(records, operation)
+                if (resolution is None or resolution.get("reason") != _NO_SWING
+                        or not mine_scythe_cancelled(intent, proof, resolution["after"], samples)):
+                    raise SeasonPaused(_SCYTHE_UNVERIFIED)
+                threat_persists |= _interruption_threat_present(state, proof, resolution["after"], args["target"],
+                                                                approach_from=before)
+                actions += 1
+                expected = origin
+                continue
             if tool != "mine_node" or resolution is None:
                 raise SeasonPaused(_INTERRUPTED)
             resumed = resolution["after"]
@@ -502,6 +517,23 @@ class MineDescentLoop(SeasonLoop):
             self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=_STALE_REJECTED)
             return state
         if receipt and receipt.get("reason") == _INTERRUPTED:
+            if tool == "mine_scythe":
+                if not scythe_not_invoked(receipt):
+                    raise SeasonPaused(_SCYTHE_UNVERIFIED)
+                if not resume:
+                    raise SeasonPaused(_INTERRUPTED)
+                self._guard(before, state, resume=True)
+                watch = _mapping(state.get("mine_survival"))
+                if (_context(before)[:-1] == _context(state)[:-1] and _site(before) == _site(state)
+                        and state["control_epoch"] == before["control_epoch"] + 1
+                        and watch.get("enabled") is True and watch.get("interrupted_operation_id") == intent["operation_id"]
+                        and watch.get("state") in _DEFENSE_STATES):
+                    raise SeasonPaused(_INTERRUPTED)
+                samples = mine_interrupt_observations(records, intent["operation_id"])
+                if not mine_scythe_cancelled(intent, receipt, state, samples):
+                    raise SeasonPaused(_SCYTHE_UNVERIFIED)
+                self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=_NO_SWING)
+                return state
             if not resume or tool != "mine_node":
                 raise SeasonPaused(_INTERRUPTED)
             self._guard(before, state, resume=True)
