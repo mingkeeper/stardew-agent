@@ -233,6 +233,8 @@ internal sealed partial class Control
             survivalRejectedExit = null;
         }
 
+        if (survivalJob is { IsSurvivalClearance: true })
+            survivalPursuit.ObserveClearanceTile(player.TilePoint);
         SampleSurvivalThreats(location, now);
         var body = player.GetBoundingBox();
         int slot = Enumerable.Range(0, player.Items.Count).FirstOrDefault(
@@ -497,7 +499,7 @@ internal sealed partial class Control
                 if (route is { Count: > 0 } && route.Count <= survivalPursuit.Remaining)
                 {
                     mineSurvival.MarkRepositioned();
-                    survivalPursuit.StartClearance(player.TilePoint, route);
+                    survivalPursuit.StartClearance(player.TilePoint, route.Count);
                     survivalPlanAt = 0;
                     StartSurvivalMove(location, player, route, clearance: true);
                     return true;

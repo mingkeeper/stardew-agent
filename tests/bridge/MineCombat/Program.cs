@@ -254,6 +254,11 @@ void CheckPursuitBudget()
     Require(Act("ObserveStep", bat, next, 0) is false, "A different target cannot prove pursuit progress.");
     Act("FinishStep", true);
     Act("Reset");
+    Act("StartClearance", current, 2);
+    Act("ObserveClearanceTile", next);
+    Require(Read<int>("Remaining") == 10 && Read<IReadOnlySet<Point>>("Visited").SetEquals(new[] { current, next }),
+        "Clearance charges the route but fences only visited tiles if an attack interrupts it.");
+    Act("Reset");
     Act("Select", shaman, 3);
 
     Point[] directions = { new(0, -1), new(1, 0), new(0, 1), new(-1, 0) };

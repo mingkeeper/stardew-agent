@@ -68,10 +68,11 @@ internal sealed class MineSurvivalPursuit
         IsSideStep = false;
     }
 
-    internal void StartClearance(Point from, Stack<Point> route)
+    internal void ObserveClearanceTile(Point tile) => visited.Add(tile);
+
+    internal void StartClearance(Point from, int distance)
     {
-        visited.Add(from);
-        visited.UnionWith(route);
-        spent += route.Count;
+        ObserveClearanceTile(from);
+        spent += distance;
     }
 }
