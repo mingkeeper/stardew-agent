@@ -214,7 +214,7 @@ void CheckNativeMineIsolation()
     var start = new Point(12, 11);
     var monster = new Point(15, 10);
     var candidate = new Point(12, 12);
-    var plug = new Point(15, 11);
+    var plug = new Point(19, 10);
     var location = new GameLocation { Map = new xTile.Map() };
     ((NetString)typeof(GameLocation).GetField("name")!.GetValue(location)!).Value = "UndergroundMine81";
     var tileSize = new xTile.Dimensions.Size(64, 64);
@@ -224,8 +224,8 @@ void CheckNativeMineIsolation()
     location.Map.AddLayer(buildings);
     var sheet = new xTile.Tiles.TileSheet("mine", location.Map, "fixture.png", size, tileSize);
     location.Map.AddTileSheet(sheet);
-    foreach (var tile in new[] { new Point(15, 9), new Point(16, 9), new Point(14, 10),
-                new Point(17, 10), new Point(16, 11) })
+    foreach (var tile in Enumerable.Range(15, 4).SelectMany(x => new[] { new Point(x, 9), new Point(x, 11) })
+                .Append(new Point(14, 10)))
         buildings.Tiles[tile.X, tile.Y] = new xTile.Tiles.StaticTile(buildings, sheet, xTile.Tiles.BlendMode.Alpha, 1);
     var barrier = new SObject { ItemId = "751", Name = "Stone", Category = -999, TileLocation = plug.ToVector2() };
     typeof(StardewValley.TerrainFeatures.Flooring).GetField("_FloorPathItemLookup", methods)!
@@ -236,13 +236,13 @@ void CheckNativeMineIsolation()
     bool Solid(Point tile) => (bool)nativeBarrier.Invoke(null, new object[] { location, slime, tile })!;
     bool InMap(Point tile) => tile.X is >= 0 and < 20 && tile.Y is >= 0 and < 20;
     bool Sealed(Point target, params Point[] path)
-        => (bool)separated.Invoke(null, new object[] { monster, start, target, path, (Func<Point, bool>)InMap, (Func<Point, bool>)Solid })!;
+        => (bool)separated.Invoke(null, new object[] { monster, start, start, target, path, (Func<Point, bool>)InMap, (Func<Point, bool>)Solid })!;
     Require(Solid(plug) && Solid(new Point(14, 10)) && !Solid(new Point(16, 10)),
         "The proof must use the native slime's full object and wall collision.");
     Require(Sealed(candidate) && Sealed(new Point(10, 11), new Point(11, 11)),
         "A stationary ground threat in the synthetic seal permits safe stays and steps away.");
-    Require(!Sealed(plug) && !Sealed(candidate, new Point(13, 11)),
-        "Removing a boundary stone or approaching the monster must invalidate the proof.");
+    Require(!Sealed(plug) && !Sealed(candidate, new Point(13, 11)) && !Sealed(new Point(13, 11)),
+        "Removing a boundary stone, approaching the monster, or choosing a nearer target must invalidate the proof.");
     barrier.boundingBox.Value = new Rectangle(plug.X * 64, plug.Y * 64, 48, 64);
     Require(!Sealed(candidate), "A partial collision box is not a full-cell seal.");
     Require(location.Objects.Count() == 1 && ReferenceEquals(location.Objects[plug.ToVector2()], barrier),

@@ -4,9 +4,11 @@ namespace AgentControl;
 
 internal static class MineIsolation
 {
-    internal static bool Separated(Point monster, Point start, Point target, Point[] path,
+    internal static bool Separated(Point monster, Point origin, Point start, Point target, Point[] path,
         Func<Point, bool> inBounds, Func<Point, bool> fullBarrier)
     {
+        if (DistanceSquared(target, monster) < DistanceSquared(origin, monster))
+            return false;
         var protectedTiles = path.Prepend(start).ToArray();
         int previousDistance = DistanceSquared(start, monster);
         foreach (var tile in protectedTiles)

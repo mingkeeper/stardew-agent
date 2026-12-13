@@ -129,11 +129,11 @@ internal sealed partial class Control
             ?? FindIsolationPath(location, player, target);
         return actual is not null && actual.SequenceEqual(remaining)
             && remaining.All(tile => RoutePassable(location, player, tile))
-            && ProveIsolation(location, player, target, remaining, accepted.Monsters) is { } fresh
+            && ProveIsolation(location, player, target, remaining, accepted) is { } fresh
             && fresh.SequenceEqual(accepted.Monsters);
     }
 
-    private string[]? ProveIsolation(GameLocation location, Farmer player, Point target, Point[] path, string[]? retained = null)
+    private string[]? ProveIsolation(GameLocation location, Farmer player, Point target, Point[] path, IsolationRoute? accepted = null)
     {
         var now = Environment.TickCount64;
         var start = player.TilePoint;
@@ -141,25 +141,25 @@ internal sealed partial class Control
         foreach (var monster in location.characters.OfType<Monster>().Where(monster => monster.Health > 0))
         {
             var id = MineWorld.Id(monster);
-            if (retained?.Contains(id) != true && !WithinEngagementRange(start, monster.TilePoint)
+            if (accepted?.Monsters.Contains(id) != true && !WithinEngagementRange(start, monster.TilePoint)
                 && !WithinEngagementRange(target, monster.TilePoint)
                 && !path.Any(tile => WithinEngagementRange(tile, monster.TilePoint)))
                 continue;
-            if (!IsolatedSlime(location, player, monster, target, path, now))
+            if (!IsolatedSlime(location, player, monster, accepted?.Start ?? start, target, path, now))
                 return null;
             ids.Add(id);
         }
         return ids.OrderBy(id => id, StringComparer.Ordinal).ToArray();
     }
 
-    private bool IsolatedSlime(GameLocation location, Farmer player, Monster monster, Point target, Point[] path, long now)
+    private bool IsolatedSlime(GameLocation location, Farmer player, Monster monster, Point origin, Point target, Point[] path, long now)
     {
         var box = monster.GetBoundingBox();
         var cell = new Point(box.Center.X / 64, box.Center.Y / 64);
         return cell == monster.TilePoint && box.Width is > 0 and <= 64 && box.Height is > 0 and <= 64
             && QuietSlime(monster) && quietMineSlimes.TryGetValue(monster, out var sample) && sample.Position == monster.Position
             && now - sample.Since >= 500 && now - sample.Last <= 250
-            && MineIsolation.Separated(cell, player.TilePoint, target, path,
+            && MineIsolation.Separated(cell, origin, player.TilePoint, target, path,
                 tile => InBounds(location, tile), tile => FullMineBarrier(location, monster, tile));
     }
 
