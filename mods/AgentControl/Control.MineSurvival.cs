@@ -342,7 +342,7 @@ internal sealed partial class Control
         foreach (var row in candidates)
             if (row.Guarded)
                 survivalCombat.ClearMisses(row.Target);
-        var attackable = candidates.Where(row => !row.Guarded && !row.Target.isInvincible()).ToArray();
+        var attackable = candidates.Where(row => MineSurvivalCombat.CanFight(row.Target) && !row.Target.isInvincible()).ToArray();
         var ready = attackable.Where(row => !survivalCombat.StalledAt(row.Target, player.TilePoint)).ToArray();
         bool playerFree = !Game1.eventUp && Game1.activeClickableMenu is null && player.controller is null
             && !player.UsingTool && player.CanMove && Context.IsPlayerFree;
@@ -401,7 +401,7 @@ internal sealed partial class Control
             {
                 int lookahead = EngagementLookahead(player.TilePoint, row.Target, availableSteps, row.Ladder);
                 var route = MineSurvivalSpacing.EngagementRoute(player.TilePoint, body, Directions, AttackPassable,
-                    row.Body, survivalThreats, lookahead, survivalPursuit.Visited, IsolationEligible(row.Target));
+                    row.Body, survivalThreats, lookahead, survivalPursuit.Visited, EngagementGround(row.Target));
                 if (route is null)
                     continue;
                 survivalApproach = (row.Target, route.Count > 0 ? route.Peek() : null, route.Count);
@@ -420,7 +420,7 @@ internal sealed partial class Control
             && ready.Any(row => ReferenceEquals(row.Target, nextApproach.Target))
             && AttackPassable(nextTile) is { } nextBody && survivalActors.TryGetValue(nextApproach.Target, out var approachThreat)
             && MineSurvivalSpacing.SafeEngagementStep(body, nextBody, approachThreat.Body, survivalThreats, AttackPassable,
-                IsolationEligible(nextApproach.Target));
+                EngagementGround(nextApproach.Target));
         if (ladderDefense is { Pending: true, Blockers.Length: > 0 } guarded && shellBlocker is null
             && (slot < 0 || replan && survivalApproach is null))
             guarded.Set("blocked", slot < 0 ? "ladder_weapon_missing" : "ladder_engagement_unreachable");
@@ -477,7 +477,7 @@ internal sealed partial class Control
                     blocked = AttackPassable(next) is null || survivalPursuit.Target is not Monster approachActor
                         || !survivalActors.TryGetValue(approachActor, out var movingThreat)
                         || !MineSurvivalSpacing.SafeEngagementStep(body, nextBounds, movingThreat.Body, survivalThreats, AttackPassable,
-                            IsolationEligible(approachActor));
+                            EngagementGround(approachActor));
                 else
                     blocked = !RoutePassable(location, player, next) || (current.IsSurvivalClearance
                         ? !MineSurvivalSpacing.SafeClearanceStep(body, nextBounds, survivalThreats)

@@ -51,11 +51,18 @@ internal sealed class MineShellPickaxe
         strikes = strikes.ToArray(),
     };
 
+    internal static RockCrab? NativeLavaCrab(Monster target)
+        => target is RockCrab crab && crab.GetType() == typeof(RockCrab) && crab.Name == "Lava Crab"
+            && crab.Health > 0 && !crab.isStickBug.Value ? crab : null;
+
     internal static bool IsShelledLavaCrab(Monster target)
         // The original RockCrab.takeDamage uses this sprite frame to recognize protection.
-        => target is RockCrab crab && crab.GetType() == typeof(RockCrab) && crab.Name == "Lava Crab"
-            && crab.Health > 0 && !crab.isStickBug.Value && !crab.shellGone.Value
-            && crab.shellHealth.Value > 0 && crab.Sprite is { } sprite && sprite.currentFrame % 4 == 0;
+        => NativeLavaCrab(target) is { shellGone.Value: false, shellHealth.Value: > 0, Sprite: { } sprite }
+            && sprite.currentFrame % 4 == 0;
+
+    internal static bool IsExposedLavaCrab(Monster target)
+        => NativeLavaCrab(target) is { Sprite: { } sprite, IsInvisible: false } crab
+            && (crab.shellGone.Value || crab.shellHealth.Value > 0 && sprite.currentFrame % 4 != 0);
 
     // routeBlocked carries the scheduler's current route, defense and control evidence.
     // True means the native action was invoked and the scheduler must own the input frame.

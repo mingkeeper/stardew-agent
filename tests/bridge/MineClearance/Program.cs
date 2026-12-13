@@ -203,6 +203,7 @@ CheckGuardedCrabAndMisses();
 CheckNativeMineIsolation();
 CheckNativeBruteIsolation();
 CheckEngagementNodeOffer();
+CheckCrabIsolation();
 Console.WriteLine("Native mine rock and weed classification, tools, durability, visits and observed sweep effects passed.");
 
 void CheckNativeMineIsolation()
@@ -525,6 +526,139 @@ void CheckEngagementNodeOffer()
     Console.WriteLine($"ENGAGEMENT_NODE_DOUBLE {twoStones.ToString(Newtonsoft.Json.Formatting.None)}");
     Console.WriteLine($"ENGAGEMENT_NODE_ALTERNATE {alternate.ToString(Newtonsoft.Json.Formatting.None)}");
     Console.WriteLine("ENGAGEMENT_NODE_MISSING []");
+}
+
+void CheckCrabIsolation()
+{
+    const BindingFlags fields = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+    const BindingFlags methods = BindingFlags.Static | BindingFlags.NonPublic;
+    var control = world.Assembly.GetType("AgentControl.Control", throwOnError: true)!;
+    var bridge = Activator.CreateInstance(control, nonPublic: true)!;
+    var plan = control.GetMethod("PlanEngagementNodeCore", fields)!;
+    var probeField = control.GetField("engagementProbe", fields)!;
+    var sample = control.GetMethod("SampleIsolationMonsters", fields)!;
+    var prove = control.GetMethod("ProveIsolation", fields)!;
+    var pathFor = control.GetMethod("FindIsolationPath", methods)!;
+    var start = new Point(4, 7);
+    var rockTile = new Point(3, 7);
+
+    // Frame 24 terrain and actor tiles. Shell flags are synthetic because the
+    // bridge did not capture them in the recording.
+    string[] rows = {
+        ".......####....", "..#############", ".##############", ".##############", ".##############",
+        ".###..#....##.#", ".#............#", "##.#...........", "##.............", "##.............",
+        "##........#....", "#..#....#.#.#.#", "#..#.#..#....##", "#...##.......##", "####....###..##",
+    };
+    var map = new xTile.Map();
+    var size = new xTile.Dimensions.Size(15, 15);
+    var tileSize = new xTile.Dimensions.Size(64, 64);
+    var back = new xTile.Layers.Layer("Back", map, size, tileSize);
+    var walls = new xTile.Layers.Layer("Buildings", map, size, tileSize);
+    map.AddLayer(back);
+    map.AddLayer(walls);
+    var sheet = new xTile.Tiles.TileSheet("fixture", map, "fixture.png", size, tileSize);
+    map.AddTileSheet(sheet);
+    void SetWall(int x, int y, bool blocked)
+        => walls.Tiles[x, y] = blocked ? new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1) : null;
+    for (int y = 0; y < rows.Length; y++)
+    for (int x = 0; x < rows[y].Length; x++)
+    {
+        back.Tiles[x, y] = new xTile.Tiles.StaticTile(back, sheet, xTile.Tiles.BlendMode.Alpha, 0);
+        SetWall(x, y, rows[y][x] == '#' && (x, y) is not (3, 7) and not (8, 11));
+    }
+    mine.Map = map;
+    mine.characters.Clear();
+    objects.Clear();
+    SObject AddRock(Point tile)
+    {
+        var node = new SObject { ItemId = "751", Name = "Stone", Category = -999, MinutesUntilReady = 4,
+            TileLocation = tile.ToVector2() };
+        node.boundingBox.Value = new Rectangle(tile.X * 64, tile.Y * 64, 64, 64);
+        objects.Add(node.TileLocation, node);
+        return node;
+    }
+    var node = AddRock(rockTile);
+    farmer.Position = new Vector2(start.X * 64, start.Y * 64 + 36);
+    var crab = new RockCrab { Name = "Lava Crab", Health = 120, Position = new Vector2(512, 704), currentLocation = mine,
+        Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 32 }, waiter = true, willDestroyObjectsUnderfoot = false };
+    mine.characters.Add(crab);
+    var shaman = new ShadowShaman { Health = 80, Position = new Vector2(10, 11) * 64, currentLocation = mine,
+        Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 32 } };
+    mine.characters.Add(shaman);
+
+    string Id(object actor) => (string)world.GetMethod("Id", methods)!.Invoke(null, new[] { actor })!;
+    var visit = (string)world.GetMethod("Visit", methods)!.Invoke(null, new object[] { mine })!;
+    Point[]? PathFor(Point tile) => (Point[]?)pathFor.Invoke(null, new object[] { mine, farmer, tile });
+    string[]? Prove(Point tile, Point[] path, object? accepted = null)
+        => (string[]?)prove.Invoke(bridge, new object?[] { mine, farmer, tile, path, accepted });
+    (object? Plan, JObject Probe) Observe()
+    {
+        var route = plan.Invoke(bridge, new object[] { mine, farmer, true });
+        return (route, JObject.FromObject(probeField.GetValue(bridge)!));
+    }
+    var path = PathFor(rockTile);
+    Require(path is { Length: 0 } && Prove(rockTile, path) is null,
+        "The observed nearby west stone has no native shell proof until movement has been sampled.");
+    var guarded = Observe().Probe;
+    Require((string?)guarded["target"]?["shell_state"] == "guarded", "A closed animation alone is insufficient.");
+    var actors = (System.Collections.IDictionary)control.GetField("survivalActors", fields)!.GetValue(bridge)!;
+    var spacing = world.Assembly.GetType("AgentControl.MineSurvivalSpacing", throwOnError: true)!;
+    var box = crab.GetBoundingBox();
+    actors.Add(crab, spacing.GetMethod("Predict", methods)!.Invoke(null, new object[] { box, box, 16L, false })!);
+    long stamp = Environment.TickCount64;
+    foreach (long age in new[] { 600L, 400L, 200L, 0L })
+        sample.Invoke(bridge, new object[] { new Monster[] { crab }, stamp - age });
+    var stationary = Observe().Probe;
+    var ids = Prove(rockTile, path!);
+    Require((string?)stationary["reason"] == "stationary_shell" && (string?)stationary["target"]?["shell_state"] == "stationary_guarded"
+        && (int?)stationary["target"]?["shell_health"] == 5 && ids is { Length: 1 } && ids[0] == Id(crab),
+        "A single intact, idle native waiter can prove this away-facing stone.");
+    var routeType = control.GetNestedType("IsolationRoute", BindingFlags.NonPublic)!;
+    var proof = Activator.CreateInstance(routeType, start, path!, ids!)!;
+    var evidence = JObject.FromObject(control.GetMethod("IsolationEvidence", fields)!
+        .Invoke(bridge, new[] { mine, visit, Id(node), (object)rockTile, proof })!);
+    Require(JToken.DeepEquals(stationary["target"]?["id"], evidence["monster_ids"]?[0]),
+        "The same native actor must bind the observation to the original isolated-route contract.");
+
+    var farRock = new Point(2, 7);
+    AddRock(farRock);
+    var away = PathFor(farRock);
+    Require(away is { Length: > 0 } && Prove(farRock, away) is { Length: 1 }
+        && Prove(rockTile, new[] { new Point(5, 7) }) is null,
+        "Each native movement step must increase or preserve separation from the shell.");
+    var bound = Activator.CreateInstance(routeType, start, away!, ids!)!;
+    routeType.GetProperty("Shell", fields)!.SetValue(bound, (crab as Monster, crab.Position));
+    var crabPosition = crab.Position;
+    crab.Position += new Vector2(1, 0);
+    Require(Prove(farRock, away!, bound) is null, "A mid-route position change cancels the bound proof.");
+    crab.Position = crabPosition;
+    shaman.Position = new Vector2(7, 10) * 64;
+    Require(Prove(rockTile, path!) is null, "An independent near threat invalidates the single-shell proof.");
+    shaman.Position = new Vector2(10, 11) * 64;
+    crab.waiter = false;
+    Require(Prove(rockTile, path!) is null, "Even a motionless closed crab cannot prove a bypass without the waiter branch.");
+    crab.Sprite = null;
+    var unknown = Observe().Probe;
+    Require((string?)unknown["target"]?["shell_state"] == "unverified" && Prove(rockTile, path!) is null,
+        "A missing sprite supplies neither a shell proof nor verified exposure.");
+    crab.Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 32, currentFrame = 1 };
+    var exposed = Observe().Probe;
+    Require((string?)exposed["target"]?["shell_state"] == "exposed" && Prove(rockTile, path!) is null,
+        "An exposed crab is a local combat candidate, not an isolation shortcut.");
+
+    mine.characters.Remove(shaman);
+    crab.Position = new Vector2(4, 12) * 64;
+    for (int y = 0; y < 15; y++)
+    for (int x = 0; x < 15; x++)
+        SetWall(x, y, x != 4 || y is < 7 or > 12);
+    AddRock(new Point(4, 9));
+    var blocked = Observe();
+    Require(blocked.Plan is not null && (string?)blocked.Probe["reason"] == "clearance_route",
+        "A reachable exposed crab behind a single proved stone uses the existing one-strike clearance contract.");
+    Console.WriteLine($"CRAB_STATIONARY {stationary.ToString(Newtonsoft.Json.Formatting.None)}");
+    Console.WriteLine($"CRAB_ISOLATED_ROUTE {evidence.ToString(Newtonsoft.Json.Formatting.None)}");
+    Console.WriteLine($"CRAB_EXPOSED {exposed.ToString(Newtonsoft.Json.Formatting.None)}");
+    Console.WriteLine($"CRAB_UNVERIFIED {unknown.ToString(Newtonsoft.Json.Formatting.None)}");
 }
 
 void CheckSurvivalCombatEvidence()
