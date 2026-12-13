@@ -76,7 +76,7 @@ internal sealed class MineFood
         consumption = history.ToArray(),
     };
 
-    internal bool Tick(GameLocation location, Farmer player, long now, int controlEpoch, int targetHealth, bool canStart)
+    internal bool Tick(GameLocation location, Farmer player, long now, int controlEpoch, int targetHealth, int minHealth, bool canStart)
     {
         if (pending is { } serving)
         {
@@ -108,11 +108,11 @@ internal sealed class MineFood
         if (history.Count >= HistoryLimit)
             return Block("food_history_full");
         int needed = Math.Min(targetHealth, player.maxHealth) - player.health;
-        if (needed <= 0)
+        if (needed <= 0 || !MineSurvival.BelowHalfHealth(player.health, player.maxHealth))
             return Block("food_target_met");
         if (!canStart || location is not MineShaft || MineWorld.Floor(location) is not > 0
             || !ReferenceEquals(location, player.currentLocation) || !ReferenceEquals(player, Game1.player)
-            || player.health <= 0 || !player.CanMove || player.UsingTool || player.isEating || player.controller is not null
+            || player.health <= minHealth || !player.CanMove || player.UsingTool || player.isEating || player.controller is not null
             || player.netItemStowed.Value || player.TemporaryItem is not null || Game1.isWarping || Game1.fadeToBlack
             || Game1.eventUp || Game1.CurrentEvent is not null || Game1.dialogueUp || Game1.activeClickableMenu is not null
             || Game1.currentMinigame is not null)
@@ -121,7 +121,7 @@ internal sealed class MineFood
             return Block(refusal);
         if (Select(player, needed) is not { } choice)
             return Block("food_unavailable");
-        return Start(player, location, choice, now, controlEpoch);
+        return Start(player, location, choice, now, controlEpoch, minHealth);
     }
 
     internal void Cancel(Farmer? player, string reason)
@@ -162,7 +162,7 @@ internal sealed class MineFood
             .ThenBy(choice => choice.Food.Quality).ThenBy(choice => choice.Slot).FirstOrDefault();
     }
 
-    private bool Start(Farmer player, GameLocation location, Choice choice, long now, int epoch)
+    private bool Start(Farmer player, GameLocation location, Choice choice, long now, int epoch, int minHealth)
     {
         if (nativeServing is not null)
             return Block("food_no_safe_window");
@@ -181,10 +181,17 @@ internal sealed class MineFood
         Item? previousFood = player.itemToEat;
         player.CurrentToolIndex = choice.Slot;
         if (!ReferenceEquals(player.ActiveItem, food) || food.Stack <= 0
-            || Count(player, food.QualifiedItemId, null) <= allowances[food.QualifiedItemId])
+            || !allowances.TryGetValue(food.QualifiedItemId, out int reserve)
+            || Count(player, food.QualifiedItemId, null) <= reserve)
         {
             player.CurrentToolIndex = previousSlot;
             return Block("food_slot_changed");
+        }
+        // Native slot selection may run held-item callbacks before the serving is started.
+        if (player.health <= minHealth || !MineSurvival.BelowHalfHealth(player.health, player.maxHealth))
+        {
+            player.CurrentToolIndex = previousSlot;
+            return Block(player.health <= minHealth ? "food_no_safe_window" : "food_target_met");
         }
         var receipt = new Receipt(Guid.NewGuid().ToString("N"), session!, epoch, MineWorld.Visit(location)!, player.Name,
             choice.Slot, food.QualifiedItemId, food.Quality, "pending", null, false, null,

@@ -22,9 +22,6 @@ internal sealed class MineSurvival
     private int observedHits;
     private bool repositioned;
     internal bool EngagementExhausted { get; private set; }
-    private long recentDamageUntil;
-    private int previousHealth;
-    private bool needsFood;
     internal int FoodTrigger { get; private set; }
     internal int FoodTarget { get; private set; }
 
@@ -45,9 +42,7 @@ internal sealed class MineSurvival
         recoveredEpoch = null;
         clearSince = null;
         ResetEngagement();
-        previousHealth = FoodTrigger = FoodTarget = 0;
-        recentDamageUntil = 0;
-        needsFood = false;
+        FoodTrigger = FoodTarget = 0;
         Set("watching", null);
     }
 
@@ -140,16 +135,14 @@ internal sealed class MineSurvival
         return true;
     }
 
-    internal bool ObserveFoodNeed(int health, int maxHealth, long now)
+    internal bool ObserveFoodNeed(int health, int maxHealth)
     {
-        if (previousHealth > health)
-            recentDamageUntil = now + 4000;
-        previousHealth = health;
-        FoodTrigger = (maxHealth * (now < recentDamageUntil ? 70 : 60) + 99) / 100;
-        FoodTarget = (maxHealth * 85 + 99) / 100;
-        needsFood = health < FoodTarget && (needsFood || health <= FoodTrigger);
-        return needsFood && health > MinHealth;
+        FoodTarget = maxHealth / 2 + maxHealth % 2;
+        FoodTrigger = Math.Max(0, FoodTarget - 1);
+        return Active && health > MinHealth && BelowHalfHealth(health, maxHealth);
     }
+
+    internal static bool BelowHalfHealth(int health, int maxHealth) => 2L * health < maxHealth;
 
     internal object Snapshot(long now, object? combat = null) => new
     {
