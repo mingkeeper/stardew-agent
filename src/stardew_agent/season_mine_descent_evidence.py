@@ -107,6 +107,23 @@ def isolated_node_routes(frame: Data) -> dict[str, Data]:
     return verified
 
 
+def stationary_shell_routes(frame: Data) -> dict[str, Data]:
+    """Select native isolation certificates covering only the verified shelled crab."""
+    watch = _mapping(frame.get("mine_survival"))
+    probe = _mapping(watch.get("engagement_probe"))
+    target = _mapping(probe.get("target"))
+    identity, shell = target.get("id"), _number(target.get("shell_health"))
+    epoch = _number(frame.get("control_epoch"))
+    engagement = _rows(_mapping(frame.get("mining")).get("engagement_node_routes"))
+    if (engagement not in ([], ()) or probe.get("reason") != "stationary_shell"
+            or target.get("shell_state") != "stationary_guarded"
+            or not isinstance(identity, str) or not identity or shell is None or shell <= 4
+            or epoch is None or _number(probe.get("control_epoch")) != epoch
+            or probe.get("visit_id") != _site(frame)[1]):
+        return {}
+    return {node: proof for node, proof in isolated_node_routes(frame).items() if proof["monster_ids"] == [identity]}
+
+
 def settled_engagement_interruption(frame: Data, records: Sequence[Data]) -> str | None:
     """Identify a retained native interruption marker already settled in this visit."""
     watch = _mapping(frame.get("mine_survival"))

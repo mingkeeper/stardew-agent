@@ -27,6 +27,7 @@ from .season_mine_descent_evidence import (
     mine_interrupted_node, mine_interrupted_work_phase, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
     engagement_blockers, engagement_node_routes, engagement_strike_proved, initial_isolation_watch, isolated_node_routes,
     scythe_not_invoked, scythe_proved, settled_engagement_interruption, stamina_food_threshold, stamina_serving_proved,
+    stationary_shell_routes,
     threat_distance_squared, _bag_gains, _monster_point,
 )
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
@@ -329,10 +330,7 @@ def _strike_seconds(hits: int) -> float:
     return 1.2 + .3 * (hits - 1)
 
 
-def _choose_engagement_node(state, tools, *, budget, energy, hits_left, avoided, settled_interruption):
-    proofs = engagement_node_routes(state, settled_interruption)
-    if not proofs:
-        raise SeasonPaused(_THREAT_ROUTE)
+def _choose_engagement_node(state, tools, proofs, *, budget, energy, hits_left, avoided):
     if "mine_node" not in tools:
         raise SeasonPaused("mine_descent_tool_unavailable")
     pickaxe = _pickaxe(state)
@@ -396,8 +394,13 @@ def _choose(
     if isolation_required and engagement_supported:
         if budget <= 0:
             raise SeasonPaused("mine_descent_action_budget" if actions_left <= 0 else "mine_descent_time_limit")
-        return _choose_engagement_node(state, tools, budget=budget, energy=energy, hits_left=hits_left,
-                                       avoided=avoided, settled_interruption=settled_interruption)
+        engagement = engagement_node_routes(state, settled_interruption)
+        if engagement:
+            return _choose_engagement_node(state, tools, engagement, budget=budget, energy=energy,
+                                           hits_left=hits_left, avoided=avoided)
+        isolated_routes = stationary_shell_routes(state)
+        if not isolated_routes:
+            raise SeasonPaused(_THREAT_ROUTE)
 
     location = state["map_id"]
     tiles = {point: row for row in _rows(state.get("tiles")) or ()
@@ -1365,8 +1368,10 @@ class MineDescentLoop(SeasonLoop):
                             or recovered and _rows(mining.get("monsters")) in ([], ())):
                         sample = {}
                     else:
-                        sample = (engagement_node_routes(current, acknowledged) if "engagement_node_routes" in mining
-                                  else isolated_node_routes(current)) or None
+                        if "engagement_node_routes" in mining:
+                            sample = engagement_node_routes(current, acknowledged) or stationary_shell_routes(current) or None
+                        else:
+                            sample = isolated_node_routes(current) or None
                 if sample is not None and sample == clear_sample:
                     return current
                 clear_sample = sample
