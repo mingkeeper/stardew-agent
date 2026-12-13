@@ -409,7 +409,8 @@ void CheckEngagementNodeOffer()
     Game1.game1.instanceGameLocation = mine;
     farmer.currentLocation = mine;
     farmer.Position = new Vector2(4 * 64, 6 * 64 + 32);
-    typeof(Farmer).GetField("netStamina", fields)!.SetValue(farmer, new NetFloat(40));
+    var stamina = new NetFloat(40);
+    typeof(Farmer).GetField("netStamina", fields)!.SetValue(farmer, stamina);
     typeof(Farmer).GetField("maxStamina", fields)!.SetValue(farmer, new NetInt(270));
     farmer.Items.Clear();
     farmer.Items.Add(new MeleeWeapon { ItemId = "4" });
@@ -439,9 +440,46 @@ void CheckEngagementNodeOffer()
     objects.Remove(stone.TileLocation);
     Require(Plan() is null, "An opened path hands priority back to local combat without requesting another stone.");
     objects.Add(stone.TileLocation, stone);
+    stone.MinutesUntilReady = 2;
+
+    SObject AddStone(int x, int y, int hits)
+    {
+        var node = new SObject { ItemId = "751", Name = "Stone", Category = -999,
+            MinutesUntilReady = hits, TileLocation = new Vector2(x, y) };
+        node.boundingBox.Value = new Rectangle(x * 64, y * 64, 64, 64);
+        objects.Add(node.TileLocation, node);
+        return node;
+    }
+    var second = AddStone(4, 9, 1);
+    var twoStones = Evidence(Plan() ?? throw new InvalidOperationException("Two consecutive feasible stones must be traced in order."));
+    Require(twoStones["blockers"] is JArray { Count: 2 } list && (int?)list[0]["target"]?["y"] == 8
+        && (int?)list[1]["target"]?["y"] == 9 && (int?)list[1]["required_hits"] == 1
+        && (string?)twoStones["target_id"] == (string?)list[0]["target_id"],
+        "Two consecutive obstructions retain the first authorized stone and the later cost separately.");
+    stamina.Value = 4;
+    Require(Plan() is null, "The first stone alone cannot justify the route when both exceed stamina.");
+    stamina.Value = 40;
+    objects.Remove(stone.TileLocation);
+    Require(Plan() is { } next && (int?)Evidence(next)["target"]?["y"] == 9,
+        "After opening the first stone, a fresh sample can select the next obstruction.");
+    objects.Add(stone.TileLocation, stone);
+    for (int y = 6; y <= 11; y++)
+        walls.Tiles[5, y] = null;
+    var cheaper = AddStone(5, 7, 1);
+    var alternate = Evidence(Plan() ?? throw new InvalidOperationException("A lower-cost alternative should be available."));
+    Require((int?)alternate["target"]?["x"] == 5 && (int?)alternate["target"]?["y"] == 7
+        && alternate["blockers"] is JArray { Count: 1 }
+        && ((JArray)alternate["engagement_path"]!).Count > ((JArray)twoStones["engagement_path"]!).Count,
+        "One quick stone can beat a shorter route through two rocks at the shared step and hit rates.");
+    objects.Remove(cheaper.TileLocation);
+    Require(Plan() is null, "A safe walk should keep priority over all proved clearances.");
+    objects.Add(cheaper.TileLocation, cheaper);
+    objects.Remove(second.TileLocation);
     brute.Position = new Vector2(4, 7) * 64;
     Require(Plan() is null, "A changed position within immediate strike range invalidates the offer.");
     Console.WriteLine($"ENGAGEMENT_NODE_ROUTE {evidence.ToString(Newtonsoft.Json.Formatting.None)}");
+    Console.WriteLine($"ENGAGEMENT_NODE_DOUBLE {twoStones.ToString(Newtonsoft.Json.Formatting.None)}");
+    Console.WriteLine($"ENGAGEMENT_NODE_ALTERNATE {alternate.ToString(Newtonsoft.Json.Formatting.None)}");
     Console.WriteLine("ENGAGEMENT_NODE_MISSING []");
 }
 

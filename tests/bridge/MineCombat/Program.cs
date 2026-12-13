@@ -425,16 +425,18 @@ void CheckFloor82EngagementStone()
     var stones = (System.Collections.IDictionary)Activator.CreateInstance(typeof(Dictionary<,>).MakeGenericType(typeof(Point), stone))!;
     void Add(int x, int y, int hits) => stones.Add(new Point(x, y), Activator.CreateInstance(stone, Body(x, y), hits));
     object? Plan(Array actors, int limit) => engagement.GetMethod("Find", BindingFlags.Static | BindingFlags.NonPublic)!
-        .Invoke(null, new object[] { start, Body(4, 6), directions, (Func<Point, Rectangle?>)NativeGrid, stones, brute, actors, limit });
+        .Invoke(null, new object[] { start, Body(4, 6), directions, (Func<Point, Rectangle?>)NativeGrid, stones, brute, actors, limit, 24 });
     Require(Plan(threats, 12) is null, "No breakable stone is assumed without tool and geometry evidence.");
     Add(5, 6, 1);
     Add(3, 9, 2);
     Add(4, 8, 2);
     var route = Plan(threats, 12);
-    T Read<T>(string property) => (T)route!.GetType().GetProperty(property)!.GetValue(route)!;
+    T Read<T>(string property) => (T)route!.GetType().GetProperty(property,
+        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!.GetValue(route)!;
     Require(route is not null && Read<Point>("Target") == new Point(4, 8) && Read<int>("Hits") == 2
         && Read<Point[]>("Path").SequenceEqual(new[] { new Point(4, 7) })
-        && Read<Point[]>("EngagementPath")[1] == new Point(4, 8),
+        && Read<Point[]>("EngagementPath")[1] == new Point(4, 8)
+        && Read<int>("Cost") == 250 * Read<Point[]>("EngagementPath").Length + 2400,
         "The shortest costed strike path requires the southern stone, one native strike at a time.");
     Require(Plan(threats, 3) is null && Plan(Pack(Threat(brute), Threat(Body(4, 10), flying: true)
         , Threat(Body(3, 8), flying: true)), 12) is null,

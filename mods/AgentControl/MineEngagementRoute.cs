@@ -4,48 +4,74 @@ namespace AgentControl;
 
 internal static class MineEngagementRoute
 {
+    private const int StepMs = 250;
+    private const int HitMs = 1200;
+    private const int MaxLabels = 4096;
     internal sealed record Stone(Rectangle Bounds, int Hits);
-    internal sealed record Plan(Point Target, Point[] Path, Point[] EngagementPath, int Hits)
+    internal readonly record struct Blocker(Point Target, int Hits);
+    internal sealed record Plan(Point[] Path, Point[] EngagementPath, Blocker[] Blockers)
     {
-        internal int Cost => EngagementPath.Length + Hits * 2;
+        internal Point Target => Blockers[0].Target;
+        internal int Hits => Blockers[0].Hits;
+        internal int Cost => EngagementPath.Length * StepMs + Blockers.Sum(blocker => blocker.Hits) * HitMs;
     }
 
-    // Admit one obstacle only when clearing it yields a complete, bounded strike route.
+    private sealed record Route(Point Tile, Rectangle Bounds, Point[] Path, Blocker[] Blockers, int Hits)
+    {
+        internal (Point Tile, Point? First, Point? Second) Key
+            => (Tile, Blockers.Length > 0 ? Blockers[0].Target : null, Blockers.Length > 1 ? Blockers[1].Target : null);
+    }
+
     internal static Plan? Find(Point start, Rectangle body, IReadOnlyList<Point> directions,
         Func<Point, Rectangle?> passable, IReadOnlyDictionary<Point, Stone> stones,
-        Rectangle monster, IReadOnlyList<MineSurvivalSpacing.Threat> threats, int steps)
+        Rectangle monster, IReadOnlyList<MineSurvivalSpacing.Threat> threats, int steps, int hitLimit)
     {
-        var frontier = new Queue<(Point Tile, Rectangle Bounds, Point[] Path)>();
-        frontier.Enqueue((start, body, []));
-        var visited = new HashSet<Point> { start };
-        Plan? best = null;
-        while (frontier.TryDequeue(out var current))
+        var frontier = new PriorityQueue<Route, (int Cost, int Order)>();
+        var bestSteps = new Dictionary<(Point Tile, Point? First, Point? Second), int>();
+        int order = 0;
+        int expanded = 0;
+        void Enqueue(Route route)
         {
+            if (bestSteps.TryGetValue(route.Key, out int shortest) && shortest <= route.Path.Length)
+                return;
+            bestSteps[route.Key] = route.Path.Length;
+            frontier.Enqueue(route, (route.Path.Length * StepMs + route.Hits * HitMs, order++));
+        }
+        Enqueue(new(start, body, [], [], 0));
+
+        while (frontier.TryDequeue(out var current, out _))
+        {
+            if (bestSteps[current.Key] != current.Path.Length)
+                continue;
+            if (++expanded > MaxLabels)
+                return null;
+            Rectangle? WithClearing(Point tile)
+                => current.Blockers.Any(blocker => blocker.Target == tile) ? stones[tile].Bounds : passable(tile);
+            if (MineSurvivalSpacing.CanStrike(current.Bounds, monster, WithClearing))
+            {
+                if (current.Blockers.Length == 0)
+                    return null;
+                int first = Array.IndexOf(current.Path, current.Blockers[0].Target);
+                return new(current.Path[..first], current.Path, current.Blockers);
+            }
             if (current.Path.Length >= steps)
                 continue;
             foreach (var direction in directions)
             {
                 var next = current.Tile + direction;
-                if (stones.TryGetValue(next, out var stone)
-                    && MineSurvivalSpacing.SafeStep(current.Bounds, stone.Bounds, threats))
+                if (next == start || current.Path.Contains(next))
+                    continue;
+                if (stones.TryGetValue(next, out var stone))
                 {
-                    var tail = MineSurvivalSpacing.EngagementRoute(next, stone.Bounds, directions,
-                        tile => tile == next ? stone.Bounds : passable(tile), monster, threats,
-                        steps - current.Path.Length - 1, current.Path.Prepend(start).ToHashSet());
-                    if (tail is null)
-                        continue;
-                    var candidate = new Plan(next, current.Path, [.. current.Path, next, .. tail], stone.Hits);
-                    if (best is null || candidate.Cost < best.Cost)
-                        best = candidate;
+                    if (current.Blockers.Length < 2 && current.Hits + stone.Hits <= hitLimit
+                        && MineSurvivalSpacing.SafeStep(current.Bounds, stone.Bounds, threats))
+                        Enqueue(new(next, stone.Bounds, [.. current.Path, next], [.. current.Blockers, new(next, stone.Hits)],
+                            current.Hits + stone.Hits));
                 }
-                else if (!visited.Contains(next) && passable(next) is { } bounds
-                    && MineSurvivalSpacing.SafeStep(current.Bounds, bounds, threats))
-                {
-                    visited.Add(next);
-                    frontier.Enqueue((next, bounds, [.. current.Path, next]));
-                }
+                else if (passable(next) is { } bounds && MineSurvivalSpacing.SafeStep(current.Bounds, bounds, threats))
+                    Enqueue(new(next, bounds, [.. current.Path, next], current.Blockers, current.Hits));
             }
         }
-        return best;
+        return null;
     }
 }
