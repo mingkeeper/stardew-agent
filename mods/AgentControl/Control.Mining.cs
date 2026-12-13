@@ -39,6 +39,7 @@ internal sealed partial class Control
         public long NextPathAttempt { get; set; }
         public long? SettlingUntil { get; set; }
         public MineWorld.Transition? ApproachedDownLadder { get; set; }
+        public NativeLadderWarp? LadderWarp { get; set; }
         public int? DestinationLevel { get; set; }
         public IClickableMenu? TransitionMenu { get; set; }
         public RewardClaim? Reward { get; set; }
@@ -95,6 +96,55 @@ internal sealed partial class Control
                 && pickup.Quality == expected.Quality && pickup.Quantity > DropBaseline
                 ? pickup with { Quantity = pickup.Quantity - DropBaseline } : null;
         }
+    }
+
+    private sealed class NativeLadderWarp(LocationRequest request, GameLocation destination, Farmer farmer)
+    {
+        public GameLocation Destination { get; } = destination;
+        public Farmer Farmer { get; } = farmer;
+        public string? ArrivalVisit { get; private set; }
+
+        public void Capture()
+        {
+            Release();
+            // Vanilla calls OnWarp after assigning both locations, before clearing its request.
+            if (ReferenceEquals(Game1.locationRequest, request) && ReferenceEquals(request.Location, Destination)
+                && ReferenceEquals(Game1.currentLocation, Destination) && ReferenceEquals(Game1.player, Farmer)
+                && ReferenceEquals(Farmer.currentLocation, Destination) && !Game1.isWarping)
+                ArrivalVisit = MineWorld.Visit(Destination);
+        }
+
+        public void Release() => request.OnWarp -= Capture;
+    }
+
+    private static void BindNativeLadder(MiningJob action, Farmer player)
+    {
+        if (!Game1.isWarping || Game1.locationRequest is not { Location: MineShaft destination } request
+            || !ReferenceEquals(Game1.currentLocation, action.Location) || MineWorld.Visit(action.Location) != action.Visit
+            || ReferenceEquals(action.Location, destination) || MineWorld.Floor(destination) != action.DestinationLevel
+            || !request.IsRequestFor(destination))
+            return;
+
+        action.LadderWarp = new NativeLadderWarp(request, destination, player);
+        request.OnWarp += action.LadderWarp.Capture;
+    }
+
+    private void SettleMineLadderArrival(string? session)
+    {
+        if (active is not { Invoked: true, Request.Command: "mine_transition",
+                Mining: { ApproachedDownLadder: { Kind: "ladder_down" } ladder,
+                    LadderWarp: { ArrivalVisit: { } visit } warp } action } job
+            || job.Request.Session != session || job.Request.Epoch != Epoch
+            || Game1.isWarping || Game1.locationRequest is not null
+            || Game1.currentLocation is not { } location || !ReferenceEquals(location, warp.Destination)
+            || Game1.player is not { } player || !ReferenceEquals(player, warp.Farmer)
+            || player.UniqueMultiplayerID != action.FarmerId || !ReferenceEquals(player.currentLocation, location)
+            || !InBounds(location, player.TilePoint)
+            || mineSurvival.Active && !mineSurvival.Owns(job.Request.Owner, job.Request.Session, action.FarmerId)
+            || MineWorld.Floor(location) != ladder.Destination || visit == action.Visit || visit != MineWorld.Visit(location))
+            return;
+
+        Finish(job, "succeeded", "mine_arrived", receiptEpoch: job.Request.Epoch);
     }
 
     private static Dictionary<(string Id, int Quality), int> MiningInventory(Farmer player)
@@ -171,8 +221,10 @@ internal sealed partial class Control
         if (action.DestinationLevel is { } destination
             && (!ReferenceEquals(location, action.Location) || MineWorld.Visit(location) != action.Visit))
         {
-            bool arrived = MineWorld.Floor(location) == destination;
-            Finish(job, arrived ? "succeeded" : "unknown", arrived ? "mine_arrived" : "unexpected_floor");
+            bool expectedFloor = MineWorld.Floor(location) == destination;
+            bool arrived = expectedFloor && action.ApproachedDownLadder is null;
+            Finish(job, arrived ? "succeeded" : "unknown",
+                arrived ? "mine_arrived" : expectedFloor ? "mine_arrival_unverified" : "unexpected_floor");
             return;
         }
 
@@ -586,12 +638,16 @@ internal sealed partial class Control
             action.ApproachedDownLadder ??= entry;
         if (!ApproachMine(job, action, location, player, entry.Tile, adjacent: true))
             return;
+        if (entry.Kind == "ladder_down" && Game1.locationRequest is not null)
+            return;
         action.DestinationLevel = destination;
         job.Invoked = true;
         bool accepted = location.checkAction(new xTile.Dimensions.Location(entry.Tile.X, entry.Tile.Y), Game1.viewport, player);
         action.TransitionMenu = Game1.activeClickableMenu;
         if (!accepted)
             Finish(job, "failed", "mine_transition_rejected");
+        else if (entry == action.ApproachedDownLadder)
+            BindNativeLadder(action, player);
     }
 
     private void CompleteMineTransition(Job job, MiningJob action, GameLocation location)

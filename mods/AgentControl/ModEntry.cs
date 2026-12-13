@@ -228,7 +228,7 @@ public sealed class ModEntry : Mod
         }
         try
         {
-            this.control.Tick();
+            this.control.Tick(this.sessionId);
         }
         catch (Exception error)
         {
