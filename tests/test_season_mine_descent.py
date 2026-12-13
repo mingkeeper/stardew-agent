@@ -9,7 +9,8 @@ from stardew_agent.route_cost import Clearance, compare_route, neighbors
 from stardew_agent.season_mine_descent import (
     MineDescentLimits, MineDescentLoop, _native_route_avoids_threats, make_mine_descent_policy,
 )
-from stardew_agent.season_mine_descent_evidence import mine_hit_cancelled
+from stardew_agent.season_loop import SeasonPaused
+from stardew_agent.season_mine_descent_evidence import mine_hit_cancelled, mine_interrupted_break
 
 from test_mcp_server import anyio_backend
 from test_season_loop import GOALS, World
@@ -531,8 +532,9 @@ async def test_unknown_effect_after_risk_interruption_is_never_replayed(tmp_path
 @pytest.mark.anyio
 @pytest.mark.parametrize("change", [None, "one_recovery", "hit_budget", "missing_marker", "takeover",
                                     "later_lease_after_takeover", "wrong_visit", "different_session",
-                                    "reappeared_node", "bad_batch", "unverified_gain", "excess_hits"])
-async def test_floor_83_interrupted_broken_node_settles_hits_without_crediting_stone(tmp_path, change):
+                                    "reappeared_node", "bad_batch", "unverified_gain", "excess_hits",
+                                    "picked_only", "picked_and_ground"])
+async def test_floor_83_interrupted_broken_node_credits_only_verified_batches(tmp_path, change):
     world = DescentWorld()
     world.reenter(83)
     world.ladder()
@@ -546,6 +548,9 @@ async def test_floor_83_interrupted_broken_node_settles_hits_without_crediting_s
     native = world.call
     reads = 0
     stone = stack("(O)390", id="f" * 32, mine_level=83, target=tile(83, 4, 0))
+    diamond = {"item_id": "(O)72", "quality": 0, "quantity": 1}
+    batch = {**diamond, "drop_id": "e" * 32}
+    picked = change in {"picked_only", "picked_and_ground"}
 
     async def call(tool, args):
         nonlocal reads
@@ -559,6 +564,11 @@ async def test_floor_83_interrupted_broken_node_settles_hits_without_crediting_s
             result["before"].update(hits=0, node_present=True, ground=[], picked_up=[], pickup_batches=[],
                                     inventory_gains=[])
             result["after"].update(ground=[stone])
+            if picked:
+                world.gain("(O)72", 1)
+                result["after"].update(picked_up=[diamond], pickup_batches=[batch], inventory_gains=[diamond])
+                if change == "picked_only":
+                    result["after"]["ground"] = []
             if change == "bad_batch":
                 result["after"]["ground"] = [{**stone, "id": "invalid"}]
             if change == "unverified_gain":
@@ -573,8 +583,8 @@ async def test_floor_83_interrupted_broken_node_settles_hits_without_crediting_s
     operation = first["operation_id"]
     if change == "hit_budget":
         world.node("second-ore", "(O)764", 5, 2)
-    world.gain("(O)390", 1)
-    if change == "one_recovery":
+    world.gain("(O)767" if picked else "(O)390", 2 if picked else 1)
+    if change == "one_recovery" or picked:
         world.state["control_epoch"] = 10
         watch.update(state="watching", recovered_epoch=10, remaining_ms=57000)
     else:
@@ -596,9 +606,10 @@ async def test_floor_83_interrupted_broken_node_settles_hits_without_crediting_s
     rows = [row for row in loop.records() if row["operation_id"] == operation]
     assert [row["evidence"]["receipt"]["status"] for row in rows if row["status"] == "receipt"] == ["unknown"]
     resolved = [row["evidence"] for row in rows if row["status"] == "deferred"]
-    if change in (None, "one_recovery", "hit_budget"):
+    if change in (None, "one_recovery", "hit_budget") or picked:
         outcome, = resolved
-        assert outcome["hits"] == 2 and outcome["pickup_status"] == "unknown"
+        assert outcome["hits"] == 2 and outcome["pickup_status"] == ("verified" if picked else "unknown")
+        assert outcome["pickup_batches"] == ([batch] if picked else [])
         if change == "hit_budget":
             assert result["reason"] == "mine_descent_hit_budget" and len(world.writes) == 1
         else:
@@ -680,6 +691,65 @@ def test_floor_82_bridge_attestation_is_distinct_from_zero_hits():
     assert not mine_hit_cancelled(before, current, args, receipt)
     receipt["after"]["node_strike"] = "not_invoked"
     assert mine_hit_cancelled(before, current, args, receipt)
+
+
+@pytest.mark.parametrize("fault", [None, "missing_batch", "bad_guid", "duplicate_guid", "reported_item", "reported_quality",
+                                  "reported_quantity", "native_gain", "missing_backpack_gain", "wrong_backpack_quality",
+                                  "excess_backpack_gain", "late_gain", "preexisting_guid", "still_grounded", "takeover"])
+def test_interrupted_pickup_rejects_unverified_native_or_backpack_evidence(fault):
+    before, current, args, receipt = floor_82_interruption()
+    watch = before["mine_survival"]
+    watch.update(min_health=55, interrupted_operation_id=None, recovered_epoch=None, reason=None)
+    current.update(control_epoch=2)
+    current["mine_survival"].update(watch, recovered_epoch=2, interrupted_operation_id=args["operation_id"], remaining_ms=55_000)
+    current["mining"]["nodes"] = []
+    diamond = {"item_id": "(O)72", "quality": 0, "quantity": 1}
+    batch = {**diamond, "drop_id": "e" * 32}
+    receipt["after"].update(hits=2, node_present=False, picked_up=[dict(diamond)], pickup_batches=[batch],
+                            inventory_gains=[dict(diamond)])
+    current["inventory"]["items"].append({**diamond, "slot": 5})
+    active = deepcopy(current)
+    active.update(seq=current["seq"] - 1, control_epoch=1)
+    active["mine_survival"].update(state="defending", recovered_epoch=None, remaining_ms=58_000)
+    ground = {**diamond, "id": batch["drop_id"], "mine_level": 82, "target": args["target"]}
+    if fault == "missing_batch":
+        receipt["after"]["pickup_batches"] = []
+    elif fault == "bad_guid":
+        batch["drop_id"] = "invalid"
+    elif fault == "duplicate_guid":
+        receipt["after"]["pickup_batches"].append(dict(batch))
+        receipt["after"]["picked_up"][0]["quantity"] = 2
+        receipt["after"]["inventory_gains"][0]["quantity"] = 2
+        for frame in (active, current):
+            frame["inventory"]["items"][-1]["quantity"] = 2
+    elif fault == "reported_item":
+        receipt["after"]["picked_up"][0]["item_id"] = "(O)767"
+    elif fault == "reported_quality":
+        receipt["after"]["picked_up"][0]["quality"] = 1
+    elif fault == "reported_quantity":
+        receipt["after"]["picked_up"][0]["quantity"] = 2
+    elif fault == "native_gain":
+        receipt["after"]["inventory_gains"] = []
+    elif fault == "missing_backpack_gain":
+        current["inventory"]["items"].pop()
+    elif fault == "wrong_backpack_quality":
+        current["inventory"]["items"][-1]["quality"] = 1
+    elif fault == "excess_backpack_gain":
+        current["inventory"]["items"][-1]["quantity"] = 2
+    elif fault == "late_gain":
+        active["inventory"]["items"].pop()
+    elif fault == "preexisting_guid":
+        before["pickups"] = [ground]
+    elif fault == "still_grounded":
+        current["pickups"] = [ground]
+    elif fault == "takeover":
+        current["mine_survival"]["recovered_epoch"] = None
+    intent = {"operation_id": args["operation_id"], "evidence": {"before": before, "arguments": args}}
+    if fault is None:
+        assert mine_interrupted_break(intent, receipt, current, [active]) == (2, [batch])
+    else:
+        with pytest.raises(SeasonPaused, match="mine_descent_interrupted_node_unverified"):
+            mine_interrupted_break(intent, receipt, current, [active])
 
 
 def test_no_strike_receipt_can_explain_exact_incidental_gains_before_the_first_new_epoch():

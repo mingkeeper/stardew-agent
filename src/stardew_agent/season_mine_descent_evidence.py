@@ -239,8 +239,8 @@ def _interrupted_control_recovered(before: Data, current: Data, args: Data, samp
     return recovered >= epoch + 2
 
 
-def mine_interrupted_break(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> int:
-    """Verify only the strike and removed node; ground evidence is not a pickup."""
+def mine_interrupted_break(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> tuple[int, list[Data]]:
+    """Verify the removed node and any separately confirmed native pickups."""
     before, args = (intent["evidence"][key] for key in ("before", "arguments"))
     incoming, result = (_mapping(receipt.get(key)) for key in ("before", "after"))
     floor, visit = _site(before)
@@ -252,16 +252,38 @@ def mine_interrupted_break(intent: Data, receipt: Data, current: Data, samples: 
             or args.get("visit_id") != visit or not _source(before, "nodes", args)
             or any(frame.get("floor") != floor or frame.get("visit_id") != visit
                    or frame.get("target_id") != args["target_id"]
-                   or any(frame.get(key) != [] for key in ("picked_up", "pickup_batches", "inventory_gains"))
                    for frame in (incoming, result))
+            or any(incoming.get(key) != [] for key in ("picked_up", "pickup_batches", "inventory_gains"))
             or incoming.get("node_present") is not True or _number(incoming.get("hits")) != 0
             or result.get("node_present") is not False or result.get("node_strike") == "not_invoked"
             or not hits or limit is None or hits > limit):
         raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
     ground = _ground_drops({**before, "pickups": result.get("ground")}, operation)
-    if not ground or not _interrupted_control_recovered(before, current, args, samples):
+    batches, picked, gains = (_rows(result.get(key)) for key in ("pickup_batches", "picked_up", "inventory_gains"))
+    if (ground is None or batches is None or not (ground or batches)
+            or not _interrupted_control_recovered(before, current, args, samples)):
         raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
-    return hits
+    items = frozenset(row["item_id"] for rows in (batches, picked, gains) for row in rows or ()
+                      if isinstance(row.get("item_id"), str))
+    confirmed = _totals(batches, batches=True, items=items)
+    if confirmed is None or confirmed != _totals(picked, items=items) or confirmed != _totals(gains, items=items):
+        raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
+    if batches:
+        batch_ids = {row["drop_id"] for row in batches}
+        if not batch_ids.isdisjoint(ground):
+            raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
+        for frame in (before, *samples, current):
+            visible = _ground_drops(frame, operation)
+            if visible is None or not batch_ids.isdisjoint(visible):
+                raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
+            if frame["seq"] <= before["seq"]:
+                continue
+            delta = _bag_gains(before, frame)
+            # Battle drops may increase other stock by recovery. Only the
+            # exact item and quality quantities backed by native GUIDs count.
+            if delta is None or any(delta[key] != amount for key, amount in confirmed.items()):
+                raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
+    return hits, [{key: row[key] for key in ("drop_id", "item_id", "quality", "quantity")} for row in batches]
 
 
 def _ground_drops(state: Data, operation: str) -> dict | None:

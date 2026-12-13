@@ -344,8 +344,9 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
             resumed = resolution["after"]
             samples = mine_interrupt_observations(records, operation)
             if resolution["reason"] == _INTERRUPTED_BROKEN:
-                count = mine_interrupted_break(intent, proof, resumed, samples)
-                if resolution.get("hits") != count or resolution.get("pickup_status") != "unknown":
+                count, batches = mine_interrupted_break(intent, proof, resumed, samples)
+                if (resolution.get("hits") != count or resolution.get("pickup_batches", []) != batches
+                        or resolution.get("pickup_status") != ("verified" if batches else "unknown")):
                     raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
                 hits += count
                 tried.add((origin[1], args["target_id"]))
@@ -509,9 +510,10 @@ class MineDescentLoop(SeasonLoop):
                 watch = _mapping(state.get("mine_survival"))
                 if _site(before) == _site(state) and watch.get("enabled") is True and watch.get("state") in _DEFENSE_STATES:
                     raise SeasonPaused(_INTERRUPTED)
-                hits = mine_interrupted_break(intent, receipt, state, samples)
+                hits, batches = mine_interrupted_break(intent, receipt, state, samples)
                 self._append(records, state, "deferred", intent=intent, after=state, tool=tool,
-                             reason=_INTERRUPTED_BROKEN, hits=hits, pickup_status="unknown")
+                             reason=_INTERRUPTED_BROKEN, hits=hits, pickup_batches=batches,
+                             pickup_status="verified" if batches else "unknown")
                 return state
             if not mine_hit_cancelled(before, state, args, receipt, samples=samples):
                 raise SeasonPaused(_INTERRUPTED)
