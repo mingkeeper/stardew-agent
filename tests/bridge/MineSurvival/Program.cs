@@ -10,7 +10,7 @@ object? Call(string name, params object?[] values) => type.GetMethod(name, Membe
 object? Read(string name) => type.GetProperty(name, Members)!.GetValue(guard);
 object? RecoveredEpoch()
 {
-    var snapshot = Call("Snapshot", 1L)!;
+    var snapshot = Call("Snapshot", 1L, null)!;
     return snapshot.GetType().GetProperty("recovered_epoch")!.GetValue(snapshot);
 }
 string Select(int health, bool nearby, bool clear = false, bool weapon = true, long now = 0)

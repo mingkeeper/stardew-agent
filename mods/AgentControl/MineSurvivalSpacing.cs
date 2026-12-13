@@ -81,10 +81,9 @@ internal static class MineSurvivalSpacing
         if (GapSquared(player, target) > 48 * 48)
             return null;
         var delta = target.Center - player.Center;
+        // Rectangle proximity only permits an attempt, including diagonal approaches.
+        // Vanilla animation frames decide the actual arc, contact and damage.
         bool horizontal = Math.Abs(delta.X) > Math.Abs(delta.Y);
-        // The native weapon still decides reach, arc, contact and damage.
-        if (horizontal ? Math.Abs(delta.Y) > 40 : Math.Abs(delta.X) > 40)
-            return null;
         return horizontal ? delta.X > 0 ? 1 : 3 : delta.Y > 0 ? 2 : 0;
     }
 }

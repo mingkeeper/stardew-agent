@@ -42,6 +42,7 @@ internal sealed partial class Control
     {
         Cancel("save_changed");
         mineSurvival.Reset();
+        survivalCombat.Reset();
         receipts.Clear();
         Menus.Reset();
         Special.Reset();
