@@ -1,11 +1,12 @@
 """Bounded lower-mine collection and descent over observed native MCP actions."""
 
 import asyncio
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from math import isfinite
 
-from .host_economy import _inventory, _mapping, _newer, _number, _purchase_space, _rows
+from .host_economy import _context, _inventory, _mapping, _newer, _number, _purchase_space, _rows
 from .route_cost import Clearance, Point, compare_route, neighbors
 from .season_fishing import _clock_minutes
 from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, PlannedAction, SeasonLoop, SeasonPaused
@@ -26,6 +27,7 @@ _VALUABLE_DROPS = frozenset(
 )
 _SEARCH_STONES = _MINE_STONES | {f"(O){item}" for item in (48, 50, 52, 54, 56, 58, 668, 670, 760, 762)}
 _VISIT_TOOLS = {"mine_node", "mine_pickup", "mine_reward", "mine_scythe", "mine_transition"}
+_THREAT_ROUTE = "mine_descent_threat_route_unverified"
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,50 @@ class MineDescentLimits:
 
 def _distance(left: Point, right: Point) -> int:
     return abs(left[0] - right[0]) + abs(left[1] - right[1])
+
+
+def _near_threat(point: Point, threat: Point) -> bool:
+    # The bridge sees moving collision boxes. Keep a six-tile margin around
+    # observed centers after an interruption, including diagonal approaches.
+    return (point[0] - threat[0]) ** 2 + (point[1] - threat[1]) ** 2 <= 36
+
+
+def _interruption_threat_present(state: Data, receipt: Data, recovered: Data, target: Data) -> bool:
+    location = state["map_id"]
+    stopped = _point(_mapping(_mapping(receipt.get("after")).get("position")), location)
+    goal = _point(target, location)
+    if stopped is None or goal is None or _context(state)[:-1] != _context(recovered)[:-1] or _site(state) != _site(recovered):
+        return False
+    old, current = (_rows(_mapping(frame.get("mining")).get("monsters")) for frame in (recovered, state))
+    tracked = {row["id"] for row in old or () if isinstance(row.get("id"), str) and row["id"]
+               and (point := _point(_mapping(row.get("target")), location)) is not None and _near_threat(stopped, point)}
+    if not tracked:
+        return False
+    if current is None or any(not isinstance(row.get("id"), str) or not row["id"] for row in current):
+        raise SeasonPaused(_THREAT_ROUTE)
+    return any(row["id"] in tracked and (point := _point(_mapping(row.get("target")), location)) is not None
+               and (_near_threat(stopped, point) or _near_threat(goal, point)) for row in current)
+
+
+def _native_route_avoids_threats(start: Point, target: Point, tiles: dict[Point, Data], monsters: set[Point]) -> bool:
+    # MineNode and MineTransition use AgentControl.FindRoute. Match its BFS
+    # order on the observed collision plane. An unknown cell ahead of the
+    # chosen stand could change the bridge route and invalidates this proof.
+    stands = set(neighbors(target))
+    frontier = deque([(start, True)])
+    seen = {start, target}
+    while frontier and len(seen) <= 16384:
+        point, safe = frontier.popleft()
+        if point != start and tiles.get(point, {}).get("route_passable") is not True:
+            return False
+        if point in stands:
+            return safe and not any(_near_threat(point, monster) for monster in monsters)
+        for step in neighbors(point):
+            if step in seen or min(step) < 0 or tiles.get(step, {}).get("route_passable") is False:
+                continue
+            seen.add(step)
+            frontier.append((step, safe and not any(_near_threat(step, monster) for monster in monsters)))
+    return False
 
 
 def _safety(state: Data, limits: MineDescentLimits) -> tuple[Point, set[Point], float, int]:
@@ -93,7 +139,7 @@ def _target_action(tool: str, row: Data, visit: str, **arguments) -> PlannedActi
 
 def _choose(
     state: Data, limits: MineDescentLimits, tools: frozenset[str],
-    *, actions_left: int, hits_left: int, tried: set[tuple[str, str]],
+    *, actions_left: int, hits_left: int, tried: set[tuple[str, str]], threat_persists: bool,
 ) -> PlannedAction | None:
     floor, visit = _site(state)
     start, monsters, energy, actions_until_deadline = _safety(state, limits)
@@ -146,13 +192,16 @@ def _choose(
         target = _point(_mapping(action.arguments.get("target")), location)
         if target is None:
             return None
+        if threat_persists and (action.tool not in {"mine_node", "mine_transition"}
+                                or not _native_route_avoids_threats(start, target, tiles, monsters)):
+            return None
         stands = set(neighbors(target))
         if action.tool == "mine_reward":
             stands = {_point(action.metadata["reward_approach"], location)}
         elif action.tool == "mine_pickup":
             stands.add(target)
         walkable = passable if action.tool == "mine_pickup" else passable - {target}
-        clearances = {point: cost for point, (_, cost) in blockers.items() if point not in (start, target)}
+        clearances = {} if threat_persists else {point: cost for point, (_, cost) in blockers.items() if point not in (start, target)}
         if diagnostic_weeds:
             clearances.update({point: Clearance(1.2, 0) for point in weeds - {start, target}})
         comparison = compare_route(start, stands & (walkable | {start} | clearances.keys()), walkable,
@@ -216,6 +265,8 @@ def _choose(
     if action := select(valuable):
         return action
     if floor == limits.finish_floor:
+        if threat_persists and (valuable or rewards or worthwhile_drops):
+            raise SeasonPaused(_THREAT_ROUTE)
         return None
 
     ladders = [_target_action("mine_transition", row, visit, destination_level=floor + 1) for row in transitions
@@ -223,14 +274,15 @@ def _choose(
     if ladders:
         if action := select(ladders):
             return action
-        if weeds - blockers.keys() and any(route_for(ladder, diagnostic_weeds=True) is not None for ladder in ladders):
-            raise SeasonPaused("mine_descent_weed_clearance_unavailable")
-        raise SeasonPaused("mine_descent_ladder_route_unverified")
+        if not threat_persists:
+            if weeds - blockers.keys() and any(route_for(ladder, diagnostic_weeds=True) is not None for ladder in ladders):
+                raise SeasonPaused("mine_descent_weed_clearance_unavailable")
+            raise SeasonPaused("mine_descent_ladder_route_unverified")
     ordinary = [_target_action("mine_node", row, visit) for row in nodes if row.get("item_id") in _SEARCH_STONES
                 and row.get("id") and (visit, row["id"]) not in tried]
     if action := select(ordinary):
         return action
-    raise SeasonPaused("mine_descent_no_verified_route")
+    raise SeasonPaused(_THREAT_ROUTE if threat_persists else "mine_descent_no_verified_route")
 
 
 def _prove_reward(before: Data, after: Data, args: Data, proof: Data) -> bool:
@@ -255,11 +307,12 @@ def _prove_reward(before: Data, after: Data, args: Data, proof: Data) -> bool:
     return bool(received and not old - new and new - old == received)
 
 
-def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, set[tuple[str, str]]]:
+def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, set[tuple[str, str]], bool]:
     site = _site(state)
     expected = None
     tried = set()
     actions = hits = 0
+    threat_persists = False
     receipts = {row["operation_id"]: row["evidence"].get("receipt") for row in records if row["status"] == "receipt"}
     settled = {row["operation_id"]: row["evidence"] for row in records if row["status"] in COMPLETED_ACTION_STATUSES}
     interruptions = {row["operation_id"]: row["evidence"] for row in records if row["status"] == "deferred"
@@ -298,6 +351,8 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
                 tried.add((origin[1], args["target_id"]))
             elif not mine_hit_cancelled(before, resumed, args, proof, samples=samples):
                 raise SeasonPaused(_INTERRUPTED)
+            else:
+                threat_persists |= _interruption_threat_present(state, proof, resumed, args["target"])
             actions += 1
             expected = origin
             continue
@@ -337,7 +392,7 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
         expected = destination
     if (site != expected if expected is not None else site[0] != terms["limits"]["start_floor"]):
         raise SeasonPaused("mine_descent_visit_changed")
-    return actions, hits, tried
+    return actions, hits, tried, threat_persists
 
 
 def make_mine_descent_policy(
@@ -364,9 +419,9 @@ def make_mine_descent_policy(
             if _rows(_mapping(state.get("mining")).get("rewards")) is None:
                 raise SeasonPaused("mine_descent_reward_capability_unavailable")
         usable = frozenset(tool for tool in tools if capabilities.get(tool, "available") == "available")
-        actions, hits, tried = _ledger(state, records, terms)
+        actions, hits, tried, threat_persists = _ledger(state, records, terms)
         return _choose(state, limits, usable, actions_left=limits.max_actions - actions,
-                       hits_left=limits.max_hits - hits, tried=tried)
+                       hits_left=limits.max_hits - hits, tried=tried, threat_persists=threat_persists)
 
     async def decide(state, _plan, records, _read):
         nonlocal planned
