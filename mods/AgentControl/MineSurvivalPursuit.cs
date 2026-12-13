@@ -8,6 +8,7 @@ internal sealed class MineSurvivalPursuit
     internal const int StepLimit = 12;
     private readonly HashSet<Point> visited = [];
     private (object Target, Point Destination, int Distance)? step;
+    private (object Target, string Visit, Point Return, Point Trigger, Point TargetTile, Rectangle Origin, int Gap)? boundary;
     private int health;
     private int spent;
 
@@ -15,14 +16,22 @@ internal sealed class MineSurvivalPursuit
     internal int Remaining => StepLimit - spent;
     internal IReadOnlySet<Point> Visited => visited;
     internal bool IsSideStep { get; private set; }
+    internal object? BoundaryTarget => boundary?.Target;
 
     internal static (int Urgency, int Continuity, int Threat) TargetPriority(int urgency, bool retained, bool blocking, bool special)
         => (urgency, retained ? 0 : 1, blocking ? 0 : special ? 1 : 2);
+
+    internal static bool WithinRange(Point origin, Point target)
+    {
+        var delta = target - origin;
+        return delta.X * delta.X + delta.Y * delta.Y <= 36;
+    }
 
     internal void Reset()
     {
         Target = null;
         step = null;
+        boundary = null;
         spent = 0;
         IsSideStep = false;
         visited.Clear();
@@ -30,12 +39,34 @@ internal sealed class MineSurvivalPursuit
 
     internal void Select(object target, int currentHealth)
     {
+        if (!ReferenceEquals(BoundaryTarget, target))
+            boundary = null;
         if (ReferenceEquals(Target, target))
             return;
         Target = target;
         health = currentHealth;
         step = null;
     }
+
+    internal void RememberBoundary(object target, string visit, Point returned, Point trigger, Point targetTile,
+        Rectangle origin, Rectangle monster)
+    {
+        var delta = trigger - returned;
+        if (Math.Abs(delta.X) + Math.Abs(delta.Y) == 1 && !WithinRange(returned, targetTile) && WithinRange(trigger, targetTile))
+            boundary = (target, visit, returned, trigger, targetTile, origin, MineSurvivalSpacing.GapSquared(origin, monster));
+    }
+
+    internal bool RetainBoundary(string? visit, Point player, Point target, MineSurvivalSpacing.Threat threat)
+    {
+        if (boundary is { } saved && saved.Visit == visit && (player == saved.Trigger || player == saved.Return)
+            && target == saved.TargetTile && !threat.Flying
+            && MineSurvivalSpacing.GapSquared(saved.Origin, threat.Body) <= saved.Gap)
+            return player == saved.Return;
+        boundary = null;
+        return false;
+    }
+
+    internal void ForgetBoundary() => boundary = null;
 
     internal bool ObserveHealth(int currentHealth)
     {

@@ -84,6 +84,7 @@ Require(Safe(start, right.Item2, threatLeft) && !Safe(start, right.Item2, threat
 CheckFloor82Standoff();
 CheckFloor81Engagement();
 CheckFloor82Pursuit();
+CheckFloor82InterruptedApproach();
 CheckPursuitBudget();
 CheckFloor84Ladder();
 CheckFloor82Brute();
@@ -223,6 +224,84 @@ void CheckFloor82Pursuit()
     Require(Approach(tile => tile.Y <= 12 ? Recorded(tile) : null) is null,
         "Missing or blocked strike cells cannot be inferred from the monster tile.");
     Console.WriteLine("Floor 82 frame 116: fixed anchor finds no stand; current frame reaches the stand in two steps.");
+}
+
+void CheckFloor82InterruptedApproach()
+{
+    // Floor 82, observations 64–67. Only the in-between trigger and monster
+    // pixel boxes are synthetic. (10,11) is unknown and cannot be traversed.
+    string[] cells = {
+        "......#..#.", "........#..", "......#.#.#", ".....?##.#.",
+        "...#....##.", "........##.", ".##.....##.", "......#.##.",
+        "#######.##.", "....#....#.", ".....##..#.",
+    };
+    var former = new Point(9, 10);
+    var trigger = new Point(10, 10);
+    var sludge = new Point(10, 16);
+    var returnedBody = new Rectangle(612, 644, 48, 32);
+    var triggerBody = new Rectangle(616, 644, 48, 32);
+    var targetBody = Body(sludge.X, sludge.Y);
+    var type = bridge.GetType("AgentControl.MineSurvivalPursuit", throwOnError: true)!;
+    const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+    var pursuit = Activator.CreateInstance(type, nonPublic: true)!;
+    var target = new object();
+    var unrelated = new object();
+    object? Act(string name, params object?[] input) => type.GetMethod(name, flags)!.Invoke(pursuit, input);
+    object? Read(string name) => type.GetProperty(name, flags)!.GetValue(pursuit);
+    void Remember() => Act("RememberBoundary", target, "floor82", former, trigger, sludge, triggerBody, targetBody);
+    bool Retain(Point player, Point monster, object motion, string visit = "floor82")
+        => Act("RetainBoundary", visit, player, monster, motion) is true;
+
+    Point[] directions = { new(0, -1), new(1, 0), new(0, 1), new(-1, 0) };
+    Rectangle? Passable(Point tile)
+        => tile.X >= 5 && tile.X < 16 && tile.Y >= 8 && tile.Y < 19 && cells[tile.Y - 8][tile.X - 5] == '.'
+            ? Body(tile.X, tile.Y) : null;
+    Stack<Point>? Route(Point at, Rectangle body, int limit, IReadOnlySet<Point>? visited = null)
+        => (Stack<Point>?)Call("EngagementRoute", at, body, directions, (Func<Point, Rectangle?>)Passable,
+            targetBody, Pack(Threat(targetBody)), limit, visited, true);
+
+    var stationary = Threat(targetBody);
+    Require(!Retain(former, sludge, stationary), "An untriggered target outside six tiles remains outside the engagement.");
+    Act("RememberBoundary", target, "floor82", former, trigger, sludge + new Point(0, 1), triggerBody, targetBody);
+    Act("RememberBoundary", target, "floor82", former - new Point(1, 0), trigger, sludge, triggerBody, targetBody);
+    Act("RememberBoundary", target, "floor82", trigger + new Point(0, 1), trigger, sludge, triggerBody, targetBody);
+    Require(Read("BoundaryTarget") is null, "No admission from outside the range, across two tiles or from wholly inside the radius.");
+    var triggerRoute = Route(trigger, triggerBody, 12);
+    Require(triggerRoute is { Count: > 0 } && triggerRoute.Peek() == former,
+        "The observed terrain sends the original fight back to (9,10) before turning south.");
+    Remember();
+    Require(!Retain(trigger, sludge, stationary) && ReferenceEquals(Read("BoundaryTarget"), target),
+        "At the trigger tile the same monster already qualifies by the normal radius.");
+    Act("Select", target, 205);
+    Act("StartStep", trigger, former, triggerRoute!.Count);
+    Require(Retain(former, sludge, stationary) && ReferenceEquals(Read("BoundaryTarget"), target),
+        "After the partial native route returns across the boundary, retain just the original target.");
+    var returnedRoute = Route(former, returnedBody, Math.Min(6, (int)Read("Remaining")!),
+        (IReadOnlySet<Point>)Read("Visited")!);
+    Require(returnedRoute is { Count: 5 } && !returnedRoute.Contains(trigger) && !returnedRoute.Contains(new Point(10, 11))
+        && (int)Read("Remaining")! == 11,
+        "Replan from the actual return position, without backtracking, traversing unknown cells, or restoring a spent step.");
+    Require(!Retain(returnedRoute!.Peek(), sludge, stationary) && Read("BoundaryTarget") is null,
+        "After leaving the witnessed pair of tiles, the ordinary radius takes over.");
+
+    Remember();
+    Require(!Retain(former, sludge, stationary, visit: "other-visit") && Read("BoundaryTarget") is null,
+        "The saved target cannot follow the player into another visit.");
+    Remember();
+    Require(!Retain(former, sludge + new Point(0, 1), stationary), "A monster changing its tile cannot be chased via the boundary.");
+    Remember();
+    var farther = targetBody;
+    farther.Offset(0, 8);
+    Require(!Retain(former, sludge, Threat(farther, targetBody)), "Even sub-tile movement away invalidates the saved intent.");
+    Remember();
+    Require(!Retain(former, sludge, Threat(targetBody, flying: true)), "Flight must never gain boundary retention.");
+    Remember();
+    Act("Select", unrelated, 100);
+    Require(Read("BoundaryTarget") is null, "Fighting a different monster cannot carry over the prior intent.");
+    Remember();
+    Act("Reset");
+    Require(Read("BoundaryTarget") is null, "Recovery, takeover and lease cleanup clear the intent.");
+    Console.WriteLine("Floor 82 boundary replay: squared ranges 36→37, five safe steps retained with unchanged pursuit budget.");
 }
 
 void CheckPursuitBudget()
