@@ -106,7 +106,7 @@ def mine_interrupt_observations(records: Sequence[Data], operation: str) -> list
 
 def _bag_gains(before: Data, after: Data) -> Counter | None:
     first, last = _backpack(before), _backpack(after)
-    if first is None or last is None or first[0] != last[0]:
+    if first is None or last is None or first[0] != last[0] or not _apply_food_debits(before, after, first[1]):
         return None
     delta = Counter()
     for slot in first[1].keys() | last[1].keys():
@@ -117,6 +117,53 @@ def _bag_gains(before: Data, after: Data) -> Counter | None:
         if count > old_count:
             delta[item, quality] += count - old_count
     return delta
+
+
+def _apply_food_debits(before: Data, after: Data, slots: dict) -> bool:
+    old, new = (_mapping(_mapping(frame.get("mine_survival")).get("food")) for frame in (before, after))
+    if not old and not new:
+        return True
+    prior, events = (_rows(food.get("consumption")) for food in (old, new))
+    allowlist = _rows(new.get("food_allowlist"))
+    if (prior is None or events is None or allowlist is None or old.get("food_allowlist") != allowlist
+            or events[:len(prior)] != prior):
+        return False
+    reserves = {row["item_id"]: _number(row.get("reserve")) for row in allowlist
+                if isinstance(row.get("item_id"), str) and row["item_id"].startswith("(O)")}
+    ids = [row.get("id") for row in events]
+    if (len(reserves) != len(allowlist) or any(reserve is None for reserve in reserves.values())
+            or any(not isinstance(value, str) or not value for value in ids) or len(set(ids)) != len(ids)):
+        return False
+    if len(prior) == len(events):
+        return True
+    if _context(before)[:-1] != _context(after)[:-1] or _site(before) != _site(after):
+        return False
+    epoch = before["control_epoch"]
+    for event in events[len(prior):]:
+        generation, slot, quality = (_number(event.get(key)) for key in ("control_epoch", "slot", "quality"))
+        item = event.get("item_id")
+        if (not isinstance(item, str) or item not in reserves or quality is None or slot not in slots
+                or event.get("debit_verified") is not True or _number(event.get("quantity")) != 1
+                or (event.get("status") != "succeeded" and (event.get("status"), event.get("reason")) != ("unknown", "food_effect_unverified"))
+                or event.get("session_id") != before["session_id"] or event.get("visit_id") != _site(before)[1]
+                or event.get("farmer_id") != before["player"]["farmer_id"]
+                or generation is None or not epoch <= generation <= after["control_epoch"]):
+            return False
+        original, count, grade = slots[slot]
+        total = sum(amount for entry, amount, q in slots.values() if (entry, q) == (item, quality))
+        all_quality = sum(amount for entry, amount, _ in slots.values() if entry == item)
+        if ((original, grade) != (item, quality) or all_quality <= reserves[item]
+                or any(_number(event.get(key)) != expected for key, expected in (
+                    ("slot_before", count), ("slot_after", count - 1),
+                    ("inventory_before", total), ("inventory_after", total - 1),
+                ))):
+            return False
+        if count == 1:
+            del slots[slot]
+        else:
+            slots[slot] = item, count - 1, quality
+        epoch = generation
+    return True
 
 
 def mine_defense_phase(before: Data, frame: Data) -> str | None:
@@ -191,7 +238,7 @@ def mine_defense_recovered(intent: Data, active: Data, current: Data) -> bool:
     before, args = (intent["evidence"][key] for key in ("before", "arguments"))
     return (mine_defense_phase(before, current) == "calm" and current["seq"] > active["seq"]
             and current["mine_survival"]["remaining_ms"] <= active["mine_survival"]["remaining_ms"]
-            and _mine_tile_vacated(current, args) and _backpack(current) == _backpack(active))
+            and _mine_tile_vacated(current, args) and _bag_gains(active, current) == Counter())
 
 
 def _mine_tile_vacated(frame: Data, args: Data) -> bool:
@@ -445,6 +492,8 @@ def mine_interrupted_break(intent: Data, receipt: Data, current: Data, samples: 
     confirmed = _totals(batches, batches=True, items=items)
     if confirmed is None or confirmed != _totals(picked, items=items) or confirmed != _totals(gains, items=items):
         raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
+    if not batches and _mapping(_mapping(current.get("mine_survival")).get("food")) and _bag_gains(before, current) is None:
+        raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
     if batches:
         batch_ids = {row["drop_id"] for row in batches}
         if not batch_ids.isdisjoint(ground):
@@ -571,7 +620,7 @@ def mine_hit_cancelled(before: Data, current: Data, args: Data, receipt: Data, *
     if not _interrupted_control_recovered(before, current, args, samples, target_proved=intact):
         return False
     if not attested:
-        return bag == _backpack(current)
+        return _bag_gains(before, current) == Counter()
     after = _mapping(receipt.get("after"))
     native_gains = _rows(after.get("inventory_gains"))
     if after.get("node_present") is not True or native_gains is None:

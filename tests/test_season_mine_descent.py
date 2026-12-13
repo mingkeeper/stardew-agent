@@ -7,10 +7,10 @@ import pytest
 
 from stardew_agent.route_cost import Clearance, compare_route, neighbors
 from stardew_agent.season_mine_descent import (
-    MineDescentLimits, MineDescentLoop, _native_route_avoids_threats, make_mine_descent_policy,
+    MineDescentLimits, MineDescentLoop, _interruption_threat_positions, _native_route_avoids_threats, make_mine_descent_policy,
 )
 from stardew_agent.season_loop import SeasonPaused
-from stardew_agent.season_mine_descent_evidence import mine_hit_cancelled, mine_interrupted_break
+from stardew_agent.season_mine_descent_evidence import _bag_gains, mine_hit_cancelled, mine_interrupted_break
 
 from test_mcp_server import anyio_backend
 from test_season_loop import GOALS, World
@@ -1148,6 +1148,109 @@ def test_recovery_uses_native_route_instead_of_an_imagined_safe_detour():
     assert _native_route_avoids_threats(start, target, tiles, {threat})
     del tiles[5, 1]
     assert not _native_route_avoids_threats(start, target, tiles, {threat})
+
+
+def test_same_shaman_one_tile_away_does_not_clear_the_original_gold_approach():
+    world = DescentWorld()
+    world.reenter(81)
+    recovered = world.state
+    recovered["mining"]["monsters"] = [{"id": "shaman", "target": tile(81, 10, 9)}]
+    current = deepcopy(recovered)
+    current["mining"]["monsters"][0]["target"] = tile(81, 11, 9)
+    receipt = {"after": {"position": tile(81, 5, 10)}}
+    threats = _interruption_threat_positions(current, receipt, recovered, tile(81, 5, 11), approach_from=recovered)
+    assert threats == {(10, 9), (11, 9)}
+    tiles = {(x, y): terrain(81, x, y, ".") for x in range(3, 8) for y in range(8, 14)}
+    assert _native_route_avoids_threats((4, 10), (5, 11), tiles, {(11, 9)})
+    assert not _native_route_avoids_threats((4, 10), (5, 11), tiles, threats)
+    current["mining"]["monsters"].clear()
+    assert not _interruption_threat_positions(current, receipt, recovered, tile(81, 5, 11), approach_from=recovered)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("change", [None, "still_watching", "no_recovery_marker", "takeover", "retreat", "bad_visit",
+                                    "heals", "bad_debit"])
+async def test_local_clearance_wait_is_bounded_and_uses_only_fresh_natural_recovery(tmp_path, change):
+    world = DescentWorld()
+    world.reenter(82)
+    state = world.state
+    watch = state["mine_survival"]
+    watch.update(clearance_supported=True, min_health=55, recovered_epoch=None, interrupted_operation_id=None, reason=None)
+    state["mining"]["monsters"] = [{"id": "blocker", "health": 80, "target": tile(82, 5, 0)}]
+    if change in {"heals", "bad_debit"}:
+        state["player"]["health"] = 60
+        world.gain("(O)194", 2)
+        watch["food"] = {"food_allowlist": [{"item_id": "(O)194", "reserve": 1}], "consumption": [], "pending": None}
+    native = world.call
+    reads = 0
+
+    async def call(tool, args):
+        nonlocal reads
+        if tool == "observe":
+            reads += 1
+            if reads == 2 and change != "still_watching":
+                state["control_epoch"] = 1
+                watch.update(state="defending", remaining_ms=59_000)
+                if change == "retreat":
+                    watch.update(state="retreating")
+                    state["player"]["health"] = 55
+                if change == "bad_visit":
+                    state["mining"]["visit_id"] = "new-visit"
+            if reads == 3 and change != "still_watching":
+                state["control_epoch"] = 3 if change == "takeover" else 2
+                watch.update(state="watching", recovered_epoch=None if change == "no_recovery_marker" else 2,
+                             remaining_ms=58_000)
+                state["mining"]["monsters"].clear()
+                if change in {"heals", "bad_debit"}:
+                    state["player"]["health"] = 85
+                    state["inventory"]["items"][-1]["quantity"] = 1
+                    watch["food"]["consumption"] = [{
+                        "id": "food-once", "session_id": state["session_id"], "control_epoch": 1,
+                        "farmer_id": state["player"]["farmer_id"], "visit_id": "visit-82", "slot": 3,
+                        "item_id": "(O)194", "quality": 0, "quantity": 1, "slot_before": 2, "slot_after": 1,
+                        "inventory_before": 2, "inventory_after": 1,
+                        "debit_verified": change == "heals", "status": "succeeded", "reason": "food_consumed",
+                    }]
+            if reads == 3 and change == "still_watching":
+                state["mining"]["monsters"][0]["target"] = tile(82, 7, 0)
+        return await native(tool, args)
+
+    world.call = call
+    loop = host(world, tmp_path / "clearance.sqlite", replace(LIMITS, start_floor=82, finish_floor=83))
+    result = await loop.run(GOALS)
+    if change in {None, "heals"}:
+        assert result["status"] == "completed"
+        assert [tool for _, tool, _ in world.writes] == ["mine_node", "mine_transition"]
+        assert all(args["control_epoch"] == 2 for _, _, args in world.writes)
+        assert any(row["evidence"].get("verified_by") == "mine_survival" for row in loop.records())
+    else:
+        reason = {"still_watching": "mine_descent_local_clearance_timeout", "retreat": "mine_descent_health_limit"}
+        assert result["reason"] == reason.get(change, "mine_descent_local_clearance_unverified") and not world.writes
+        if change == "still_watching":
+            assert reads == 17
+
+
+@pytest.mark.parametrize("fault", [None, "unknown_healing", "no_debit", "unapproved", "reserve", "wrong_slot", "wrong_farmer",
+                                  "wrong_visit", "different_epoch", "wrong_total", "duplicate"])
+def test_native_food_debit_does_not_count_as_mining_inventory_gain(fault):
+    world = DescentWorld()
+    world.reenter(82)
+    before = world.state
+    world.gain("(O)194", 3)
+    allowed = [{"item_id": "(O)194", "reserve": 3 if fault == "reserve" else 2}]
+    before["mine_survival"]["food"] = {"food_allowlist": [] if fault == "unapproved" else allowed, "consumption": []}
+    after = deepcopy(before)
+    after["inventory"]["items"][-1]["quantity"] = 2
+    after["inventory"]["items"].append(stack("(O)384", slot=4))
+    event = {"id": "food-once", "session_id": before["session_id"], "control_epoch": 3 if fault == "different_epoch" else 0,
+             "farmer_id": "stranger" if fault == "wrong_farmer" else before["player"]["farmer_id"],
+             "visit_id": "another-visit" if fault == "wrong_visit" else "visit-82", "slot": 1 if fault == "wrong_slot" else 3,
+             "item_id": "(O)194", "quality": 0, "quantity": 1, "slot_before": 3, "slot_after": 2,
+             "inventory_before": 4 if fault == "wrong_total" else 3, "inventory_after": 2,
+             "debit_verified": fault != "no_debit", "status": "unknown" if fault == "unknown_healing" else "succeeded",
+             "reason": "food_effect_unverified" if fault == "unknown_healing" else "food_consumed"}
+    after["mine_survival"]["food"]["consumption"] = [event, event] if fault == "duplicate" else [event]
+    assert _bag_gains(before, after) == ({("(O)384", 0): 1} if fault in {None, "unknown_healing"} else None)
 
 
 @pytest.mark.anyio
