@@ -395,7 +395,124 @@ void CheckInterruptedMining()
         "A stale visit must suppress no-strike proof.");
 
     CheckInterruptedLadder();
+    CheckLadderArrival();
     CheckLocalProtectionConfiguration();
+
+    void CheckLadderArrival()
+    {
+        var originalName = (NetString)typeof(GameLocation).GetField("name")!.GetValue(mine)!;
+        typeof(GameLocation).GetField("isStructure")!.SetValue(mine, new NetBool(false));
+        var point = new Point(14, 7);
+        var buildings = mine.Map.GetLayer("Buildings");
+        buildings.Tiles[point.X, point.Y] = new xTile.Tiles.StaticTile(buildings, mine.Map.GetTileSheet("mine"),
+            xTile.Tiles.BlendMode.Alpha, 173);
+        var clone = typeof(object).GetMethod("MemberwiseClone", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var setWarping = typeof(Game1).GetField("_isWarping", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var bind = controlType.GetMethod("BindNativeLadder", BindingFlags.Static | BindingFlags.NonPublic);
+        var settle = controlType.GetMethod("SettleMineLadderArrival", members);
+        object? visitOf(GameLocation location) => world.GetMethod("Visit", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, new object[] { location });
+
+        JObject Run(string scenario)
+        {
+            var guard = Activator.CreateInstance(controlType, nonPublic: true)!;
+            controlType.GetProperty("Epoch")!.SetValue(guard, 2);
+            mine.mineLevel = 81;
+            originalName.Value = "UndergroundMine81";
+            Game1.game1.instanceGameLocation = mine;
+            farmer.currentLocation = mine;
+            farmer.Position = new Vector2(10 * 64, 4 * 64 + 32);
+            farmer.health = 100;
+            var visit = (string)visitOf(mine)!;
+            var ladder = ((System.Collections.IEnumerable)world.GetMethod("Transitions", BindingFlags.Static | BindingFlags.NonPublic)!
+                .Invoke(null, new object[] { mine })!).Cast<object>()
+                .Single(entry => Equals(entry.GetType().GetProperty("Tile")!.GetValue(entry), point));
+            var id = (string)ladder.GetType().GetProperty("Id")!.GetValue(ladder)!;
+            var args = new JObject { ["visit_id"] = visit, ["target_id"] = id, ["destination_level"] = 82 };
+            var request = Activator.CreateInstance(requestType, "fixture-owner", scenario, "fixture-session", 2,
+                "mine_transition", mine.NameOrUniqueName, point, null, null, null, null,
+                args.ToString(Newtonsoft.Json.Formatting.None))!;
+            var job = Activator.CreateInstance(jobType, request)!;
+            var action = Activator.CreateInstance(miningJobType, mine, farmer, visit, id)!;
+            jobType.GetProperty("Mining")!.SetValue(job, action);
+            jobType.GetProperty("Invoked")!.SetValue(job, true);
+            jobType.GetProperty("NavigationBefore")!.SetValue(job, miningJobType.GetMethod("Evidence")!
+                .Invoke(action, new object[] { mine, farmer }));
+            miningJobType.GetProperty("ApproachedDownLadder")!.SetValue(action, ladder);
+            miningJobType.GetProperty("DestinationLevel")!.SetValue(action, 82);
+            controlType.GetField("active", members)!.SetValue(guard, job);
+
+            var destination = (MineShaft)clone.Invoke(mine, null)!;
+            int level = scenario == "wrong-floor" ? 83 : 82;
+            typeof(MineShaft).GetField("netMineLevel", members)!.SetValue(destination, new NetInt(level));
+            typeof(GameLocation).GetField("name")!.SetValue(destination, new NetString($"UndergroundMine{level}"));
+            var warp = new LocationRequest(destination.NameOrUniqueName, false, destination);
+            Game1.locationRequest = warp;
+            setWarping.SetValue(null, true);
+            bind?.Invoke(null, new[] { action, farmer });
+            var bound = miningJobType.GetProperty("LadderWarp")?.GetValue(action);
+            if (bind is not null && scenario == "arrived-before-threat")
+                Require(bound is not null, "The source ladder must bind its exact native destination request.");
+
+            if (scenario == "takeover")
+                controlType.GetMethod("Cancel", members)!.Invoke(guard, new object[] { "player_takeover", true, false });
+            if (scenario != "not-arrived")
+            {
+                Game1.game1.instanceGameLocation = destination;
+                farmer.currentLocation = destination;
+                farmer.Position = new Vector2(4 * 64, 5 * 64 + 32);
+                setWarping.SetValue(null, false);
+                if (scenario == "other-warp")
+                    Game1.locationRequest = new LocationRequest(destination.NameOrUniqueName, false, destination);
+                if (scenario is not ("no-callback" or "no-danger-no-callback"))
+                    Game1.locationRequest.Warped(destination);
+                if (bind is not null && scenario == "arrived-before-threat")
+                    Require(bound?.GetType().GetProperty("ArrivalVisit")?.GetValue(bound) is string,
+                        "The exact native warp callback must capture the new visit.");
+                Game1.locationRequest = null;
+                if (scenario == "changed-visit")
+                {
+                    visitOf(mine);
+                    visitOf(destination);
+                }
+            }
+
+            // The danger scheduler would finish the still-active job as unknown on this same frame.
+            var active = controlType.GetField("active", members)!;
+            settle?.Invoke(guard, new object[] { scenario == "wrong-session" ? "other-session" : "fixture-session" });
+            if (scenario == "no-danger-no-callback")
+                controlType.GetMethod("TickMining", members)!.Invoke(guard, new[] { job, destination, farmer });
+            if (active.GetValue(guard) is not null)
+                finish.Invoke(guard, new object?[] { job, "unknown", "mine_survival_interrupted", null, null });
+            setWarping.SetValue(null, false);
+            Game1.locationRequest = null;
+
+            controlType.GetProperty("Epoch")!.SetValue(guard, 3);
+            settle?.Invoke(guard, new object[] { "fixture-session" });
+            var poll = new JObject
+            {
+                ["op"] = "mine_transition", ["owner"] = "fixture-owner", ["operation_id"] = scenario,
+                ["session_id"] = "fixture-session", ["control_epoch"] = 2, ["poll"] = true, ["action_args"] = args,
+                ["target"] = new JObject { ["map_id"] = mine.NameOrUniqueName, ["x"] = point.X, ["y"] = point.Y },
+            };
+            var receipt = JObject.FromObject(handle.Invoke(guard, new object[] { poll, "fixture-session" })!);
+            Game1.game1.instanceGameLocation = mine;
+            farmer.currentLocation = mine;
+            return receipt;
+        }
+
+        var arrived = Run("arrived-before-threat");
+        Require((string?)arrived["status"] == "succeeded" && (string?)arrived["reason"] == "mine_arrived"
+            && (int?)arrived["control_epoch"] == 2 && (int?)arrived["before"]?["floor"] == 81
+            && (int?)arrived["after"]?["floor"] == 82
+            && (int?)arrived["before"]?["position"]?["y"] == 4 && (int?)arrived["after"]?["position"]?["y"] == 5
+            && (string?)arrived["before"]?["visit_id"] != (string?)arrived["after"]?["visit_id"],
+            $"The first danger frame must preserve the verified native ladder arrival at epoch 2. Received {arrived}.");
+        foreach (string scenario in new[] { "not-arrived", "wrong-floor", "other-warp", "no-callback", "changed-visit", "wrong-session", "takeover" })
+            Require((string?)Run(scenario)["status"] == "unknown", $"Unverified ladder arrival was accepted for {scenario}.");
+        Require((string?)Run("no-danger-no-callback")["reason"] == "mine_arrival_unverified",
+            "Without a threat, observing the expected floor alone must still be unverified.");
+    }
 
     void CheckLocalProtectionConfiguration()
     {

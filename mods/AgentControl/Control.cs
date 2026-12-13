@@ -167,8 +167,10 @@ internal sealed partial class Control
             Cancel("control_expired", keepMineSurvival: true);
     }
 
-    public void Tick()
+    public void Tick(string? session)
     {
+        if (active is { Request.Command: "mine_transition" } && Context.IsWorldReady && !Context.IsMultiplayer)
+            SettleMineLadderArrival(session);
         if (TickMineSurvival() || active is not { } job)
             return;
         var player = Game1.player;
@@ -854,6 +856,7 @@ internal sealed partial class Control
     private void Finish(Job job, string status, string reason, object? after = null, int? receiptEpoch = null)
     {
         string? uninvokedMiningField = UninvokedMiningField(job, status, reason);
+        job.Mining?.LadderWarp?.Release();
         ReleaseRoute(job);
         if (job.SpecialArcade is not null)
             ArcadeInput.ReleaseKey();
