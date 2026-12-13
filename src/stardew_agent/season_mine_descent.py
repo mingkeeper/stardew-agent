@@ -5,6 +5,7 @@ from collections import Counter, deque
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from math import isfinite
+from time import monotonic
 from typing import Literal
 
 from .host_economy import _context, _inventory, _mapping, _newer, _number, _purchase_space, _rows
@@ -46,6 +47,11 @@ _CLEARANCE_TIMEOUT = "mine_descent_local_clearance_timeout"
 _CLEARANCE_UNVERIFIED = "mine_descent_local_clearance_unverified"
 _CLEARANCE_RETREAT = "mine_descent_local_clearance_retreat"
 _CLEARANCE_POLLS = 16
+_CLEARANCE_INITIAL_SECONDS = 12
+# The native guard stalls after 8 seconds without a hit and caps engagement
+# at 22 seconds. Allow two seconds for its final clearance observation.
+_COMBAT_IDLE_SECONDS = 8
+_COMBAT_CLEARANCE_SECONDS = 24
 # This is the explicit total for one descent journal. SeasonLoop still bounds
 # each invocation independently, and the original total remains in the intents.
 _MAX_DESCENT_ACTIONS = 512
@@ -57,6 +63,68 @@ _TRANSIENT_READS = {
 }
 _NO_ALTERNATIVE = "mine_descent_no_alternative_route"
 _OBJECTIVE_CHANGED = "mine_descent_objective_changed"
+
+
+class _ClearanceProgress:
+    """Keep per-monster progress across the same protected visit."""
+
+    def __init__(self):
+        self.health = {}
+        self.nearest = {}
+        self.killed = set()
+
+    def observe(self, previous: Data, current: Data, *, controlled: bool) -> bool:
+        rows = _rows(_mapping(current.get("mining")).get("monsters"))
+        if rows is None:
+            return False
+        monsters = {}
+        for row in rows:
+            identity = row.get("id")
+            if not isinstance(identity, str) or not identity or identity in monsters or identity in self.killed:
+                raise SeasonPaused(_CLEARANCE_UNVERIFIED)
+            monsters[identity] = row
+
+        location = current["map_id"]
+        position = _point(current["player"], location)
+        prior_position = _point(previous["player"], location)
+        watch = current["mine_survival"]
+        approaching = (controlled and watch.get("state") == "defending" and watch.get("reason") == "approaching_threat"
+                       and position is not None and prior_position is not None and position != prior_position)
+        advanced = False
+        for identity, row in monsters.items():
+            health = _number(row.get("health"))
+            if health:
+                old = self.health.get(identity, health)
+                advanced |= controlled and health < old
+                self.health[identity] = min(health, old)
+            target = _monster_point(_mapping(row.get("target")), location)
+            if target is not None and position is not None:
+                distance = threat_distance_squared(position, target)
+                best = self.nearest.get(identity)
+                if (approaching and best is not None and distance < best
+                        and distance < threat_distance_squared(prior_position, target)):
+                    advanced = True
+                self.nearest[identity] = distance if best is None else min(distance, best)
+
+        combat = _mapping(watch.get("combat"))
+        old_combat = _mapping(previous["mine_survival"].get("combat"))
+        hits, prior_hits = map(_number, (combat.get("confirmed_hits"), old_combat.get("confirmed_hits")))
+        swing = _mapping(combat.get("last_swing"))
+        if (controlled and hits is not None and prior_hits is not None and hits > prior_hits
+                and (swing.get("floor"), swing.get("visit_id")) == _site(current)
+                and swing.get("state") in {"native_damage_frame", "finished"}
+                and _number(swing.get("native_damage_frames"))):
+            prior_monsters = _rows(_mapping(previous.get("mining")).get("monsters")) or ()
+            alive = {row.get("id") for row in prior_monsters if isinstance(row.get("id"), str) and _number(row.get("health"))}
+            for hit in _rows(swing.get("hits")) or ():
+                identity = hit.get("target_id")
+                if (isinstance(identity, str) and identity in alive and identity not in self.killed
+                        and _number(hit.get("health_before")) and _number(hit.get("health_after")) == 0):
+                    if identity in monsters:
+                        raise SeasonPaused(_CLEARANCE_UNVERIFIED)
+                    self.killed.add(identity)
+                    advanced = True
+        return advanced
 
 
 @dataclass(frozen=True)
@@ -735,10 +803,9 @@ class MineDescentLoop(SeasonLoop):
                 and bool(servings) and servings[-1].get("trigger") == "stamina")
         )
         try:
-            async with asyncio.timeout(12):
-                current = await self._wait_for_local_clearance(
-                    before, after_threat_pause=result["reason"] == _THREAT_ROUTE, stamina_wait=stamina_wait,
-                )
+            current = await self._wait_for_local_clearance(
+                before, after_threat_pause=result["reason"] == _THREAT_ROUTE, stamina_wait=stamina_wait,
+            )
             if current is None:
                 return {**result, "reason": _CLEARANCE_TIMEOUT}
             self._append(records, current, "resumed", before=before, after=current, verified_by="mine_survival")
@@ -787,7 +854,9 @@ class MineDescentLoop(SeasonLoop):
         old_health = _number(before["player"].get("health"))
         if not minimum or old_health is None or old_health <= minimum:
             raise SeasonPaused("mine_descent_health_limit")
-        if initial.get("state") == "retreating" or initial.get("reason") == "combat_stalled_exit_unreachable":
+        if initial.get("state") == "retreating" or initial.get("reason") in {
+            "combat_stalled_exit_unreachable", "mine_exit_unreachable",
+        }:
             raise SeasonPaused(_CLEARANCE_RETREAT)
         active_at_start = initial.get("state") in _DEFENSE_STATES
         if active_at_start and initial.get("interrupted_operation_id") is not None:
@@ -800,14 +869,34 @@ class MineDescentLoop(SeasonLoop):
         clear_sample = None
         serving_sample = None
         previous = before
-        for _ in range(_CLEARANCE_POLLS):
-            await asyncio.sleep(self.observe_interval)
-            current = await self._observe()
+        started = monotonic()
+        lease = _number(initial.get("remaining_ms"))
+        if not lease:
+            raise SeasonPaused(_CLEARANCE_UNVERIFIED)
+        hard_stop = min(started + _COMBAT_CLEARANCE_SECONDS, started + lease / 1000)
+        deadline = min(hard_stop, started + _CLEARANCE_INITIAL_SECONDS)
+        polls = 0
+        combat_progress = False
+        progress = _ClearanceProgress()
+        if not stamina_wait:
+            progress.observe(before, before, controlled=False)
+        while combat_progress or polls < _CLEARANCE_POLLS:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            async with asyncio.timeout(remaining):
+                await asyncio.sleep(self.observe_interval)
+                current = await self._observe()
+            now = monotonic()
+            if now >= deadline:
+                break
+            polls += 1
             self._guard(previous, current, resume=True)
             watch = _mapping(current.get("mine_survival"))
             lease = _number(watch.get("remaining_ms"))
             if (_context(current)[:-1] != _context(before)[:-1] or _site(current) != site
-                    or watch.get("enabled") is not True or watch.get("min_health") != initial.get("min_health")
+                    or watch.get("enabled") is not True or watch.get("clearance_supported") is not True
+                    or watch.get("min_health") != initial.get("min_health")
                     or not lease or lease > (_number(previous["mine_survival"].get("remaining_ms")) or 0)):
                 raise SeasonPaused(_CLEARANCE_UNVERIFIED)
             generation = current["control_epoch"]
@@ -815,7 +904,7 @@ class MineDescentLoop(SeasonLoop):
             health = _number(current["player"].get("health"))
             if health is None or health <= minimum:
                 raise SeasonPaused("mine_descent_health_limit")
-            if state == "retreating" or watch.get("reason") == "combat_stalled_exit_unreachable":
+            if state == "retreating" or watch.get("reason") in {"combat_stalled_exit_unreachable", "mine_exit_unreachable"}:
                 raise SeasonPaused(_CLEARANCE_RETREAT)
             food = _mapping(watch.get("food"))
             if stamina_wait:
@@ -823,7 +912,9 @@ class MineDescentLoop(SeasonLoop):
                     raise SeasonPaused(_CLEARANCE_UNVERIFIED)
                 if generation == epoch and state == "watching" and food.get("reason") in _FOOD_UNAVAILABLE:
                     raise SeasonPaused("mine_descent_" + food["reason"])
-            previous = current
+            hard_stop = min(hard_stop, now + lease / 1000)
+            deadline = min(deadline, hard_stop)
+            prior, previous = previous, current
             if generation == epoch and not active_at_start and state == "watching":
                 # Require two full reads showing either an empty floor or an
                 # independently proved isolation route after recovery.
@@ -843,6 +934,8 @@ class MineDescentLoop(SeasonLoop):
                 if sample is not None and sample == clear_sample:
                     return current
                 clear_sample = sample
+                if not stamina_wait:
+                    progress.observe(prior, current, controlled=False)
                 continue
             if watch.get("interrupted_operation_id", False) is not None:
                 raise SeasonPaused(_CLEARANCE_UNVERIFIED)
@@ -853,6 +946,11 @@ class MineDescentLoop(SeasonLoop):
                     raise SeasonPaused(_CLEARANCE_UNVERIFIED)
                 if stamina_wait and serving_sample is None and food.get("pending") is not None:
                     serving_sample = current
+                if not stamina_wait:
+                    fighting = state in {"defending", "evading", "rechecking"}
+                    if progress.observe(prior, current, controlled=fighting):
+                        combat_progress = True
+                        deadline = max(deadline, min(hard_stop, now + _COMBAT_IDLE_SECONDS))
                 active_at_start = True
                 continue
             if (generation == epoch + 2 and state == "watching" and _number(watch.get("recovered_epoch")) == generation
@@ -861,8 +959,10 @@ class MineDescentLoop(SeasonLoop):
                     if (not stamina_serving_proved(before, current)
                             or serving_sample is not None and not stamina_serving_proved(serving_sample, current)):
                         raise SeasonPaused(_CLEARANCE_UNVERIFIED)
-                elif _bag_gains(before, current) is None:
-                    raise SeasonPaused(_CLEARANCE_UNVERIFIED)
+                else:
+                    if _bag_gains(before, current) is None:
+                        raise SeasonPaused(_CLEARANCE_UNVERIFIED)
+                    progress.observe(prior, current, controlled=False)
                 return current
             raise SeasonPaused(_CLEARANCE_UNVERIFIED)
         return None
