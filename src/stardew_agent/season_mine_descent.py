@@ -178,6 +178,36 @@ def _near_threat(point: Point, threat: Point) -> bool:
     return threat_distance_squared(point, threat) <= 36
 
 
+def _engagement_threats_moved(before: Data, current: Data) -> bool:
+    location = current["map_id"]
+    start = _point(current["player"], location)
+    if start is None:
+        return False
+    near, visible = set(), set()
+    for frame in (before, current):
+        monsters = _rows(_mapping(frame.get("mining")).get("monsters"))
+        if monsters is None:
+            return False
+        seen = set()
+        for row in monsters:
+            point = _monster_point(_mapping(row.get("target")), location)
+            health, identity = _number(row.get("health")), row.get("id")
+            if point is None or health is None or not isinstance(identity, str) or not identity or identity in seen:
+                return False
+            seen.add(identity)
+            if not health:
+                continue
+            nearby = _near_threat(start, point)
+            if frame is before:
+                if nearby:
+                    near.add(identity)
+            elif nearby:
+                return False
+            else:
+                visible.add(identity)
+    return bool(near) and near <= visible
+
+
 def _interruption_threat_positions(state: Data, receipt: Data, recovered: Data, target: Data, *,
                                    approach_from: Data | None = None) -> set[Point]:
     location = state["map_id"]
@@ -1232,10 +1262,11 @@ class MineDescentLoop(SeasonLoop):
                          and _bag_gains(before, current) is not None)
                 sample = None
                 if clear:
-                    if recovered and _rows(_mapping(current.get("mining")).get("monsters")) in ([], ()):
+                    mining = _mapping(current.get("mining"))
+                    if ("engagement_node_routes" in mining and _engagement_threats_moved(before, current)
+                            or recovered and _rows(mining.get("monsters")) in ([], ())):
                         sample = {}
                     else:
-                        mining = _mapping(current.get("mining"))
                         sample = (engagement_node_routes(current, acknowledged) if "engagement_node_routes" in mining
                                   else isolated_node_routes(current)) or None
                 if sample is not None and sample == clear_sample:

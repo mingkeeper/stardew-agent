@@ -17,7 +17,8 @@ from test_season_mine_descent import GOALS, LIMITS, TOOLS, DescentWorld, host, t
 @pytest.mark.parametrize("objective", ["ore", "depth"])
 @pytest.mark.parametrize("case", [
     "battle", "wrong_monster", "wrong_visit", "missing_tile", "empty_proof",
-    "low_hits", "low_stamina", "moves", "takeover", "interrupted", "interrupted_then_clear", "unknown_history",
+    "low_hits", "low_stamina", "moves", "moves_while_waiting", "takeover", "interrupted", "interrupted_then_clear",
+    "unknown_history",
 ])
 async def test_certified_mine_engagement(tmp_path, objective, case):
     world = DescentWorld()
@@ -63,7 +64,7 @@ async def test_certified_mine_engagement(tmp_path, objective, case):
                     watch.update(state="watching", recovered_epoch=state["control_epoch"], reason=None)
                     if case != "interrupted_then_clear" or state["control_epoch"] == 8:
                         mine["monsters"].clear()
-            if case == "moves" and reads == 5:
+            if (case == "moves" and reads == 5) or (case == "moves_while_waiting" and reads == 2):
                 mine["monsters"][0]["target"] = tile(82, 15, 15)
             mine["engagement_node_routes"] = []
             blocker = next((node for node in mine["nodes"] if node["id"] == "blocker"), None)
@@ -140,7 +141,9 @@ async def test_certified_mine_engagement(tmp_path, objective, case):
         assert len(requests) == 1 and not observed and result["status"] == "paused"
     else:
         assert not requests and not observed
-        if case != "moves":
+        if case == "moves_while_waiting":
+            assert world.writes[0][2]["target_id"] == "nearest"
+        elif case != "moves":
             assert not world.writes
 
 
