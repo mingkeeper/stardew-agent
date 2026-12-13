@@ -1169,7 +1169,7 @@ def test_same_shaman_one_tile_away_does_not_clear_the_original_gold_approach():
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("change", [None, "still_watching", "no_recovery_marker", "takeover", "retreat", "bad_visit",
-                                    "heals", "bad_debit"])
+                                    "heals", "bad_debit", "blocked_retreat"])
 async def test_local_clearance_wait_is_bounded_and_uses_only_fresh_natural_recovery(tmp_path, change):
     world = DescentWorld()
     world.reenter(82)
@@ -1190,10 +1190,12 @@ async def test_local_clearance_wait_is_bounded_and_uses_only_fresh_natural_recov
             reads += 1
             if reads == 2 and change != "still_watching":
                 state["control_epoch"] = 1
-                watch.update(state="defending", remaining_ms=59_000)
+                watch.update(state="recovering" if change in {"heals", "bad_debit"} else "defending", remaining_ms=59_000)
                 if change == "retreat":
                     watch.update(state="retreating")
                     state["player"]["health"] = 55
+                if change == "blocked_retreat":
+                    watch.update(state="blocked", reason="combat_stalled_exit_unreachable")
                 if change == "bad_visit":
                     state["mining"]["visit_id"] = "new-visit"
             if reads == 3 and change != "still_watching":
@@ -1224,7 +1226,8 @@ async def test_local_clearance_wait_is_bounded_and_uses_only_fresh_natural_recov
         assert all(args["control_epoch"] == 2 for _, _, args in world.writes)
         assert any(row["evidence"].get("verified_by") == "mine_survival" for row in loop.records())
     else:
-        reason = {"still_watching": "mine_descent_local_clearance_timeout", "retreat": "mine_descent_health_limit"}
+        reason = {"still_watching": "mine_descent_local_clearance_timeout", "retreat": "mine_descent_health_limit",
+                  "blocked_retreat": "mine_descent_local_clearance_retreat"}
         assert result["reason"] == reason.get(change, "mine_descent_local_clearance_unverified") and not world.writes
         if change == "still_watching":
             assert reads == 17

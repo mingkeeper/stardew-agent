@@ -36,6 +36,7 @@ _THREAT_ROUTE = "mine_descent_threat_route_unverified"
 _FOOD_PENDING = "mine_descent_food_pending"
 _CLEARANCE_TIMEOUT = "mine_descent_local_clearance_timeout"
 _CLEARANCE_UNVERIFIED = "mine_descent_local_clearance_unverified"
+_CLEARANCE_RETREAT = "mine_descent_local_clearance_retreat"
 _CLEARANCE_POLLS = 16
 
 
@@ -512,12 +513,11 @@ class MineDescentLoop(SeasonLoop):
             return result
         before = records[-1]["evidence"].get("observed")
         protection = _mapping(_mapping(before).get("mine_survival"))
-        if (protection.get("clearance_supported") is not True and result["reason"] != _FOOD_PENDING
-                or protection.get("enabled") is not True):
+        if protection.get("clearance_supported") is not True or protection.get("enabled") is not True:
             return result
         try:
             async with asyncio.timeout(12):
-                current = await self._wait_for_local_clearance(before, food_pending=result["reason"] == _FOOD_PENDING)
+                current = await self._wait_for_local_clearance(before)
             if current is None:
                 return {**result, "reason": _CLEARANCE_TIMEOUT}
             self._append(records, current, "resumed", before=before, after=current, verified_by="mine_survival")
@@ -533,13 +533,15 @@ class MineDescentLoop(SeasonLoop):
         # gets reported to the caller instead of restarting the wait budget.
         return await super().run(goals)
 
-    async def _wait_for_local_clearance(self, before, *, food_pending):
+    async def _wait_for_local_clearance(self, before):
         initial = before["mine_survival"]
         site = _site(before)
         minimum = _number(initial.get("min_health"))
         old_health = _number(before["player"].get("health"))
-        if not minimum or old_health is None or old_health <= minimum or initial.get("state") == "retreating":
+        if not minimum or old_health is None or old_health <= minimum:
             raise SeasonPaused("mine_descent_health_limit")
+        if initial.get("state") == "retreating" or initial.get("reason") == "combat_stalled_exit_unreachable":
+            raise SeasonPaused(_CLEARANCE_RETREAT)
         active_at_start = initial.get("state") in _DEFENSE_STATES
         if active_at_start and initial.get("interrupted_operation_id") is not None:
             raise SeasonPaused(_CLEARANCE_UNVERIFIED)
@@ -558,17 +560,12 @@ class MineDescentLoop(SeasonLoop):
             generation = current["control_epoch"]
             state = watch.get("state")
             health = _number(current["player"].get("health"))
-            if health is None or health <= minimum or state == "retreating":
+            if health is None or health <= minimum:
                 raise SeasonPaused("mine_descent_health_limit")
+            if state == "retreating" or watch.get("reason") == "combat_stalled_exit_unreachable":
+                raise SeasonPaused(_CLEARANCE_RETREAT)
             previous = current
             if generation == epoch and not active_at_start and state == "watching":
-                if food_pending:
-                    old_food, food = (_mapping(protection.get("food")) for protection in (initial, watch))
-                    prior, events = (_rows(entry.get("consumption")) for entry in (old_food, food))
-                    if (food.get("pending") is None and health > old_health and prior is not None and events is not None
-                            and any(event.get("status") == "succeeded" for event in events[len(prior):])
-                            and _bag_gains(before, current) is not None):
-                        return current
                 continue
             if watch.get("interrupted_operation_id", False) is not None:
                 raise SeasonPaused(_CLEARANCE_UNVERIFIED)

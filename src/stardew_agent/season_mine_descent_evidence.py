@@ -21,7 +21,7 @@ _SCYTHE_UNVERIFIED = "mine_descent_scythe_unverified"
 _NO_DESCENT = "mine_descent_cancelled_no_transition"
 _TRANSITION_UNVERIFIED = "mine_descent_transition_unverified"
 _TRANSITION_READY = "mine_descent_transition_resume_ready"
-_DEFENSE_STATES = {"blocked", "defending", "evading", "rechecking", "retreating"}
+_DEFENSE_STATES = {"blocked", "defending", "evading", "rechecking", "recovering", "retreating"}
 
 
 def _source(frame: Data, field: str, args: Data) -> Data:
