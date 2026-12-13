@@ -24,6 +24,7 @@ internal sealed partial class Control
     private string? survivalRejectedExit;
     private readonly MineSurvivalPursuit survivalPursuit = new();
     private (Monster Target, Point? Next, int Distance)? survivalApproach;
+    private Point? survivalPreviousTile;
     private Point survivalPlanFrom;
     private long survivalPlanAt;
     private bool survivalLadderStep;
@@ -166,6 +167,7 @@ internal sealed partial class Control
         ReleaseSurvivalWeapon();
         survivalRetrySwingAt = 0;
         survivalSampleAt = 0;
+        survivalPreviousTile = null;
         survivalActors.Clear();
         isolationSamples.Clear();
         survivalThreats = [];
@@ -211,10 +213,7 @@ internal sealed partial class Control
             && path.Take(6).Any(tile => RouteBounds(player, tile).Intersects(threat.Sweep));
 
     private static bool WithinEngagementRange(Point origin, Point target)
-    {
-        var delta = target - origin;
-        return delta.X * delta.X + delta.Y * delta.Y <= 36;
-    }
+        => MineSurvivalPursuit.WithinRange(origin, target);
 
     private bool TickMineSurvival()
     {
@@ -267,6 +266,9 @@ internal sealed partial class Control
         if (survivalJob is { IsSurvivalClearance: true })
             survivalPursuit.ObserveClearanceTile(player.TilePoint);
         SampleSurvivalThreats(location, now);
+        var previousTile = survivalPreviousTile;
+        var playerTile = player.TilePoint;
+        survivalPreviousTile = playerTile;
         var body = player.GetBoundingBox();
         int slot = Enumerable.Range(0, player.Items.Count).FirstOrDefault(
             i => At(player.Items, i) is MeleeWeapon weapon && !weapon.isScythe(), -1);
@@ -303,6 +305,17 @@ internal sealed partial class Control
                     && MineShellPickaxe.IsShelledLavaCrab(only) && Array.IndexOf(Directions, only.TilePoint - player.TilePoint) >= 0
                     ? only : null);
         }
+        Monster? returnedThreat = null;
+        if (survivalPursuit.BoundaryTarget is Monster boundaryTarget)
+        {
+            if (survivalActors.TryGetValue(boundaryTarget, out var boundaryActor))
+            {
+                if (survivalPursuit.RetainBoundary(MineWorld.Visit(location), playerTile, boundaryTarget.TilePoint, boundaryActor))
+                    returnedThreat = boundaryTarget;
+            }
+            else
+                survivalPursuit.ForgetBoundary();
+        }
         var candidates = survivalActors.Select(row =>
             (Target: row.Key, Body: row.Value.Body, Threat: row.Value,
                 Blocking: MineRouteThreat(player, row.Value), Ladder: OnLadderRoute(row.Key),
@@ -310,14 +323,15 @@ internal sealed partial class Control
                 Guarded: MineSurvivalCombat.ShellGuarding(row.Key),
                 Gap: MineSurvivalSpacing.GapSquared(body, row.Value.Sweep)))
             .Select(row => (row.Target, row.Body, row.Threat, row.Blocking, row.Ladder, row.Ranged, row.Guarded, row.Gap,
-                Ordinary: row.Blocking || WithinEngagementRange(player.TilePoint, row.Target.TilePoint)
+                Ordinary: row.Blocking || ReferenceEquals(row.Target, returnedThreat) || WithinEngagementRange(playerTile, row.Target.TilePoint)
                     || MineSurvivalSpacing.Nearby(body, row.Threat, clearing: false),
                 Urgency: row.Gap <= 64 * 64 && (row.Threat.Flying || MineSurvivalSpacing.LineOpen(body, row.Body, Passable))
                     ? row.Gap <= 24 * 24 ? 0 : 1
                     : 2))
             .Where(row => row.Ordinary || row.Ladder)
             .OrderBy(row => MineSurvivalPursuit.TargetPriority(row.Urgency,
-                ReferenceEquals(row.Target, survivalPursuit.Target) && row.Target.Health < row.Target.MaxHealth,
+                ReferenceEquals(row.Target, returnedThreat)
+                    || ReferenceEquals(row.Target, survivalPursuit.Target) && row.Target.Health < row.Target.MaxHealth,
                 row.Blocking || row.Ladder, row.Threat.Flying || row.Ranged))
             .ThenBy(row => row.Gap).ToArray();
         foreach (var row in candidates)
@@ -486,8 +500,20 @@ internal sealed partial class Control
         if (mineSurvival.Interrupt(active?.Request.Id))
         {
             if (active is { } interrupted)
+            {
+                // A path controller can cross the tile threshold before its
+                // waypoint is reached. Keep the selected threat if halting the
+                // uninvoked mining approach leaves us on the previous tile.
+                if (response == MineSurvival.Response.Fight && approach && survivalApproach is { Target: { } engagedThreat }
+                    && previousTile is Point from
+                    && !engagedThreat.isGlider.Value && interrupted.Mining is { } mining
+                    && interrupted.Route?.pathToEndPoint is { Count: > 0 } path && path.Peek() == playerTile
+                    && UninvokedMiningField(interrupted, "unknown", "mine_survival_interrupted") == "node_strike")
+                    survivalPursuit.RememberBoundary(engagedThreat, mining.Visit, from, playerTile, engagedThreat.TilePoint,
+                        body, engagedThreat.GetBoundingBox());
                 Finish(interrupted, MayHaveEffect(interrupted) || interrupted.RouteAttempts != 0
                     ? "unknown" : "cancelled", "mine_survival_interrupted");
+            }
             Epoch++;
             if (ladderDefense is { Pending: true } engaging
                 && (strike.Target is { } striking && OnLadderRoute(striking)
