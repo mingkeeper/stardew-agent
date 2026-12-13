@@ -1,7 +1,7 @@
 """Native action evidence and recovery checks for the mine descent journal."""
 
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from .host_economy import _context, _mapping, _newer, _number, _rows
 from .route_cost import Point, neighbors
@@ -25,6 +25,12 @@ _TRANSITION_UNVERIFIED = "mine_descent_transition_unverified"
 _TRANSITION_READY = "mine_descent_transition_resume_ready"
 _TRANSITION_SAMPLE = "mine_descent_transition_defense_sample"
 _DEFENSE_STATES = {"blocked", "defending", "evading", "rechecking", "recovering", "retreating"}
+
+
+def _monster_point(target: Mapping, location: str) -> Point | None:
+    # Native monster centers can leave the tile plane temporarily.
+    x, y = target.get("x"), target.get("y")
+    return (x, y) if target.get("map_id") == location and type(x) is int and type(y) is int else None
 
 
 def threat_distance_squared(point: Point, monster: Point) -> int:
@@ -51,7 +57,7 @@ def isolated_node_routes(frame: Data) -> dict[str, Data]:
         return {}
     actors = {}
     for row in monsters:
-        identity, point, health = row.get("id"), _point(_mapping(row.get("target")), location), _number(row.get("health"))
+        identity, point, health = row.get("id"), _monster_point(_mapping(row.get("target")), location), _number(row.get("health"))
         if not isinstance(identity, str) or not identity or identity in actors or point is None or not health:
             return {}
         if abs(start[0] - point[0]) + abs(start[1] - point[1]) <= 3:
@@ -83,7 +89,8 @@ def isolated_node_routes(frame: Data) -> dict[str, Data]:
             continue
         nearby = {name: point for name, point in actors.items()
                   if any(threat_distance_squared(tile, point) <= 36 for tile in (*route, target))}
-        if covers != sorted(nearby):
+        # An off-plane actor can be a threat but cannot prove a terrain seal.
+        if covers != sorted(nearby) or any(min(point) < 0 for point in nearby.values()):
             continue
         for point in nearby.values():
             distances = [threat_distance_squared(tile, point) for tile in route]
