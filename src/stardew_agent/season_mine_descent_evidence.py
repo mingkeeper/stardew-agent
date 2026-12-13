@@ -38,6 +38,11 @@ def threat_distance_squared(point: Point, monster: Point) -> int:
     return (point[0] - monster[0]) ** 2 + (point[1] - monster[1]) ** 2
 
 
+def initial_isolation_watch(protection: Mapping, epoch: int | None) -> bool:
+    # The first native lease has no recovery generation yet.
+    return epoch == 0 and "recovered_epoch" in protection and protection["recovered_epoch"] is None
+
+
 def isolated_node_routes(frame: Data) -> dict[str, Data]:
     """Bind bridge-proved isolation to the current monsters and exact mine path."""
     mining = _mapping(frame.get("mining"))
@@ -47,7 +52,8 @@ def isolated_node_routes(frame: Data) -> dict[str, Data]:
     if (not proofs or protection.get("clearance_supported") is not True or protection.get("enabled") is not True
             or protection.get("state") != "watching" or protection.get("reason") is not None
             or protection.get("interrupted_operation_id", False) is not None
-            or epoch is None or epoch != _number(protection.get("recovered_epoch"))):
+            or epoch is None or (epoch != _number(protection.get("recovered_epoch"))
+                                 and not initial_isolation_watch(protection, epoch))):
         return {}
     _, visit = _site(frame)
     location = frame["map_id"]
