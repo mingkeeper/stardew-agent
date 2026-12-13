@@ -6,7 +6,9 @@ from dataclasses import replace
 import pytest
 
 from stardew_agent.route_cost import Clearance, compare_route, neighbors
-from stardew_agent.season_mine_descent import MineDescentLimits, MineDescentLoop, make_mine_descent_policy
+from stardew_agent.season_mine_descent import (
+    MineDescentLimits, MineDescentLoop, _native_route_avoids_threats, make_mine_descent_policy,
+)
 from stardew_agent.season_mine_descent_evidence import mine_hit_cancelled
 
 from test_mcp_server import anyio_backend
@@ -775,6 +777,67 @@ async def test_verified_no_hit_replans_after_resuming_with_new_epoch(tmp_path):
     assert [row["status"] for row in host(world, journal, limits).records() if row["operation_id"] == first["operation_id"]] == [
         "intent", "receipt", "paused", "paused", "deferred", "resumed",
     ]
+
+
+def test_recovery_uses_native_route_instead_of_an_imagined_safe_detour():
+    start, target, threat = (4, 4), (14, 4), (9, 8)
+    tiles = {(x, y): terrain(82, x, y, ".") for x in range(26) for y in range(26)}
+    # A safe northern detour exists, but the bridge would take the shorter route.
+    assert not _native_route_avoids_threats(start, target, tiles, {threat})
+    for y in range(2, 26):
+        tiles[5, y]["route_passable"] = False
+    assert _native_route_avoids_threats(start, target, tiles, {threat})
+    del tiles[5, 1]
+    assert not _native_route_avoids_threats(start, target, tiles, {threat})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("has_alternative", [False, True])
+async def test_no_strike_avoids_same_threat_until_its_approach_clears(tmp_path, has_alternative):
+    world = DescentWorld()
+    world.reenter(82)
+    world.state["player"].update(tile(82, 6, 3))
+    world.state["tiles"] = [terrain(82, x, y, ".") for x in range(18) for y in range(18)]
+    mine = world.state["mining"]
+    mine["nodes"] = [{"id": "nearest", "item_id": "(O)764", "target": tile(82, 6, 8), "remaining_durability": 1}]
+    mine["monsters"] = [{"id": "same-sludge", "target": tile(82, 4, 9), "health": 205}]
+    world.interrupt_hit = "not_invoked"
+    watch = world.state["mine_survival"]
+    watch.update(min_health=40, interrupted_operation_id=None, recovered_epoch=None)
+    native = world.call
+
+    async def call(tool, args):
+        receipt = await native(tool, args)
+        if receipt.get("reason") == "mine_survival_interrupted":
+            receipt["after"]["position"] = tile(82, 6, 5)
+            watch.update(state="evading", remaining_ms=59_500)
+        return receipt
+
+    world.call = call
+    journal = tmp_path / "threat.sqlite"
+    limits = replace(LIMITS, start_floor=82, finish_floor=83, max_hits=1 + has_alternative)
+    first = await host(world, journal, limits).run(GOALS)
+    assert first["reason"] == "mine_survival_interrupted"
+    world.state["control_epoch"] = 2
+    watch.update(state="watching", recovered_epoch=2, remaining_ms=58_000)
+    if has_alternative:
+        mine["nodes"].append({"id": "alternative", "item_id": "(O)760", "target": tile(82, 6, 2), "remaining_durability": 1})
+        mine["transitions"] = [{"id": "unsafe-ladder", "kind": "ladder_down", "target": tile(82, 6, 9),
+                                "destination_level": 83}]
+    loop = host(world, journal, limits)
+    resumed = await loop.run(GOALS, resume_control=True)
+    assert resumed["reason"] == "mine_descent_threat_route_unverified"
+    assert [args["target_id"] for _, _, args in world.writes] == (["nearest", "alternative"] if has_alternative else ["nearest"])
+    assert mine["nodes"][0]["id"] == "nearest" and mine["nodes"][0]["remaining_durability"] == 1
+    assert [row["status"] for row in loop.records() if row["operation_id"] == first["operation_id"]] == [
+        "intent", "receipt", "paused", "deferred", "resumed",
+    ]
+    # Same monster, now far enough from the interrupted approach.
+    mine["monsters"][0]["target"] = tile(82, 15, 15)
+    assert (await host(world, journal, limits).run(GOALS))["status"] == "completed"
+    _, tool, args = world.writes[-2]
+    assert tool == "mine_node" and args["target_id"] == "nearest" and args["operation_id"] != first["operation_id"]
+    assert world.writes[-1][1] == "mine_transition" and world.state["mining"]["floor"] == 83
 
 
 @pytest.mark.anyio
