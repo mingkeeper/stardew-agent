@@ -249,15 +249,23 @@ MINE_SURVIVAL_TOOL = types.Tool(
             "mode": {"enum": ["enable", "renew", "disable"]},
             "lease_seconds": {"type": "integer", "minimum": 1, "maximum": 120},
             "min_health": {"type": "integer", "minimum": 1, "maximum": 999},
+            "food_allowlist": {
+                "type": "array", "maxItems": 32, "items": {
+                    "type": "object", "additionalProperties": False, "required": ["item_id", "reserve"],
+                    "properties": {"item_id": {"type": "string", "pattern": r"^\(O\).+$", "maxLength": 128},
+                                   "reserve": {"type": "integer", "minimum": 0, "maximum": 99999}},
+                },
+            },
         },
         "required": [*ACTION_ID_FIELDS, "mode"],
         "additionalProperties": False,
         "oneOf": [
             {"properties": {"mode": {"const": "enable"}}, "required": ["lease_seconds", "min_health"]},
             {"properties": {"mode": {"const": "renew"}}, "required": ["lease_seconds"],
-             "not": {"required": ["min_health"]}},
+             "not": {"anyOf": [{"required": ["min_health"]}, {"required": ["food_allowlist"]}]}},
             {"properties": {"mode": {"const": "disable"}},
-             "not": {"anyOf": [{"required": ["lease_seconds"]}, {"required": ["min_health"]}]}},
+             "not": {"anyOf": [{"required": ["lease_seconds"]}, {"required": ["min_health"]},
+                               {"required": ["food_allowlist"]}]}},
         ],
     },
     annotations=types.ToolAnnotations(readOnlyHint=False, idempotentHint=True),
@@ -440,11 +448,19 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
         if name == MINE_SURVIVAL_COMMAND:
             if not isinstance(backend, AgentControlBackend):
                 return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
+            action_args = {"mode": arguments["mode"], **{
+                key: int(arguments[key]) for key in ("lease_seconds", "min_health") if key in arguments
+            }}
+            if "food_allowlist" in arguments:
+                food = arguments["food_allowlist"]
+                if len({entry["item_id"] for entry in food}) != len(food):
+                    return _result({"status": "failed", "reason": "invalid_mine_survival_food"}, is_error=True)
+                action_args["food_allowlist"] = [
+                    {"item_id": entry["item_id"], "reserve": int(entry["reserve"])} for entry in food
+                ]
             request = ActionRequest(
                 name, arguments["session_id"], int(arguments["control_epoch"]), arguments["operation_id"],
-                action_args={"mode": arguments["mode"], **{
-                    key: int(arguments[key]) for key in ("lease_seconds", "min_health") if key in arguments
-                }},
+                action_args=action_args,
             )
             receipt = await run_action_request(backend, request)
             return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")

@@ -53,6 +53,14 @@ dotnet build mods/AgentControl/AgentControl.csproj -c Release -p:GamePath="$ISOL
 dotnet run --project tests/bridge/MineSurvival -c Release -- "$PWD/mods/AgentControl/bin/Release/net6.0/AgentControl.dll"
 ```
 
+### 挡路威胁与补给
+
+81 层回放中，农夫在 `(4, 10)`，金矿在 `(5, 11)`，Shadow Shaman 在 `(10, 9)`。桥会先选择东侧站位。萨满短暂移到 `(11, 9)` 后，旧宿主再次尝试原路，并再次被保护打断。只要同一怪物仍威胁走近范围，宿主会把中断恢复时的位置也纳入原六格检查。
+
+桥声明 `mine_survival.clearance_supported` 时，矿井宿主遇到挡路威胁最多读 16 帧或等待 12 秒。等待期间由桥处理战斗。只有同会话、同矿层访问和同一租约有证据自然恢复时，宿主才按新观测和原预算重新规划。遇到接管、撤退、无法核验的恢复或等待超时时结束该轮。`mine_descent_local_clearance_timeout` 须交给调用方处理，避免把它当作轮询指令。
+
+行程启用保护时可提供 `food_allowlist`，逐项指定普通物品 ID 和跨品质保留量。缺名单时不授权吃食物。桥默认在 60% 生命触发，尝试恢复到约 85%，`min_health` 仍是撤退底线。宿主单独验证同租约的食物扣减，对照原槽、同品质总量和保留量，采矿收益仅记录采矿证据。
+
 ### 下层梯子的中断证据
 
 83 层脱敏记录中，本次意图指向 `(14, 17)` 的 84 层梯子。原回执记录从 `(6, 22)` 走到 `(10, 18)`、保护中断和 `unknown`。控制代次后来从 4 增至 6，同一日志仍保留该暂停。原回执没有未发起转场的证明。

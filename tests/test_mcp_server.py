@@ -412,7 +412,8 @@ async def test_mcp_retries_same_operation_after_lost_reply():
     assert len(requests) == 2 and requests[0] == requests[1]
 
 
-async def test_stdio_mine_survival_is_explicit_and_preserves_original_arguments():
+@pytest.mark.parametrize("food_enabled", [False, True])
+async def test_stdio_mine_survival_is_explicit_and_preserves_original_arguments(food_enabled):
     requests = []
     activity = {"enabled": True, "state": "defending", "min_health": 30, "remaining_ms": 29600,
                 "interrupted_operation_id": "ore-once"}
@@ -444,7 +445,12 @@ async def test_stdio_mine_survival_is_explicit_and_preserves_original_arguments(
             assert "mine_survival" in {tool.name for tool in (await client.list_tools()).tools}
             assert (await client.call_tool("mine_survival", action)).isError
             assert (await client.call_tool("mine_survival", {**action, "mode": "disable", "min_health": 30})).isError
-            reply = await client.call_tool("mine_survival", {**action, "min_health": 30.0, "lease_seconds": 30})
+            food = {"food_allowlist": [{"item_id": "(O)194", "reserve": 2.0}]} if food_enabled else {}
+            if food_enabled:
+                assert (await client.call_tool("mine_survival", {**action, **food, "mode": "renew", "lease_seconds": 30})).isError
+                assert (await client.call_tool("mine_survival", {**action, "min_health": 30, "lease_seconds": 30,
+                    "food_allowlist": [*food["food_allowlist"], {"item_id": "(O)194", "reserve": 3}]})).isError
+            reply = await client.call_tool("mine_survival", {**action, **food, "min_health": 30.0, "lease_seconds": 30})
             assert reply.structuredContent["reason"] == "mine_survival_enabled"
             snapshot = (await client.call_tool("observe", {})).structuredContent
             assert snapshot["capabilities"]["commands"]["mine_survival"] == "available"
@@ -455,7 +461,10 @@ async def test_stdio_mine_survival_is_explicit_and_preserves_original_arguments(
     assert submitted["poll"] is False
     assert submitted["control_epoch"] == 7
     assert submitted["operation_id"] == "arm-once"
-    assert submitted["action_args"] == {"mode": "enable", "lease_seconds": 30, "min_health": 30}
+    expected = {"food_allowlist": [{"item_id": "(O)194", "reserve": 2}]} if food_enabled else {}
+    assert submitted["action_args"] == {"mode": "enable", "lease_seconds": 30, "min_health": 30, **expected}
+    if food_enabled:
+        assert type(submitted["action_args"]["food_allowlist"][0]["reserve"]) is int
     assert type(submitted["action_args"]["min_health"]) is int
     assert observed["op"] == "observe"
 
