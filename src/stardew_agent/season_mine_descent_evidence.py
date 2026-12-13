@@ -584,8 +584,8 @@ def scythe_not_invoked(receipt: Data) -> bool:
             and _mapping(receipt.get("after")).get("scythe_swing") == "not_invoked")
 
 
-def _ladder_control_phase(before: Data, current: Data, samples: Sequence[Data], args: Data,
-                          same_ladder: Callable[[Data, Data], bool]) -> str | None:
+def _interrupted_control_phase(before: Data, current: Data, samples: Sequence[Data], args: Data,
+                               target_proved: Callable[[Data, Data], bool]) -> str | None:
     initial = _mapping(before.get("mine_survival"))
     epoch, minimum, lease = (_number(before.get("control_epoch")), _number(initial.get("min_health")),
                              _number(initial.get("remaining_ms")))
@@ -601,12 +601,13 @@ def _ladder_control_phase(before: Data, current: Data, samples: Sequence[Data], 
         watch = _mapping(frame.get("mine_survival"))
         generation, remaining = _number(frame.get("control_epoch")), _number(watch.get("remaining_ms"))
         health = _number(_mapping(frame.get("player")).get("health"))
+        old_clock, clock = _number(previous.get("game_time")), _number(frame.get("game_time"))
         if (seq is None or not previous["seq"] < seq <= current["seq"]
-                or _context(frame)[:-1] != context or _site(frame) != site or not same_ladder(frame, args)
+                or _context(frame)[:-1] != context or _site(frame) != site or not target_proved(frame, args)
+                or (old_clock is not None and clock is not None and clock < old_clock)
                 or generation is None or generation <= epoch or not 0 <= generation - previous["control_epoch"] <= 2
                 or watch.get("enabled") is not True or watch.get("min_health") != minimum
-                or not remaining or remaining > lease or health is None or health <= minimum
-                or watch.get("state") == "retreating" or watch.get("reason") == "combat_stalled_exit_unreachable"):
+                or not remaining or remaining > lease or health is None or health <= minimum):
             return None
         offset = generation - epoch
         active = offset % 2 == 1
@@ -618,6 +619,10 @@ def _ladder_control_phase(before: Data, current: Data, samples: Sequence[Data], 
                 or (watch.get("state") not in _DEFENSE_STATES if active
                     else watch.get("state") != "watching" or watch.get("reason") is not None)):
             return None
+        if watch.get("state") == "retreating" or watch.get("reason") in {
+            "combat_stalled_exit_unreachable", "mine_exit_unreachable",
+        }:
+            return "retreat" if frame is current else None
         seen[seq], previous, lease = frame, frame, remaining
     if active:
         return "active"
@@ -681,10 +686,48 @@ def mine_ladder_recovery(intent: Data, receipt: Data, current: Data, samples: Se
 
     if totals is None or not same_ladder(before, args):
         return None
-    phase = _ladder_control_phase(before, current, samples, args, same_ladder)
+    phase = _interrupted_control_phase(before, current, samples, args, same_ladder)
     if phase == "recovered" and not _ladder_pickups(before, current, samples, intent["operation_id"], totals):
         return None
-    return phase
+    return phase if phase != "retreat" else None
+
+
+def mine_interrupted_work_phase(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> str | None:
+    """Fence read-only waiting to the native receipt and its protection chain."""
+    tool, before, args = (intent["evidence"][key] for key in ("tool", "before", "arguments"))
+    result = _mapping(receipt.get("after"))
+    floor, visit = _site(before)
+    if (receipt.get("reason") != _INTERRUPTED or args.get("operation_id") != intent["operation_id"]
+            or args.get("visit_id") != visit
+            or any(args.get(key) != before.get(key) for key in ("session_id", "control_epoch"))
+            or not _receipt_identity(args, receipt)
+            or any((frame.get("floor"), frame.get("visit_id"), frame.get("target_id")) != (floor, visit, args["target_id"])
+                   for frame in (_mapping(receipt.get("before")), result))):
+        return None
+    if tool == "mine_scythe" and scythe_not_invoked(receipt):
+        field, broken = "weeds", False
+    elif tool == "mine_node" and receipt.get("status") == "unknown":
+        field, broken = "nodes", result.get("node_present") is False
+        if result.get("node_strike") == "not_invoked":
+            if _number(result.get("hits")) != 0 or result.get("node_present") is not True:
+                return None
+        else:
+            _interrupted_strike(intent, receipt)
+            if type(result.get("node_present")) is not bool:
+                return None
+    else:
+        return None
+    original = _source(before, field, args)
+    if not original.get("item_id"):
+        return None
+
+    def same_target(frame, arguments):
+        watch = _mapping(frame.get("mine_survival"))
+        return (watch.get("clearance_supported") is True and "recovered_epoch" in watch
+                and (_mine_tile_vacated(frame, arguments) if broken else
+                     _source(frame, field, arguments).get("item_id") == original["item_id"]))
+
+    return _interrupted_control_phase(before, current, samples, args, same_target)
 
 
 def mine_scythe_cancelled(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> bool:
