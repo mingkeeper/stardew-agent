@@ -903,6 +903,94 @@ void CheckInterruptedMining()
         .GetProperty("id").GetString()!;
     string weedId = frame.GetProperty("weeds").EnumerateArray().Single().GetProperty("id").GetString()!;
 
+    CheckRejectedEngagement();
+
+    void CheckRejectedEngagement()
+    {
+        var routeType = controlType.GetNestedType("EngagementNodeRoute", BindingFlags.NonPublic)!;
+        var stoneType = controlType.GetNestedType("EngagementStone", BindingFlags.NonPublic)!;
+        var planner = world.Assembly.GetType("AgentControl.MineEngagementRoute", throwOnError: true)!;
+        var blockType = planner.GetNestedType("Blocker", BindingFlags.NonPublic)!;
+        var blocks = Array.CreateInstance(blockType, 1);
+        blocks.SetValue(Activator.CreateInstance(blockType, point, 2), 0);
+        var originalPosition = farmer.Position;
+        var firstTool = new Pickaxe { ItemId = "CopperPickaxe", UpgradeLevel = 1 };
+        farmer.Items.Add(firstTool);
+        int slot = farmer.Items.IndexOf(firstTool);
+        var stand = point + new Point(-1, 0);
+        var plan = Activator.CreateInstance(planner.GetNestedType("Plan", BindingFlags.NonPublic)!,
+            new[] { stand }, new[] { stand, point }, blocks)!;
+        var stones = Array.CreateInstance(stoneType, 1);
+        stones.SetValue(Activator.CreateInstance(stoneType, testRock, testRock.MinutesUntilReady), 0);
+        var route = Activator.CreateInstance(routeType, mine, visit, 0, Environment.TickCount64 + 3000,
+            stand + new Point(-1, 0), new GreenSlime(), stones, firstTool, 1, 2, plan)!;
+        var activeField = controlType.GetField("active", members)!;
+        var arguments = new JObject { ["visit_id"] = visit, ["target_id"] = id, ["max_hits"] = 1, ["engagement_route"] = new JObject() };
+        const string why = "mine_engagement_route_unverified";
+
+        JObject Reject(string scenario)
+        {
+            var request = Activator.CreateInstance(requestType, "fixture-owner", scenario, "fixture-session",
+                scenario == "old-epoch" ? 1 : 0, "mine_node", mine.NameOrUniqueName, point,
+                null, null, null, null, arguments.ToString(Newtonsoft.Json.Formatting.None))!;
+            var job = Activator.CreateInstance(jobType, request)!;
+            var data = Activator.CreateInstance(miningJobType, mine, farmer, visit, id)!;
+            miningJobType.GetProperty("EffectTile")!.SetValue(data, point);
+            miningJobType.GetProperty("Node")!.SetValue(data, testRock);
+            if (scenario != "unaccepted")
+                miningJobType.GetProperty("EngagementRoute")!.SetValue(data, route);
+            jobType.GetProperty("Mining")!.SetValue(job, data);
+            activeField.SetValue(control, job);
+            farmer.Position = new Vector2((stand.X - 1) * 64, stand.Y * 64);
+            jobType.GetProperty("NavigationBefore")!.SetValue(job, miningJobType.GetMethod("Evidence")!
+                .Invoke(data, new object[] { mine, farmer }));
+            farmer.Position = stand.ToVector2() * 64;
+            ((List<object>)jobType.GetProperty("Traversed")!.GetValue(job)!).Add(new { x = stand.X, y = stand.Y });
+            var gained = new SObject { ItemId = "751", Stack = 1 };
+            farmer.Items.Add(gained);
+            farmer.UsingTool = scenario == "pending";
+            jobType.GetProperty("Invoked")!.SetValue(job, scenario == "invoked");
+            if (scenario == "other-pickaxe")
+                farmer.Items[slot] = new Pickaxe { ItemId = firstTool.ItemId };
+            if (scenario == "changed-stone")
+                testRock.MinutesUntilReady--;
+            if (scenario == "replaced-stone")
+                objects[point.ToVector2()] = new SObject { ItemId = "751", Name = "Stone", Category = -999, MinutesUntilReady = testRock.MinutesUntilReady };
+            finish.Invoke(control, new object?[] { job, scenario == "unknown" ? "unknown" : "failed", why, null, null });
+            if (scenario == "changed-stone")
+                testRock.MinutesUntilReady++;
+            if (scenario == "replaced-stone")
+                objects[point.ToVector2()] = testRock;
+            farmer.Items[slot] = firstTool;
+            farmer.Items.Remove(gained);
+            farmer.UsingTool = false;
+            var raw = new JObject
+            {
+                ["op"] = "mine_node", ["owner"] = "fixture-owner", ["operation_id"] = scenario, ["session_id"] = "fixture-session",
+                ["control_epoch"] = scenario == "old-epoch" ? 1 : 0, ["poll"] = true, ["action_args"] = arguments.DeepClone(),
+                ["target"] = new JObject { ["map_id"] = mine.NameOrUniqueName, ["x"] = point.X, ["y"] = point.Y },
+            };
+            var receipt = JObject.FromObject(handle.Invoke(control, new object[] { raw, "fixture-session" })!);
+            Require(JToken.DeepEquals(receipt, JObject.FromObject(handle.Invoke(control, new object[] { raw, "fixture-session" })!)),
+                "Repeated polling must return the exact cached failure.");
+            return receipt;
+        }
+
+        var receipt = Reject("engagement-rejected-after-walk");
+        Require((string?)receipt["status"] == "failed" && (string?)receipt["reason"] == why
+            && (string?)receipt["after"]?["node_strike"] == "not_invoked" && (int?)receipt["after"]?["hits"] == 0
+            && (int?)receipt["before"]?["position"]?["x"] == stand.X - 1 && (int?)receipt["after"]?["position"]?["x"] == stand.X
+            && receipt["after"]?["inventory_gains"] is JArray { Count: 1 } && receipt["route"] is JArray { Count: 1 }
+            && receipt["after"]?["picked_up"] is JArray { Count: 0 } && receipt["after"]?["pickup_batches"] is JArray { Count: 0 },
+            "The cached failure must retain movement and incidental pickup evidence while attesting only the tool call.");
+        foreach (var scenario in new[] { "unknown", "invoked", "pending", "unaccepted", "old-epoch",
+            "other-pickaxe", "changed-stone", "replaced-stone" })
+            Require(Reject(scenario)["after"]?["node_strike"] is null, $"Unproved engagement rejection {scenario} must not be signed.");
+        farmer.Items.Remove(firstTool);
+        farmer.Position = originalPosition;
+        Console.WriteLine("Floor 86 engagement rejection: native no-strike receipt preserves movement and incidental pickup.");
+    }
+
     JObject Interrupted(string operation, bool invoked = false, bool usingTool = false, bool extraInventory = false,
         bool changedVisit = false, bool scythe = false, bool replaced = false, bool swept = false,
         string reason = "mine_survival_interrupted")

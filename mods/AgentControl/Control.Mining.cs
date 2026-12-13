@@ -155,10 +155,12 @@ internal sealed partial class Control
         => player.Items.Where(item => item is not null).GroupBy(item => (item.QualifiedItemId, item.Quality))
             .ToDictionary(group => group.Key, group => group.Sum(item => item.Stack));
 
-    private static string? UninvokedMiningField(Job job, string status, string reason)
+    private string? UninvokedMiningField(Job job, string status, string reason)
     {
         // Walking may affect inventory even if this job never invoked its native tool.
-        if (reason != "mine_survival_interrupted" || job.Request.Command is not ("mine_node" or "mine_scythe" or "mine_transition")
+        bool rejectedEngagement = reason == "mine_engagement_route_unverified" && status == "failed" && job.Request.Command == "mine_node";
+        if ((!rejectedEngagement && reason != "mine_survival_interrupted")
+            || job.Request.Command is not ("mine_node" or "mine_scythe" or "mine_transition")
             || job.Invoked || job.NavigationInvoked || job.Mining is not { } mine
             || Game1.isWarping || Game1.currentLocation is not { } location
             || Game1.player is not { UsingTool: false } farmer
@@ -168,13 +170,24 @@ internal sealed partial class Control
         return job.Request.Command switch
         {
             "mine_node" when mine is { Hits: 0, Node: { } node }
-                && ReferenceEquals(node, MineWorld.Node(location, job.Request.Target)) => "node_strike",
+                && ReferenceEquals(node, MineWorld.Node(location, job.Request.Target))
+                && (!rejectedEngagement || SameUnstruckEngagement(job, mine, location, farmer, node)) => "node_strike",
             "mine_scythe" when SameUnswungWeed(job, location, farmer) => "scythe_swing",
             "mine_transition" when status == "unknown"
                 && SameUnenteredDownLadder(job, mine, location, farmer) => "ladder_transition",
             _ => null,
         };
     }
+
+    private bool SameUnstruckEngagement(Job job, MiningJob mine, GameLocation location, Farmer farmer, StardewValley.Object node)
+        => ReferenceEquals(active, job) && job.Request.Epoch == Epoch && job.Request.Map == location.NameOrUniqueName
+            && job.Scythe is null && Game1.locationRequest is null && farmer.controller is null
+            && mine is { EngagementRoute: { } route, ActiveWeapon: null, NodeBroken: false, NextAction: 0, SettlingUntil: null }
+            && ReferenceEquals(route.Location, location) && route.Visit == mine.Visit && route.Epoch == Epoch
+            && route.Plan.Target == job.Request.Target && mine.EffectTile == job.Request.Target
+            && route.Stones is [{ } first, ..] && ReferenceEquals(first.Node, node) && first.Durability == node.MinutesUntilReady
+            && mine.TargetId == MineWorld.Id(node)
+            && MineWorld.FirstPickaxe(farmer) is { } current && ReferenceEquals(current.Tool, route.Tool);
 
     private static bool SameUnenteredDownLadder(Job job, MiningJob mine, GameLocation location, Farmer farmer)
         => mine is { ApproachedDownLadder: { Kind: "ladder_down" } ladder, DestinationLevel: null, TransitionMenu: null }
