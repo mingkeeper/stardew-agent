@@ -249,6 +249,7 @@ MINE_SURVIVAL_TOOL = types.Tool(
             "mode": {"enum": ["enable", "renew", "disable"]},
             "lease_seconds": {"type": "integer", "minimum": 1, "maximum": 120},
             "min_health": {"type": "integer", "minimum": 1, "maximum": 999},
+            "food_stamina_threshold": {"type": "integer", "minimum": 1, "maximum": 24},
             "food_allowlist": {
                 "type": "array", "maxItems": 32, "items": {
                     "type": "object", "additionalProperties": False, "required": ["item_id", "reserve"],
@@ -260,12 +261,16 @@ MINE_SURVIVAL_TOOL = types.Tool(
         "required": [*ACTION_ID_FIELDS, "mode"],
         "additionalProperties": False,
         "oneOf": [
-            {"properties": {"mode": {"const": "enable"}}, "required": ["lease_seconds", "min_health"]},
+            {"properties": {"mode": {"const": "enable"}}, "required": ["lease_seconds", "min_health"],
+             "dependentSchemas": {"food_stamina_threshold": {
+                 "required": ["food_allowlist"], "properties": {"food_allowlist": {"minItems": 1}},
+             }}},
             {"properties": {"mode": {"const": "renew"}}, "required": ["lease_seconds"],
-             "not": {"anyOf": [{"required": ["min_health"]}, {"required": ["food_allowlist"]}]}},
+             "not": {"anyOf": [{"required": ["min_health"]}, {"required": ["food_allowlist"]},
+                               {"required": ["food_stamina_threshold"]}]}},
             {"properties": {"mode": {"const": "disable"}},
              "not": {"anyOf": [{"required": ["lease_seconds"]}, {"required": ["min_health"]},
-                               {"required": ["food_allowlist"]}]}},
+                               {"required": ["food_allowlist"]}, {"required": ["food_stamina_threshold"]}]}},
         ],
     },
     annotations=types.ToolAnnotations(readOnlyHint=False, idempotentHint=True),
@@ -451,6 +456,12 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
             action_args = {"mode": arguments["mode"], **{
                 key: int(arguments[key]) for key in ("lease_seconds", "min_health") if key in arguments
             }}
+            if "food_stamina_threshold" in arguments:
+                threshold = arguments["food_stamina_threshold"]
+                if (arguments["mode"] != "enable" or type(threshold) is not int or not 1 <= threshold <= 24
+                        or not arguments.get("food_allowlist")):
+                    return _result({"status": "failed", "reason": "invalid_mine_food_stamina_threshold"}, is_error=True)
+                action_args["food_stamina_threshold"] = threshold
             if "food_allowlist" in arguments:
                 food = arguments["food_allowlist"]
                 if len({entry["item_id"] for entry in food}) != len(food):
@@ -463,6 +474,12 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                 action_args=action_args,
             )
             receipt = await run_action_request(backend, request)
+            if "food_stamina_threshold" in action_args and receipt["status"] == "succeeded":
+                snapshot = receipt.get("after")
+                food = snapshot.get("food") if isinstance(snapshot, dict) else None
+                returned = food.get("food_stamina_threshold") if isinstance(food, dict) else None
+                if type(returned) is not int or returned != action_args["food_stamina_threshold"]:
+                    receipt = {**receipt, "status": "unknown", "reason": "food_stamina_threshold_unverified"}
             return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
         if name in STORAGE_WORKFLOWS:
             if not offers_fishing or not isinstance(backend, ActionBackend):

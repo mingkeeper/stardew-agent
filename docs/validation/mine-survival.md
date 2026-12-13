@@ -59,7 +59,11 @@ dotnet run --project tests/bridge/MineSurvival -c Release -- "$PWD/mods/AgentCon
 
 桥声明 `mine_survival.clearance_supported` 时，矿井宿主遇到挡路威胁最多读 16 帧或等待 12 秒。等待期间由桥处理战斗。只有同会话、同矿层访问和同一租约有证据自然恢复时，宿主才按新观测和原预算重新规划。遇到接管、撤退、无法核验的恢复或等待超时时结束该轮。`mine_descent_local_clearance_timeout` 须交给调用方处理，避免把它当作轮询指令。
 
-行程启用保护时可提供 `food_allowlist`，逐项指定普通物品 ID 和跨品质保留量。缺名单时不授权吃食物。只在生命严格低于一半、仍高于 `min_health` 撤退底线且存在安全空隙时开始食用。切到槽位后再核对生命、授权物品和余量。已扣但动画未完的批次先等原生结算，每份结清后用当前生命重新判断，达到一半即停，体力不触发食用。宿主单独验证同租约的食物扣减，对照原槽、同品质总量和保留量，采矿收益仅记录采矿证据。
+行程启用保护时可提供 `food_allowlist`，逐项指定普通物品 ID 和跨品质保留量。缺名单时不授权吃食物。省略 `food_stamina_threshold` 时沿用生命严格低于一半的补给条件。仅 `enable` 可在非空名单下显式指定整数阈值 1 至 24。体力小于或等于阈值，或生命严格低于一半时，仍须高于 `min_health` 撤退底线且有安全空隙才可吃一份。双低的回执标记为 `stamina`。切槽后重新核对触发条件、授权物品和余量。
+
+原生配置回显在 `mine_survival.food.food_stamina_threshold`。补给等到原生结案，再按当前状态重新判断。`pending` 和 `consumption` 记录 `trigger`、`stamina_before`、`stamina_after` 及原生恢复钩子的 `native_stamina_before`、`native_stamina_after`。体力补给的宿主复核须同时吻合单份扣减、原生净增和同日志的实际观测体力。缺证据不补吃，不把食物记为采矿收益。读取等待有界，随后继续遵守原停工时间和体力留量。
+
+验收参数为 `food_stamina_threshold=10`、`stamina_reserve=1`，背包仅携带需要的普通品质奶酪，最多 10 份。名单允许物品 ID，跨品质计算保留量。携带数量限定这次演练的可用份数。按每击体力上界 2 计算，六击加留量需要 13 点。体力 11 或 12 时达不到六击预算，也没有触发阈值 10，宿主应停工。省力镐按原观测上界计。
 
 `food_trigger_health` 是允许进食的最高整数生命值，`food_target_health` 是达到一半所需的最低整数生命值。最大生命为 100 时，这两个字段分别为 49、50。最大生命为 101 时，分别为 50、51。例如只授权 `[{"item_id":"(O)424","reserve":0}]` 且背包有 10 份普通奶酪时，最多可吃这 10 份奶酪。
 

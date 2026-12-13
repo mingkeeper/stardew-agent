@@ -412,11 +412,15 @@ async def test_mcp_retries_same_operation_after_lost_reply():
     assert len(requests) == 2 and requests[0] == requests[1]
 
 
-@pytest.mark.parametrize("food_enabled", [False, True])
-async def test_stdio_mine_survival_is_explicit_and_preserves_original_arguments(food_enabled):
+@pytest.mark.parametrize(("food_enabled", "threshold", "echo"), [
+    (False, None, True), (True, None, True), (True, 10, True), (True, 10, False),
+])
+async def test_stdio_mine_survival_is_explicit_and_preserves_original_arguments(food_enabled, threshold, echo):
     requests = []
     activity = {"enabled": True, "state": "defending", "min_health": 30, "remaining_ms": 29600,
                 "interrupted_operation_id": "ore-once"}
+    if threshold is not None and echo:
+        activity["food"] = {"food_stamina_threshold": threshold}
 
     async def game_bridge(reader, writer):
         try:
@@ -430,7 +434,7 @@ async def test_stdio_mine_survival_is_explicit_and_preserves_original_arguments(
             elif len(requests) == 1:
                 payload = {"schema": 1, "status": "running"}
             else:
-                payload = {"schema": 1, "status": "succeeded", "reason": "mine_survival_enabled",
+                payload = {"schema": 1, "status": "succeeded", "reason": "mine_survival_enabled", "after": activity,
                            "operation_id": request["operation_id"]}
             writer.write(json.dumps(payload).encode("utf-8") + b"\n")
             await writer.drain()
@@ -450,8 +454,21 @@ async def test_stdio_mine_survival_is_explicit_and_preserves_original_arguments(
                 assert (await client.call_tool("mine_survival", {**action, **food, "mode": "renew", "lease_seconds": 30})).isError
                 assert (await client.call_tool("mine_survival", {**action, "min_health": 30, "lease_seconds": 30,
                     "food_allowlist": [*food["food_allowlist"], {"item_id": "(O)194", "reserve": 3}]})).isError
-            reply = await client.call_tool("mine_survival", {**action, **food, "min_health": 30.0, "lease_seconds": 30})
-            assert reply.structuredContent["reason"] == "mine_survival_enabled"
+            arguments = {**action, **food, "min_health": 30.0, "lease_seconds": 30}
+            if threshold is not None:
+                arguments["food_stamina_threshold"] = threshold
+                for invalid in (
+                    {**action, "lease_seconds": 30, "min_health": 30, "food_stamina_threshold": 10},
+                    {**arguments, "food_allowlist": []}, {**arguments, "food_stamina_threshold": 0},
+                    {**arguments, "food_stamina_threshold": 25}, {**arguments, "food_stamina_threshold": 10.0},
+                    {**action, "mode": "renew", "lease_seconds": 30, "food_stamina_threshold": 10},
+                    {**action, "mode": "disable", "food_stamina_threshold": 10},
+                ):
+                    assert (await client.call_tool("mine_survival", invalid)).isError
+            reply = await client.call_tool("mine_survival", arguments)
+            assert reply.structuredContent["reason"] == (
+                "mine_survival_enabled" if echo else "food_stamina_threshold_unverified"
+            )
             snapshot = (await client.call_tool("observe", {})).structuredContent
             assert snapshot["capabilities"]["commands"]["mine_survival"] == "available"
             assert snapshot["observation"]["mine_survival"] == activity
@@ -462,6 +479,8 @@ async def test_stdio_mine_survival_is_explicit_and_preserves_original_arguments(
     assert submitted["control_epoch"] == 7
     assert submitted["operation_id"] == "arm-once"
     expected = {"food_allowlist": [{"item_id": "(O)194", "reserve": 2}]} if food_enabled else {}
+    if threshold is not None:
+        expected["food_stamina_threshold"] = threshold
     assert submitted["action_args"] == {"mode": "enable", "lease_seconds": 30, "min_health": 30, **expected}
     if food_enabled:
         assert type(submitted["action_args"]["food_allowlist"][0]["reserve"]) is int
