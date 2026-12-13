@@ -530,7 +530,7 @@ class MineDescentLoop(SeasonLoop):
             return result
         try:
             async with asyncio.timeout(12):
-                current = await self._wait_for_local_clearance(before)
+                current = await self._wait_for_local_clearance(before, after_threat_pause=result["reason"] == _THREAT_ROUTE)
             if current is None:
                 return {**result, "reason": _CLEARANCE_TIMEOUT}
             self._append(records, current, "resumed", before=before, after=current, verified_by="mine_survival")
@@ -546,7 +546,7 @@ class MineDescentLoop(SeasonLoop):
         # gets reported to the caller instead of restarting the wait budget.
         return await super().run(goals)
 
-    async def _wait_for_local_clearance(self, before):
+    async def _wait_for_local_clearance(self, before, *, after_threat_pause):
         initial = before["mine_survival"]
         site = _site(before)
         minimum = _number(initial.get("min_health"))
@@ -559,6 +559,11 @@ class MineDescentLoop(SeasonLoop):
         if active_at_start and initial.get("interrupted_operation_id") is not None:
             raise SeasonPaused(_CLEARANCE_UNVERIFIED)
         epoch = before["control_epoch"] - int(active_at_start)
+        post_combat = (after_threat_pause and initial.get("state") == "watching"
+                       and _number(initial.get("recovered_epoch")) == epoch
+                       and initial.get("interrupted_operation_id", False) is None and initial.get("reason") is None)
+        origin = _point(before["player"], before["map_id"])
+        clear_sample = False
         previous = before
         for _ in range(_CLEARANCE_POLLS):
             await asyncio.sleep(self.observe_interval)
@@ -579,6 +584,19 @@ class MineDescentLoop(SeasonLoop):
                 raise SeasonPaused(_CLEARANCE_RETREAT)
             previous = current
             if generation == epoch and not active_at_start and state == "watching":
+                # A same-epoch move or a stationary monster says nothing about
+                # clearance. Require two full monster-free reads after recovery.
+                clear = (post_combat and watch.get("clearance_supported") is True
+                         and _number(watch.get("recovered_epoch")) == epoch
+                         and watch.get("interrupted_operation_id", False) is None and watch.get("reason") is None
+                         and _mapping(watch.get("food")).get("pending") is None
+                         and health == old_health and origin is not None
+                         and _point(current["player"], current["map_id"]) == origin
+                         and _rows(_mapping(current.get("mining")).get("monsters")) in ([], ())
+                         and _bag_gains(before, current) is not None)
+                if clear and clear_sample:
+                    return current
+                clear_sample = clear
                 continue
             if watch.get("interrupted_operation_id", False) is not None:
                 raise SeasonPaused(_CLEARANCE_UNVERIFIED)
