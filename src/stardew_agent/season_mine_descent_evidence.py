@@ -527,6 +527,44 @@ def engagement_strike_proved(intent: Data, receipt: Data, frame: Data, records: 
     return hits
 
 
+def engagement_revocation_proved(intent: Data, receipt: Data, frame: Data, records: Sequence[Data]) -> bool:
+    before, args = (intent["evidence"][key] for key in ("before", "arguments"))
+    incoming, result = (_mapping(receipt.get(key)) for key in ("before", "after"))
+    watch = _mapping(frame.get("mine_survival"))
+    floor, visit = _site(before)
+    original = _source(before, "nodes", args)
+    current = _source(frame, "nodes", args)
+    durability = _number(original.get("remaining_durability"))
+    pickaxe = _pickaxe_identity(before)
+    location = before["map_id"]
+    stopped = _point(_mapping(result.get("position")), location)
+    if ((receipt.get("status"), receipt.get("reason")) != ("failed", "mine_engagement_route_unverified")
+            or result.get("node_strike") != "not_invoked" or not _receipt_identity(args, receipt)
+            or args["operation_id"] != intent["operation_id"] or args["visit_id"] != visit
+            or args.get("session_id") != before["session_id"] or args.get("control_epoch") != before["control_epoch"]
+            or args.get("engagement_route") not in engagement_node_routes(before, settled_engagement_interruption(before, records))
+            or not _newer(before, frame) or _site(frame) != (floor, visit)
+            or watch.get("enabled") is not True or watch.get("clearance_supported") is not True
+            or watch.get("state") != "watching" or watch.get("reason") is not None
+            or watch.get("interrupted_operation_id", False) is not None
+            or stopped is None or stopped != _point(frame["player"], location)
+            or _point(_mapping(incoming.get("position")), location) != _point(before["player"], location)
+            or not durability or _number(current.get("remaining_durability")) != durability
+            or current.get("item_id") != original.get("item_id") or pickaxe is None or pickaxe != _pickaxe_identity(frame)):
+        return False
+    for native in (incoming, result):
+        if ((native.get("floor"), native.get("visit_id"), native.get("target_id")) != (floor, visit, args["target_id"])
+                or native.get("node_present") is not True or _number(native.get("hits")) != 0
+                or _number(native.get("remaining_durability")) != durability
+                or any(native.get(key) != [] for key in ("picked_up", "pickup_batches", "ground"))):
+            return False
+    gains = _rows(result.get("inventory_gains"))
+    if gains is None or incoming.get("inventory_gains") != []:
+        return False
+    totals = _totals(gains, items=frozenset(row["item_id"] for row in gains if isinstance(row.get("item_id"), str)))
+    return totals is not None and _observed_other_pickups(before, frame, (), intent["operation_id"], totals)
+
+
 def mine_ladder_arrived_during_defense(intent: Data, receipt: Data, frame: Data) -> bool:
     """Verify a completed descent before settling the destination's idle defense."""
     before, args = (intent["evidence"][key] for key in ("before", "arguments"))

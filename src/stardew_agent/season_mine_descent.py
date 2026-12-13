@@ -25,7 +25,8 @@ from .season_mine_descent_evidence import (
     mine_defense_phase, mine_food_same_serving, mine_interrupt_observations, mine_ladder_arrived_during_defense,
     mine_ladder_recovery, mine_node_after_defense,
     mine_interrupted_node, mine_interrupted_work_phase, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
-    engagement_blockers, engagement_node_routes, engagement_strike_proved, initial_isolation_watch, isolated_node_routes,
+    engagement_blockers, engagement_node_routes, engagement_revocation_proved, engagement_strike_proved,
+    initial_isolation_watch, isolated_node_routes,
     scythe_not_invoked, scythe_proved, settled_engagement_interruption, stamina_food_threshold, stamina_serving_proved,
     stationary_shell_routes,
     threat_distance_squared, _bag_gains, _monster_point,
@@ -58,6 +59,8 @@ _IDLE_EVENT_SAMPLE = "mine_descent_local_event_sample"
 _ARRIVAL_BEFORE_DEFENSE = "mine_arrival_before_defense"
 _COMPLETED_BEFORE_DEFENSE = "mine_completed_before_defense"
 _ENGAGEMENT_STRIKE = "mine_engagement_strike"
+_ENGAGEMENT_REVOKED = "mine_engagement_route_unverified"
+_ENGAGEMENT_REVOCATION_SAMPLE = "mine_engagement_revocation_sample"
 _COMBAT_WAVE_SAMPLE = "mine_descent_combat_wave_sample"
 _CLEARANCE_POLLS = 16
 _CLEARANCE_INITIAL_SECONDS = 12
@@ -816,6 +819,7 @@ def _ledger(state: Data, records: list[Data], terms: Data):
                          _NO_HIT, _NO_SWING, _NO_DESCENT, _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _STALE_REJECTED,
                          ROUTE_REJECTED,
                      }}
+    revoked_targets = set()
     for intent in records:
         if intent["status"] != "intent" or _MARKER not in intent["metadata"]:
             continue
@@ -838,6 +842,24 @@ def _ledger(state: Data, records: list[Data], terms: Data):
             expected = origin
             continue
         resolution = interruptions.get(operation, {})
+        if proof.get("reason") == _ENGAGEMENT_REVOKED and "engagement_route" in args:
+            sample = resolution.get("revocation_observed")
+            recovered = resolution.get("after")
+            if (resolution.get("reason") != _NO_HIT or not isinstance(sample, dict) or not isinstance(recovered, dict)
+                    or not engagement_revocation_proved(intent, proof, sample, records)
+                    or _completed_local_phase(sample, recovered) != "calm"):
+                raise SeasonPaused("mine_descent_engagement_strike_unverified")
+            if origin == site:
+                stopped = _point(sample["player"], state["map_id"])
+                actor = args["engagement_route"]["monster_id"]
+                if any(row.get("id") == actor and _number(row.get("health"))
+                       and ((point := _monster_point(_mapping(row.get("target")), state["map_id"])) is None
+                            or _near_threat(stopped, point))
+                       for row in _rows(state["mining"].get("monsters")) or ()):
+                    revoked_targets.add(route_target(tool, args))
+            actions += 1
+            expected = origin
+            continue
         if resolution.get("reason") == ROUTE_REJECTED:
             if not unreachable_proved(intent, proof, resolution["after"]):
                 raise SeasonPaused("effect_unverified")
@@ -943,7 +965,7 @@ def _ledger(state: Data, records: list[Data], terms: Data):
         raise SeasonPaused("mine_descent_visit_changed")
     if shell is not None and hits > settings["max_hits"] - shell["max_hits"]:
         raise SeasonPaused(SHELL_PICKAXE_UNVERIFIED)
-    avoided = {target for target, failures in unreachable.items() if failures >= 2}
+    avoided = {target for target, failures in unreachable.items() if failures >= 2} | revoked_targets
     return actions, hits + used_shell_hits, tried, interruption_threats, avoided, defended_ladder
 
 
@@ -1684,6 +1706,27 @@ class MineDescentLoop(SeasonLoop):
             if not receipt:
                 raise SeasonPaused("mine_descent_engagement_strike_unverified")
             self._guard(before, state, resume=True)
+            if receipt.get("reason") == _ENGAGEMENT_REVOKED:
+                prior = next((row["evidence"]["observed"] for row in records
+                              if row["operation_id"] == intent["operation_id"] and row["status"] == "paused"
+                              and row["evidence"].get("reason") == _ENGAGEMENT_REVOCATION_SAMPLE), None)
+                sample = state if prior is None else prior
+                if not engagement_revocation_proved(intent, receipt, sample, records):
+                    raise SeasonPaused("mine_descent_engagement_strike_unverified")
+                if prior is None:
+                    self._append(records, before, "paused", intent=intent, reason=_ENGAGEMENT_REVOCATION_SAMPLE, observed=sample)
+                try:
+                    recovered = await self._wait_for_local_clearance(sample, after_threat_pause=False,
+                                                                     first_read=state if prior is not None else None)
+                except TimeoutError:
+                    raise SeasonPaused(_CLEARANCE_TIMEOUT) from None
+                if recovered is None:
+                    raise SeasonPaused(_CLEARANCE_TIMEOUT)
+                if _completed_local_phase(sample, recovered) != "calm":
+                    raise SeasonPaused(_CLEARANCE_UNVERIFIED)
+                self._append(records, recovered, "deferred", intent=intent, after=recovered, tool=tool,
+                             reason=_NO_HIT, revocation_observed=sample)
+                return recovered
             engagement_strike_proved(intent, receipt, state, records)
             self._append(records, state, "observed", intent=intent, after=state, tool=tool, verified_by=_ENGAGEMENT_STRIKE)
             return state
