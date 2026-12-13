@@ -2,6 +2,7 @@ using HarmonyLib;
 using Newtonsoft.Json.Linq;
 using StardewValley;
 using StardewValley.Locations;
+using StardewValley.Quests;
 using SObject = StardewValley.Object;
 
 namespace AgentControl;
@@ -140,6 +141,9 @@ internal sealed class MineFood
     private Choice? Select(Farmer player, int needed)
     {
         var keep = Storage.Keep(player).ToHashSet(StringComparer.Ordinal);
+        foreach (var delivery in player.questLog.OfType<ItemDeliveryQuest>())
+            if (!delivery.completed.Value && !delivery.destroy.Value && delivery.ItemId.Value is { Length: > 0 } id)
+                keep.Add(id);
         var candidates = new List<Choice>();
         for (int slot = 0; slot < Math.Min(player.maxItems.Value, player.Items.Count); slot++)
         {

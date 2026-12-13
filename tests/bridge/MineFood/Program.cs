@@ -13,6 +13,7 @@ using StardewValley.ItemTypeDefinitions;
 using StardewValley.Locations;
 using StardewValley.Mods;
 using StardewValley.Network;
+using StardewValley.Quests;
 using SObject = StardewValley.Object;
 
 if (args.Length != 2)
@@ -50,6 +51,7 @@ var farmer = (Farmer)FormatterServices.GetUninitializedObject(typeof(Farmer));
 void Field(Type owner, string field, object instance, object value)
     => owner.GetField(field, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!.SetValue(instance, value);
 Field(typeof(Farmer), nameof(Farmer.netItems), farmer, new NetRef<Inventory>(new Inventory()));
+Field(typeof(Farmer), nameof(Farmer.questLog), farmer, new NetObjectList<Quest>());
 Field(typeof(Farmer), nameof(Farmer.maxItems), farmer, new NetInt(12));
 Field(typeof(Farmer), nameof(Farmer.uniqueMultiplayerID), farmer, new NetLong(1));
 Field(typeof(Farmer), nameof(Farmer.netItemStowed), farmer, new NetBool());
@@ -106,6 +108,11 @@ var setKeep = storage.GetMethod("SetKeep", statics)!;
 setKeep.Invoke(null, new object[] { farmer, new[] { "(O)403" } });
 Check(Slot(25) == 2, "Backpack keep items are protected even when otherwise authorized");
 setKeep.Invoke(null, new object[] { farmer, Array.Empty<string>() });
+var delivery = new ItemDeliveryQuest { ItemId = { Value = "(O)403" } };
+farmer.questLog.Add(delivery);
+Check(Slot(25) == 2, "An active delivery protects an otherwise eligible food");
+delivery.completed.Value = true;
+Check(Slot(25) == 0, "A completed delivery no longer reserves supplies");
 
 object? Call(string name, params object?[] parameters) => type.GetMethod(name, members)!.Invoke(food, parameters);
 bool Tick(long now, int epoch = 7, bool canStart = true)
