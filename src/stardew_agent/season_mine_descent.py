@@ -22,7 +22,7 @@ from .season_mine_descent_evidence import (
     mine_defense_phase, mine_food_same_serving, mine_interrupt_observations, mine_ladder_arrived_during_defense,
     mine_ladder_recovery, mine_node_after_defense,
     mine_interrupted_node, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
-    isolated_node_routes, scythe_not_invoked, scythe_proved, stamina_food_threshold, stamina_serving_proved,
+    initial_isolation_watch, isolated_node_routes, scythe_not_invoked, scythe_proved, stamina_food_threshold, stamina_serving_proved,
     threat_distance_squared, _bag_gains, _monster_point,
 )
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
@@ -1077,9 +1077,10 @@ class MineDescentLoop(SeasonLoop):
             raise SeasonPaused(_CLEARANCE_UNVERIFIED)
         epoch = before["control_epoch"] - int(active_at_start)
         last_recovered = initial.get("recovered_epoch")
-        post_combat = (after_threat_pause and initial.get("state") == "watching"
-                       and _number(initial.get("recovered_epoch")) == epoch
-                       and initial.get("interrupted_operation_id", False) is None and initial.get("reason") is None)
+        same_epoch_wait = (after_threat_pause and initial.get("state") == "watching"
+                           and initial.get("interrupted_operation_id", False) is None and initial.get("reason") is None)
+        post_combat = same_epoch_wait and _number(last_recovered) == epoch
+        first_watch = same_epoch_wait and initial_isolation_watch(initial, epoch)
         origin = _point(before["player"], before["map_id"])
         clear_sample = None
         serving_sample = None
@@ -1131,10 +1132,11 @@ class MineDescentLoop(SeasonLoop):
             deadline = min(deadline, hard_stop)
             prior, previous = previous, current
             if generation == epoch and not active_at_start and state == "watching":
-                # Require two full reads showing either an empty floor or an
-                # independently proved isolation route after recovery.
-                clear = (post_combat and watch.get("clearance_supported") is True
-                         and _number(watch.get("recovered_epoch")) == epoch
+                # Require two matching reads. An empty floor can settle a
+                # same-epoch wait only after witnessed native recovery.
+                recovered = post_combat and _number(watch.get("recovered_epoch")) == epoch
+                initial_proof = first_watch and initial_isolation_watch(watch, generation)
+                clear = ((recovered or initial_proof) and watch.get("clearance_supported") is True
                          and watch.get("interrupted_operation_id", False) is None and watch.get("reason") is None
                          and _mapping(watch.get("food")).get("pending") is None
                          and health == old_health and origin is not None
@@ -1142,7 +1144,7 @@ class MineDescentLoop(SeasonLoop):
                          and _bag_gains(before, current) is not None)
                 sample = None
                 if clear:
-                    if _rows(_mapping(current.get("mining")).get("monsters")) in ([], ()):
+                    if recovered and _rows(_mapping(current.get("mining")).get("monsters")) in ([], ()):
                         sample = {}
                     else:
                         sample = isolated_node_routes(current) or None
