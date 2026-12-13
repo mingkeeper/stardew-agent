@@ -34,6 +34,10 @@ internal sealed class MineSurvivalCombat
     internal bool CanStrikeAt(Monster target, Point stand)
         => !ShellGuarding(target) && !target.isInvincible() && !StalledAt(target, stand);
 
+    internal bool LastHitOn(Monster target, string? visit)
+        => visit is not null && last is { State: "finished", TargetDamaged: true } swing
+            && swing.Visit == visit && ReferenceEquals(swing.Actor, target);
+
     internal void ResetMisses() => misses.Clear();
 
     internal void ClearMisses(Monster target)

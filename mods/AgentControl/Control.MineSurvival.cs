@@ -21,6 +21,7 @@ internal sealed partial class Control
     private long survivalSampleAt;
     private Dictionary<Monster, MineSurvivalSpacing.Threat> survivalActors = new();
     private MineSurvivalSpacing.Threat[] survivalThreats = [];
+    private object? survivalStrikeProbe;
     private string? survivalRejectedExit;
     private readonly MineSurvivalPursuit survivalPursuit = new();
     private (Monster Target, Point? Next, int Distance)? survivalApproach;
@@ -49,6 +50,8 @@ internal sealed partial class Control
             evidence["ladder_defense_supported"] = true;
             if (engagementProbe is not null)
                 evidence["engagement_probe"] = JToken.FromObject(engagementProbe);
+            if (survivalStrikeProbe is not null)
+                evidence["strike_probe"] = JToken.FromObject(survivalStrikeProbe);
             if (ladderDefense is not null)
                 evidence["ladder_defense"] = JToken.FromObject(ladderDefense.Snapshot());
             return evidence;
@@ -177,6 +180,7 @@ internal sealed partial class Control
     private void ResetSurvivalEngagement()
     {
         survivalApproach = null;
+        survivalStrikeProbe = null;
         survivalPursuit.Reset();
         survivalCombat.ResetMisses();
         survivalPlanAt = 0;
@@ -263,6 +267,7 @@ internal sealed partial class Control
         if (frozen)
             return true;
 
+        survivalStrikeProbe = null;
         if (survivalJob is { IsSurvivalClearance: true })
             survivalPursuit.ObserveClearanceTile(player.TilePoint);
         SampleSurvivalThreats(location, now);
@@ -339,6 +344,28 @@ internal sealed partial class Control
                 survivalCombat.ClearMisses(row.Target);
         var attackable = candidates.Where(row => !row.Guarded && !row.Target.isInvincible()).ToArray();
         var ready = attackable.Where(row => !survivalCombat.StalledAt(row.Target, player.TilePoint)).ToArray();
+        bool playerFree = !Game1.eventUp && Game1.activeClickableMenu is null && player.controller is null
+            && !player.UsingTool && player.CanMove && Context.IsPlayerFree;
+        var bladeInBag = slot >= 0 ? At(player.Items, slot) as MeleeWeapon : null;
+        bool ordinarySword = bladeInBag is { } sword && sword.GetType() == typeof(MeleeWeapon)
+            && sword.type.Value is MeleeWeapon.stabbingSword or MeleeWeapon.defenseSword && sword.addedAreaOfEffect.Value == 0;
+        var visitId = MineWorld.Visit(location);
+        bool FollowingUp(Monster target) => mineSurvival.Intervening && survivalCombat.LastHitOn(target, visitId);
+        int? FacingFrom(Rectangle from, Monster target, Rectangle targetBody)
+            => MineSurvivalSpacing.CurrentStrikeFacing(from, targetBody, AttackPassable,
+                ordinarySword && FollowingUp(target));
+        bool guardedContact = candidates.Any(row => row.Guarded && body.Intersects(row.Threat.Sweep));
+        var currentStrike = bladeInBag is not null && playerFree && now >= survivalRetrySwingAt
+            ? ready.Where(row => !guardedContact || row.Urgency == 0)
+                .Select(row => (row.Target, row.Body, Facing: FacingFrom(body, row.Target, row.Body)))
+                .FirstOrDefault(row => row.Facing is not null)
+            : default;
+        var followUp = candidates.FirstOrDefault(row => FollowingUp(row.Target));
+        bool waitForInvulnerability = currentStrike.Facing is null && bladeInBag is not null && playerFree && !guardedContact
+            && followUp.Target is { invincibleCountdown: > 0 and <= Monster.defaultInvincibleCountdown } immune
+            && immune.isInvincible() && !followUp.Guarded && !survivalCombat.StalledAt(immune, playerTile)
+            && FacingFrom(body, immune, followUp.Body) is not null
+            && !candidates.Any(row => !ReferenceEquals(row.Target, immune) && row.Urgency <= 1);
         var ordinary = candidates.Where(row => row.Ordinary);
         // Armor blocks our attack, not the crab's contact, closing or route hazard.
         bool MovesAwayFromShell(MineSurvivalSpacing.Threat threat)
@@ -358,7 +385,8 @@ internal sealed partial class Control
             || candidates.Any(row => row.Blocking);
         bool plan = player.health > mineSurvival.MinHealth && !mineSurvival.EngagementExhausted && slot >= 0
             && !Game1.eventUp && Game1.activeClickableMenu is null && player.controller is null && !player.isRidingHorse();
-        bool replan = plan && (now >= survivalPlanAt || survivalPlanFrom != player.TilePoint
+        bool needsApproach = plan && currentStrike.Facing is null && !waitForInvulnerability;
+        bool replan = needsApproach && (now >= survivalPlanAt || survivalPlanFrom != player.TilePoint
             || survivalApproach is { } cached && !ready.Any(row => ReferenceEquals(row.Target, cached.Target)));
         if (replan)
         {
@@ -387,7 +415,7 @@ internal sealed partial class Control
         bool reposition = mineSurvival.Intervening
             && (exposed || shellBlocker is not null || survivalApproach is { Next: not null } || survivalPursuit.Target is not null)
             && mineSurvival.TrackEngagement(combatNow, progressed);
-        bool approach = plan && survivalApproach is { Next: Point nextTile } nextApproach
+        bool approach = needsApproach && survivalApproach is { Next: Point nextTile } nextApproach
             && survivalPlanFrom == player.TilePoint
             && ready.Any(row => ReferenceEquals(row.Target, nextApproach.Target))
             && AttackPassable(nextTile) is { } nextBody && survivalActors.TryGetValue(nextApproach.Target, out var approachThreat)
@@ -396,7 +424,7 @@ internal sealed partial class Control
         if (ladderDefense is { Pending: true, Blockers.Length: > 0 } guarded && shellBlocker is null
             && (slot < 0 || replan && survivalApproach is null))
             guarded.Set("blocked", slot < 0 ? "ladder_weapon_missing" : "ladder_engagement_unreachable");
-        bool nearby = exposed || approach || shellBlocker is not null;
+        bool nearby = exposed || approach || shellBlocker is not null || currentStrike.Facing is not null || waitForInvulnerability;
         bool clear = !nearby && !survivalThreats.Any(threat => threat.Flying
             && MineSurvivalSpacing.Nearby(body, threat, clearing: true));
         var response = mineSurvival.Select(player.health,
@@ -411,20 +439,31 @@ internal sealed partial class Control
                 return true; // Let vanilla finish its subsequent damage frames before moving again.
         }
 
-        bool playerFree = !Game1.eventUp && Game1.activeClickableMenu is null && player.controller is null
-            && !player.UsingTool && player.CanMove && Context.IsPlayerFree;
-        bool guardedContact = candidates.Any(row => row.Guarded && body.Intersects(row.Threat.Sweep));
-        var strike = response == MineSurvival.Response.Fight && playerFree && now >= survivalRetrySwingAt
-            ? ready.Where(row => (!guardedContact || row.Urgency == 0) && MineSurvivalSpacing.LineOpen(body, row.Body, AttackPassable))
-                .Select(row => (row.Target, row.Body, Facing: MineSurvivalSpacing.StrikeFacing(body, row.Body)))
-                .FirstOrDefault(row => row.Facing is not null)
-            : default;
+        var strike = response == MineSurvival.Response.Fight ? currentStrike : default;
+        if (response == MineSurvival.Response.Fight && strike.Facing is null)
+        {
+            var observed = followUp.Target is null ? candidates.FirstOrDefault() : followUp;
+            if (observed.Target is { } blockedTarget)
+            {
+                static object Box(Rectangle rect) => new { x = rect.X, y = rect.Y, width = rect.Width, height = rect.Height };
+                survivalStrikeProbe = new
+                {
+                    visit_id = visitId, control_epoch = Epoch,
+                    target_id = MineWorld.Id(blockedTarget), player_bounds = Box(body), target_bounds = Box(observed.Body),
+                    gap_squared = MineSurvivalSpacing.GapSquared(body, observed.Body),
+                    line_open = MineSurvivalSpacing.LineOpen(body, observed.Body, AttackPassable),
+                    facing = FacingFrom(body, blockedTarget, observed.Body), invincible_ms = blockedTarget.invincibleCountdown,
+                    miss_fenced = survivalCombat.StalledAt(blockedTarget, playerTile), guarded = observed.Guarded,
+                    guarded_contact = guardedContact, player_free = playerFree,
+                };
+            }
+        }
 
         if (survivalJob is { } current)
         {
             bool unavailable = current.Request.Command == "move_to"
                 && (Game1.eventUp || Game1.activeClickableMenu is not null || player.controller is not null
-                    || current.IsSurvivalApproach && (response != MineSurvival.Response.Fight || !nearby
+                    || current.IsSurvivalApproach && (response != MineSurvival.Response.Fight || !nearby || waitForInvulnerability
                         || survivalLadderStep && survivalPursuit.Target is Monster pursuing && !OnLadderRoute(pursuing)
                         || !(survivalPursuit.IsSideStep ? attackable : ready)
                             .Any(row => ReferenceEquals(row.Target, survivalPursuit.Target)))
@@ -444,8 +483,7 @@ internal sealed partial class Control
                         ? !MineSurvivalSpacing.SafeClearanceStep(body, nextBounds, survivalThreats)
                         : !MineSurvivalSpacing.SafeStep(body, nextBounds, survivalThreats));
             }
-            bool yieldToStrike = strike.Facing is not null && (!current.IsSurvivalApproach || !survivalPursuit.IsSideStep
-                || !ReferenceEquals(strike.Target, survivalPursuit.Target));
+            bool yieldToStrike = strike.Facing is not null;
             if (current.Request.Command == "move_to" && (yieldToStrike || unavailable || blocked))
             {
                 if (current.IsSurvivalApproach)
@@ -534,6 +572,11 @@ internal sealed partial class Control
             mineSurvival.Set("blocked", "player_busy");
             return true;
         }
+        if (response == MineSurvival.Response.Fight && waitForInvulnerability)
+        {
+            mineSurvival.Set("defending", "waiting_for_target_invulnerability");
+            return true;
+        }
 
         if (response == MineSurvival.Response.Retreat && now >= survivalRetryAt && MineWorld.Visit(location) is { } visit)
         {
@@ -553,20 +596,22 @@ internal sealed partial class Control
         var close = survivalThreats.Any(threat => MineSurvivalSpacing.GapSquared(body, threat.Sweep) <= 24 * 24);
         var stalled = response == MineSurvival.Response.Fight && strike.Target is null
             ? attackable.FirstOrDefault(row => survivalCombat.StalledAt(row.Target, player.TilePoint)
-                && MineSurvivalSpacing.CanStrike(body, row.Body, Passable))
+                && FacingFrom(body, row.Target, row.Body) is not null)
             : default;
         Monster? sidestepTarget = stalled.Target;
         Rectangle sidestepBody = stalled.Body;
-        if (sidestepTarget is null && reposition && strike.Target is { } timedTarget
-            && ReferenceEquals(timedTarget, survivalPursuit.Target))
+        if (sidestepTarget is null && response == MineSurvival.Response.Fight && strike.Target is null && !approach
+            && followUp.Target is { } missedTarget && !followUp.Guarded && !missedTarget.isInvincible()
+            && !candidates.Any(row => !ReferenceEquals(row.Target, missedTarget) && row.Urgency <= 1))
         {
-            sidestepTarget = timedTarget;
-            sidestepBody = strike.Body;
+            sidestepTarget = missedTarget;
+            sidestepBody = followUp.Body;
         }
         if (sidestepTarget is { } movingTarget && survivalPursuit.Remaining > 0
             && !survivalThreats.Any(threat => body.Intersects(threat.Sweep))
-            && MineSurvivalSpacing.LateralStand(player.TilePoint, body, Directions, Passable,
-                sidestepBody, survivalThreats, survivalPursuit.Visited) is Point side
+            && MineSurvivalSpacing.LateralStand(player.TilePoint, body, Directions, AttackPassable,
+                sidestepBody, survivalThreats, survivalPursuit.Visited,
+                from => FacingFrom(from, movingTarget, sidestepBody) is not null) is Point side
             && survivalCombat.CanStrikeAt(movingTarget, side))
         {
             mineSurvival.MarkRepositioned();

@@ -129,6 +129,29 @@ internal static class MineSurvivalSpacing
         return horizontal ? delta.X > 0 ? 1 : 3 : delta.Y > 0 ? 2 : 0;
     }
 
+    internal static int? CurrentStrikeFacing(Rectangle player, Rectangle target, Func<Point, Rectangle?> passable,
+        bool swordFollowUp)
+    {
+        var facing = StrikeFacing(player, target);
+        if (facing is null && swordFollowUp)
+        {
+            var delta = new Point(target.Center.X / 64 - player.Center.X / 64, target.Center.Y / 64 - player.Center.Y / 64);
+            // One deterministic damage frame of the ordinary sword for each facing.
+            // The native area helper also draws randomness for tile effects.
+            var (direction, area) = (delta.X, delta.Y) switch
+            {
+                (0, -1) => (0, new Rectangle(player.Center.X - 44, player.Top - 132, 64, 112)), // frame 2
+                (1, 0) => (1, new Rectangle(player.Right + 12, player.Center.Y - 68, 64, 64)), // frame 2
+                (0, 1) => (2, new Rectangle(player.Center.X - 44, player.Bottom - 8, 64, 96)),  // frame 3
+                (-1, 0) => (3, new Rectangle(player.Left - 80, player.Center.Y - 68, 64, 64)),  // frame 2
+                _ => (-1, Rectangle.Empty),
+            };
+            if (direction >= 0 && area.Intersects(target))
+                facing = direction;
+        }
+        return facing is not null && LineOpen(player, target, passable) ? facing : null;
+    }
+
     internal static bool LineOpen(Rectangle source, Rectangle target, Func<Point, Rectangle?> passable)
     {
         var delta = target.Center - source.Center;
@@ -197,14 +220,16 @@ internal static class MineSurvivalSpacing
         => StrikeFacing(from, target) is not null && LineOpen(from, target, passable);
 
     internal static Point? LateralStand(Point origin, Rectangle body, IReadOnlyList<Point> directions,
-        Func<Point, Rectangle?> passable, Rectangle target, IReadOnlyList<Threat> threats, IReadOnlySet<Point> visited)
+        Func<Point, Rectangle?> passable, Rectangle target, IReadOnlyList<Threat> threats, IReadOnlySet<Point> visited,
+        Func<Rectangle, bool>? canStrikeFrom)
     {
         var toward = target.Center - body.Center;
         foreach (var direction in directions.OrderBy(step => Math.Abs(step.X * toward.X + step.Y * toward.Y)))
         {
             var tile = origin + direction;
             if (direction.X * toward.X + direction.Y * toward.Y < 0 || visited.Contains(tile)
-                || passable(tile) is not { } bounds || !SafeStep(body, bounds, threats) || !CanStrike(bounds, target, passable))
+                || passable(tile) is not { } bounds || !SafeStep(body, bounds, threats)
+                || !(canStrikeFrom?.Invoke(bounds) ?? CanStrike(bounds, target, passable)))
                 continue;
             return tile;
         }
