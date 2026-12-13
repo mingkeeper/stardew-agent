@@ -11,9 +11,9 @@ from .season_fishing import _clock_minutes
 from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, PlannedAction, SeasonLoop, SeasonPaused
 from .season_mine_descent_evidence import (
     _DEFENSE_PENDING, _DEFENSE_STATES, _DEFENSE_UNVERIFIED, _INTERRUPTED,
-    _INTERRUPTED_BROKEN, _INTERRUPTED_UNVERIFIED, _MARKER, _NO_HIT,
+    _INTERRUPTED_BROKEN, _INTERRUPTED_UNVERIFIED, _MARKER, _NO_HIT, _STALE_REJECTED,
     mine_defense_phase, mine_defense_recovered, mine_hit_cancelled, mine_interrupt_observations,
-    mine_interrupted_break, mine_node_before_defense, scythe_proved,
+    mine_interrupted_break, mine_node_before_defense, mine_node_stale_rejected, scythe_proved,
 )
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
 from .season_mine_route import _point
@@ -263,7 +263,7 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
     receipts = {row["operation_id"]: row["evidence"].get("receipt") for row in records if row["status"] == "receipt"}
     settled = {row["operation_id"]: row["evidence"] for row in records if row["status"] in COMPLETED_ACTION_STATUSES}
     interruptions = {row["operation_id"]: row["evidence"] for row in records if row["status"] == "deferred"
-                     and row["evidence"].get("reason") in {_NO_HIT, _INTERRUPTED_BROKEN}}
+                     and row["evidence"].get("reason") in {_NO_HIT, _INTERRUPTED_BROKEN, _STALE_REJECTED}}
     for intent in records:
         if intent["status"] != "intent" or _MARKER not in intent["metadata"]:
             continue
@@ -276,6 +276,14 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
         origin = _site(before)
         if (origin != expected if expected is not None else origin[0] != terms["limits"]["start_floor"]):
             raise SeasonPaused("mine_descent_evidence_mismatch")
+        if proof.get("reason") == "stale_control":
+            resolution = interruptions.get(operation, {})
+            if (resolution.get("reason") != _STALE_REJECTED
+                    or not mine_node_stale_rejected(intent, proof, resolution["after"])):
+                raise SeasonPaused("effect_unverified")
+            actions += 1
+            expected = origin
+            continue
         if proof.get("reason") == _INTERRUPTED:
             resolution = interruptions.get(operation)
             if tool != "mine_node" or resolution is None:
@@ -431,6 +439,12 @@ class MineDescentLoop(SeasonLoop):
         tool, args, before = (details[key] for key in ("tool", "arguments", "before"))
         if _MARKER not in intent["metadata"]:
             return await super()._finish_intent(records, intent, state, receipt, resume=resume)
+        if resume and tool == "mine_node" and receipt and receipt.get("reason") == "stale_control":
+            self._guard(before, state, resume=True)
+            if not mine_node_stale_rejected(intent, receipt, state):
+                raise SeasonPaused("effect_unverified")
+            self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=_STALE_REJECTED)
+            return state
         if receipt and receipt.get("reason") == _INTERRUPTED:
             if not resume or tool != "mine_node":
                 raise SeasonPaused(_INTERRUPTED)

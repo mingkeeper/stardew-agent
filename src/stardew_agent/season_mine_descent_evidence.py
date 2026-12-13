@@ -14,6 +14,7 @@ _INTERRUPTED_BROKEN = "mine_descent_interrupted_node_broken"
 _INTERRUPTED_UNVERIFIED = "mine_descent_interrupted_node_unverified"
 _DEFENSE_PENDING = "mine_descent_defense_pending"
 _DEFENSE_UNVERIFIED = "mine_descent_defense_unverified"
+_STALE_REJECTED = "mine_descent_stale_control_rejected"
 _DEFENSE_STATES = {"blocked", "defending", "evading", "rechecking", "retreating"}
 
 
@@ -136,6 +137,25 @@ def mine_defense_phase(before: Data, frame: Data) -> str | None:
             and event.get("active") is False and event.get("controllable") is True):
         return "calm"
     return None
+
+
+def mine_node_stale_rejected(intent: Data, receipt: Data, current: Data) -> bool:
+    tool, before, args = (intent["evidence"][key] for key in ("tool", "before", "arguments"))
+    if tool != "mine_node" or mine_defense_phase(before, current) != "calm":
+        return False
+    # Control.Handle checks cached receipts and matching active jobs before the
+    # epoch gate. That gate precedes job creation and reports the bridge epoch.
+    return (receipt.get("backend") == "live" and _number(receipt.get("schema")) == 1
+            and (receipt.get("status"), receipt.get("reason")) == ("failed", "stale_control")
+            and all(key in receipt and receipt[key] is None for key in ("before", "after", "route"))
+            and receipt.get("operation_id") == args.get("operation_id") == intent["operation_id"]
+            and receipt.get("session_id") == args.get("session_id") == before["session_id"]
+            and _number(args.get("control_epoch")) == before["control_epoch"]
+            and _number(receipt.get("control_epoch")) == before["control_epoch"] + 1
+            and args.get("visit_id") == _site(before)[1]
+            and receipt.get("target") == args.get("target")
+            and _mapping(args.get("target")).get("map_id") == _mapping(receipt.get("position")).get("map_id") == before["map_id"]
+            and bool(_source(before, "nodes", args)))
 
 
 def mine_node_before_defense(intent: Data, receipt: Data, active: Data) -> int:
