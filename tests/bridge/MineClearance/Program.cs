@@ -647,6 +647,7 @@ void CheckInterruptedMining()
     CheckInterruptedLadder();
     CheckLadderArrival();
     CheckLocalProtectionConfiguration();
+    CheckShellProtectionConfiguration();
     CheckLadderDefenseAuthorization();
 
     void CheckLadderArrival()
@@ -822,6 +823,42 @@ void CheckInterruptedMining()
         var after = JObject.FromObject(controlType.GetProperty("MineSurvivalActivity", members)!.GetValue(guard)!);
         Require((string?)after["ladder_defense"]?["state"] == "ended" && (string?)after["ladder_defense"]?["reason"] == "ladder_context_changed",
             "An unrelated epoch change must discard pending movement before querying the path.");
+    }
+
+    void CheckShellProtectionConfiguration()
+    {
+        var guard = Activator.CreateInstance(controlType, nonPublic: true)!;
+        var handle = controlType.GetMethod("HandleMineSurvival", members)!;
+        mine.mineLevel = 82;
+        farmer.health = farmer.maxHealth = 100;
+        JObject Submit(string operation, string mode, JObject? option = null)
+        {
+            var args = new JObject { ["mode"] = mode, ["min_health"] = 30, ["lease_seconds"] = 30 };
+            if (option is not null)
+                args["shell_pickaxe"] = option;
+            var request = Activator.CreateInstance(requestType, "fixture-owner", operation, "fixture-session", 0,
+                "mine_survival", mine.NameOrUniqueName, farmer.TilePoint, null, null, null, null,
+                args.ToString(Newtonsoft.Json.Formatting.None))!;
+            return JObject.FromObject(handle.Invoke(guard, new[] { request, farmer, mine })!);
+        }
+        var invalid = new JObject { ["max_hits"] = 0, ["stamina_reserve"] = 0 };
+        Require((string?)Submit("invalid-shell-budget", "enable", invalid)["reason"] == "invalid_mine_shell_pickaxe",
+            "An invalid shell budget cannot enable protection.");
+        var off = Submit("standard-protection", "enable");
+        Require((string?)off["status"] == "succeeded" && (string?)off["after"]?["shell_pickaxe"]?["authorization_id"] is null,
+            "Old clients must not authorize a pickaxe strike by enabling survival protection.");
+        Submit("stop-standard", "disable");
+        var option = new JObject { ["max_hits"] = 2, ["stamina_reserve"] = 40 };
+        var on = Submit("shell-protection", "enable", option);
+        string? authorization = (string?)on["after"]?["shell_pickaxe"]?["authorization_id"];
+        Require((string?)on["status"] == "succeeded" && !string.IsNullOrEmpty(authorization),
+            "Only explicit enable authorizes the native shell module.");
+        Require((string?)Submit("change-on-renew", "renew", option)["reason"] == "invalid_mine_shell_pickaxe"
+            && (string?)Submit("renew-same", "renew")["after"]?["shell_pickaxe"]?["authorization_id"] == authorization,
+            "Renewal must preserve the authorization without adding a new break-shell budget.");
+        var disabled = Submit("disable-shell", "disable");
+        Require((string?)disabled["status"] == "succeeded" && (string?)disabled["after"]?["shell_pickaxe"]?["authorization_id"] is null,
+            "Revoking survival protection also disables shell strikes.");
     }
 
     void CheckLocalProtectionConfiguration()

@@ -16,6 +16,8 @@ internal sealed partial class Control
     private MeleeWeapon? survivalWeapon;
     private long survivalRetrySwingAt;
     private readonly MineSurvivalCombat survivalCombat = new();
+    private readonly MineShellPickaxe survivalShellPickaxe = new();
+    private bool survivalShellAuthorized;
     private long survivalSampleAt;
     private Dictionary<Monster, MineSurvivalSpacing.Threat> survivalActors = new();
     private MineSurvivalSpacing.Threat[] survivalThreats = [];
@@ -42,6 +44,7 @@ internal sealed partial class Control
             var evidence = JObject.FromObject(snapshot);
             if (food is not null)
                 evidence["food"] = JToken.FromObject(food);
+            evidence["shell_pickaxe"] = JToken.FromObject(survivalShellPickaxe.Snapshot());
             evidence["ladder_defense_supported"] = true;
             if (ladderDefense is not null)
                 evidence["ladder_defense"] = JToken.FromObject(ladderDefense.Snapshot());
@@ -55,6 +58,9 @@ internal sealed partial class Control
         string? mode = ReadId(args["mode"]);
         var staminaOption = args["food_stamina_threshold"];
         var allowlist = args["food_allowlist"];
+        var shellOption = args["shell_pickaxe"];
+        if (shellOption is not null && mode != "enable")
+            return Result(request, "failed", "invalid_mine_shell_pickaxe");
         int? foodStaminaThreshold = null;
         if (staminaOption is not null)
         {
@@ -98,6 +104,9 @@ internal sealed partial class Control
                 ConfigureMineSurvivalFood(allowlist, request.Session, player.UniqueMultiplayerID, ref accepted);
                 if (!accepted)
                     return Result(request, "failed", "invalid_mine_food_allowlist");
+                if (!survivalShellPickaxe.TryConfigure(shellOption))
+                    return Result(request, "failed", "invalid_mine_shell_pickaxe");
+                survivalShellAuthorized = shellOption is JObject;
                 mineSurvival.Enable(request.Owner, request.Session, player.UniqueMultiplayerID, minHealth, seconds, now,
                     foodStaminaThreshold);
                 survivalRetryAt = 0;
@@ -115,6 +124,8 @@ internal sealed partial class Control
     {
         if (ladderDefense is { Pending: true } pending)
             pending.Set("ended", reason);
+        survivalShellAuthorized = false;
+        survivalShellPickaxe.Disable();
         CancelMineSurvivalFood(Game1.player, reason);
         if (survivalJob is { } response)
             Finish(response, response.Invoked ? "unknown" : "cancelled", reason);
@@ -271,10 +282,21 @@ internal sealed partial class Control
         RefreshLadderDefense(location, player.TilePoint, Passable, now, canSampleLadder);
         bool OnLadderRoute(Monster monster) => ladderDefense is { Pending: true } defense && defense.Blockers.Contains(monster);
         // Settle a naturally completed swing before choosing this frame's action.
-        if (survivalWeapon is not null && !player.UsingTool)
+        if (survivalWeapon is { } usedWeapon && !player.UsingTool)
         {
+            bool completed = ReferenceEquals(player.CurrentTool, usedWeapon)
+                && !Game1.eventUp && Game1.activeClickableMenu is null;
             survivalWeapon = null;
-            survivalCombat.End("finished");
+            survivalCombat.End(completed ? "finished" : "interrupted");
+        }
+        Monster? shellBlocker = null;
+        if (survivalShellAuthorized && canSampleLadder && player.health > mineSurvival.MinHealth
+            && player.CanMove && !player.UsingTool && !mineSurvival.EngagementExhausted)
+        {
+            shellBlocker = MineRouteShellBlocker(location, player)
+                ?? (ladderDefense is { Pending: true, Blockers: [var only] }
+                    && MineShellPickaxe.IsShelledLavaCrab(only) && Array.IndexOf(Directions, only.TilePoint - player.TilePoint) >= 0
+                    ? only : null);
         }
         var candidates = survivalActors.Select(row =>
             (Target: row.Key, Body: row.Value.Body, Threat: row.Value,
@@ -300,8 +322,13 @@ internal sealed partial class Control
         var ready = attackable.Where(row => !survivalCombat.StalledAt(row.Target, player.TilePoint)).ToArray();
         var ordinary = candidates.Where(row => row.Ordinary);
         // Armor blocks our attack, not the crab's contact, closing or route hazard.
+        bool MovesAwayFromShell(MineSurvivalSpacing.Threat threat)
+            => active is { Request.Command: "mine_node" or "mine_scythe" or "mine_transition" or "mine_pickup",
+                    Route.pathToEndPoint: { Count: > 0 } route }
+                && Passable(route.Peek()) is { } next && MineSurvivalSpacing.SafeStep(body, next, survivalThreats)
+                && MineSurvivalSpacing.GapSquared(next, threat.Sweep) > MineSurvivalSpacing.GapSquared(body, threat.Sweep);
         bool immediate = ordinary.Any(row => row.Gap <= (row.Guarded ? 24 * 24 : 96 * 96)
-            && MineSurvivalSpacing.LineOpen(body, row.Body, Passable));
+            && MineSurvivalSpacing.LineOpen(body, row.Body, Passable) && (!row.Guarded || !MovesAwayFromShell(row.Threat)));
         bool rangedExposure = ordinary.Any(row => row.Ranged && MineSurvivalSpacing.LineOpen(body, row.Body, Passable));
         bool flyingExposure = ordinary.Any(row => row.Threat.Flying);
         bool closing = ordinary.Any(row => Math.Sqrt(row.Gap) + 16 < Math.Sqrt(MineSurvivalSpacing.GapSquared(body, row.Body))
@@ -343,20 +370,20 @@ internal sealed partial class Control
             progressed |= survivalPursuit.ObserveStep(survivalApproach?.Target, player.TilePoint,
                 survivalApproach?.Distance ?? int.MaxValue);
         bool reposition = mineSurvival.Intervening
-            && (exposed || survivalApproach is { Next: not null } || survivalPursuit.Target is not null)
+            && (exposed || shellBlocker is not null || survivalApproach is { Next: not null } || survivalPursuit.Target is not null)
             && mineSurvival.TrackEngagement(combatNow, progressed);
         bool approach = plan && survivalApproach is { Next: Point nextTile } nextApproach
             && survivalPlanFrom == player.TilePoint
             && ready.Any(row => ReferenceEquals(row.Target, nextApproach.Target))
             && Passable(nextTile) is { } nextBody && MineSurvivalSpacing.SafeStep(body, nextBody, survivalThreats);
-        if (ladderDefense is { Pending: true, Blockers.Length: > 0 } guarded
+        if (ladderDefense is { Pending: true, Blockers.Length: > 0 } guarded && shellBlocker is null
             && (slot < 0 || replan && survivalApproach is null))
             guarded.Set("blocked", slot < 0 ? "ladder_weapon_missing" : "ladder_engagement_unreachable");
-        bool nearby = exposed || approach;
+        bool nearby = exposed || approach || shellBlocker is not null;
         bool clear = !nearby && !survivalThreats.Any(threat => threat.Flying
             && MineSurvivalSpacing.Nearby(body, threat, clearing: true));
         var response = mineSurvival.Select(player.health,
-            nearby, clear, slot >= 0, now);
+            nearby, clear, slot >= 0 || shellBlocker is not null, now);
         if (response == MineSurvival.Response.Retreat && ladderDefense is { Pending: true } withdrawing)
             withdrawing.Set("ended", mineSurvival.EngagementExhausted ? "combat_stalled" : "mine_health_floor");
         if (survivalWeapon is not null)
@@ -455,7 +482,8 @@ internal sealed partial class Control
             Epoch++;
             if (ladderDefense is { Pending: true } engaging
                 && (strike.Target is { } striking && OnLadderRoute(striking)
-                    || approach && survivalApproach is { } planned && OnLadderRoute(planned.Target)))
+                    || approach && survivalApproach is { } planned && OnLadderRoute(planned.Target)
+                    || shellBlocker is not null && OnLadderRoute(shellBlocker)))
                 engaging.Epoch = Epoch;
         }
         if (response == MineSurvival.Response.Fight && survivalPursuit.Target is null)
@@ -545,6 +573,17 @@ internal sealed partial class Control
             StartSurvivalMove(location, player, new Stack<Point>([approachTile]), clearance: false, approach: true);
             return true;
         }
+        if (response == MineSurvival.Response.Fight && shellBlocker is { } crab
+            && !candidates.Any(row => !ReferenceEquals(row.Target, crab)
+                && (row.Gap <= 96 * 96 && MineSurvivalSpacing.LineOpen(body, row.Body, Passable)
+                    || row.Threat.Flying && MineSurvivalSpacing.Nearby(body, row.Threat, clearing: false)))
+            && survivalShellPickaxe.TryStrike(location, player, crab, routeBlocked: true, controlEpoch: Epoch))
+        {
+            if (OnLadderRoute(crab))
+                ladderDefense!.Set("engaging", null);
+            mineSurvival.Set("defending", "native_shell_pickaxe_requested");
+            return true;
+        }
         bool evade = close || response == MineSurvival.Response.Dodge
             || response == MineSurvival.Response.Retreat && immediate;
         Point? dodge = evade ? MineSurvivalSpacing.BestStep(body, Directions.Select(direction => player.TilePoint + direction)
@@ -578,6 +617,63 @@ internal sealed partial class Control
             ? mineSurvival.EngagementExhausted ? "combat_stalled_exit_unreachable" : "mine_exit_unreachable"
             : "dodge_unreachable");
         return true;
+    }
+
+    private Monster? MineRouteShellBlocker(GameLocation location, Farmer player)
+    {
+        if (active is not { Invoked: false, Request.Command: "mine_node" or "mine_scythe" or "mine_transition",
+                Mining: { DestinationTile: { } goal, IsolatedRoute: null },
+                Route.pathToEndPoint: { Count: > 0 } current } job)
+            return null;
+        var shell = survivalActors.FirstOrDefault(row => MineShellPickaxe.IsShelledLavaCrab(row.Key)
+            && MineRouteThreat(player, row.Value)).Key;
+        if (shell is null)
+            return null;
+
+        Stack<Point>? Around(IReadOnlyList<MineSurvivalSpacing.Threat> threats)
+            => FindRoute(location, player, goal, adjacent: true,
+                blockedByThreat: tile => threats.Any(threat => RouteBounds(player, tile).Intersects(threat.Sweep)));
+        bool Safe(Stack<Point> route, IReadOnlyList<MineSurvivalSpacing.Threat> threats)
+        {
+            var from = player.GetBoundingBox();
+            foreach (var step in route)
+            {
+                var to = RouteBounds(player, step);
+                if (!MineSurvivalSpacing.SafeStep(from, to, threats))
+                    return false;
+                from = to;
+            }
+            return true;
+        }
+        if (Around(survivalThreats) is { } bypass)
+        {
+            if (Safe(bypass, survivalThreats))
+            {
+                ReleaseRoute(job);
+                if (bypass.Count > 0)
+                    StartRoute(job, location, player, bypass);
+            }
+            return null;
+        }
+        if (Array.IndexOf(Directions, shell.TilePoint - player.TilePoint) < 0)
+            return null;
+        var others = survivalActors.Where(row => !ReferenceEquals(row.Key, shell)).Select(row => row.Value).ToArray();
+        var sweep = survivalActors[shell].Sweep;
+        // Only cells touched by this actor need a terrain-only probe. The
+        // original route, other actors, and all map/object collision stay fenced.
+        bool PassableWithoutShell(Point tile)
+        {
+            if (!InBounds(location, tile))
+                return false;
+            var bounds = RouteBounds(player, tile);
+            if (!bounds.Intersects(sweep))
+                return RoutePassable(location, player, tile);
+            return location.isCollidingWithWarpOrDoor(bounds, player) is null
+                && !location.characters.Any(actor => !ReferenceEquals(actor, shell) && actor.GetBoundingBox().Intersects(bounds))
+                && !location.isCollidingPosition(bounds, Game1.viewport, true, 0, false, player,
+                    pathfinding: true, projectile: false, ignoreCharacterRequirement: false, skipCollisionEffects: true);
+        }
+        return current.All(PassableWithoutShell) && Safe(current, others) ? shell : null;
     }
 
     private void StartSurvivalMove(GameLocation location, Farmer player, Stack<Point> path, bool clearance, bool approach = false)
