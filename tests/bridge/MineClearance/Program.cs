@@ -198,6 +198,7 @@ Require(coverage.Contains(new Point(6, 4)) && coverage.Contains(new Point(7, 4))
 Require(BeforeDamage(farmer) is null, "A missing object remained eligible for effect evidence.");
 CheckInterruptedMining();
 CheckSurvivalCombatEvidence();
+CheckGuardedCrabAndMisses();
 CheckNativeMineIsolation();
 CheckNativeBruteIsolation();
 Console.WriteLine("Native mine rock and weed classification, tools, durability, visits and observed sweep effects passed.");
@@ -429,6 +430,78 @@ void CheckSurvivalCombatEvidence()
     Console.WriteLine($"Native damage replay: requests 1, damage frames 2, confirmed HP changes 1 (205 to {slime.Health}).");
 }
 
+void CheckGuardedCrabAndMisses()
+{
+    var type = world.Assembly.GetType("AgentControl.MineSurvivalCombat", throwOnError: true)!;
+    var guard = Activator.CreateInstance(type, nonPublic: true)!;
+    const BindingFlags methods = BindingFlags.Static | BindingFlags.Instance | BindingFlags.NonPublic;
+    object? Call(string name, params object?[] values) => type.GetMethod(name, methods)!.Invoke(guard, values);
+    var arena = new GameLocation();
+    var crab = new RockCrab { Name = "Lava Crab", Health = 120, currentLocation = arena, Sprite = new AnimatedSprite() };
+    var other = new Monster { Name = "Lava Crab", Health = 120, currentLocation = arena };
+    arena.characters.Add(crab);
+    arena.characters.Add(other);
+    var weapon = (MeleeWeapon)farmer.Items[0];
+    var stand = farmer.TilePoint;
+    bool Ready(Monster actor, Point tile) => Call("CanStrikeAt", actor, tile) is true;
+    void Start(Monster target) => Call("Start", arena, farmer, weapon, target, 0L);
+    object? Frame()
+    {
+        object?[] values = { weapon, arena, farmer, null };
+        Call("BeforeDamage", values);
+        return values[3];
+    }
+    Call("Reset", 100);
+    crab.Sprite.currentFrame = 0;
+    Require(!Ready(crab, stand) && Ready(other, stand),
+        "A guarded native crab yields to a damageable nearby actor with the same display name.");
+    int blocked = crab.takeDamage(25, 0, 0, false, 0, farmer);
+    Require(blocked == 0 && crab.Health == 120, "Vanilla confirms no ordinary damage on the closed frame.");
+
+    crab.Sprite.currentFrame = 1;
+    Require(Ready(crab, stand) && crab.takeDamage(5, 0, 0, false, 0, farmer) > 0,
+        "An exposed native crab can take ordinary damage even before it loses its shell.");
+    crab.Sprite.currentFrame = 16;
+    crab.shellGone.Value = true;
+    Require(Ready(crab, stand) && crab.takeDamage(5, 0, 0, false, 0, farmer) > 0,
+        "A shell-free crab can take damage on an otherwise guarded frame.");
+    crab.shellGone.Value = false;
+    crab.Sprite.currentFrame = 1;
+
+    Start(crab);
+    Call("End", "finished");
+    Start(crab);
+    Call("AfterDamage", Frame());
+    Call("End", "interrupted");
+    Require(Ready(crab, stand), "No-frame and interrupted attempts cannot exhaust a pose.");
+
+    Start(crab);
+    for (int frame = 0; frame < 6; frame++)
+        Call("AfterDamage", Frame());
+    Call("End", "finished");
+    Require(Ready(crab, stand), "Six native frames in one swing count as one complete miss.");
+    Start(crab);
+    var splash = Frame();
+    other.takeDamage(1, 0, 0, false, 0, farmer);
+    Call("AfterDamage", splash);
+    Call("End", "finished");
+    Require(!Ready(crab, stand) && Ready(other, stand) && Ready(crab, stand + new Point(0, 1)),
+        "Two complete misses exhaust that target at this pose; splash damage leaves the other actor actionable.");
+
+    Start(crab);
+    var hit = Frame();
+    crab.takeDamage(5, 0, 0, false, 0, farmer);
+    Call("AfterDamage", hit);
+    splash = Frame();
+    other.takeDamage(1, 0, 0, false, 0, farmer);
+    Call("AfterDamage", splash);
+    Call("End", "finished");
+    var finish = JObject.FromObject(Call("Snapshot")!)["last_swing"];
+    Require(Ready(crab, stand) && (bool?)finish?["target_damaged"] == true && (int?)finish?["consecutive_no_damage"] == 0,
+        "Actual native damage to the selected actor survives a later splash frame and clears its miss history.");
+    Console.WriteLine("Native RockCrab replay: guarded, exposed and shell-free; completed misses, splash and takeover checked.");
+}
+
 void CheckInterruptedMining()
 {
     var controlType = world.Assembly.GetType("AgentControl.Control", throwOnError: true)!;
@@ -574,6 +647,7 @@ void CheckInterruptedMining()
     CheckInterruptedLadder();
     CheckLadderArrival();
     CheckLocalProtectionConfiguration();
+    CheckShellProtectionConfiguration();
     CheckLadderDefenseAuthorization();
 
     void CheckLadderArrival()
@@ -749,6 +823,42 @@ void CheckInterruptedMining()
         var after = JObject.FromObject(controlType.GetProperty("MineSurvivalActivity", members)!.GetValue(guard)!);
         Require((string?)after["ladder_defense"]?["state"] == "ended" && (string?)after["ladder_defense"]?["reason"] == "ladder_context_changed",
             "An unrelated epoch change must discard pending movement before querying the path.");
+    }
+
+    void CheckShellProtectionConfiguration()
+    {
+        var guard = Activator.CreateInstance(controlType, nonPublic: true)!;
+        var handle = controlType.GetMethod("HandleMineSurvival", members)!;
+        mine.mineLevel = 82;
+        farmer.health = farmer.maxHealth = 100;
+        JObject Submit(string operation, string mode, JObject? option = null)
+        {
+            var args = new JObject { ["mode"] = mode, ["min_health"] = 30, ["lease_seconds"] = 30 };
+            if (option is not null)
+                args["shell_pickaxe"] = option;
+            var request = Activator.CreateInstance(requestType, "fixture-owner", operation, "fixture-session", 0,
+                "mine_survival", mine.NameOrUniqueName, farmer.TilePoint, null, null, null, null,
+                args.ToString(Newtonsoft.Json.Formatting.None))!;
+            return JObject.FromObject(handle.Invoke(guard, new[] { request, farmer, mine })!);
+        }
+        var invalid = new JObject { ["max_hits"] = 0, ["stamina_reserve"] = 0 };
+        Require((string?)Submit("invalid-shell-budget", "enable", invalid)["reason"] == "invalid_mine_shell_pickaxe",
+            "An invalid shell budget cannot enable protection.");
+        var off = Submit("standard-protection", "enable");
+        Require((string?)off["status"] == "succeeded" && (string?)off["after"]?["shell_pickaxe"]?["authorization_id"] is null,
+            "Old clients must not authorize a pickaxe strike by enabling survival protection.");
+        Submit("stop-standard", "disable");
+        var option = new JObject { ["max_hits"] = 2, ["stamina_reserve"] = 40 };
+        var on = Submit("shell-protection", "enable", option);
+        string? authorization = (string?)on["after"]?["shell_pickaxe"]?["authorization_id"];
+        Require((string?)on["status"] == "succeeded" && !string.IsNullOrEmpty(authorization),
+            "Only explicit enable authorizes the native shell module.");
+        Require((string?)Submit("change-on-renew", "renew", option)["reason"] == "invalid_mine_shell_pickaxe"
+            && (string?)Submit("renew-same", "renew")["after"]?["shell_pickaxe"]?["authorization_id"] == authorization,
+            "Renewal must preserve the authorization without adding a new break-shell budget.");
+        var disabled = Submit("disable-shell", "disable");
+        Require((string?)disabled["status"] == "succeeded" && (string?)disabled["after"]?["shell_pickaxe"]?["authorization_id"] is null,
+            "Revoking survival protection also disables shell strikes.");
     }
 
     void CheckLocalProtectionConfiguration()
