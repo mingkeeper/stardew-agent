@@ -644,8 +644,8 @@ void CheckInterruptedMining()
         Require((string?)Submit("different-owner", arguments, epoch: 1, owner: "another-owner")["reason"] == "control_busy",
             "Ladder defense may only be owned by the survival lease holder.");
         var refresh = controlType.GetMethod("RefreshLadderDefense", members)!;
-        refresh.Invoke(guard, new object[] { mine, farmer.TilePoint, (Func<Point, Rectangle?>)(_ => throw new InvalidOperationException()),
-            Environment.TickCount64 });
+        refresh.Invoke(guard, new object[] { mine, farmer.TilePoint,
+            (Func<Point, Rectangle?>)(_ => throw new InvalidOperationException()), Environment.TickCount64, true });
         var after = JObject.FromObject(controlType.GetProperty("MineSurvivalActivity", members)!.GetValue(guard)!);
         Require((string?)after["ladder_defense"]?["state"] == "ended" && (string?)after["ladder_defense"]?["reason"] == "ladder_context_changed",
             "An unrelated epoch change must discard pending movement before querying the path.");

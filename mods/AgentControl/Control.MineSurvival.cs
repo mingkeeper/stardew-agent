@@ -264,7 +264,10 @@ internal sealed partial class Control
             }
             return bounds;
         }
-        RefreshLadderDefense(location, player.TilePoint, Passable, now);
+        // Native collision sampling can change horse movement during a fence check.
+        bool canSampleLadder = !Game1.eventUp && location.currentEvent is null && Game1.activeClickableMenu is null
+            && player.controller is null && !player.isRidingHorse();
+        RefreshLadderDefense(location, player.TilePoint, Passable, now, canSampleLadder);
         bool OnLadderRoute(Monster monster) => ladderDefense is { Pending: true } defense && defense.Blockers.Contains(monster);
         var candidates = survivalActors.Select(row =>
             (Target: row.Key, Body: row.Value.Body, Threat: row.Value,

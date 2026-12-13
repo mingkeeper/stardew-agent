@@ -65,12 +65,12 @@ internal sealed partial class Control
         return receipt;
     }
 
-    private void RefreshLadderDefense(GameLocation location, Point start, Func<Point, Rectangle?> passable, long now)
+    private void RefreshLadderDefense(GameLocation location, Point start, Func<Point, Rectangle?> passable, long now, bool canSample)
     {
         if (ladderDefense is not { Pending: true } defense)
             return;
         if (!ReferenceEquals(location, defense.Location) || MineWorld.Visit(location) != defense.Visit
-            || Epoch != defense.Epoch || active is not null)
+            || Epoch != defense.Epoch || active is not null || !canSample)
         {
             defense.Set("ended", "ladder_context_changed");
             return;
