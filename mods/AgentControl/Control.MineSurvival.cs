@@ -250,7 +250,10 @@ internal sealed partial class Control
         bool flyingExposure = candidates.Any(row => row.Threat.Flying);
         bool closing = candidates.Any(row => Math.Sqrt(row.Gap) + 16 < Math.Sqrt(MineSurvivalSpacing.GapSquared(body, row.Body))
             && MineSurvivalSpacing.LineOpen(body, row.Body, Passable));
-        bool exposed = immediate || rangedExposure || flyingExposure || closing || candidates.Any(row => row.Blocking);
+        bool unarmedExposure = slot < 0 && candidates.Any(row => MineSurvivalSpacing.Nearby(body, row.Threat, clearing: false)
+            && MineSurvivalSpacing.LineOpen(body, row.Body, Passable));
+        bool exposed = immediate || rangedExposure || flyingExposure || closing || unarmedExposure
+            || candidates.Any(row => row.Blocking);
         bool reposition = mineSurvival.Intervening && candidates.Length > 0 && (exposed || survivalEngagementOrigin.HasValue)
             && mineSurvival.TrackEngagement(now, survivalCombat.ConfirmedHits);
         bool plan = player.health > mineSurvival.MinHealth && !mineSurvival.EngagementExhausted && slot >= 0
@@ -335,7 +338,7 @@ internal sealed partial class Control
             }
         }
         bool foodHandling = false;
-        bool canStartFood = wantsFood && !immediate && !flyingExposure && !rangedExposure && !closing
+        bool canStartFood = wantsFood && !exposed
             && response != MineSurvival.Response.Retreat && playerFree && active is null;
         TickMineSurvivalFood(location, player, now, canStartFood && !mineSurvival.Intervening ? Epoch + 1 : Epoch,
             mineSurvival.FoodTarget, canStartFood, ref foodHandling);

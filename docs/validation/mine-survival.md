@@ -68,6 +68,6 @@ dotnet run --project tests/bridge/MineSurvival -c Release -- "$PWD/mods/AgentCon
 
 启用原保护租约后，桥会按接触风险、矿点或梯子剩余路线的阻挡程度、飞行及远程行为排序。每次只执行经当前碰撞和所有已观测威胁复查的一步。搜寻站位最多六步，并限制在接敌起点六格内。近身时沿用原版挥击与实时避让。隔墙且无安全站位或直接威胁的地面怪可留给后续路线；有直接威胁而无法攻击时，受进度预算约束。2.5 秒无确认命中尝试换位，8 秒无确认命中或本次接敌满 22 秒则转向撤离。只有稳定清场才交还控制，保持同租约的恢复代次及原操作回执。
 
-`mine_survival.clearance_supported` 识别新桥。接近时会出现 `defending / approaching_threat`，撤离时可见 `retreating / combat_stalled`，找不到安全出口则有 `blocked / combat_stalled_exit_unreachable`。回血在显式授权接线可用时由桥在安全帧处理，常态触发为最大生命的 60%，最近掉血的四秒内提高至 70%，恢复目标为 85%，原 `min_health` 始终用于硬撤退判断。
+`mine_survival.clearance_supported` 识别新桥。接近时会出现 `defending / approaching_threat`，撤离时可见 `retreating / combat_stalled`，找不到安全出口则有 `blocked / combat_stalled_exit_unreachable`。独立的原生补给模块存在时，桥通过 `mine_survival.food` 公布证据，持有显式食物授权才在安全帧开始进食。常态触发为最大生命的 60%，最近掉血的四秒内提高至 70%，恢复目标为 85%，原 `min_health` 始终用于硬撤退判断。无补给模块时，桥拒绝非空授权。
 
 无界面夹具保留首次中断的真实格位和局部 `route_passable`，怪物像素框及后续运动为合成。夹具核对绕过已知墙体到挥击站位、封路及飞行阻挡、换位、无命中和总时限。旧原版伤害夹具仍从实际原版伤害帧核验血量变化；此次 81 层接近后的真实命中和掉血量需由专用存档复验。

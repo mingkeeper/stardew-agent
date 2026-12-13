@@ -395,6 +395,46 @@ void CheckInterruptedMining()
         "A stale visit must suppress no-strike proof.");
 
     CheckInterruptedLadder();
+    CheckLocalProtectionConfiguration();
+
+    void CheckLocalProtectionConfiguration()
+    {
+        var guard = Activator.CreateInstance(controlType, nonPublic: true)!;
+        var handleSurvival = controlType.GetMethod("HandleMineSurvival", members)!;
+        farmer.health = farmer.maxHealth = 100;
+        mine.mineLevel = 83;
+        JObject Enable(string operation, string mode, JArray? food = null)
+        {
+            var options = new JObject { ["mode"] = mode, ["min_health"] = 30, ["lease_seconds"] = 30 };
+            if (food is not null)
+                options["food_allowlist"] = food;
+            var request = Activator.CreateInstance(requestType, "fixture-owner", operation, "fixture-session", 0,
+                "mine_survival", mine.NameOrUniqueName, farmer.TilePoint, null, null, null, null,
+                options.ToString(Newtonsoft.Json.Formatting.None))!;
+            return JObject.FromObject(handleSurvival.Invoke(guard, new[] { request, farmer, mine })!);
+        }
+
+        var allowlist = new JArray(new JObject { ["item_id"] = "(O)194", ["reserve"] = 1 });
+        bool hasNativeFood = world.Assembly.GetType("AgentControl.MineFood") is not null;
+        var authorized = Enable("food-explicit", "enable", allowlist);
+        if (hasNativeFood)
+        {
+            Require((string?)authorized["status"] == "succeeded"
+                && JToken.DeepEquals(authorized["after"]?["food"]?["food_allowlist"], allowlist),
+                "The real public bridge must pass the explicit reserve to the native food instance.");
+        }
+        else
+        {
+            Require((string?)authorized["reason"] == "invalid_mine_food_allowlist",
+                "An independent combat build must reject food authorization it cannot honor.");
+            authorized = Enable("food-omitted", "enable");
+            Require((string?)authorized["status"] == "succeeded" && authorized["after"]?["food"] is null,
+                "Existing combat-only enable must remain available.");
+        }
+        Require((bool?)authorized["after"]?["clearance_supported"] == true
+            && (string?)Enable("food-renew", "renew", allowlist)["reason"] == "invalid_mine_food_allowlist",
+            "Only enable may authorize food, and independent combat support must remain discoverable.");
+    }
 
     void CheckInterruptedLadder()
     {
