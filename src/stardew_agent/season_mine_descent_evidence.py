@@ -119,6 +119,24 @@ def _bag_gains(before: Data, after: Data) -> Counter | None:
     return delta
 
 
+def _food_stock_matches(event: Data, slots: dict, reserve: int, *, posted: bool) -> bool:
+    item, quality, slot = (event[key] for key in ("item_id", "quality", "slot"))
+    suffix = "after" if posted else "before"
+    count, total = (_number(event.get(f"{key}_{suffix}")) for key in ("slot", "inventory"))
+    if count is None or total is None or total < count or (not posted and count == 0):
+        return False
+    return (slots.get(slot) == ((item, count, quality) if count else None)
+            and sum(amount for entry, amount, q in slots.values() if (entry, q) == (item, quality)) == total
+            and sum(amount for entry, amount, _ in slots.values() if entry == item) >= reserve + int(not posted))
+
+
+def _verified_food_debit(event: Data) -> bool:
+    count, total = (_number(event.get(f"{key}_before")) for key in ("slot", "inventory"))
+    return (bool(count and total and total >= count) and event.get("debit_verified") is True
+            and _number(event.get("quantity")) == 1 and _number(event.get("slot_after")) == count - 1
+            and _number(event.get("inventory_after")) == total - 1)
+
+
 def _apply_food_debits(before: Data, after: Data, slots: dict) -> bool:
     old, new = (_mapping(_mapping(frame.get("mine_survival")).get("food")) for frame in (before, after))
     if not old and not new:
@@ -134,34 +152,57 @@ def _apply_food_debits(before: Data, after: Data, slots: dict) -> bool:
     if (len(reserves) != len(allowlist) or any(reserve is None for reserve in reserves.values())
             or any(not isinstance(value, str) or not value for value in ids) or len(set(ids)) != len(ids)):
         return False
-    if len(prior) == len(events):
+    added = events[len(prior):]
+    starting, ending = old.get("pending"), new.get("pending")
+    if ending is not None and (ending != starting or added):
+        return False
+    if not added and starting is None:
         return True
     if _context(before)[:-1] != _context(after)[:-1] or _site(before) != _site(after):
         return False
+    paid_at_start = False
+    if starting is not None:
+        pending = _mapping(starting)
+        batch = pending.get("id")
+        item = pending.get("item_id")
+        stable = ("id", "session_id", "farmer_id", "visit_id", "control_epoch", "item_id", "quality",
+                  "slot", "slot_before", "inventory_before", "health_before")
+        if (pending.get("status") != "pending" or not isinstance(batch, str) or not batch or batch in ids[:len(prior)]
+                or not isinstance(item, str) or item not in reserves
+                or any(_number(pending.get(key)) is None for key in ("control_epoch", "slot", "quality"))
+                or pending["control_epoch"] != before["control_epoch"] or pending.get("session_id") != before["session_id"]
+                or pending.get("visit_id") != _site(before)[1] or pending.get("farmer_id") != before["player"]["farmer_id"]
+                or (added and any(pending.get(key) != added[0].get(key) for key in stable))
+                or (not added and ending is None)):
+            return False
+        paid_at_start = _verified_food_debit(pending)
+        unchanged = (pending.get("debit_verified") is False and pending.get("quantity") is None
+                     and all(_number(pending.get(f"{key}_after")) == _number(pending.get(f"{key}_before"))
+                             for key in ("slot", "inventory")))
+        if (not (paid_at_start or unchanged)
+                or not _food_stock_matches(pending, slots, reserves[item], posted=paid_at_start)):
+            return False
+
     epoch = before["control_epoch"]
-    for event in events[len(prior):]:
+    for index, event in enumerate(added):
         generation, slot, quality = (_number(event.get(key)) for key in ("control_epoch", "slot", "quality"))
         item = event.get("item_id")
-        if (not isinstance(item, str) or item not in reserves or quality is None or slot not in slots
-                or event.get("debit_verified") is not True or _number(event.get("quantity")) != 1
-                or (event.get("status") != "succeeded" and (event.get("status"), event.get("reason")) != ("unknown", "food_effect_unverified"))
+        posted = index == 0 and paid_at_start
+        if (not isinstance(item, str) or item not in reserves or quality is None or slot is None
+                or not _verified_food_debit(event)
+                or (event.get("status"), event.get("reason")) not in {
+                    ("succeeded", "food_consumed"), ("unknown", "food_effect_unverified"),
+                }
                 or event.get("session_id") != before["session_id"] or event.get("visit_id") != _site(before)[1]
                 or event.get("farmer_id") != before["player"]["farmer_id"]
-                or generation is None or not epoch <= generation <= after["control_epoch"]):
+                or generation is None or not epoch <= generation <= after["control_epoch"]
+                or not _food_stock_matches(event, slots, reserves[item], posted=posted)):
             return False
-        original, count, grade = slots[slot]
-        total = sum(amount for entry, amount, q in slots.values() if (entry, q) == (item, quality))
-        all_quality = sum(amount for entry, amount, _ in slots.values() if entry == item)
-        if ((original, grade) != (item, quality) or all_quality <= reserves[item]
-                or any(_number(event.get(key)) != expected for key, expected in (
-                    ("slot_before", count), ("slot_after", count - 1),
-                    ("inventory_before", total), ("inventory_after", total - 1),
-                ))):
-            return False
-        if count == 1:
-            del slots[slot]
-        else:
-            slots[slot] = item, count - 1, quality
+        if not posted:
+            if event["slot_after"]:
+                slots[slot] = item, event["slot_after"], quality
+            else:
+                del slots[slot]
         epoch = generation
     return True
 

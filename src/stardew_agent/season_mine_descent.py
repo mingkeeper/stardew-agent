@@ -502,16 +502,29 @@ def make_mine_descent_policy(
 class MineDescentLoop(SeasonLoop):
     """Verify native mine outcomes without changing common SeasonLoop behavior."""
 
+    @staticmethod
+    def _paused_food_frame(records):
+        for row in reversed(records):
+            if row["status"] != "paused" or row["operation_id"] is not None:
+                break
+            evidence = row["evidence"]
+            if evidence.get("reason") == _FOOD_PENDING:
+                return evidence.get("observed")
+        return None
+
     async def run(self, goals, *, resume_control=False):
-        result = await super().run(goals, resume_control=resume_control)
+        food_wait = resume_control and self._paused_food_frame(self.records()) is not None
+        result = await super().run(goals, resume_control=resume_control and not food_wait)
         if result.get("operation_id") is not None or result.get("reason") not in {
-            _THREAT_ROUTE, _INTERRUPTED, _FOOD_PENDING, "mine_descent_nearby_monster",
+            _THREAT_ROUTE, _INTERRUPTED, _FOOD_PENDING, "mine_descent_nearby_monster", "control_changed",
         }:
             return result
         records = self.records()
         if not records or records[-1]["status"] != "paused" or records[-1]["evidence"].get("reason") != result["reason"]:
             return result
-        before = records[-1]["evidence"].get("observed")
+        # A reopened journal may first see the epoch increment from the original serving.
+        before = (self._paused_food_frame(records[:-1]) if result["reason"] == "control_changed"
+                  else records[-1]["evidence"].get("observed"))
         protection = _mapping(_mapping(before).get("mine_survival"))
         if protection.get("clearance_supported") is not True or protection.get("enabled") is not True:
             return result
