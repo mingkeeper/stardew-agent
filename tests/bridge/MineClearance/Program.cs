@@ -608,7 +608,7 @@ void CheckInterruptedMining()
             return JObject.FromObject(handleSurvival.Invoke(guard, new[] { request, farmer, mine })!);
         }
 
-        var allowlist = new JArray(new JObject { ["item_id"] = "(O)194", ["reserve"] = 1 });
+        var allowlist = new JArray(new JObject { ["item_id"] = "(O)424", ["reserve"] = 0 });
         bool hasNativeFood = world.Assembly.GetType("AgentControl.MineFood") is not null;
         var authorized = Enable("food-explicit", "enable", allowlist);
         if (hasNativeFood)

@@ -212,7 +212,7 @@ internal sealed partial class Control
         if (Game1.isWarping || !InBounds(location, player.TilePoint))
             return false;
         long now = Environment.TickCount64;
-        bool wantsFood = mineSurvival.ObserveFoodNeed(player.health, player.maxHealth, now);
+        bool wantsFood = mineSurvival.ObserveFoodNeed(player.health, player.maxHealth);
         if (!ReferenceEquals(survivalLocation, location))
         {
             if (survivalJob is { } old)

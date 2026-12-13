@@ -40,12 +40,15 @@ Check(!Track(0, 1) && !Track(6000, 2) && !Track(12000, 3) && !Track(18000, 4)
     && !Track(22000, 5) && Select(100, true, now: 22000) == "Retreat",
     "Occasional hits must not create an unbounded pursuit.");
 Call("ResetEngagement");
-bool Food(int health, long now) => Call("ObserveFoodNeed", health, 100, now) is true;
-Check(!Food(61, 0) && Equals(Read("FoodTrigger"), 60), "Normal food threshold begins at sixty percent.");
-Check(Food(60, 5000) && Equals(Read("FoodTrigger"), 70), "Recent damage raises the warning line.");
-Check(Food(84, 10000) && Equals(Read("FoodTarget"), 85) && !Food(85, 10001),
-    "After food is triggered, stop new starts at the observed recovery target.");
-Check(!Food(30, 10002), "Food cannot replace the explicit hard retreat floor.");
+bool Food(int health, int max = 100) => Call("ObserveFoodNeed", health, max) is true;
+Check(!Food(50), "Exactly half health must not cause a serving.");
+Check(!Food(55) && !Food(52), "The previously observed above-half values must not cause food consumption.");
+Check(Food(49) && Equals(Read("FoodTrigger"), 49) && Equals(Read("FoodTarget"), 50),
+    "An even maximum needs a strict below-half trigger and the first integer at half as its target.");
+Check(!Food(50) && !Food(51), "A serving must stop as soon as health reaches half.");
+Check(Food(50, 101) && !Food(51, 101) && Equals(Read("FoodTrigger"), 50) && Equals(Read("FoodTarget"), 51)
+    && Food(49, 99) && !Food(50, 99), "Odd maximums must distinguish the two integers on either side of half.");
+Check(!Food(30), "Food cannot replace the explicit hard retreat floor.");
 
 // Same initial layout as the reported floor-81 incident. Intermediate frames are
 // synthetic; the protection must react before the next host request, not at zero HP.
@@ -80,6 +83,7 @@ foreach (string reason in new[] { "player_takeover", "left_mine", "mine_survival
     Call("Disable", reason);
     Check(Equals(Read("Active"), false) && Equals(Read("Intervening"), false), "Revocation must release ownership");
     Check(Select(18, true) == "Watch", "A revoked lease cannot attack or retreat");
+    Check(!Food(49), "A revoked lease cannot eat even below half health");
     Check(Equals(Read("Reason"), reason), "Revocation reason is missing");
     Check(RecoveredEpoch() is null, "Revocation must clear the last recovery epoch");
     Call("Enable", "owner", "session", 42L, 30, 5, 50_000L);
