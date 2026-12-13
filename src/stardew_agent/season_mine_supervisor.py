@@ -10,7 +10,9 @@ from dataclasses import asdict
 from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from typing import Literal
+from uuid import uuid4
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -28,6 +30,11 @@ from .season_mine_materials import _site
 
 _BACKOFF = (1, 2, 4)
 _CONTROL_OWNER = "STARDEW_MCP_CONTROL_OWNER"
+_LEASE_SHORT = "mine_survival_lease_short"
+_RENEW_INTENT = "mine_supervisor_renewal_intent"
+_RENEW_RECEIPT = "mine_supervisor_renewal_receipt"
+_RENEW_VERIFIED = "native_mine_lease_renewal"
+_RENEW_UNVERIFIED = "mine_supervisor_renewal_unverified"
 
 
 def _paused(reason: str, row: Data | None = None) -> Data:
@@ -53,7 +60,8 @@ def _checkpoint(records: list[Data]) -> Data | None:
 
 def _progress(records: list[Data]) -> int:
     # Pure reads and resume markers are not new evidence for a stuck checkpoint.
-    return sum(row["status"] not in {"paused", "resumed"} for row in records)
+    return sum(row["status"] not in {"paused", "resumed"} or row["evidence"].get("verified_by") == _RENEW_VERIFIED
+               for row in records)
 
 
 def _check_task(records: list[Data], goals: SeasonPlan, run_id: str, mode: str, limits: MineDescentLimits) -> None:
@@ -96,7 +104,14 @@ def _landing_matches(intent: Data, receipt: Data, current: Data) -> bool:
             and landed_visit != visit and landed_visit == native.get("visit_id"))
 
 
-def _check_protection(current: Data, limits: MineDescentLimits, anchor: Data | None) -> None:
+def _same_lease_settings(left: Data, right: Data) -> bool:
+    old_food, food = (_mapping(watch.get("food")) for watch in (left, right))
+    return (left.get("min_health") == right.get("min_health")
+            and all(old_food.get(key) == food.get(key) for key in ("food_allowlist", "food_stamina_threshold")))
+
+
+def _check_protection(current: Data, limits: MineDescentLimits, anchor: Data | None, *,
+                      renewal_ceiling: int | None = None) -> None:
     watch = _mapping(current.get("mine_survival"))
     lease = _number(watch.get("remaining_ms"))
     if (watch.get("state") == "retreating"
@@ -110,9 +125,8 @@ def _check_protection(current: Data, limits: MineDescentLimits, anchor: Data | N
             raise SeasonPaused("session_changed")
         MineDescentLoop._guard(anchor, current, resume=True)
         old = _mapping(anchor.get("mine_survival"))
-        old_food, food = (_mapping(snapshot.get("food")) for snapshot in (old, watch))
-        if (lease > (_number(old.get("remaining_ms")) or 0) or watch.get("min_health") != old.get("min_health")
-                or any(old_food.get(key) != food.get(key) for key in ("food_allowlist", "food_stamina_threshold"))):
+        ceiling = renewal_ceiling if renewal_ceiling is not None else _number(old.get("remaining_ms")) or 0
+        if lease > ceiling or not _same_lease_settings(old, watch):
             raise SeasonPaused("mine_supervisor_lease_changed")
 
 
@@ -141,6 +155,107 @@ def _check_observation(current: Data, checkpoint: Data | None, intent: Data | No
     return False
 
 
+def _pause_reason(row: Data | None) -> str | None:
+    return row["evidence"].get("reason") if row is not None and row["status"] == "paused" else None
+
+
+def _check_renewal_idle(frame: Data, before: Data, limits: MineDescentLimits, *, ceiling: int | None = None) -> None:
+    _check_protection(frame, limits, before, renewal_ceiling=ceiling)
+    watch, old = (_mapping(state.get("mine_survival")) for state in (frame, before))
+    health = _number(_mapping(frame.get("player")).get("health"))
+    event = _mapping(_mapping(frame.get("social")).get("event_state"))
+    if (frame["control_epoch"] != before["control_epoch"] or _site(frame) != _site(before)
+            or watch.get("state") != "watching" or watch.get("reason") is not None
+            or _mapping(watch.get("food")).get("pending") is not None
+            or _mapping(watch.get("ladder_defense")).get("state") in {"armed", "engaging"}
+            or any(watch.get(key) != old.get(key) for key in ("interrupted_operation_id", "recovered_epoch"))
+            or health is None or health <= watch["min_health"]
+            or frame.get("menu") is not None or frame.get("menu_state")
+            or event.get("active") is not False or event.get("controllable") is not True):
+        raise SeasonPaused(_RENEW_UNVERIFIED)
+
+
+def _renewal_ceiling(before: Data, args: Data, receipt: Data) -> int:
+    old, reported = _mapping(before.get("mine_survival")), _mapping(receipt.get("after"))
+    prior = _number(old.get("remaining_ms"))
+    ceiling = _number(reported.get("remaining_ms"))
+    seconds = _number(args.get("lease_seconds"))
+    if ((receipt.get("backend"), _number(receipt.get("schema")), receipt.get("status"), receipt.get("reason"))
+            != ("live", 1, "succeeded", "mine_survival_renewed")
+            or not isinstance(args.get("operation_id"), str) or not args["operation_id"]
+            or any(receipt.get(key) != args.get(key) for key in ("operation_id", "session_id", "control_epoch"))
+            or args.get("session_id") != before.get("session_id")
+            or _number(receipt.get("control_epoch")) != _number(args.get("control_epoch"))
+            or _number(args.get("control_epoch")) != before.get("control_epoch")
+            or args.get("mode") != "renew" or seconds is None or not 26 <= seconds <= 120
+            or not prior or prior >= 26_000 or ceiling is None or not prior < ceiling <= seconds * 1000
+            or _mapping(receipt.get("position")).get("map_id") != before.get("map_id")
+            or reported.get("enabled") is not True or reported.get("state") != "watching"
+            or reported.get("reason") is not None or _mapping(reported.get("food")).get("pending") is not None
+            or any(reported.get(key) != old.get(key) for key in ("interrupted_operation_id", "recovered_epoch"))
+            or not _same_lease_settings(old, reported)):
+        raise SeasonPaused(_RENEW_UNVERIFIED)
+    return ceiling
+
+
+def _short_lease_frame(row: Data | None) -> Data:
+    if _pause_reason(row) != _LEASE_SHORT or row["operation_id"] is not None:
+        raise SeasonPaused("mine_supervisor_renewal_not_authorized")
+    short = _mapping(row["evidence"].get("observed"))
+    prior = _number(_mapping(short.get("mine_survival")).get("remaining_ms"))
+    if not prior or prior >= 26_000:
+        raise SeasonPaused("mine_supervisor_renewal_not_authorized")
+    return short
+
+
+async def _renew_lease(client, loop, records, checkpoint, current, limits, seconds, sample_started):
+    last = records[-1] if records else None
+    reason = _pause_reason(last)
+    if reason == _RENEW_INTENT:
+        raise SeasonPaused(_RENEW_UNVERIFIED)
+    if checkpoint is None or checkpoint["status"] in {"intent", "receipt"}:
+        raise SeasonPaused("mine_supervisor_renewal_not_authorized")
+    if reason == _RENEW_RECEIPT:
+        if len(records) < 3 or _pause_reason(records[-2]) != _RENEW_INTENT:
+            raise SeasonPaused(_RENEW_UNVERIFIED)
+        intent, evidence = records[-2], last["evidence"]
+        before, args = (intent["evidence"][key] for key in ("before", "arguments"))
+        if (last["operation_id"] != intent["operation_id"] or args.get("operation_id") != intent["operation_id"]
+                or evidence.get("mcp_error") is not False):
+            raise SeasonPaused(_RENEW_UNVERIFIED)
+        _check_renewal_idle(before, _short_lease_frame(records[-3]), limits)
+        receipt = evidence["receipt"]
+    else:
+        _check_renewal_idle(current, _short_lease_frame(last), limits)
+        _ledger(current, records, {"limits": asdict(limits)})
+        expires = sample_started + current["mine_survival"]["remaining_ms"] / 1000
+        if monotonic() >= expires:
+            raise SeasonPaused("mine_supervisor_lease_unverified")
+        before = current
+        args = {"mode": "renew", "lease_seconds": seconds, "operation_id": uuid4().hex,
+                "session_id": before["session_id"], "control_epoch": before["control_epoch"]}
+        intent = {"goal_id": None, "operation_id": args["operation_id"]}
+        loop._append(records, before, "paused", intent=intent, reason=_RENEW_INTENT, before=before, arguments=args)
+        if monotonic() >= expires:
+            loop._append(records, before, "paused", intent=intent, reason="mine_supervisor_renewal_not_sent")
+            raise SeasonPaused("mine_supervisor_lease_unverified")
+        response = await _mcp_request(client.call_tool("mine_survival", args))
+        receipt = _mapping(response.structuredContent)
+        loop._append(records, before, "paused", intent=intent, reason=_RENEW_RECEIPT,
+                     receipt=receipt, mcp_error=response.isError)
+        if response.isError is not False:
+            raise SeasonPaused(_RENEW_UNVERIFIED)
+    ceiling = _renewal_ceiling(before, args, receipt)
+    if reason != _RENEW_RECEIPT:
+        current = await loop._observe()
+    _check_renewal_idle(current, before, limits, ceiling=ceiling)
+    if current["mine_survival"]["remaining_ms"] <= before["mine_survival"]["remaining_ms"]:
+        raise SeasonPaused(_RENEW_UNVERIFIED)
+    loop._append(records, current, "resumed", before=before, after=current,
+                 verified_by=_RENEW_VERIFIED, arguments=args, receipt=receipt)
+    return current
+
+
 async def _mcp_request(awaitable):
     try:
         return await awaitable
@@ -151,7 +266,7 @@ async def _mcp_request(awaitable):
         raise SeasonPaused(reason) from error
 
 
-async def _attempt(server, journal, run_id, mode, limits, goals, records, checkpoint, observe_interval):
+async def _attempt(server, journal, run_id, mode, limits, goals, records, checkpoint, observe_interval, renew_lease_seconds):
     entered = ready = False
     try:
         async with stdio_client(server) as (reader, writer):
@@ -189,8 +304,15 @@ async def _attempt(server, journal, run_id, mode, limits, goals, records, checkp
                         decide, fenced_call = make_mine_descent_policy(call, limits)
                         loop = MineDescentLoop(fenced_call, journal, run_id=run_id, mode=mode,
                                                decide=decide, observe_interval=observe_interval)
+                        sample_started = monotonic()
                         current = await loop._observe()
-                        keep_arrival = _check_observation(current, checkpoint, intent, receipt, limits, mode=mode)
+                        last_reason = _pause_reason(records[-1]) if records else None
+                        if last_reason not in {_RENEW_INTENT, _RENEW_RECEIPT}:
+                            keep_arrival = _check_observation(current, checkpoint, intent, receipt, limits, mode=mode)
+                        if last_reason in {_RENEW_INTENT, _RENEW_RECEIPT} or renew_lease_seconds is not None:
+                            current = await _renew_lease(
+                                client, loop, records, checkpoint, current, limits, renew_lease_seconds, sample_started,
+                            )
                         previous, ready = current, True
                         result = await loop.run(goals, resume_control=False)
                     except TRANSPORT_ERRORS:
@@ -218,10 +340,14 @@ async def supervise_mine_descent(
     run_id: str,
     mode: Literal["live", "synthetic"] = "live",
     observe_interval: float = 0.5,
+    renew_lease_seconds: int | None = None,
 ) -> Data:
-    """Run a single foreground job with the caller's existing mine authorization."""
+    """Continue one job, optionally authorizing one renewal after a short-lease pause."""
     if mode not in {"live", "synthetic"}:
         raise ValueError("invalid mine supervisor mode")
+    if renew_lease_seconds is not None and (mode != "live" or type(renew_lease_seconds) is not int
+                                            or not 26 <= renew_lease_seconds <= 120):
+        raise ValueError("mine lease renewal requires live mode and 26 to 120 seconds")
     server = server.model_copy(deep=True)
     owner = (server.env or {}).get(_CONTROL_OWNER, "")
     if mode == "live" and not re.fullmatch(r"[0-9a-f]{32}", owner):
@@ -287,7 +413,9 @@ async def supervise_mine_descent(
                         metadata.execute("UPDATE supervision SET active = 1 WHERE id = 1")
                     result, closed, ready = await _attempt(
                         server, journal, run_id, mode, limits, goals, records, checkpoint, observe_interval,
+                        renew_lease_seconds,
                     )
+                    renew_lease_seconds = None  # The caller authorizes at most one submission per invocation.
                     if not closed:
                         return result
                     reconnecting = retry
