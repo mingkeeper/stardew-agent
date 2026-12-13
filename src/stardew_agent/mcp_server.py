@@ -239,14 +239,22 @@ MINING_TOOLS = (
     _action_tool("mine_scythe", "用当前矿层观察到的镰刀挥击一处已识别杂草。原版扫掠可影响邻格，回执列出实测范围与变化"),
 )
 
+_LADDER_DEFENSE_FIELDS = {
+    "target": TOOLS[0].inputSchema["properties"]["targets"]["items"],
+    "visit_id": ACTION_ID_FIELDS["operation_id"],
+    "target_id": ACTION_ID_FIELDS["operation_id"],
+    "destination_level": {"type": "integer", "minimum": 2, "maximum": 120},
+}
+
 MINE_SURVIVAL_TOOL = types.Tool(
     name=MINE_SURVIVAL_COMMAND,
-    description="显式启用、续租或停用单人矿井的实时保护。启用后 AgentControl 会就近防御、避让或在低血时尝试撤离。应对后重新观察。",
+    description="启用、续租或停用单人矿井实时保护，也可请求保护模式处理指定下层梯子的挡路威胁。处理后重新观察。",
     inputSchema={
         "type": "object",
         "properties": {
             **ACTION_ID_FIELDS,
-            "mode": {"enum": ["enable", "renew", "disable"]},
+            "mode": {"enum": ["enable", "renew", "disable", "defend_ladder"]},
+            **_LADDER_DEFENSE_FIELDS,
             "lease_seconds": {"type": "integer", "minimum": 1, "maximum": 120},
             "min_health": {"type": "integer", "minimum": 1, "maximum": 999},
             "food_stamina_threshold": {"type": "integer", "minimum": 1, "maximum": 24},
@@ -260,6 +268,8 @@ MINE_SURVIVAL_TOOL = types.Tool(
         },
         "required": [*ACTION_ID_FIELDS, "mode"],
         "additionalProperties": False,
+        "if": {"properties": {"mode": {"const": "defend_ladder"}}},
+        "else": {"not": {"anyOf": [{"required": [key]} for key in _LADDER_DEFENSE_FIELDS]}},
         "oneOf": [
             {"properties": {"mode": {"const": "enable"}}, "required": ["lease_seconds", "min_health"],
              "dependentSchemas": {"food_stamina_threshold": {
@@ -271,6 +281,9 @@ MINE_SURVIVAL_TOOL = types.Tool(
             {"properties": {"mode": {"const": "disable"}},
              "not": {"anyOf": [{"required": ["lease_seconds"]}, {"required": ["min_health"]},
                                {"required": ["food_allowlist"]}, {"required": ["food_stamina_threshold"]}]}},
+            {"properties": {"mode": {"const": "defend_ladder"}}, "required": list(_LADDER_DEFENSE_FIELDS),
+             "not": {"anyOf": [{"required": [key]} for key in
+                               ("lease_seconds", "min_health", "food_allowlist", "food_stamina_threshold")]}},
         ],
     },
     annotations=types.ToolAnnotations(readOnlyHint=False, idempotentHint=True),
@@ -456,6 +469,11 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
             action_args = {"mode": arguments["mode"], **{
                 key: int(arguments[key]) for key in ("lease_seconds", "min_health") if key in arguments
             }}
+            if arguments["mode"] == "defend_ladder":
+                target = arguments["target"]
+                action_args.update(visit_id=arguments["visit_id"], target_id=arguments["target_id"],
+                                   destination_level=int(arguments["destination_level"]),
+                                   target=TileRef(target["map_id"], int(target["x"]), int(target["y"])).to_dict())
             if "food_stamina_threshold" in arguments:
                 threshold = arguments["food_stamina_threshold"]
                 if (arguments["mode"] != "enable" or type(threshold) is not int or not 1 <= threshold <= 24
