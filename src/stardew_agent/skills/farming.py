@@ -10,7 +10,7 @@ from .fishing import FISHING_FIELDS
 from .inventory import ECONOMY_FIELDS, ECONOMY_OPTIONAL_FIELDS
 from .homestead import HOMESTEAD_FIELDS, HOMESTEAD_OPTIONAL_FIELDS
 from .storage import PICKUP_OPTIONAL_FIELDS, STORAGE_FIELDS
-from .mining import MINING_FIELDS
+from .mining import MINING_FIELDS, MINING_OPTIONAL_FIELDS
 from .special import SPECIAL_FIELDS
 from .quests import QUEST_FIELDS
 from .social import SOCIAL_FIELDS
@@ -26,7 +26,7 @@ def action_request(command: str, arguments: dict[str, Any]) -> ActionRequest:
             key: schema for key, schema in fields.items()
             if isinstance(value := arguments.get(key), float) and value.is_integer()
         }
-    optional = (ECONOMY_OPTIONAL_FIELDS | PICKUP_OPTIONAL_FIELDS | HOMESTEAD_OPTIONAL_FIELDS).get(command, {})
+    optional = (ECONOMY_OPTIONAL_FIELDS | PICKUP_OPTIONAL_FIELDS | HOMESTEAD_OPTIONAL_FIELDS | MINING_OPTIONAL_FIELDS).get(command, {})
     return ActionRequest(
         command,
         arguments["session_id"],

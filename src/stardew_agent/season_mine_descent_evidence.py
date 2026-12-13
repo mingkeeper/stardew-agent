@@ -4,8 +4,10 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 
 from .host_economy import _context, _mapping, _newer, _number, _rows
+from .route_cost import Point, neighbors
 from .season_loop import Data, SeasonPaused, tile_at
 from .season_mine_materials import _guid, _reconcile, _site, _totals
+from .season_mine_route import _point
 
 _MARKER = "mine_descent"
 _NO_HIT = "mine_descent_cancelled_no_hit"
@@ -22,6 +24,73 @@ _NO_DESCENT = "mine_descent_cancelled_no_transition"
 _TRANSITION_UNVERIFIED = "mine_descent_transition_unverified"
 _TRANSITION_READY = "mine_descent_transition_resume_ready"
 _DEFENSE_STATES = {"blocked", "defending", "evading", "rechecking", "recovering", "retreating"}
+
+
+def threat_distance_squared(point: Point, monster: Point) -> int:
+    return (point[0] - monster[0]) ** 2 + (point[1] - monster[1]) ** 2
+
+
+def isolated_node_routes(frame: Data) -> dict[str, Data]:
+    """Bind bridge-proved isolation to the current monsters and exact mine path."""
+    mining = _mapping(frame.get("mining"))
+    proofs = _rows(mining.get("isolated_node_routes"))
+    protection = _mapping(frame.get("mine_survival"))
+    epoch = _number(frame.get("control_epoch"))
+    if (not proofs or protection.get("clearance_supported") is not True or protection.get("enabled") is not True
+            or protection.get("state") != "watching" or protection.get("reason") is not None
+            or protection.get("interrupted_operation_id", False) is not None
+            or epoch is None or epoch != _number(protection.get("recovered_epoch"))):
+        return {}
+    _, visit = _site(frame)
+    location = frame["map_id"]
+    start = _point(_mapping(frame.get("player")), location)
+    monsters = _rows(mining.get("monsters"))
+    nodes = _rows(mining.get("nodes"))
+    if start is None or not monsters or not nodes:
+        return {}
+    actors = {}
+    for row in monsters:
+        identity, point, health = row.get("id"), _point(_mapping(row.get("target")), location), _number(row.get("health"))
+        if not isinstance(identity, str) or not identity or identity in actors or point is None or not health:
+            return {}
+        if abs(start[0] - point[0]) + abs(start[1] - point[1]) <= 3:
+            return {}
+        actors[identity] = point
+    walkable = {point for tile in _rows(frame.get("tiles")) or ()
+                if tile.get("same_frame") is True and tile.get("in_bounds") is True and tile.get("route_passable") is True
+                and (point := _point(tile, location)) is not None}
+    verified, seen = {}, set()
+    for proof in proofs:
+        identity = proof.get("target_id")
+        if not isinstance(identity, str) or not identity or identity in seen:
+            return {}
+        seen.add(identity)
+        target = _point(_mapping(proof.get("target")), location)
+        stand = _point(_mapping(proof.get("stand")), location)
+        path = _rows(proof.get("path"))
+        covers = proof.get("monster_ids")
+        matches = [node for node in nodes if node.get("id") == identity]
+        if (proof.get("visit_id") != visit or _number(proof.get("control_epoch")) != epoch
+                or _point(_mapping(proof.get("start")), location) != start
+                or target is None or stand not in neighbors(target) or path is None
+                or not isinstance(covers, list) or not covers or len(matches) != 1
+                or matches[0].get("target") != proof.get("target")):
+            continue
+        route = [start, *(_point(tile, location) for tile in path)]
+        if (route[-1] != stand or len(set(route)) != len(route) or target in route
+                or any(step not in walkable or step not in neighbors(previous) for previous, step in zip(route, route[1:]))):
+            continue
+        nearby = {name: point for name, point in actors.items()
+                  if any(threat_distance_squared(tile, point) <= 36 for tile in (*route, target))}
+        if covers != sorted(nearby):
+            continue
+        for point in nearby.values():
+            distances = [threat_distance_squared(tile, point) for tile in route]
+            if distances != sorted(distances) or threat_distance_squared(target, point) < distances[0]:
+                break
+        else:
+            verified[identity] = dict(proof)
+    return verified
 
 
 def _source(frame: Data, field: str, args: Data) -> Data:

@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, replace
 from math import isfinite
 
 from .host_economy import _context, _inventory, _mapping, _newer, _number, _purchase_space, _rows
-from .route_cost import Clearance, Point, compare_route, neighbors
+from .route_cost import STEP_SECONDS, Clearance, Point, Route, compare_route, neighbors
 from .season_fishing import _clock_minutes
 from .season_loop import (
     COMPLETED_ACTION_STATUSES, TRANSPORT_ERRORS, CallTool, Data, Decide, PlannedAction, SeasonLoop, SeasonPaused,
@@ -19,7 +19,7 @@ from .season_mine_descent_evidence import (
     _SCYTHE_UNVERIFIED, _STALE_REJECTED, _TRANSITION_READY, _TRANSITION_UNVERIFIED,
     mine_defense_phase, mine_defense_recovered, mine_interrupt_observations, mine_ladder_recovery,
     mine_interrupted_node, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
-    scythe_not_invoked, scythe_proved, _bag_gains,
+    isolated_node_routes, scythe_not_invoked, scythe_proved, threat_distance_squared, _bag_gains,
 )
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
 from .season_mine_route import _point
@@ -58,7 +58,7 @@ def _distance(left: Point, right: Point) -> int:
 def _near_threat(point: Point, threat: Point) -> bool:
     # The bridge sees moving collision boxes. Keep a six-tile margin around
     # observed centers after an interruption, including diagonal approaches.
-    return (point[0] - threat[0]) ** 2 + (point[1] - threat[1]) ** 2 <= 36
+    return threat_distance_squared(point, threat) <= 36
 
 
 def _interruption_threat_positions(state: Data, receipt: Data, recovered: Data, target: Data, *,
@@ -109,7 +109,7 @@ def _native_route_avoids_threats(start: Point, target: Point, tiles: dict[Point,
     return False
 
 
-def _safety(state: Data, limits: MineDescentLimits) -> tuple[Point, set[Point], float, int]:
+def _safety(state: Data, limits: MineDescentLimits) -> tuple[Point, set[Point], float, int, bool]:
     player = _mapping(state.get("player"))
     start = _point(player, state["map_id"])
     event = _mapping(_mapping(state.get("social")).get("event_state"))
@@ -139,12 +139,12 @@ def _safety(state: Data, limits: MineDescentLimits) -> tuple[Point, set[Point], 
             points.add(point)
     if any(_distance(start, point) <= 3 for point in points):
         raise SeasonPaused("mine_descent_nearby_monster")
-    if survival.get("clearance_supported") is True and any(_near_threat(start, point) for point in points):
-        raise SeasonPaused(_THREAT_ROUTE)
+    isolation_required = survival.get("clearance_supported") is True and any(_near_threat(start, point) for point in points)
     clock = _clock_minutes(state.get("game_time"))
     if clock is None:
         raise SeasonPaused("mine_descent_clock_unverified")
-    return start, points, energy - limits.stamina_reserve, (_clock_minutes(limits.finish_by) - clock) // _ACTION_MINUTES
+    actions_until_deadline = (_clock_minutes(limits.finish_by) - clock) // _ACTION_MINUTES
+    return start, points, energy - limits.stamina_reserve, actions_until_deadline, isolation_required
 
 
 def _pickaxe(state: Data) -> tuple[int, int] | None:
@@ -166,7 +166,10 @@ def _choose(
     *, actions_left: int, hits_left: int, tried: set[tuple[str, str]], interruption_threats: set[Point],
 ) -> PlannedAction | None:
     floor, visit = _site(state)
-    start, monsters, energy, actions_until_deadline = _safety(state, limits)
+    start, monsters, energy, actions_until_deadline, isolation_required = _safety(state, limits)
+    isolated_routes = isolated_node_routes(state) if isolation_required else {}
+    if isolation_required and not isolated_routes:
+        raise SeasonPaused(_THREAT_ROUTE)
     threat_persists = bool(interruption_threats)
     budget = min(actions_left, actions_until_deadline)
     inventory = _inventory(state.get("inventory"))
@@ -220,6 +223,14 @@ def _choose(
         if threat_persists and (action.tool not in {"mine_node", "mine_transition"}
                                 or not _native_route_avoids_threats(start, target, tiles, monsters | interruption_threats)):
             return None
+        if isolation_required:
+            if action.tool != "mine_node":
+                return None
+            proof = isolated_routes.get(action.arguments["target_id"])
+            if proof is None or proof["target"] != action.arguments["target"]:
+                return None
+            steps = len(proof["path"])
+            return Route(steps, (), STEP_SECONDS * steps)
         stands = set(neighbors(target))
         if action.tool == "mine_reward":
             stands = {_point(action.metadata["reward_approach"], location)}
@@ -265,6 +276,10 @@ def _choose(
             action = replace(action, arguments={**action.arguments, "max_hits": hits})
         return blockers[route.clears[0]][0] if route.clears else action
 
+    def node_action(row):
+        proof = isolated_routes.get(row["id"])
+        return _target_action("mine_node", row, visit, **({"isolated_route": proof} if proof is not None else {}))
+
     rewards = [replace(_target_action("mine_reward", row, visit), metadata={"reward_approach": row["approach"]})
                for row in _rows(mining.get("rewards")) or () if row.get("state") == "available"
                and row.get("kind") in {"chest", "coal_bag"} and isinstance(row.get("id"), str) and row["id"]
@@ -285,12 +300,12 @@ def _choose(
         worthwhile_drops.append(_target_action("mine_pickup", row, visit))
     if action := select(worthwhile_drops):
         return action
-    valuable = [_target_action("mine_node", row, visit) for row in nodes if row.get("item_id") in _VALUABLE_NODES
+    valuable = [node_action(row) for row in nodes if row.get("item_id") in _VALUABLE_NODES
                 and row.get("id") and (visit, row["id"]) not in tried]
     if action := select(valuable):
         return action
     if floor == limits.finish_floor:
-        if threat_persists and (valuable or rewards or worthwhile_drops):
+        if isolation_required or (threat_persists and (valuable or rewards or worthwhile_drops)):
             raise SeasonPaused(_THREAT_ROUTE)
         return None
 
@@ -299,15 +314,15 @@ def _choose(
     if ladders:
         if action := select(ladders):
             return action
-        if not threat_persists:
+        if not threat_persists and not isolation_required:
             if weeds - blockers.keys() and any(route_for(ladder, diagnostic_weeds=True) is not None for ladder in ladders):
                 raise SeasonPaused("mine_descent_weed_clearance_unavailable")
             raise SeasonPaused("mine_descent_ladder_route_unverified")
-    ordinary = [_target_action("mine_node", row, visit) for row in nodes if row.get("item_id") in _SEARCH_STONES
+    ordinary = [node_action(row) for row in nodes if row.get("item_id") in _SEARCH_STONES
                 and row.get("id") and (visit, row["id"]) not in tried]
     if action := select(ordinary):
         return action
-    raise SeasonPaused(_THREAT_ROUTE if threat_persists else "mine_descent_no_verified_route")
+    raise SeasonPaused(_THREAT_ROUTE if threat_persists or isolation_required else "mine_descent_no_verified_route")
 
 
 def _prove_reward(before: Data, after: Data, args: Data, proof: Data) -> bool:
@@ -494,6 +509,14 @@ def make_mine_descent_policy(
             if latest is not None:
                 live = payload.get("backend") == "live"
                 capabilities = _mapping(_mapping(payload.get("capabilities")).get("commands"))
+                if planned is not None:
+                    before, records, action = planned
+                    if "isolated_route" in action.arguments and _newer(before, latest):
+                        # Recheck before SeasonLoop persists the write intent.
+                        planned = None
+                        if propose(latest, records) != action:
+                            raise SeasonPaused(_THREAT_ROUTE)
+                        planned = (before, records, action)
         return response
 
     return decide, call
@@ -563,7 +586,7 @@ class MineDescentLoop(SeasonLoop):
                        and _number(initial.get("recovered_epoch")) == epoch
                        and initial.get("interrupted_operation_id", False) is None and initial.get("reason") is None)
         origin = _point(before["player"], before["map_id"])
-        clear_sample = False
+        clear_sample = None
         previous = before
         for _ in range(_CLEARANCE_POLLS):
             await asyncio.sleep(self.observe_interval)
@@ -584,19 +607,24 @@ class MineDescentLoop(SeasonLoop):
                 raise SeasonPaused(_CLEARANCE_RETREAT)
             previous = current
             if generation == epoch and not active_at_start and state == "watching":
-                # A same-epoch move or a stationary monster says nothing about
-                # clearance. Require two full monster-free reads after recovery.
+                # Require two full reads showing either an empty floor or an
+                # independently proved isolation route after recovery.
                 clear = (post_combat and watch.get("clearance_supported") is True
                          and _number(watch.get("recovered_epoch")) == epoch
                          and watch.get("interrupted_operation_id", False) is None and watch.get("reason") is None
                          and _mapping(watch.get("food")).get("pending") is None
                          and health == old_health and origin is not None
                          and _point(current["player"], current["map_id"]) == origin
-                         and _rows(_mapping(current.get("mining")).get("monsters")) in ([], ())
                          and _bag_gains(before, current) is not None)
-                if clear and clear_sample:
+                sample = None
+                if clear:
+                    if _rows(_mapping(current.get("mining")).get("monsters")) in ([], ()):
+                        sample = {}
+                    else:
+                        sample = isolated_node_routes(current) or None
+                if sample is not None and sample == clear_sample:
                     return current
-                clear_sample = clear
+                clear_sample = sample
                 continue
             if watch.get("interrupted_operation_id", False) is not None:
                 raise SeasonPaused(_CLEARANCE_UNVERIFIED)

@@ -5,12 +5,16 @@ from dataclasses import replace
 
 import pytest
 
+from stardew_agent.mcp_server import MINING_TOOLS
 from stardew_agent.route_cost import Clearance, compare_route, neighbors
 from stardew_agent.season_mine_descent import (
     MineDescentLimits, MineDescentLoop, _interruption_threat_positions, _native_route_avoids_threats, make_mine_descent_policy,
 )
 from stardew_agent.season_loop import SeasonPaused
-from stardew_agent.season_mine_descent_evidence import _bag_gains, mine_hit_cancelled, mine_interrupted_break, mine_interrupted_node
+from stardew_agent.season_mine_descent_evidence import (
+    _bag_gains, isolated_node_routes, mine_hit_cancelled, mine_interrupted_break, mine_interrupted_node,
+)
+from stardew_agent.skills.farming import action_request
 
 from test_mcp_server import anyio_backend
 from test_season_loop import GOALS, World
@@ -1351,6 +1355,133 @@ async def test_mine_recovers_only_after_repeated_empty_monster_reads_in_recovere
             assert result["reason"] == "mine_descent_local_clearance_unverified"
         else:
             assert result["reason"] == "mine_descent_threat_route_unverified"
+
+
+def isolated_world():
+    world = DescentWorld()
+    world.reenter(81)
+    frame = world.state
+    frame["control_epoch"] = 6
+    frame["player"].update(tile(81, 12, 11))
+    frame["mine_survival"].update(clearance_supported=True, recovered_epoch=6, interrupted_operation_id=None,
+                                  reason=None, min_health=35)
+    mining = frame["mining"]
+    mining["monsters"] = [{"id": "ground", "health": 205, "target": tile(81, 15, 10)}]
+    mining["nodes"] = [
+        {"id": "west", "item_id": "(O)58", "target": tile(81, 8, 13), "remaining_durability": 4},
+        {"id": "east", "item_id": "(O)764", "target": tile(81, 14, 11), "remaining_durability": 1},
+    ]
+    west_path = [(11, 11), (11, 12), (11, 13), (10, 13), (9, 13)]
+    east_path = [(13, 11)]
+    frame["tiles"] = [terrain(81, x, y, ".") for x, y in [(12, 11), *west_path, *east_path]]
+    frame["tiles"] += [terrain(81, x, y, "n") for x, y in ((8, 13), (14, 11))]
+    mining["isolated_node_routes"] = [
+        {"visit_id": "visit-81", "control_epoch": 6, "start": tile(81, 12, 11), "target_id": node["id"],
+         "target": node["target"], "stand": tile(81, *path[-1]), "path": [tile(81, *point) for point in path],
+         "monster_ids": ["ground"]}
+        for node, path in zip(mining["nodes"], (west_path, east_path))
+    ]
+    return world
+
+
+@pytest.mark.parametrize("fault", [None, "old_bridge", "wrong_visit", "wrong_epoch", "wrong_start", "wrong_stand", "wrong_node",
+                                  "missing_monster", "additional_monster", "duplicate", "flying_unproved", "blocked_path",
+                                  "unobserved_path", "jump", "wrong_floor", "no_recovery", "unproved_removal", "close"])
+def test_isolation_proofs_require_exact_actor_coverage_and_nonapproaching_native_route(fault):
+    frame = isolated_world().state
+    mining = frame["mining"]
+    west = mining["isolated_node_routes"][0]
+    if fault == "old_bridge":
+        del mining["isolated_node_routes"]
+    elif fault == "wrong_visit":
+        west["visit_id"] = "stale"
+    elif fault == "wrong_epoch":
+        west["control_epoch"] = 5
+    elif fault == "wrong_start":
+        west["start"] = tile(81, 11, 11)
+    elif fault == "wrong_stand":
+        west["stand"] = tile(81, 9, 12)
+    elif fault == "wrong_node":
+        west["target_id"] = "other"
+    elif fault == "missing_monster":
+        west["monster_ids"] = []
+    elif fault == "additional_monster":
+        # This monster is outside six tiles of the start but near the route.
+        mining["monsters"].append({"id": "late-threat", "health": 80, "target": tile(81, 5, 14)})
+    elif fault == "duplicate":
+        mining["isolated_node_routes"].append(west)
+    elif fault in {"flying_unproved", "unproved_removal"}:
+        # The bridge leaves out the affected target, irrespective of the display name or geometry.
+        mining["isolated_node_routes"].remove(west)
+    elif fault == "blocked_path":
+        frame["tiles"][1]["route_passable"] = False
+    elif fault == "unobserved_path":
+        frame["tiles"][1]["same_frame"] = False
+    elif fault == "jump":
+        west["path"].pop(0)
+    elif fault == "wrong_floor":
+        west["path"][0]["map_id"] = "UndergroundMine80"
+    elif fault == "no_recovery":
+        frame["mine_survival"]["recovered_epoch"] = 4
+    elif fault == "close":
+        mining["monsters"][0]["target"] = tile(81, 14, 10)
+    assert isolated_node_routes(frame) == ({"west": west} if fault is None else {})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("scenario", ["stable", "appears_in_wait", "lost_before_write", "replaced_before_write", "native_rejects"])
+async def test_descent_submits_only_independently_rechecked_isolated_node(tmp_path, scenario):
+    world = isolated_world()
+    state = world.state
+    mining = state["mining"]
+    routes = deepcopy(mining["isolated_node_routes"])
+    native = world.call
+    reads = 0
+    writes = []
+
+    async def call(tool, args):
+        nonlocal reads
+        if tool == "observe":
+            reads += 1
+            if scenario == "appears_in_wait":
+                mining["isolated_node_routes"] = routes if reads >= 3 else []
+            elif reads >= 2 and scenario == "lost_before_write":
+                mining["isolated_node_routes"] = []
+            elif reads >= 2 and scenario == "replaced_before_write":
+                mining["monsters"][0]["id"] = "replacement"
+            return await native(tool, args)
+        writes.append(args)
+        if scenario == "native_rejects":
+            return {**{key: args[key] for key in ("operation_id", "session_id", "control_epoch", "target")},
+                    "status": "failed", "reason": "mine_isolated_route_unverified"}
+        return await native(tool, args)
+
+    world.call = call
+    loop = host(world, tmp_path / "isolated.sqlite", replace(LIMITS, start_floor=81, finish_floor=82))
+    result = await loop.run(GOALS)
+    expected_write = scenario in {"stable", "appears_in_wait", "native_rejects"}
+    assert [args["isolated_route"] for args in writes] == ([routes[0]] if expected_write else [])
+    assert [row["evidence"]["arguments"]["target_id"] for row in loop.records() if row["status"] == "intent"] == (
+        ["west"] if expected_write else [])
+    if scenario == "native_rejects":
+        assert result["operation_id"] == writes[0]["operation_id"]
+    elif scenario == "appears_in_wait":
+        assert result["reason"] == "mine_descent_threat_route_unverified"
+    else:
+        assert result["reason"] == "mine_descent_local_clearance_timeout"
+    if scenario == "appears_in_wait":
+        assert any(row["evidence"].get("verified_by") == "mine_survival" for row in loop.records())
+
+
+def test_isolated_route_argument_is_optional_and_forwarded_unchanged():
+    frame = isolated_world().state
+    proof = isolated_node_routes(frame)["west"]
+    args = {"session_id": "session", "operation_id": "mine-1", "control_epoch": 6,
+            "target": proof["target"], "target_id": "west", "visit_id": "visit-81", "max_hits": 2}
+    schema = next(tool.inputSchema for tool in MINING_TOOLS if tool.name == "mine_node")
+    assert "isolated_route" in schema["properties"] and "isolated_route" not in schema["required"]
+    assert "isolated_route" not in action_request("mine_node", args).action_args
+    assert action_request("mine_node", {**args, "isolated_route": proof}).action_args["isolated_route"] == proof
 
 
 @pytest.mark.parametrize("fault", [None, "unknown_healing", "no_debit", "unapproved", "reserve", "wrong_slot", "wrong_farmer",
