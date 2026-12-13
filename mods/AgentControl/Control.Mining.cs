@@ -41,6 +41,7 @@ internal sealed partial class Control
         public MineWorld.Transition? ApproachedDownLadder { get; set; }
         public NativeLadderWarp? LadderWarp { get; set; }
         public IsolationRoute? IsolatedRoute { get; set; }
+        public EngagementNodeRoute? EngagementRoute { get; set; }
         public int? DestinationLevel { get; set; }
         public IClickableMenu? TransitionMenu { get; set; }
         public RewardClaim? Reward { get; set; }
@@ -70,13 +71,15 @@ internal sealed partial class Control
                     quality = entry.Pickup.Quality, quantity = entry.Pickup.Quantity }).ToArray();
             var verified = batches.GroupBy(item => (item.item_id, item.quality))
                 .Select(group => new { group.Key.item_id, group.Key.quality, quantity = group.Sum(item => item.quantity) }).ToArray();
+            bool? nodePresent = Node is null ? null : ReferenceEquals(MineWorld.Node(Location, EffectTile), Node);
             return new
             {
                 floor = MineWorld.Floor(current), visit_id = currentVisit,
                 position = Navigation.Reference(current.NameOrUniqueName, player.TilePoint),
                 health = player.health, stamina = player.Stamina, hits = Hits, dodges = Dodges,
                 target_id = TargetId,
-                node_present = Node is null ? (bool?)null : ReferenceEquals(MineWorld.Node(Location, EffectTile), Node),
+                node_present = nodePresent,
+                remaining_durability = nodePresent == true ? Math.Max(0, Node!.MinutesUntilReady) : nodePresent == false && NodeBroken ? 0 : (int?)null,
                 drop_present = Drop is null ? (bool?)null : current.debris.Contains(Drop),
                 monster = Monster is null ? null : new { id = TargetId, health = Math.Max(0, Monster.Health), present = current.characters.Contains(Monster) },
                 picked_up = verified, pickup_batches = batches, inventory_gains = gains,
@@ -306,8 +309,10 @@ internal sealed partial class Control
         bool combat = action.Monster is not null;
         if (combat && Environment.TickCount64 < action.NextPathAttempt)
             return false;
-        if (++job.RouteAttempts > 3 || FindRoute(location, player, tile, adjacent,
-                blockedByThreat: job.IsSurvival ? next => SurvivalTileOccupied(player, next) : null) is not { Count: > 0 } path)
+        if (++job.RouteAttempts > 3 || (action.EngagementRoute is { } engagement
+                ? new Stack<Point>(engagement.Plan.Path.Skip(Array.IndexOf(engagement.Plan.Path, player.TilePoint) + 1).Reverse())
+                : FindRoute(location, player, tile, adjacent, blockedByThreat: job.IsSurvival ? next => SurvivalTileOccupied(player, next) : null))
+            is not { Count: > 0 } path)
         {
             if (combat)
             {
@@ -375,6 +380,12 @@ internal sealed partial class Control
             Finish(job, job.Invoked ? "unknown" : "failed", "mine_isolated_route_unverified");
             return;
         }
+        if (args["engagement_route"] is { } engagement && (limit != 1 || args["isolated_route"] is not null
+                || !VerifyEngagementNodeRoute(job, action, location, player, engagement)))
+        {
+            Finish(job, job.Invoked ? "unknown" : "failed", "mine_engagement_route_unverified");
+            return;
+        }
         if (!pickaxe.isEfficient.Value && player.Stamina < Math.Max(0, 2 - player.MiningLevel * 0.1f))
         {
             Finish(job, "failed", "energy_low");
@@ -386,9 +397,12 @@ internal sealed partial class Control
         player.CurrentToolIndex = slot;
         player.toolPower.Value = 0;
         var beforeDrops = location.debris.Select(location.debris.GuidOf).ToHashSet();
+        int durabilityBefore = node.MinutesUntilReady;
         action.Hits++;
         action.NextAction = Environment.TickCount64 + 300;
-        // MineNode never queues a tool-use event. Mark the synchronous native call before entering it.
+        // MineNode never queues a tool-use event. Consume the offered route even if the native effect is unknown.
+        if (action.EngagementRoute is not null)
+            offeredEngagement = null;
         job.Invoked = true;
         pickaxe.DoFunction(location, tile.X * 64 + 32, tile.Y * 64 + 32, 1, player);
         action.NodeBroken = !location.Objects.ContainsKey(tile.ToVector2());
@@ -397,6 +411,15 @@ internal sealed partial class Control
             Guid dropId = location.debris.GuidOf(drop);
             if (!beforeDrops.Contains(dropId))
                 action.NodeDrops[drop] = dropId;
+        }
+        if (action.EngagementRoute is not null)
+        {
+            if (action.NodeBroken)
+                Finish(job, "succeeded", "node_broken");
+            else if (ReferenceEquals(MineWorld.Node(location, tile), node) && node.MinutesUntilReady < durabilityBefore)
+                Finish(job, "partial", "hit_limit");
+            else
+                Finish(job, "unknown", "mine_engagement_strike_unverified");
         }
     }
 

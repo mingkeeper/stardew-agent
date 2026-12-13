@@ -215,7 +215,8 @@ public sealed class ModEntry : Mod
                     this.control.FishingActivity,
                     this.control.Special,
                     this.control.MineSurvivalActivity,
-                    this.control.ObserveIsolatedNodeRoutes(Game1.currentLocation, Game1.player, this.sessionId)
+                    this.control.ObserveIsolatedNodeRoutes(Game1.currentLocation, Game1.player, this.sessionId),
+                    this.control.ObserveEngagementNodeRoutes(Game1.currentLocation, Game1.player, this.sessionId)
                 );
                 request.Completion.TrySetResult(payload);
             }
