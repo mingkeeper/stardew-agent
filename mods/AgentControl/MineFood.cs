@@ -11,7 +11,7 @@ namespace AgentControl;
 internal sealed class MineFood
 {
     private const int HistoryLimit = 128;
-    private const int ServingTimeoutMs = 10_000;
+    private static readonly TimeSpan ServingTimeout = TimeSpan.FromSeconds(10);
     private readonly List<Receipt> history = [];
     private Dictionary<string, int> allowances = new(StringComparer.Ordinal);
     private string? session;
@@ -30,12 +30,12 @@ internal sealed class MineFood
         int health_before, int? health_after, int? native_health_before, int? native_health_after,
         string trigger, float stamina_before, float? stamina_after, float? native_stamina_before, float? native_stamina_after);
 
-    private sealed class Serving(Farmer player, GameLocation location, Choice choice, long now, Receipt receipt)
+    private sealed class Serving(Farmer player, GameLocation location, Choice choice, Receipt receipt)
     {
         internal Farmer Player { get; } = player;
         internal GameLocation Location { get; } = location;
         internal Choice Choice { get; } = choice;
-        internal long StartedAt { get; } = now;
+        internal TimeSpan ActiveWait { get; set; }
         internal Receipt Evidence { get; set; } = receipt;
         internal (int HealthBefore, int HealthAfter, float StaminaBefore, float StaminaAfter)? NativeEffect { get; set; }
     }
@@ -78,7 +78,7 @@ internal sealed class MineFood
         consumption = history.ToArray(),
     };
 
-    internal bool Tick(GameLocation location, Farmer player, long now, int controlEpoch, int targetHealth, int minHealth,
+    internal bool Tick(GameLocation location, Farmer player, TimeSpan activeElapsed, int controlEpoch, int targetHealth, int minHealth,
         bool canStart, int? staminaThreshold)
     {
         if (pending is { } serving)
@@ -90,13 +90,16 @@ internal sealed class MineFood
                 Finish(serving, player, "unknown", "food_context_changed");
                 return false;
             }
-            if (now - serving.StartedAt >= ServingTimeoutMs)
+            // Vanilla may finish this serving before the bridge gets this frame.
+            // Charge only the active time spent waiting for an unfinished animation.
+            if (player.isEating)
             {
+                serving.ActiveWait += activeElapsed;
+                if (serving.ActiveWait < ServingTimeout)
+                    return true;
                 Finish(serving, player, "unknown", "food_effect_unverified");
                 return false;
             }
-            if (player.isEating)
-                return true;
             bool verified = serving.Evidence.debit_verified && serving.NativeEffect is { } effect
                 && (serving.Evidence.trigger != "stamina" || effect.StaminaAfter > effect.StaminaBefore);
             Finish(serving, player, verified ? "succeeded" : "unknown",
@@ -119,7 +122,7 @@ internal sealed class MineFood
             return Block(refusal);
         if (Select(player, Math.Max(0, Math.Min(targetHealth, player.maxHealth) - player.health)) is not { } choice)
             return Block("food_unavailable");
-        return Start(player, location, choice, now, controlEpoch, minHealth, staminaThreshold);
+        return Start(player, location, choice, controlEpoch, minHealth, staminaThreshold);
     }
 
     private static string? Trigger(Farmer player, int? staminaThreshold)
@@ -172,7 +175,7 @@ internal sealed class MineFood
             .ThenBy(choice => choice.Food.Quality).ThenBy(choice => choice.Slot).FirstOrDefault();
     }
 
-    private bool Start(Farmer player, GameLocation location, Choice choice, long now, int epoch, int minHealth, int? staminaThreshold)
+    private bool Start(Farmer player, GameLocation location, Choice choice, int epoch, int minHealth, int? staminaThreshold)
     {
         if (nativeServing is not null)
             return Block("food_no_safe_window");
@@ -212,7 +215,7 @@ internal sealed class MineFood
             choice.Slot, food.QualifiedItemId, food.Quality, "pending", null, false, null,
             Count(player, food.QualifiedItemId, food.Quality), null, food.Stack, null, player.health, null, null, null,
             trigger, player.Stamina, null, null, null);
-        var serving = new Serving(player, location, choice, now, receipt);
+        var serving = new Serving(player, location, choice, receipt);
         pending = nativeServing = serving;
         reason = null;
         bool threw = false;

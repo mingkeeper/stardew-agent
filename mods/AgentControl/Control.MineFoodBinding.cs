@@ -10,9 +10,9 @@ internal sealed partial class Control
     partial void ConfigureMineSurvivalFood(JToken? allowlist, string session, long farmer, ref bool accepted)
         => accepted = survivalFood.TryConfigure(allowlist, session, farmer);
 
-    partial void TickMineSurvivalFood(GameLocation location, Farmer player, long now, int epoch, int targetHealth,
+    partial void TickMineSurvivalFood(GameLocation location, Farmer player, TimeSpan activeElapsed, int epoch, int targetHealth,
         bool canStart, ref bool handling)
-        => handling = survivalFood.Tick(location, player, now, epoch, targetHealth, mineSurvival.MinHealth, canStart,
+        => handling = survivalFood.Tick(location, player, activeElapsed, epoch, targetHealth, mineSurvival.MinHealth, canStart,
             mineSurvival.FoodStaminaThreshold);
 
     partial void CancelMineSurvivalFood(Farmer? player, string reason) => survivalFood.Cancel(player, reason);

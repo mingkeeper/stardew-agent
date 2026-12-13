@@ -29,7 +29,7 @@ internal sealed partial class Control
     private bool survivalLadderStep;
 
     partial void ConfigureMineSurvivalFood(JToken? allowlist, string session, long farmer, ref bool accepted);
-    partial void TickMineSurvivalFood(GameLocation location, Farmer player, long now, int epoch, int targetHealth,
+    partial void TickMineSurvivalFood(GameLocation location, Farmer player, TimeSpan activeElapsed, int epoch, int targetHealth,
         bool canStart, ref bool handling);
     partial void CancelMineSurvivalFood(Farmer? player, string reason);
     partial void SnapshotMineSurvivalFood(ref object? evidence);
@@ -256,7 +256,8 @@ internal sealed partial class Control
         // SMAPI can still call the bridge when vanilla has paused its world update.
         bool frozen = Game1.paused || Game1.game1?.IsActiveNoOverlay == false
             && Game1.options?.pauseWhenOutOfFocus == true;
-        long combatNow = mineSurvival.AdvanceCombatTime(Game1.currentGameTime?.ElapsedGameTime ?? TimeSpan.Zero, frozen);
+        var elapsed = Game1.currentGameTime?.ElapsedGameTime ?? TimeSpan.Zero;
+        long combatNow = mineSurvival.AdvanceCombatTime(elapsed, frozen);
         if (frozen)
             return true;
 
@@ -449,7 +450,7 @@ internal sealed partial class Control
         bool foodHandling = false;
         bool canStartFood = wantsFood && !exposed
             && response != MineSurvival.Response.Retreat && playerFree && active is null;
-        TickMineSurvivalFood(location, player, now, canStartFood && !mineSurvival.Intervening ? Epoch + 1 : Epoch,
+        TickMineSurvivalFood(location, player, elapsed, canStartFood && !mineSurvival.Intervening ? Epoch + 1 : Epoch,
             mineSurvival.FoodTarget, canStartFood, ref foodHandling);
         if (foodHandling)
         {

@@ -116,8 +116,8 @@ delivery.completed.Value = true;
 Check(Slot(25) == 0, "A completed delivery no longer reserves supplies");
 
 object? Call(string name, params object?[] parameters) => type.GetMethod(name, members)!.Invoke(food, parameters);
-bool Tick(long now, int epoch = 7, bool canStart = true)
-    => (bool)Call("Tick", shaft, farmer, now, epoch, 50, 30, canStart, null)!;
+bool Tick(long elapsedMs, int epoch = 7, bool canStart = true)
+    => (bool)Call("Tick", shaft, farmer, TimeSpan.FromMilliseconds(elapsedMs), epoch, 50, 30, canStart, null)!;
 JsonElement Snapshot() => JsonSerializer.SerializeToElement(Call("Snapshot", (object?)null));
 JsonElement Last() => Snapshot().GetProperty("consumption").EnumerateArray().Last();
 
@@ -212,12 +212,12 @@ void ConfigurePolicy(int? threshold)
 }
 ConfigurePolicy(null);
 void Stamina(float value) => ((NetFloat)typeof(Farmer).GetField("netStamina", members)!.GetValue(farmer)!).Value = value;
-bool DecideAndTick(long now, bool safe = true)
+bool DecideAndTick(long elapsedMs, bool safe = true)
 {
     bool wants = (bool)policyType.GetMethod("ObserveFoodNeed", members)!
         .Invoke(policy, new object[] { farmer.health, farmer.maxHealth, farmer.Stamina })!;
     int target = (int)policyType.GetProperty("FoodTarget", members)!.GetValue(policy)!;
-    return (bool)Call("Tick", shaft, farmer, now, 7, target, 30, safe && wants, staminaThreshold)!;
+    return (bool)Call("Tick", shaft, farmer, TimeSpan.FromMilliseconds(elapsedMs), 7, target, 30, safe && wants, staminaThreshold)!;
 }
 
 int originalAttempts = Fixture.Attempts;
@@ -262,11 +262,10 @@ unlisted.OnUnhold = null;
 
 for (int portion = 1; portion <= 10; portion++)
 {
-    long now = 100 + portion * 10;
     bool staminaTriggered = portion % 2 != 0;
     farmer.health = portion == 1 ? 100 : 49;
     Stamina(staminaTriggered ? 24 : 25);
-    Check(DecideAndTick(now) && DecideAndTick(now + 1) && Fixture.Attempts == originalAttempts + portion,
+    Check(DecideAndTick(16) && DecideAndTick(16) && Fixture.Attempts == originalAttempts + portion,
         "A low safe frame starts only one native serving before completion");
     var frame = Snapshot().GetProperty("pending");
     Check(frame.GetProperty("slot_before").GetInt32() == 11 - portion
@@ -283,14 +282,14 @@ for (int portion = 1; portion <= 10; portion++)
     farmer.health = portion == 2 ? 49 : 50; // Damage may land after native healing but before the next observation.
     farmer.isEating = false;
     farmer.CanMove = true;
-    Check(DecideAndTick(now + 2), "The verified serving owns the settlement frame");
+    Check(DecideAndTick(16), "The verified serving owns the settlement frame");
     var settled = Last();
     Check(settled.GetProperty("stamina_after").GetSingle() == 50
         && settled.GetProperty("native_stamina_after").GetSingle() == 50
         && settled.GetProperty("native_stamina_before").GetSingle() == (staminaTriggered ? 24 : 25),
         "Retain observed stamina and native before/after stamina alongside the debit");
     if (farmer.health == 50)
-        Check(!DecideAndTick(now + 3), "At half, stop instead of pursuing more recovery or stamina");
+        Check(!DecideAndTick(16), "At half, stop instead of pursuing more recovery or stamina");
 }
 farmer.health = 49;
 Check(!DecideAndTick(201) && Fixture.Attempts == originalAttempts + 10
@@ -324,9 +323,70 @@ Check(unknownStamina.GetProperty("status").GetString() == "unknown"
     && unknownStamina.GetProperty("debit_verified").GetBoolean(),
     "An unverified stamina effect retains the observed debit");
 
+// Floor 84 replay, reduced to the native serving: 6.5 stamina and one cheese
+// debited before a frozen interval longer than the original wall-clock timeout.
+var cheeseOnly = JArray.Parse("[{\"item_id\":\"(O)424\",\"reserve\":0}]");
+Check(Configure(cheeseOnly, "after-focus"), "A distinct fixture session may start a serving");
+replacement.Stack = 10;
+farmer.health = 100;
+Stamina(6.5f);
+int pauseAttempts = Fixture.Attempts;
+Check(DecideAndTick(16) && replacement.Stack == 9, "Start one stamina serving before the pause");
+string servingId = Snapshot().GetProperty("pending").GetProperty("id").GetString()!;
+// No food tick runs during the frozen world. On the first active frame the
+// animation is still running, before doneEating can publish its native effect.
+Check(DecideAndTick(16) && Snapshot().GetProperty("pending").GetProperty("id").GetString() == servingId,
+    "A frozen interval must not expire a pending native serving on the first active frame");
+object?[] resumed = { farmer, null };
+type.GetMethod("BeforeDoneEating", statics)!.Invoke(null, resumed);
+Check(resumed[1] is not null, "Native completion still binds to the original serving after the pause");
+Stamina(131.5f);
+type.GetMethod("AfterDoneEating", statics)!.Invoke(null, resumed);
+farmer.isEating = false;
+farmer.CanMove = true;
+Check(DecideAndTick(16) && !DecideAndTick(16) && Fixture.Attempts == pauseAttempts + 1
+    && replacement.Stack == 9 && Last().GetProperty("id").GetString() == servingId
+    && Last().GetProperty("status").GetString() == "succeeded"
+    && Last().GetProperty("native_stamina_before").GetSingle() == 6.5f
+    && Last().GetProperty("native_stamina_after").GetSingle() == 131.5f,
+    "Only the original native effect may settle the pre-pause debit");
+
+Check(Configure(cheeseOnly, "completion-at-deadline"), "Authorize a separate completion-order fixture");
+Stamina(6.5f);
+Check(DecideAndTick(16) && replacement.Stack == 8, "Start the deadline serving");
+Check(DecideAndTick(9999), "Keep waiting below the active deadline");
+object?[] onDeadline = { farmer, null };
+type.GetMethod("BeforeDoneEating", statics)!.Invoke(null, onDeadline);
+Check(onDeadline[1] is not null, "The completion at the deadline must bind to the pending serving");
+Stamina(131.5f);
+type.GetMethod("AfterDoneEating", statics)!.Invoke(null, onDeadline);
+farmer.isEating = false;
+farmer.CanMove = true;
+Check(DecideAndTick(1) && Last().GetProperty("status").GetString() == "succeeded",
+    "Settle a same-serving native completion received before the deadline tick");
+
+Check(Configure(cheeseOnly, "active-timeout"), "Authorize a fresh serving for the timeout case");
+Stamina(6.5f);
+Check(DecideAndTick(16) && replacement.Stack == 7, "Start the next fixture serving");
+servingId = Snapshot().GetProperty("pending").GetProperty("id").GetString()!;
+for (int frame = 0; frame < 624; frame++)
+    Check(DecideAndTick(16), "A still-running native animation owns its frame below the active timeout");
+Check(DecideAndTick(15) && !DecideAndTick(1)
+    && Last().GetProperty("reason").GetString() == "food_effect_unverified"
+    && Last().GetProperty("debit_verified").GetBoolean(), "Ten seconds of active time must still expire one serving");
+Stamina(131.5f);
+farmer.isEating = false;
+farmer.CanMove = true;
+Check(!DecideAndTick(16) && Last().GetProperty("id").GetString() == servingId
+    && Last().GetProperty("status").GetString() == "unknown"
+    && Last().GetProperty("native_stamina_after").ValueKind == JsonValueKind.Null
+    && replacement.Stack == 7 && Fixture.Attempts == pauseAttempts + 3,
+    "A later stamina increase must not relabel the expired native serving or trigger a repeat debit");
+
 Console.WriteLine("Mine food permission, reserve, selection, native debit, damage, expiry, takeover, ambiguity and refusal passed");
 Console.WriteLine("Strict half-health food threshold, per-serving reassessment and ten-cheese limit passed");
 Console.WriteLine("Stamina threshold, shared debits, native stamina evidence and unknown-effect fence passed");
+Console.WriteLine("Floor 84 focus-loss replay preserves pending debit and native completion, with active deadline intact");
 
 static void Check(bool valid, string reason)
 {
