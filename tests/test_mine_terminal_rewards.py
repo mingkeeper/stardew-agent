@@ -121,6 +121,17 @@ async def test_arrival_at_terminal_floor_does_not_end_before_native_reward(tmp_p
 
 
 @pytest.mark.anyio
+async def test_first_stardrop_claim_allows_subsequent_descent_in_same_journal(tmp_path):
+    world = RewardFloor(100)
+    world.ladder()
+    settings = replace(LIMITS, start_floor=100, finish_floor=101)
+    journal = tmp_path / "descent-after-reward.sqlite"
+    assert (await host(world, journal, settings).run(GOALS))["status"] == "completed"
+    assert (await host(world, journal, settings).run(GOALS))["status"] == "completed"
+    assert [(floor, tool) for floor, tool, _ in world.writes] == [(100, "mine_reward"), (100, "mine_transition")]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("floor", [100, 120])
 @pytest.mark.parametrize("fault", ["missing", "old_bridge", "unreachable", "no_native_receipt", "wrong_receipt_visit",
                                    "no_observed_effect", "exit_before_settlement", "unknown_menu"])
