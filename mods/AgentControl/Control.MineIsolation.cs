@@ -12,7 +12,10 @@ namespace AgentControl;
 
 internal sealed partial class Control
 {
-    private sealed record IsolationRoute(Point Start, Point[] Path, string[] Monsters);
+    private sealed record IsolationRoute(Point Start, Point[] Path, string[] Monsters)
+    {
+        internal (Monster Actor, Vector2 Position)? Shell { get; init; }
+    }
     private readonly Dictionary<Monster, (Vector2 Position, long Since, long Last)> isolationSamples
         = new(ReferenceEqualityComparer.Instance);
     private int isolationEpoch = -1;
@@ -37,6 +40,27 @@ internal sealed partial class Control
 
     private static bool IsolationEligible(Monster monster) => QuietSlime(monster) || GroundBrute(monster);
 
+    private static bool QuietShelledCrab(Monster monster)
+        // Vanilla RockCrab returns before movement AI only in the intact waiter branch.
+        => MineShellPickaxe.IsShelledLavaCrab(monster) && monster is RockCrab { waiter: true, shellHealth.Value: > 4 }
+            && !monster.IsInvisible && !monster.isGlider.Value && !monster.isCharging
+            && monster.controller is null && !monster.isMoving() && monster.xVelocity == 0 && monster.yVelocity == 0;
+
+    private static Point ThreatTile(Monster monster)
+        // The native TilePoint is derived from the sprite bounds. A missing
+        // crab sprite must not hide the actor from diagnostics or route fences.
+        => MineShellPickaxe.NativeLavaCrab(monster) is { Sprite: null }
+            ? ((monster.Position + new Vector2(32)) / 64).ToPoint() : monster.TilePoint;
+
+    private bool StationarySample(Monster monster, long now)
+        => isolationSamples.TryGetValue(monster, out var sample) && sample.Position == monster.Position
+            && now - sample.Since >= 500 && now - sample.Last <= 250;
+
+    private bool VerifiedShelledCrab(Monster monster, long now)
+        => QuietShelledCrab(monster) && StationarySample(monster, now)
+            && monster.GetBoundingBox() is { Width: > 0 and <= 64, Height: > 0 and <= 64 } box
+            && new Point(box.Center.X / 64, box.Center.Y / 64) == monster.TilePoint;
+
     private void SampleIsolationMonsters(IEnumerable<Monster> monsters, long now)
     {
         if (isolationEpoch != Epoch)
@@ -48,7 +72,7 @@ internal sealed partial class Control
             isolationSamples.Remove(monster);
         foreach (var monster in monsters)
         {
-            if (!IsolationEligible(monster))
+            if (!IsolationEligible(monster) && !QuietShelledCrab(monster))
                 isolationSamples.Remove(monster);
             else
             {
@@ -127,6 +151,10 @@ internal sealed partial class Control
             var proof = new IsolationRoute(start, path, monsters);
             if (!JToken.DeepEquals(submitted, JObject.FromObject(IsolationEvidence(location, action.Visit, action.TargetId, target, proof))))
                 return false;
+            var shell = location.characters.OfType<Monster>()
+                .FirstOrDefault(monster => QuietShelledCrab(monster) && monsters.Contains(MineWorld.Id(monster)));
+            if (shell is not null)
+                proof = proof with { Shell = (shell, shell.Position) };
             action.IsolatedRoute = proof;
             return true;
         }
@@ -149,14 +177,29 @@ internal sealed partial class Control
         var now = Environment.TickCount64;
         var start = player.TilePoint;
         var ids = new List<string>();
+        bool crabProof = false;
+        if (accepted?.Shell is { } shell
+            && (!location.characters.Contains(shell.Actor) || shell.Actor.Position != shell.Position || !VerifiedShelledCrab(shell.Actor, now)))
+            return null;
         foreach (var monster in location.characters.OfType<Monster>().Where(monster => monster.Health > 0))
         {
             var id = MineWorld.Id(monster);
-            if (accepted?.Monsters.Contains(id) != true && !WithinEngagementRange(start, monster.TilePoint)
-                && !WithinEngagementRange(target, monster.TilePoint)
-                && !path.Any(tile => WithinEngagementRange(tile, monster.TilePoint)))
+            var threatTile = ThreatTile(monster);
+            if (accepted?.Monsters.Contains(id) != true && !WithinEngagementRange(start, threatTile)
+                && !WithinEngagementRange(target, threatTile)
+                && !path.Any(tile => WithinEngagementRange(tile, threatTile)))
                 continue;
-            if (!IsolatedGroundMonster(location, player, monster, accepted?.Start ?? start, target, path, now))
+            var origin = accepted?.Start ?? start;
+            bool sheltered = QuietShelledCrab(monster);
+            if (sheltered)
+            {
+                if (ids.Count > 0 || !VerifiedShelledCrab(monster, now)
+                    || path.Any(tile => !EngagementTerrainKnown(location, tile) || !RoutePassable(location, player, tile))
+                    || !MineIsolation.MovesAway(monster.TilePoint, origin, start, target, path))
+                    return null;
+                crabProof = true;
+            }
+            else if (crabProof || !IsolatedGroundMonster(location, player, monster, origin, target, path, now))
                 return null;
             ids.Add(id);
         }
@@ -168,8 +211,7 @@ internal sealed partial class Control
         var box = monster.GetBoundingBox();
         var cell = new Point(box.Center.X / 64, box.Center.Y / 64);
         return cell == monster.TilePoint && box.Width is > 0 and <= 64 && box.Height is > 0 and <= 64
-            && IsolationEligible(monster) && isolationSamples.TryGetValue(monster, out var sample) && sample.Position == monster.Position
-            && now - sample.Since >= 500 && now - sample.Last <= 250
+            && IsolationEligible(monster) && StationarySample(monster, now)
             && MineIsolation.Separated(cell, origin, player.TilePoint, target, path,
                 tile => InBounds(location, tile), tile => FullMineBarrier(location, monster, tile));
     }

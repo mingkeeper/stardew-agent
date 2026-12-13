@@ -7,17 +7,9 @@ internal static class MineIsolation
     internal static bool Separated(Point monster, Point origin, Point start, Point target, Point[] path,
         Func<Point, bool> inBounds, Func<Point, bool> fullBarrier)
     {
-        if (DistanceSquared(target, monster) < DistanceSquared(origin, monster))
-            return false;
         var protectedTiles = path.Prepend(start).ToArray();
-        int previousDistance = DistanceSquared(start, monster);
-        foreach (var tile in protectedTiles)
-        {
-            int distance = DistanceSquared(tile, monster);
-            if (distance < previousDistance || Math.Abs(tile.X - monster.X) + Math.Abs(tile.Y - monster.Y) <= 3)
-                return false;
-            previousDistance = distance;
-        }
+        if (!MovesAway(monster, origin, start, target, path))
+            return false;
         if (!inBounds(monster) || fullBarrier(monster))
             return false;
 
@@ -43,6 +35,21 @@ internal static class MineIsolation
                 seen.Add(next);
                 frontier.Enqueue(next);
             }
+        }
+        return true;
+    }
+
+    internal static bool MovesAway(Point monster, Point origin, Point start, Point target, Point[] path)
+    {
+        if (DistanceSquared(target, monster) < DistanceSquared(origin, monster))
+            return false;
+        int previousDistance = DistanceSquared(start, monster);
+        foreach (var tile in path.Prepend(start))
+        {
+            int distance = DistanceSquared(tile, monster);
+            if (distance < previousDistance || Math.Abs(tile.X - monster.X) + Math.Abs(tile.Y - monster.Y) <= 3)
+                return false;
+            previousDistance = distance;
         }
         return true;
     }

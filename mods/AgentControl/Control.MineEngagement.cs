@@ -22,8 +22,11 @@ internal sealed partial class Control
                 || obstacle.TileLocation == tile.ToVector2()
                     && obstacle.boundingBox.Value.Location == new Point(tile.X * 64, tile.Y * 64));
 
+    private static bool EngagementGround(Monster target)
+        => IsolationEligible(target) || MineShellPickaxe.IsExposedLavaCrab(target) && OrdinaryGroundCollision(target);
+
     private static int EngagementLookahead(Point start, Monster target, int remaining, bool ladder = false)
-        => ladder || WithinEngagementRange(start, target.TilePoint) && IsolationEligible(target)
+        => ladder || WithinEngagementRange(start, target.TilePoint) && EngagementGround(target)
             ? remaining : Math.Min(6, remaining);
 
     internal object[] ObserveEngagementNodeRoutes(GameLocation location, Farmer player, string session)
@@ -79,9 +82,14 @@ internal sealed partial class Control
                 target = monster is null ? null : new
                 {
                     id = MineWorld.Id(monster), bounds = Box(monster.GetBoundingBox()),
-                    ground_eligible = IsolationEligible(monster), charging = monster.isCharging, flying = monster.isGlider.Value,
+                    ground_eligible = EngagementGround(monster), charging = monster.isCharging, flying = monster.isGlider.Value,
                     ready_to_jump = monster is GreenSlime slime ? (int?)slime.readyToJump : null,
                     lookahead = EngagementLookahead(player.TilePoint, monster, survivalPursuit.Remaining),
+                    shell_health = MineShellPickaxe.NativeLavaCrab(monster)?.shellHealth.Value,
+                    shell_state = MineShellPickaxe.NativeLavaCrab(monster) is null ? null
+                        : VerifiedShelledCrab(monster, Environment.TickCount64) ? "stationary_guarded"
+                        : MineShellPickaxe.IsShelledLavaCrab(monster) ? "guarded"
+                        : MineShellPickaxe.IsExposedLavaCrab(monster) ? "exposed" : "unverified",
                 },
             };
         }
@@ -107,7 +115,7 @@ internal sealed partial class Control
                 survivalActors.TryGetValue(monster, out var previous) ? previous.Body : monster.GetBoundingBox(),
                 Environment.TickCount64 - survivalSampleAt, monster.isGlider.Value))).ToArray();
         var threats = actors.Select(row => row.Threat).ToArray();
-        var nearby = actors.Where(row => WithinEngagementRange(start, row.Monster.TilePoint))
+        var nearby = actors.Where(row => WithinEngagementRange(start, ThreatTile(row.Monster)))
             .OrderBy(row => MineSurvivalSpacing.GapSquared(body, row.Threat.Sweep)).ToArray();
         var bounds = new Dictionary<Point, Rectangle?>();
         Rectangle? Passable(Point tile)
@@ -137,16 +145,17 @@ internal sealed partial class Control
         {
             if (survivalCombat.CanStrikeAt(row.Monster, start)
                 && MineSurvivalSpacing.EngagementRoute(start, body, Directions, Passable, row.Threat.Body, threats,
-                    EngagementLookahead(start, row.Monster, steps), survivalPursuit.Visited, IsolationEligible(row.Monster)) is { } direct)
+                    EngagementLookahead(start, row.Monster, steps), survivalPursuit.Visited, EngagementGround(row.Monster)) is { } direct)
             {
                 Record("free_route", row.Monster, freeSteps: direct.Count);
                 return null;
             }
         }
-        var eligible = nearby.Where(row => IsolationEligible(row.Monster)).ToArray();
+        var eligible = nearby.Where(row => EngagementGround(row.Monster)).ToArray();
         if (eligible.Length == 0)
         {
-            Record("ground_state_unverified", nearby[0].Monster);
+            Record(nearby.Length == 1 && VerifiedShelledCrab(nearby[0].Monster, Environment.TickCount64)
+                ? "stationary_shell" : "ground_state_unverified", nearby[0].Monster);
             return null;
         }
 

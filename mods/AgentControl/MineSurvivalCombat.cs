@@ -32,7 +32,10 @@ internal sealed class MineSurvivalCombat
         => misses.GetValueOrDefault((target, stand, target.TilePoint)) >= MaxMissesPerStand;
 
     internal bool CanStrikeAt(Monster target, Point stand)
-        => !ShellGuarding(target) && !target.isInvincible() && !StalledAt(target, stand);
+        => CanFight(target) && !target.isInvincible() && !StalledAt(target, stand);
+
+    internal static bool CanFight(Monster target)
+        => !ShellGuarding(target) && (MineShellPickaxe.NativeLavaCrab(target) is null || MineShellPickaxe.IsExposedLavaCrab(target));
 
     internal bool LastHitOn(Monster target, string? visit)
         => visit is not null && last is { State: "finished", TargetDamaged: true } swing
