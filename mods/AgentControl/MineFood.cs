@@ -116,8 +116,8 @@ internal sealed class MineFood
             || Game1.eventUp || Game1.CurrentEvent is not null || Game1.dialogueUp || Game1.activeClickableMenu is not null
             || Game1.currentMinigame is not null)
             return Block("food_no_safe_window");
-        if (history.LastOrDefault()?.status == "failed")
-            return false;
+        if (history.LastOrDefault() is { status: "failed", reason: { } refusal })
+            return Block(refusal);
         if (Select(player, needed) is not { } choice)
             return Block("food_unavailable");
         return Start(player, location, choice, now, controlEpoch);
@@ -172,19 +172,20 @@ internal sealed class MineFood
         }
 
         var food = choice.Food;
-        var receipt = new Receipt(Guid.NewGuid().ToString("N"), session!, epoch, MineWorld.Visit(location)!, player.Name,
-            choice.Slot, food.QualifiedItemId, food.Quality, "pending", null, false, null,
-            Count(player, food.QualifiedItemId, food.Quality), null, food.Stack, null, player.health, null, null, null);
-        var serving = new Serving(player, location, choice, now, receipt);
         int previousSlot = player.CurrentToolIndex;
         Item? previousGrab = player.mostRecentlyGrabbedItem;
         Item? previousFood = player.itemToEat;
         player.CurrentToolIndex = choice.Slot;
-        if (!ReferenceEquals(player.ActiveItem, food))
+        if (!ReferenceEquals(player.ActiveItem, food) || food.Stack <= 0
+            || Count(player, food.QualifiedItemId, null) <= allowances[food.QualifiedItemId])
         {
             player.CurrentToolIndex = previousSlot;
             return Block("food_slot_changed");
         }
+        var receipt = new Receipt(Guid.NewGuid().ToString("N"), session!, epoch, MineWorld.Visit(location)!, player.Name,
+            choice.Slot, food.QualifiedItemId, food.Quality, "pending", null, false, null,
+            Count(player, food.QualifiedItemId, food.Quality), null, food.Stack, null, player.health, null, null, null);
+        var serving = new Serving(player, location, choice, now, receipt);
         pending = nativeServing = serving;
         reason = null;
         bool threw = false;
@@ -200,6 +201,7 @@ internal sealed class MineFood
         }
         finally
         {
+            RecordDebit(serving);
             if (!player.isEating)
             {
                 if (ReferenceEquals(player.mostRecentlyGrabbedItem, food))
@@ -209,8 +211,7 @@ internal sealed class MineFood
             }
             player.CurrentToolIndex = previousSlot;
         }
-        RecordDebit(serving);
-        if (!threw && player.isEating && serving.Evidence.debit_verified)
+        if (player.isEating)
             return true;
         bool rejected = !threw && !player.isEating
             && serving.Evidence.slot_after == receipt.slot_before
