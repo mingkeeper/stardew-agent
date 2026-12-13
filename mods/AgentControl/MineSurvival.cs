@@ -101,11 +101,12 @@ internal sealed class MineSurvival
         Reason = reason;
     }
 
-    internal object Snapshot(long now) => new
+    internal object Snapshot(long now, object? combat = null) => new
     {
         enabled = Active, state = State, reason = Reason, min_health = Active ? (int?)MinHealth : null,
         remaining_ms = Active ? Math.Max(0, ExpiresAt - now) : 0,
         interrupted_operation_id = Interrupted,
         recovered_epoch = recoveredEpoch,
+        combat,
     };
 }

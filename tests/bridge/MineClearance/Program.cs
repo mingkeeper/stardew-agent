@@ -6,6 +6,7 @@ using Microsoft.Xna.Framework;
 using Netcode;
 using Newtonsoft.Json.Linq;
 using StardewValley;
+using StardewValley.Audio;
 using StardewValley.Characters;
 using StardewValley.GameData.Objects;
 using StardewValley.GameData.Tools;
@@ -13,6 +14,7 @@ using StardewValley.GameData.Weapons;
 using StardewValley.Inventories;
 using StardewValley.ItemTypeDefinitions;
 using StardewValley.Locations;
+using StardewValley.Monsters;
 using StardewValley.Network;
 using StardewValley.Tools;
 using SObject = StardewValley.Object;
@@ -195,7 +197,60 @@ Require(coverage.Contains(new Point(6, 4)) && coverage.Contains(new Point(7, 4))
     "The native sweep was narrowed to its requested target.");
 Require(BeforeDamage(farmer) is null, "A missing object remained eligible for effect evidence.");
 CheckInterruptedNode();
+CheckSurvivalCombatEvidence();
 Console.WriteLine("Native mine rock and weed classification, tools, durability, visits and observed sweep effects passed.");
+
+void CheckSurvivalCombatEvidence()
+{
+    var type = world.Assembly.GetType("AgentControl.MineSurvivalCombat", throwOnError: true)!;
+    var guard = Activator.CreateInstance(type, nonPublic: true)!;
+    const BindingFlags members = BindingFlags.Static | BindingFlags.Instance | BindingFlags.NonPublic;
+    object? Call(string name, params object?[] values) => type.GetMethod(name, members)!.Invoke(guard, values);
+    var weapon = (MeleeWeapon)farmer.Items[0];
+    var arena = new GameLocation();
+    var slime = new Monster { Health = 205, currentLocation = arena };
+    arena.characters.Add(slime);
+    farmer.health = 100;
+    Game1.random = new Random(12);
+    // Use the original monster's damage path without asking the game for playback.
+    Game1.sounds = new SilentSounds();
+    int immediateEvents = 0;
+    var beginTool = new NetEvent0(interpolate: true);
+    beginTool.onEvent += () => immediateEvents++;
+    beginTool.Fire();
+    Require(immediateEvents == 1, "The native local tool-start event must poll exactly once when fired.");
+    Call("Reset", farmer.health);
+    Call("Start", arena, farmer, weapon, slime, Environment.TickCount64);
+    JObject Evidence() => JObject.FromObject(Call("Snapshot")!);
+    object? Before(Farmer who)
+    {
+        object?[] values = { weapon, arena, who, null };
+        Call("BeforeDamage", values);
+        return values[3];
+    }
+    var requested = Evidence();
+    Require((int?)requested["swing_requests"] == 1 && (int?)requested["native_damage_frames"] == 0
+        && Before((Farmer)FormatterServices.GetUninitializedObject(typeof(Farmer))) is null,
+        "A request and another farmer must not count as native execution.");
+    Call("AfterDamage", Before(farmer));
+    var miss = Evidence();
+    Require((int?)miss["native_damage_frames"] == 1 && (int?)miss["confirmed_hits"] == 0
+        && slime.Health == 205, "A damage frame without HP change must not be a confirmed hit.");
+    var frame = Before(farmer);
+    int applied = slime.takeDamage(32, 0, 0, false, 0, farmer);
+    Call("AfterDamage", frame);
+    Call("ObserveHealth", 88);
+    var hit = Evidence();
+    Require(applied > 0 && (int?)hit["confirmed_hits"] == 1 && (int?)hit["player_lowest_health"] == 88
+        && (int?)hit["last_swing"]?["hits"]?[0]?["health_before"] == 205
+        && (int?)hit["last_swing"]?["hits"]?[0]?["health_after"] == slime.Health && slime.Health == 205 - applied,
+        "Only the native monster's actual HP change must confirm the hit.");
+    Call("End", "interrupted");
+    Require(Before(farmer) is null, "Player takeover must remove native frame attribution.");
+    Call("Reset", new object?[] { null });
+    Require(Call("Snapshot") is null, "A new session must clear prior combat evidence.");
+    Console.WriteLine($"Native damage replay: requests 1, damage frames 2, confirmed HP changes 1 (205 to {slime.Health}).");
+}
 
 void CheckInterruptedNode()
 {
@@ -289,3 +344,8 @@ static void Require(bool condition, string message)
 }
 
 sealed class NonVanillaPickaxe : Pickaxe { }
+
+sealed class SilentSounds : SoundsHelper
+{
+    public override void PlayAll(string cueName, GameLocation location, Vector2? position, int? pitch, SoundContext context) { }
+}

@@ -35,6 +35,7 @@ public sealed class ModEntry : Mod
         MineWorld.Install(this.ModManifest.UniqueID);
         WoodProvenance.Install(this.ModManifest.UniqueID);
         Control.InstallScythe(this.ModManifest.UniqueID);
+        MineSurvivalCombat.Install(this.ModManifest.UniqueID);
         ArcadeInput.Install(this.ModManifest.UniqueID);
         PickupCoordination.SetUp(helper.Multiplayer, this.Monitor, this.ModManifest.UniqueID);
         ExpansionCoordination.SetUp(helper.Multiplayer, this.ModManifest.UniqueID);

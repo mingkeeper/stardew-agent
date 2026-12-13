@@ -63,6 +63,10 @@ Require(Call("StrikeFacing", start, nearBat) is 1 && !start.Intersects(nearBat),
     "A bat in the forward strike window may be engaged without pursuing its tile.");
 Require(Call("StrikeFacing", start, Body(12, 11)) is null,
     "A bat pushed back beyond the strike window must not be chased.");
+var diagonal = Body(11, 12);
+diagonal.Offset(-16, -16);
+Require(Call("StrikeFacing", start, diagonal) is int,
+    "A close diagonal threat must be eligible for an actual native swing attempt.");
 
 var left = (new Point(9, 11), Body(9, 11));
 var up = (new Point(10, 10), Body(10, 10));
