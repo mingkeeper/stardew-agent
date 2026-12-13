@@ -170,10 +170,10 @@ void CheckFloor81Engagement()
     var near = Body(10, 6);
     Rectangle? Open(Point tile) => Body(tile.X, tile.Y);
     var alternate = (Point?)Call("LateralStand", origin, Body(9, 6), directions, (Func<Point, Rectangle?>)Open,
-        near, Pack(Threat(near)), new HashSet<Point>());
+        near, Pack(Threat(near)), new HashSet<Point>(), null);
     Require(alternate == new Point(9, 5), "A missed swing should find a lateral strike stand.");
     Require(Call("LateralStand", origin, Body(9, 6), directions, (Func<Point, Rectangle?>)Open,
-        near, Pack(Threat(near), Threat(Body(9, 7), flying: true)), new HashSet<Point> { new(9, 5) }) is null,
+        near, Pack(Threat(near), Threat(Body(9, 7), flying: true)), new HashSet<Point> { new(9, 5) }, null) is null,
         "A lateral move cannot revisit a stand, enter a flying threat, or back away.");
     Require(Call("LineOpen", Body(9, 6), Body(10, 7), (Func<Point, Rectangle?>)(_ => null)) is false,
         "A ranged threat across a blocked diagonal has no clear line.");

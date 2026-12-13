@@ -198,6 +198,7 @@ Require(coverage.Contains(new Point(6, 4)) && coverage.Contains(new Point(7, 4))
 Require(BeforeDamage(farmer) is null, "A missing object remained eligible for effect evidence.");
 CheckInterruptedMining();
 CheckSurvivalCombatEvidence();
+CheckShamanFollowUp();
 CheckGuardedCrabAndMisses();
 CheckNativeMineIsolation();
 CheckNativeBruteIsolation();
@@ -576,6 +577,90 @@ void CheckSurvivalCombatEvidence()
     Call("Reset", new object?[] { null });
     Require(Call("Snapshot") is null, "A new session must clear prior combat evidence.");
     Console.WriteLine($"Native damage replay: requests 1, damage frames 2, confirmed HP changes 1 (205 to {slime.Health}).");
+}
+
+void CheckShamanFollowUp()
+{
+    const BindingFlags members = BindingFlags.Static | BindingFlags.Instance | BindingFlags.NonPublic;
+    var space = world.Assembly.GetType("AgentControl.MineSurvivalSpacing", throwOnError: true)!;
+    var combat = world.Assembly.GetType("AgentControl.MineSurvivalCombat", throwOnError: true)!;
+    var guard = Activator.CreateInstance(combat, nonPublic: true)!;
+    object? Act(string name, params object?[] values) => combat.GetMethod(name, members)!.Invoke(guard, values);
+    bool NativeReady(Monster actor) => Act("CanStrikeAt", actor, new Point(8, 10)) is true;
+    var weapon = (MeleeWeapon)farmer.Items[0];
+    int oldType = weapon.type.Value;
+    weapon.type.Value = MeleeWeapon.defenseSword;
+    int oldLevel = mine.mineLevel;
+    FieldInfo levelField = typeof(MineShaft).GetField("netMineLevel", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    var level = (NetInt)levelField.GetValue(mine)!;
+    level.Value = 82;
+    var actor = new ShadowShaman { Health = 80, currentLocation = mine, Sprite = new AnimatedSprite() };
+    mine.characters.Add(actor);
+    try
+    {
+        var visit = (string)world.GetMethod("Visit", members)!.Invoke(null, new object[] { mine })!;
+        Act("Start", mine, farmer, weapon, actor, Environment.TickCount64);
+        object?[] input = { weapon, mine, farmer, null };
+        Act("BeforeDamage", input);
+        actor.takeDamage(64, 0, 0, false, 0, farmer);
+        Act("AfterDamage", input[3]);
+        Require(Act("LastHitOn", actor, visit) is false, "An unfinished native swing cannot authorize a follow-up.");
+        Act("End", "finished");
+        Require(actor.Health == 16 && Act("LastHitOn", actor, visit) is true
+            && Act("LastHitOn", actor, "other-visit") is false
+            && Act("LastHitOn", new ShadowShaman { Health = 16 }, visit) is false,
+            "The 80→16 HP evidence binds the completed swing to the exact survivor and visit.");
+
+        // Frame 24 records the tiles but not pixels. These bounds preserve
+        // the observed north/south cells and reproduce a legacy gap refusal.
+        var player = new Rectangle(520, 628, 48, 32);
+        actor.Position = new Vector2(512, 698);
+        var target = actor.GetBoundingBox();
+        var tile1 = Vector2.Zero;
+        var tile2 = Vector2.Zero;
+        Rectangle NativeFrame(int facing, int frame)
+            => weapon.getAreaOfEffect(player.Center.X, player.Center.Y, facing, ref tile1, ref tile2, player, frame);
+        Require(actor.TilePoint == new Point(8, 11)
+            && space.GetMethod("StrikeFacing", members)!.Invoke(null, new object[] { player, target }) is null
+            && actor.TakesDamageFromHitbox(NativeFrame(2, 3)),
+            "The old 48 px check can reject an adjacent target that the normal sword's actual downstroke reaches.");
+        int? Facing(Rectangle bounds, bool previousHit)
+            => (int?)space.GetMethod("CurrentStrikeFacing", members)!.Invoke(null,
+                new object[] { player, bounds, (Func<Point, Rectangle?>)(_ => null), previousHit });
+        Require(Facing(target, previousHit: true) == 2 && Facing(target, previousHit: false) is null,
+            "A verified current downstroke should work with no traversable adjacent route.");
+        actor.setInvincibleCountdown(Monster.defaultInvincibleCountdown);
+        Require(Facing(target, previousHit: true) == 2 && !NativeReady(actor),
+            "A geometrically valid pose still waits through native invulnerability.");
+        actor.invincibleCountdown = 0; // Model the original update decrementing the native countdown.
+        Require(NativeReady(actor) && Facing(target, previousHit: true) == 2,
+            "The same pose should become actionable once the native countdown ends.");
+        target.Offset(0, 40);
+        Require(Facing(target, previousHit: true) is null, "A second cell does not gain follow-up reach.");
+        int[] sampledFrames = { 2, 2, 3, 2 };
+        Point[] adjacent = { new(8, 9), new(9, 10), new(8, 11), new(7, 10) };
+        for (int direction = 0; direction < adjacent.Length; direction++)
+        {
+            Rectangle native = NativeFrame(direction, sampledFrames[direction]);
+            for (int x = 4; x < 64; x += 8)
+            for (int y = 4; y < 64; y += 8)
+            {
+                var cell = adjacent[direction];
+                var sample = new Rectangle(cell.X * 64 + x - 8, cell.Y * 64 + y - 8, 16, 16);
+                if (Facing(sample, previousHit: false) is null)
+                    Require((Facing(sample, previousHit: true) == direction) == native.Intersects(sample),
+                        $"Follow-up reach diverged from native frame {sampledFrames[direction]} in direction {direction}.");
+            }
+        }
+        Console.WriteLine("Floor 82 shaman follow-up: old 48 px refusal, native downstroke and short invulnerability reproduced.");
+    }
+    finally
+    {
+        Act("Reset", new object?[] { null });
+        mine.characters.Remove(actor);
+        level.Value = oldLevel;
+        weapon.type.Value = oldType;
+    }
 }
 
 void CheckGuardedCrabAndMisses()
