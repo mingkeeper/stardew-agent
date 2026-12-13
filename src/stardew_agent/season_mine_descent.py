@@ -35,10 +35,12 @@ _VALUABLE_DROPS = frozenset(
     f"(O){item}" for item in (*range(60, 75, 2), 80, 82, 84, 86, 378, 380, 382, 384, 386, 535, 536, 537, 749)
 )
 _SEARCH_STONES = _MINE_STONES | {f"(O){item}" for item in (48, 50, 52, 54, 56, 58, 668, 670, 760, 762)}
-_VISIT_TOOLS = {"mine_node", "mine_pickup", "mine_reward", "mine_scythe", "mine_transition"}
+_VISIT_TOOLS = {"mine_node", "mine_pickup", "mine_reward", "mine_scythe", "mine_transition", "mine_survival"}
 _SPECIAL_REWARDS = {100: "stardrop", 120: "skull_key"}
 _REWARD_UNVERIFIED = "mine_descent_reward_unverified"
 _THREAT_ROUTE = "mine_descent_threat_route_unverified"
+_LADDER_THREAT = "mine_descent_ladder_threat_blocked"
+_LADDER_DEFENSE = "mine_descent_ladder_defense_unverified"
 _FOOD_PENDING = "mine_descent_food_pending"
 _STAMINA_FOOD_WAIT = "mine_descent_stamina_food_wait"
 _FOOD_UNAVAILABLE = {"food_unavailable", "food_not_authorized", "food_slot_changed", "food_history_full",
@@ -282,7 +284,7 @@ def _strike_seconds(hits: int) -> float:
 def _choose(
     state: Data, limits: MineDescentLimits, tools: frozenset[str],
     *, actions_left: int, hits_left: int, tried: set[tuple[str, str]], interruption_threats: set[Point],
-    avoided: set[RouteTarget],
+    avoided: set[RouteTarget], defended_ladder: bool = False,
 ) -> PlannedAction | None:
     floor, visit = _site(state)
     if floor > limits.finish_floor:
@@ -305,8 +307,8 @@ def _choose(
     location = state["map_id"]
     tiles = {point: row for row in _rows(state.get("tiles")) or ()
              if row.get("same_frame") is True and row.get("in_bounds") is True and (point := _point(row, location)) is not None}
-    passable = {point for point, row in tiles.items() if row.get("route_passable") is True
-                and all(_distance(point, monster) > 2 for monster in monsters)}
+    geometry = {point for point, row in tiles.items() if row.get("route_passable") is True}
+    passable = {point for point in geometry if all(_distance(point, monster) > 2 for monster in monsters)}
     blocked = {point for point, row in tiles.items() if row.get("route_passable") is False
                and all(_distance(point, monster) > 2 for monster in monsters)}
     weeds = {point for point in blocked if tiles[point].get("obstacle") == "weed"}
@@ -476,6 +478,25 @@ def _choose(
         if action := select(ladders):
             return action
         if not threat_persists and not isolation_required:
+            for ladder in ladders:
+                if route_target(ladder.tool, ladder.arguments) in avoided:
+                    continue
+                target = _point(ladder.arguments["target"], location)
+                if target is None:
+                    continue
+                # A walkable route with just the threat margin removed proves
+                # what stopped the host. It is never an executable route.
+                stands = set(neighbors(target)) & (geometry | {start})
+                if not compare_route(start, stands, geometry - {target}, {}, energy_budget=0).around:
+                    continue
+                if budget <= 0:
+                    raise SeasonPaused("mine_descent_action_budget" if actions_left <= 0 else "mine_descent_time_limit")
+                protection = _mapping(state.get("mine_survival"))
+                if (not defended_ladder and "mine_survival" in tools and protection.get("enabled") is True
+                        and protection.get("clearance_supported") is True
+                        and protection.get("ladder_defense_supported") is True and protection.get("ladder_defense") is None):
+                    return PlannedAction(None, "mine_survival", {**ladder.arguments, "mode": "defend_ladder"})
+                raise SeasonPaused(_LADDER_THREAT)
             if weeds - blockers.keys() and any(route_for(ladder, diagnostic_weeds=True) is not None for ladder in ladders):
                 raise SeasonPaused("mine_descent_weed_clearance_unavailable")
             if avoided:
@@ -544,6 +565,63 @@ def _prove_reward(before: Data, after: Data, args: Data, proof: Data) -> bool:
     return bool(received and not old - new and new - old == received)
 
 
+def _ladder_binding(value, args: Data) -> bool:
+    proof = _mapping(value)
+    return (_number(proof.get("requested_epoch")) == args["control_epoch"]
+            and all(proof.get(key) == args[key] for key in ("operation_id", "visit_id", "target_id", "target", "destination_level")))
+
+
+def _ladder_defense_receipt(args: Data, receipt: Data) -> bool:
+    defense = _mapping(_mapping(receipt.get("after")).get("ladder_defense"))
+    return ((receipt.get("status"), receipt.get("reason")) == ("succeeded", "mine_ladder_defense_armed")
+            and all(receipt.get(key) == args[key] for key in ("operation_id", "session_id", "control_epoch"))
+            and _ladder_binding(defense, args) and defense.get("state") == "armed")
+
+
+def _ladder_defense_phase(before: Data, frame: Data, args: Data) -> str | None:
+    opening, watch = (_mapping(row.get("mine_survival")) for row in (before, frame))
+    defense = _mapping(watch.get("ladder_defense"))
+    floor, visit = _site(before)
+    lease, original_lease = (_number(row.get("remaining_ms")) for row in (watch, opening))
+    health, minimum = _number(_mapping(frame.get("player")).get("health")), _number(opening.get("min_health"))
+    if (_context(before)[:-1] != _context(frame)[:-1] or _site(frame) != (floor, visit) or frame["seq"] <= before["seq"]
+            or args["visit_id"] != visit or args["destination_level"] != floor + 1
+            or not _ladder_binding(defense, args) or watch.get("ladder_defense_supported") is not True
+            or watch.get("enabled") is not True or watch.get("clearance_supported") is not True
+            or watch.get("interrupted_operation_id", False) is not None
+            or not minimum or minimum != watch.get("min_health") or health is None or health <= minimum
+            or not lease or original_lease is None or lease > original_lease
+            or watch.get("state") == "retreating"
+            or watch.get("reason") in {"combat_stalled_exit_unreachable", "mine_exit_unreachable"}):
+        return None
+    ladders = [row for row in _rows(_mapping(frame.get("mining")).get("transitions")) or ()
+               if row.get("id") == args["target_id"]]
+    if (len(ladders) != 1 or ladders[0].get("target") != args["target"]
+            or ladders[0].get("kind") != "ladder_down" or ladders[0].get("destination_level") != floor + 1):
+        return None
+    generation = frame["control_epoch"] - before["control_epoch"]
+    calm = (watch.get("state") == "watching" and watch.get("reason") is None
+            and _mapping(watch.get("food")).get("pending") is None)
+    if generation == 0 or generation == 1:
+        if watch.get("recovered_epoch") != opening.get("recovered_epoch"):
+            return None
+    elif generation != 2 or _number(watch.get("recovered_epoch")) != frame["control_epoch"]:
+        return None
+    if not (calm if generation != 1 else watch.get("state") in _DEFENSE_STATES):
+        return None
+    if defense.get("state") in {"blocked", "ended"}:
+        return "blocked"
+    if calm and defense.get("state") == "cleared":
+        event = _mapping(_mapping(frame.get("social")).get("event_state"))
+        if (frame.get("menu") is None and not frame.get("menu_state")
+                and event.get("active") is False and event.get("controllable") is True):
+            return "cleared"
+        return None
+    if defense.get("state") in {"armed", "engaging", "cleared"}:
+        return "waiting"
+    return None
+
+
 def _ledger(state: Data, records: list[Data], terms: Data):
     if records and records[0]["evidence"].get("objective", "ore") != terms["limits"]["objective"]:
         raise SeasonPaused(_OBJECTIVE_CHANGED)
@@ -551,6 +629,7 @@ def _ledger(state: Data, records: list[Data], terms: Data):
     expected = None
     tried = set()
     actions = hits = 0
+    defended_ladder = False
     unreachable = Counter()
     current_origin = None
     interruption_threats: set[Point] = set()
@@ -574,6 +653,14 @@ def _ledger(state: Data, records: list[Data], terms: Data):
         origin = _site(before)
         if (origin != expected if expected is not None else origin[0] != terms["limits"]["start_floor"]):
             raise SeasonPaused("mine_descent_evidence_mismatch")
+        if tool == "mine_survival" and args.get("mode") == "defend_ladder":
+            if (after is None or not _ladder_defense_receipt(args, proof)
+                    or _ladder_defense_phase(before, after, args) != "cleared" or _bag_gains(before, after) is None):
+                raise SeasonPaused(_LADDER_DEFENSE)
+            defended_ladder |= origin == site
+            actions += 1
+            expected = origin
+            continue
         resolution = interruptions.get(operation, {})
         if resolution.get("reason") == ROUTE_REJECTED:
             if not unreachable_proved(intent, proof, resolution["after"]):
@@ -670,7 +757,7 @@ def _ledger(state: Data, records: list[Data], terms: Data):
     if (site != expected if expected is not None else site[0] != terms["limits"]["start_floor"]):
         raise SeasonPaused("mine_descent_visit_changed")
     avoided = {target for target, failures in unreachable.items() if failures >= 2}
-    return actions, hits, tried, interruption_threats, avoided
+    return actions, hits, tried, interruption_threats, avoided, defended_ladder
 
 
 def make_mine_descent_policy(
@@ -699,10 +786,10 @@ def make_mine_descent_policy(
             if _rows(_mapping(state.get("mining")).get("rewards")) is None:
                 raise SeasonPaused("mine_descent_reward_capability_unavailable")
         usable = frozenset(tool for tool in tools if capabilities.get(tool, "available") == "available")
-        actions, hits, tried, interruption_threats, avoided = _ledger(state, records, terms)
+        actions, hits, tried, interruption_threats, avoided, defended_ladder = _ledger(state, records, terms)
         return _choose(state, limits, usable, actions_left=limits.max_actions - actions,
                        hits_left=limits.max_hits - hits, tried=tried, interruption_threats=interruption_threats,
-                       avoided=avoided)
+                       avoided=avoided, defended_ladder=defended_ladder)
 
     async def decide(state, _plan, records, _read):
         nonlocal planned
@@ -780,7 +867,7 @@ class MineDescentLoop(SeasonLoop):
                     _special_reward_claimed(mining.get("special_reward"), special) is not True):
                 return {**result, "status": "paused", "reason": _REWARD_UNVERIFIED}
         if result.get("operation_id") is not None or result.get("reason") not in {
-            _THREAT_ROUTE, _INTERRUPTED, _FOOD_PENDING, _STAMINA_FOOD_WAIT, "mine_descent_nearby_monster", "control_changed",
+            _THREAT_ROUTE, _LADDER_THREAT, _INTERRUPTED, _FOOD_PENDING, _STAMINA_FOOD_WAIT, "mine_descent_nearby_monster", "control_changed",
         }:
             return result
         records = self.records()
@@ -1006,6 +1093,31 @@ class MineDescentLoop(SeasonLoop):
         tool, args, before = (details[key] for key in ("tool", "arguments", "before"))
         if _MARKER not in intent["metadata"]:
             return await super()._finish_intent(records, intent, state, receipt, resume=resume)
+        if tool == "mine_survival" and args.get("mode") == "defend_ladder":
+            if not receipt or not _ladder_defense_receipt(args, receipt):
+                raise SeasonPaused(_LADDER_DEFENSE)
+            try:
+                async with asyncio.timeout(_COMBAT_CLEARANCE_SECONDS):
+                    for _ in range(2 * _COMBAT_CLEARANCE_SECONDS):
+                        self._guard(before, state, resume=True)
+                        phase = _ladder_defense_phase(before, state, args)
+                        if phase == "cleared" and _bag_gains(before, state) is not None:
+                            self._append(records, state, "observed", intent=intent, after=state, tool=tool,
+                                         verified_by="ladder_defense")
+                            return state
+                        if phase != "waiting":
+                            raise SeasonPaused(_LADDER_THREAT if phase == "blocked" else _LADDER_DEFENSE)
+                        await asyncio.sleep(self.observe_interval)
+                        observed = await self._observe()
+                        self._guard(state, observed, resume=True)
+                        if (observed["control_epoch"] < state["control_epoch"]
+                                or _number(_mapping(observed.get("mine_survival")).get("remaining_ms")) is None
+                                or observed["mine_survival"]["remaining_ms"] > state["mine_survival"]["remaining_ms"]):
+                            raise SeasonPaused(_LADDER_DEFENSE)
+                        state = observed
+            except TimeoutError:
+                pass
+            raise SeasonPaused(_CLEARANCE_TIMEOUT)
         if tool == "mine_reward" and _site(before)[0] in _SPECIAL_REWARDS:
             # Coal bags on the same floor still follow ordinary inventory reconciliation.
             source = next((row for row in _rows(before["mining"].get("rewards")) or ()
