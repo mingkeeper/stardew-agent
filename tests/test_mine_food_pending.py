@@ -116,7 +116,8 @@ async def test_reopening_a_food_wait_does_not_authorize_an_unrelated_epoch(tmp_p
 
 
 @pytest.mark.parametrize("case", [
-    "already_paid", "next_serving", "before_debit", "not_yet_debited", "same_pending", "last_piece", "uncertain",
+    "already_paid", "next_serving", "before_debit", "not_yet_debited", "same_pending", "pending_epoch_changed",
+    "last_piece", "invalid_empty_slot", "uncertain",
     "wrong_id", "wrong_farmer", "wrong_session", "wrong_visit", "wrong_epoch", "wrong_quality", "wrong_slot",
     "wrong_total", "wrong_reason", "claimed_paid_but_stock_before", "reserve", "duplicate", "disappeared", "changed_allowlist",
 ])
@@ -127,8 +128,10 @@ def test_pending_debit_is_bound_to_the_same_serving_and_stock(case):
     after = deepcopy(before)
     settle_cheese(after)
     terminal = after["mine_survival"]["food"]["consumption"][0]
-    if case == "same_pending":
+    if case in {"same_pending", "pending_epoch_changed"}:
         after = deepcopy(before)
+        if case == "pending_epoch_changed":
+            after["control_epoch"] += 1
     if case in {"before_debit", "not_yet_debited", "uncertain", "claimed_paid_but_stock_before"}:
         before["inventory"]["items"][-2]["quantity"] = 5
         if case == "before_debit":
@@ -137,9 +140,11 @@ def test_pending_debit_is_bound_to_the_same_serving_and_stock(case):
             pending.update(debit_verified=False, quantity=None, slot_after=5, inventory_after=5)
         elif case == "uncertain":
             pending.update(debit_verified=False, quantity=None, slot_after=None, inventory_after=None)
-    if case == "last_piece":
+    if case in {"last_piece", "invalid_empty_slot"}:
         pending.update(slot_before=1, slot_after=0, inventory_before=1, inventory_after=0)
         terminal.update(slot_before=1, slot_after=0, inventory_before=1, inventory_after=0)
+        if case == "invalid_empty_slot":
+            pending["slot"] = terminal["slot"] = before["inventory"]["capacity"]
         for frame in (before, after):
             frame["inventory"]["items"].pop(-2)
     if case == "next_serving":
