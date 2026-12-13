@@ -81,4 +81,64 @@ Require(Dodge(start, new[] { left, up }, threatLeft, threatUp) is null,
     "A corner with no safe candidate must hold.");
 Require(Safe(start, right.Item2, threatLeft) && !Safe(start, right.Item2, threatLeft, Threat(right.Item2)),
     "Rechecking a selected step after a new actor occupies it must stop movement.");
+CheckFloor82Standoff();
 Console.WriteLine($"Floor 81 replay: {oldContactFrames} old / {holdContactFrames} hold overlaps at 515 ms. Floor 84 preserves the 80 px synthetic gap at 548 ms. Flight, crowd, and blocked steps passed.");
+
+void CheckFloor82Standoff()
+{
+    // Actual route_passable rows x=0..11, y=4..14. Missing cells remain unknown.
+    string[] rows =
+    {
+        ".###########", ".###........", ".#.........#", "###.....#..#", "##..#.##..#.",
+        "###.###.##.#", "##..##....#.", "##..##.#....", "##...#.####.", "#...#.#.#.#.", "####..##.##.",
+    };
+    var origin = new Point(3, 8);
+    var bounds = Body(origin.X, origin.Y);
+    var sludge = Threat(Body(6, 9));
+    var guardType = bridge.GetType("AgentControl.MineSurvival", throwOnError: true)!;
+    const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+    var guard = Activator.CreateInstance(guardType, nonPublic: true)!;
+    guardType.GetMethod("Enable", instance)!.Invoke(guard, new object[] { "fixture", "session", 1L, 55, 120, 0L });
+    guardType.GetMethod("Interrupt", instance)!.Invoke(guard, new object[] { "mine-node" });
+    guardType.GetMethod("Set", instance)!.Invoke(guard, new object[] { "defending", "holding_range" });
+    var due = guardType.GetMethod("ClearanceDue", instance);
+    long[] samples =
+    {
+        0, 33, 514, 998, 1480, 1964, 2448, 2934, 3414, 3898, 4379, 4859, 5342, 5827, 6308, 6793,
+        7277, 7758, 8242, 8727, 9210, 9692, 10184, 10666, 11143, 11637, 12110, 12592, 13078, 13558,
+        14042, 14527, 15009, 15492, 15978, 16459, 16943, 17428,
+    };
+    var requestAt = samples.Where(now => due?.Invoke(guard, new object[] { now }) is true).Select(now => (long?)now).FirstOrDefault();
+    Require(requestAt == 998, "Floor 82 remained in holding_range through the recorded stationary frames.");
+    guardType.GetMethod("Set", instance)!.Invoke(guard, new object[] { "blocked", "clearance_unreachable" });
+    Require(due!.Invoke(guard, new object[] { 1100L }) is false && due.Invoke(guard, new object[] { 1480L }) is true,
+        "An unchanged blocked route must not be searched on every update.");
+    Rectangle? Observed(Point tile) => tile.X >= 0 && tile.X < 12 && tile.Y >= 4 && tile.Y < 15
+        && rows[tile.Y - 4][tile.X] == '.' ? Body(tile.X, tile.Y) : null;
+    Point[] directions = { new(0, -1), new(1, 0), new(0, 1), new(-1, 0) };
+    Stack<Point>? Route(Func<Point, Rectangle?> cells, params object[] threats)
+        => (Stack<Point>?)Call("ClearanceRoute", origin, bounds, directions, cells, Pack(threats));
+    var shaman = Threat(Body(11, 16));
+    var distantSludge = Threat(Body(32, 18));
+    var route = Route(Observed, sludge, shaman, distantSludge)?.ToArray();
+    var expected = new[] { new Point(3, 9), new Point(3, 10), new Point(3, 11), new Point(3, 12),
+        new Point(3, 13), new Point(2, 13), new Point(1, 13) };
+    Require(route is not null && route.SequenceEqual(expected) && !Near(Body(1, 13), sludge, clearing: true),
+        "Floor 82 requires a short outside-band route through observed passable cells.");
+    Require(Route(tile => tile.Y == 11 ? null : Observed(tile), sludge) is null,
+        "A missing cell must not become a shortcut.");
+    Require(Route(Observed, sludge, Threat(Body(3, 10), flying: true)) is null
+        && Route(Observed, sludge, Threat(Body(3, 10))) is null,
+        "An independent nearby actor must prevent use of the recorded corridor.");
+    Require(Call("SafeClearanceStep", bounds, Body(3, 9), Pack(sludge)) is true
+        && Call("SafeClearanceStep", bounds, Body(3, 9), Pack(sludge, Threat(Body(3, 9), flying: true))) is false,
+        "An already selected step must reject newly occupied airspace.");
+    var final = Body(1, 13);
+    Require(!Near(final, sludge, clearing: true) && !Near(Body(2, 13), sludge),
+        "The recorded endpoint must provide clearance before resumption and a one-step entry buffer.");
+    string Response(long now) => guardType.GetMethod("Select", instance)!
+        .Invoke(guard, new object[] { 100, false, true, true, now })!.ToString()!;
+    Require(Response(4000) == "Hold" && Response(4449) == "Hold" && Response(4450) == "Watch",
+        "Arriving outside the band must still require continuous clearance before resuming mining.");
+    Console.WriteLine("Floor 82 replay: bounded seven-step clearance, occupied and missing routes rejected, recovery dwell retained.");
+}
