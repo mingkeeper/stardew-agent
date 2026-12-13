@@ -40,7 +40,27 @@
 
 ### 连续下层宿主
 
-`season_mine_descent.make_mine_descent_policy` 返回同一个 `MineDescentLoop` 使用的决策和工具调用。调用方从已观测的起始层提交终止层、停工时刻、总动作数、总敲击数以及生命和体力留量。策略先处理可达的宝箱与煤炭包，再拾取已识别的有价值掉落和采掘矿点。当前层采完后走已观察到的下一层梯子。没有梯子时，选择路径最短的可达普通石。到终止层后仍可领取与开采，停在这一层。
+`season_mine_descent.make_mine_descent_policy` 返回同一个 `MineDescentLoop` 使用的决策和工具调用。调用方从已观测的起始层提交终止层、停工时刻、总动作数、总敲击数以及生命和体力留量。两种目标都先处理可达的宝箱和煤炭包，并核对特殊楼层奖励。
+
+- 「一层层收矿，能拿的矿物优先」对应 `objective="ore"`，也是默认值。先拾取已识别的有价值掉落，再采掘有价值矿点。当前层采完后走下一层梯子，没有梯子时找可达的普通石。终止层也会采矿和拾取。
+- 「尽快下到 100 层，领取奖励后停」对应 `objective="depth"`。先走有可证路线的下一层梯子。没有梯子时，按路径与预计敲击耗时之和选可达节点，同成本优先矿点。终止层领取奖励后停。
+
+下面的宿主调用从已观测的 80 层出发，沿用当前 MCP 工具调用 `call_tool` 和行程 `goals`。
+
+```python
+from pathlib import Path
+from stardew_agent.season_mine_descent import MineDescentLimits, MineDescentLoop, make_mine_descent_policy
+
+limits = MineDescentLimits(
+    start_floor=80, finish_floor=100, finish_by=2400, max_actions=80,
+    max_hits=40, min_health=35, stamina_reserve=10, objective="depth",
+)
+decide, call = make_mine_descent_policy(call_tool, limits)
+loop = MineDescentLoop(call, Path("mine-depth.sqlite"), run_id="mine-depth", mode="live", decide=decide)
+result = await loop.run(goals)
+```
+
+续跑使用相同的日志、运行编号和目标。缺少目标字段的旧日志按 `ore` 读取，指定另一目标会返回 `mine_descent_objective_changed`。
 
 每次按同帧可通行格核查路线，写入前再读当前控制、资源、目标和路线。已有梯子无可证路线时暂停。杂草清理使用 `mine_scythe`，由 `mining.weeds` 确认阻挡物，以 `mining.scythe` 绑定背包槽、物品、伤害和耗能。普通镰刀遇到耐久 2 的杂草可分次扫掠，按预计次数预留动作预算。`weed_damaged` 只在原生回执和新帧都证实同一株耐久下降时结案，随后重算路线。一次扫掠可影响多格，清掉目标不能证明后续格可通。缺清草证据返回 `mine_descent_weed_clearance_unavailable`。同帧路线不完整时保留未核实。
 
