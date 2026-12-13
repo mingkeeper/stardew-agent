@@ -217,7 +217,8 @@ internal sealed class MineFood
             && serving.Evidence.slot_after == receipt.slot_before
             && serving.Evidence.inventory_after == receipt.inventory_before;
         Finish(serving, player, rejected ? "failed" : "unknown", rejected ? "food_rejected" : "food_effect_unverified");
-        return false;
+        // The scheduler still needs to fence the frame in which native input was issued.
+        return true;
     }
 
     private static void RecordDebit(Serving serving)

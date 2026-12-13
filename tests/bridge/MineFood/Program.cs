@@ -155,7 +155,8 @@ Check(!Configure(rules) && !Tick(6) && Fixture.Attempts == 2, "Expiry must fence
 Check(Configure(rules, "fresh-fixture"), "A fresh session can receive a new authorization");
 large.Stack = 3;
 Fixture.Reject = true;
-Check(!Tick(8) && !Tick(9) && Fixture.Attempts == 3 && large.Stack == 3, "Native refusal must neither debit nor retry");
+Check(Tick(8) && !Tick(9) && Fixture.Attempts == 3 && large.Stack == 3,
+    "Native refusal must own its invocation frame without debiting or retrying");
 receipt = Last();
 Check(receipt.GetProperty("status").GetString() == "failed" && receipt.GetProperty("quantity").ValueKind == JsonValueKind.Null,
     "Native refusal cannot report a consumed serving");
