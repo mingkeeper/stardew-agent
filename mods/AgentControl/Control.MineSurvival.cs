@@ -136,6 +136,7 @@ internal sealed partial class Control
         survivalRetrySwingAt = 0;
         survivalSampleAt = 0;
         survivalActors.Clear();
+        quietMineSlimes.Clear();
         survivalThreats = [];
         ResetSurvivalEngagement();
     }
@@ -160,6 +161,7 @@ internal sealed partial class Control
             current.Add(monster, MineSurvivalSpacing.Predict(body, previous, now - survivalSampleAt, monster.isGlider.Value));
         }
         survivalActors = current;
+        SampleQuietMineSlimes(current.Keys, now);
         survivalThreats = current.Values.ToArray();
         survivalSampleAt = now;
     }

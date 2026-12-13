@@ -88,7 +88,7 @@ farmer.Items.Add(copper);
 var world = Assembly.LoadFrom(Path.GetFullPath(args[1])).GetType("AgentControl.MineWorld", throwOnError: true)!;
 var snapshot = world.GetMethod("Snapshot", BindingFlags.Static | BindingFlags.NonPublic)!;
 var selected = world.GetMethod("FirstPickaxe", BindingFlags.Static | BindingFlags.NonPublic)!;
-JsonElement Frame() => JsonSerializer.SerializeToElement(snapshot.Invoke(null, new object[] { mine, farmer }));
+JsonElement Frame() => JsonSerializer.SerializeToElement(snapshot.Invoke(null, new object?[] { mine, farmer, null }));
 void Tool(JsonElement frame, int slot, Pickaxe pickaxe, int? hit, int? stamina)
 {
     var row = frame.GetProperty("pickaxe");
@@ -198,7 +198,84 @@ Require(coverage.Contains(new Point(6, 4)) && coverage.Contains(new Point(7, 4))
 Require(BeforeDamage(farmer) is null, "A missing object remained eligible for effect evidence.");
 CheckInterruptedMining();
 CheckSurvivalCombatEvidence();
+CheckNativeMineIsolation();
 Console.WriteLine("Native mine rock and weed classification, tools, durability, visits and observed sweep effects passed.");
+
+void CheckNativeMineIsolation()
+{
+    var control = world.Assembly.GetType("AgentControl.Control", throwOnError: true)!;
+    var isolation = world.Assembly.GetType("AgentControl.MineIsolation", throwOnError: true)!;
+    const BindingFlags methods = BindingFlags.Static | BindingFlags.NonPublic;
+    var nativeBarrier = control.GetMethod("FullMineBarrier", methods)!;
+    var separated = isolation.GetMethod("Separated", methods)!;
+    var quiet = control.GetMethod("QuietSlime", methods)!;
+    // Replay actor cells. Walls and exact raw native flags are synthetic because the
+    // journal's farmer route_passable does not record the monster's collision plane.
+    var start = new Point(12, 11);
+    var monster = new Point(15, 10);
+    var candidate = new Point(12, 12);
+    var plug = new Point(15, 11);
+    var location = new GameLocation { Map = new xTile.Map() };
+    ((NetString)typeof(GameLocation).GetField("name")!.GetValue(location)!).Value = "UndergroundMine81";
+    var tileSize = new xTile.Dimensions.Size(64, 64);
+    var size = new xTile.Dimensions.Size(20, 20);
+    var buildings = new xTile.Layers.Layer("Buildings", location.Map, size, tileSize);
+    location.Map.AddLayer(new xTile.Layers.Layer("Back", location.Map, size, tileSize));
+    location.Map.AddLayer(buildings);
+    var sheet = new xTile.Tiles.TileSheet("mine", location.Map, "fixture.png", size, tileSize);
+    location.Map.AddTileSheet(sheet);
+    foreach (var tile in new[] { new Point(15, 9), new Point(16, 9), new Point(14, 10),
+                new Point(17, 10), new Point(16, 11) })
+        buildings.Tiles[tile.X, tile.Y] = new xTile.Tiles.StaticTile(buildings, sheet, xTile.Tiles.BlendMode.Alpha, 1);
+    var barrier = new SObject { ItemId = "751", Name = "Stone", Category = -999, TileLocation = plug.ToVector2() };
+    typeof(StardewValley.TerrainFeatures.Flooring).GetField("_FloorPathItemLookup", methods)!
+        .SetValue(null, new Dictionary<string, string>());
+    barrier.boundingBox.Value = new Rectangle(plug.X * 64, plug.Y * 64, 64, 64);
+    location.Objects.Add(plug.ToVector2(), barrier);
+    var slime = new GreenSlime { Name = "Sludge", willDestroyObjectsUnderfoot = false };
+    bool Solid(Point tile) => (bool)nativeBarrier.Invoke(null, new object[] { location, slime, tile })!;
+    bool InMap(Point tile) => tile.X is >= 0 and < 20 && tile.Y is >= 0 and < 20;
+    bool Sealed(Point target, params Point[] path)
+        => (bool)separated.Invoke(null, new object[] { monster, start, target, path, (Func<Point, bool>)InMap, (Func<Point, bool>)Solid })!;
+    Require(Solid(plug) && Solid(new Point(14, 10)) && !Solid(new Point(16, 10)),
+        "The proof must use the native slime's full object and wall collision.");
+    Require(Sealed(candidate) && Sealed(new Point(10, 11), new Point(11, 11)),
+        "A stationary ground threat in the synthetic seal permits safe stays and steps away.");
+    Require(!Sealed(plug) && !Sealed(candidate, new Point(13, 11)),
+        "Removing a boundary stone or approaching the monster must invalidate the proof.");
+    barrier.boundingBox.Value = new Rectangle(plug.X * 64, plug.Y * 64, 48, 64);
+    Require(!Sealed(candidate), "A partial collision box is not a full-cell seal.");
+    Require(location.Objects.Count() == 1 && ReferenceEquals(location.Objects[plug.ToVector2()], barrier),
+        "Prospective removal must not alter the native world.");
+    Require(quiet.Invoke(null, new object[] { slime }) is true, "An inactive native ground slime is eligible for sampling.");
+    slime.readyToJump = 800;
+    Require(quiet.Invoke(null, new object[] { slime }) is false, "A slime winding up to jump must remain a threat.");
+    slime.readyToJump = -1;
+    slime.isGlider.Value = true;
+    Require(quiet.Invoke(null, new object[] { slime }) is false, "A flying actor must remain a threat.");
+    slime.isGlider.Value = false;
+    slime.xVelocity = 1;
+    Require(quiet.Invoke(null, new object[] { slime }) is false, "A closing trajectory must invalidate evidence.");
+    slime.xVelocity = 0;
+    slime.blockedInterval = 3500;
+    Require(quiet.Invoke(null, new object[] { slime }) is false, "The native blocked timer can lead to a collision bypass.");
+    slime.blockedInterval = 0;
+    slime.isCharging = true;
+    Require(quiet.Invoke(null, new object[] { slime }) is false, "Native charging bypasses ordinary collision.");
+
+    var bridge = Activator.CreateInstance(control, nonPublic: true)!;
+    const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+    control.GetProperty("Epoch", instance)!.SetValue(bridge, 6);
+    var route = Activator.CreateInstance(control.GetNestedType("IsolationRoute", BindingFlags.NonPublic)!,
+        start, new[] { new Point(11, 11) }, new[] { "fixture-sludge" })!;
+    var evidence = JObject.FromObject(control.GetMethod("IsolationEvidence", instance)!.Invoke(bridge,
+        new[] { location, "fixture-visit", "fixture-node", (object)new Point(10, 11), route })!);
+    Require((int?)evidence["control_epoch"] == 6 && (int?)evidence["start"]?["x"] == 12
+        && (int?)evidence["stand"]?["x"] == 11 && (int?)evidence["target"]?["x"] == 10
+        && (string?)evidence["monster_ids"]?[0] == "fixture-sludge", "The bridge must serialize the exact scoped route.");
+    Console.WriteLine($"ISOLATED_ROUTE {evidence.ToString(Newtonsoft.Json.Formatting.None)}");
+    Console.WriteLine("Floor 81 isolated Sludge replay passed with native collision, prospective removal and charge fences.");
+}
 
 void CheckSurvivalCombatEvidence()
 {
