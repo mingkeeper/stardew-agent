@@ -1,7 +1,7 @@
 """Native action evidence and recovery checks for the mine descent journal."""
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from .host_economy import _context, _mapping, _newer, _number, _rows
 from .season_loop import Data, SeasonPaused, tile_at
@@ -15,6 +15,8 @@ _INTERRUPTED_UNVERIFIED = "mine_descent_interrupted_node_unverified"
 _DEFENSE_PENDING = "mine_descent_defense_pending"
 _DEFENSE_UNVERIFIED = "mine_descent_defense_unverified"
 _STALE_REJECTED = "mine_descent_stale_control_rejected"
+_NO_SWING = "mine_descent_cancelled_no_swing"
+_SCYTHE_UNVERIFIED = "mine_descent_scythe_unverified"
 _DEFENSE_STATES = {"blocked", "defending", "evading", "rechecking", "retreating"}
 
 
@@ -86,9 +88,9 @@ def mine_interrupt_observations(records: Sequence[Data], operation: str) -> list
     for row in records:
         if row["operation_id"] != operation:
             continue
-        if row["status"] == "deferred" and row["evidence"].get("reason") in {_NO_HIT, _INTERRUPTED_BROKEN}:
+        if row["status"] == "deferred" and row["evidence"].get("reason") in {_NO_HIT, _NO_SWING, _INTERRUPTED_BROKEN}:
             break
-        if row["status"] == "paused" and row["evidence"].get("reason") in {_INTERRUPTED, _INTERRUPTED_UNVERIFIED}:
+        if row["status"] == "paused" and row["evidence"].get("reason") in {_INTERRUPTED, _INTERRUPTED_UNVERIFIED, _SCYTHE_UNVERIFIED}:
             if isinstance(frame := row["evidence"].get("observed"), dict):
                 samples.append(frame)
     return samples
@@ -190,7 +192,8 @@ def _mine_tile_vacated(frame: Data, args: Data) -> bool:
                                          for node in nodes)
 
 
-def _interrupted_control_recovered(before: Data, current: Data, args: Data, samples: Sequence[Data]) -> bool:
+def _interrupted_control_recovered(before: Data, current: Data, args: Data, samples: Sequence[Data], *,
+                                   target_proved: Callable[[Data, Data], bool] = _mine_tile_vacated) -> bool:
     context = _context(before)
     scope, epoch = context[:-1], _number(context[-1])
     latest = _mapping(current.get("mine_survival"))
@@ -214,7 +217,7 @@ def _interrupted_control_recovered(before: Data, current: Data, args: Data, samp
         observed_epoch, marker, lease = (_number(frame.get("control_epoch")), _number(watch.get("recovered_epoch")),
                                          _number(watch.get("remaining_ms")))
         if (next_seq is None or next_seq <= seq or next_seq > current["seq"]
-                or _context(frame)[:-1] != scope or _site(frame) != site or not _mine_tile_vacated(frame, args)
+                or _context(frame)[:-1] != scope or _site(frame) != site or not target_proved(frame, args)
                 or observed_epoch is None or observed_epoch < trusted_epoch
                 or watch.get("enabled") is not True or _number(watch.get("min_health")) != minimum
                 or not lease or lease > remaining or "interrupted_operation_id" not in watch
@@ -237,6 +240,49 @@ def _interrupted_control_recovered(before: Data, current: Data, args: Data, samp
             recovered = marker
         seq, trusted_epoch, remaining = next_seq, observed_epoch, lease
     return recovered >= epoch + 2
+
+
+def scythe_not_invoked(receipt: Data) -> bool:
+    return (receipt.get("status") in {"unknown", "cancelled"} and receipt.get("reason") == _INTERRUPTED
+            and _mapping(receipt.get("after")).get("scythe_swing") == "not_invoked")
+
+
+def mine_scythe_cancelled(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> bool:
+    tool, before, args = (intent["evidence"][key] for key in ("tool", "before", "arguments"))
+    if tool != "mine_scythe" or not scythe_not_invoked(receipt) or not _receipt_identity(args, receipt):
+        return False
+    floor, visit = _site(before)
+    original = _source(before, "weeds", args)
+    bag = _backpack(before)
+    slot, tool_id = _number(args.get("tool_slot")), args.get("tool_item_id")
+    if (args.get("operation_id") != intent["operation_id"] or args.get("visit_id") != visit
+            or any(args.get(key) != before.get(key) for key in ("session_id", "control_epoch"))
+            or _number(original.get("remaining_durability")) is None or not original.get("item_id")
+            or bag is None or slot is None or not tool_id or bag[1].get(slot, ())[:2] != (tool_id, 1)):
+        return False
+    incoming, result = (_mapping(receipt.get(key)) for key in ("before", "after"))
+    for native in (incoming, result):
+        position = _mapping(native.get("position"))
+        if (native.get("floor") != floor or native.get("visit_id") != visit or native.get("target_id") != args["target_id"]
+                or any(native.get(key) != [] for key in ("picked_up", "pickup_batches"))
+                or position.get("map_id") != before["map_id"]
+                or any(_number(position.get(axis)) is None for axis in ("x", "y"))):
+            return False
+    gains = _rows(result.get("inventory_gains"))
+    if incoming.get("inventory_gains") != [] or gains is None:
+        return False
+    totals = _totals(gains, items=frozenset(row["item_id"] for row in gains if isinstance(row.get("item_id"), str)))
+
+    def intact(frame: Data, arguments: Data) -> bool:
+        weed = _source(frame, "weeds", arguments)
+        scythe = _mapping(_mapping(frame.get("mining")).get("scythe"))
+        return (weed.get("item_id") == original["item_id"]
+                and _number(weed.get("remaining_durability")) == original["remaining_durability"]
+                and _number(scythe.get("slot")) == slot and scythe.get("item_id") == tool_id)
+
+    return (totals is not None and intact(before, args)
+            and _interrupted_control_recovered(before, current, args, samples, target_proved=intact)
+            and _observed_other_pickups(before, current, samples, args["operation_id"], totals))
 
 
 def mine_interrupted_break(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> tuple[int, list[Data]]:
