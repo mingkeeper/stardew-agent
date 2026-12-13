@@ -24,6 +24,16 @@ class FortyFloors(DescentWorld):
         super().reenter(floor)
         self.state["tiles"] = [terrain(floor, x, 0, ".") for x in range(7)]
         self.state["mining"].update(rewards=[], weeds=[], nodes=[])
+        # This budget fixture revisits previously cleared milestones. Initial
+        # special claims take an action and are covered by the reward fixture.
+        if floor == 100:
+            self.state["mining"]["special_reward"] = {
+                "kind": "stardrop", "received": True, "chest_consumed": True, "base_max_stamina": 304,
+            }
+        elif floor == 120:
+            self.state["mining"]["special_reward"] = {
+                "kind": "skull_key", "received": True, "chest_consumed": True,
+            }
         self.state["pickups"] = []
         if floor < 120:
             self.ladder()
@@ -99,3 +109,15 @@ def test_explicit_long_descent_still_has_a_finite_admission_limit():
     world = FortyFloors()
     with pytest.raises(ValueError, match="invalid mine descent limits"):
         make_mine_descent_policy(world.call, replace(LIMITS, max_actions=513))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("floor", [100, 120])
+async def test_prior_milestone_claim_without_native_evidence_does_not_continue(tmp_path, floor):
+    world = FortyFloors()
+    world.reenter(floor)
+    del world.state["mining"]["special_reward"]
+    limits = replace(LIMITS, start_floor=floor)
+    result = await host(world, tmp_path / "milestone.sqlite", limits).run(GOALS)
+    assert (result["status"], result["reason"]) == ("paused", "mine_descent_reward_unverified")
+    assert not world.writes

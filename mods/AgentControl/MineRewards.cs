@@ -9,7 +9,7 @@ using xTile.Layers;
 
 namespace AgentControl;
 
-internal static class MineRewards
+internal static partial class MineRewards
 {
     internal const string CoalId = "(O)382";
     internal const int CoalQuantity = 6;
@@ -29,6 +29,7 @@ internal static class MineRewards
         harmony.Patch(AccessTools.DeclaredMethod(typeof(Farmer), nameof(Farmer.showReceiveNewItemMessage)),
             prefix: new HarmonyMethod(typeof(MineRewards), nameof(BeforePickupPrompt)),
             postfix: new HarmonyMethod(typeof(MineRewards), nameof(AfterPickupPrompt)));
+        InstallStardropPrompt(harmony);
     }
 
     private static void BeforePickupPrompt(Farmer __0, Item __1, out MineShaft? __state)
@@ -69,6 +70,7 @@ internal static class MineRewards
             return;
         pickups.Remove(__instance);
         pickups.Add(__instance, check with { Quantity = Count(Game1.player, check.Item) - check.Before });
+        BindStardropSource(mine, Game1.player, check);
     }
 
     internal static int ChestQuantity(Chest chest, string visitId, Farmer player, Item item)
@@ -78,6 +80,28 @@ internal static class MineRewards
     internal static int Count(Farmer player, Item item)
         => player.Items.Where(entry => entry?.QualifiedItemId == item.QualifiedItemId && entry.Quality == item.Quality)
             .Sum(entry => entry.Stack);
+
+    internal static string? SpecialKind(int floor, Item? item) => (floor, item) switch
+    {
+        (100, { QualifiedItemId: "(O)434" }) => "stardrop",
+        (120, SpecialItem { which.Value: SpecialItem.skullKey }) => "skull_key",
+        _ => null,
+    };
+
+    internal static object? SpecialSnapshot(GameLocation location, Farmer player) => MineWorld.Floor(location) switch
+    {
+        100 => new
+        {
+            kind = "stardrop", received = player.mailReceived.Contains("CF_Mines"),
+            chest_consumed = player.chestConsumedMineLevels.ContainsKey(100), base_max_stamina = player.maxStamina.Value,
+        },
+        120 => new
+        {
+            kind = "skull_key", received = player.hasSkullKey,
+            chest_consumed = player.chestConsumedMineLevels.ContainsKey(120),
+        },
+        _ => null,
+    };
 
     internal sealed record Target(string Id, Point Tile, Chest? Chest)
     {
@@ -100,6 +124,7 @@ internal static class MineRewards
         {
             id = Id, kind = Kind, state, target = Navigation.Reference(mine.NameOrUniqueName, Tile),
             approach = state == "available" ? Control.MineRewardApproach(mine, player, Tile) : null,
+            native_reward = Chest?.Items is { Count: 1 } items ? SpecialKind(mine.mineLevel, items[0]) : null,
         };
     }
 

@@ -33,6 +33,8 @@ _VALUABLE_DROPS = frozenset(
 )
 _SEARCH_STONES = _MINE_STONES | {f"(O){item}" for item in (48, 50, 52, 54, 56, 58, 668, 670, 760, 762)}
 _VISIT_TOOLS = {"mine_node", "mine_pickup", "mine_reward", "mine_scythe", "mine_transition"}
+_SPECIAL_REWARDS = {100: "stardrop", 120: "skull_key"}
+_REWARD_UNVERIFIED = "mine_descent_reward_unverified"
 _THREAT_ROUTE = "mine_descent_threat_route_unverified"
 _FOOD_PENDING = "mine_descent_food_pending"
 _CLEARANCE_TIMEOUT = "mine_descent_local_clearance_timeout"
@@ -296,14 +298,23 @@ def _choose(
         return _target_action("mine_node", row, visit, **({"isolated_route": proof} if proof is not None else {}))
 
     no_alternative = "mine_descent_action_budget" if actions_left <= 0 else _NO_ALTERNATIVE
-
+    available_rewards = [row for row in _rows(mining.get("rewards")) or () if row.get("state") == "available"]
+    special = _SPECIAL_REWARDS.get(floor)
+    special_rows = [row for row in available_rewards if row.get("kind") == "chest"] if special else []
+    claimed = _special_reward_claimed(mining.get("special_reward"), special) if special else None
+    candidates = special_rows if special and claimed is not True else available_rewards
     rewards = [replace(_target_action("mine_reward", row, visit), metadata={"reward_approach": row["approach"]})
-               for row in _rows(mining.get("rewards")) or () if row.get("state") == "available"
-               and row.get("kind") in {"chest", "coal_bag"} and isinstance(row.get("id"), str) and row["id"]
+               for row in candidates
+               if row.get("kind") in {"chest", "coal_bag"} and isinstance(row.get("id"), str) and row["id"]
                and _point(_mapping(row.get("target")), location) is not None
                and _point(_mapping(row.get("approach")), location) is not None]
+    if special and (claimed is None or (claimed and special_rows) or (
+            not claimed and (len(special_rows) != 1 or special_rows[0].get("native_reward") != special))):
+        raise SeasonPaused(_REWARD_UNVERIFIED)
     if action := select(rewards):
         return action
+    if special and not claimed:
+        raise SeasonPaused(_THREAT_ROUTE if threat_persists or isolation_required else _REWARD_UNVERIFIED)
     worthwhile_drops = []
     for row in drops:
         item, quality, quantity = row.get("item_id"), _number(row.get("quality")), _number(row.get("quantity"))
@@ -324,6 +335,8 @@ def _choose(
     if floor == limits.finish_floor:
         if isolation_required or (threat_persists and (valuable or rewards or worthwhile_drops)):
             raise SeasonPaused(_THREAT_ROUTE)
+        if available_rewards:
+            raise SeasonPaused(_REWARD_UNVERIFIED)
         if avoided and any(route_target(action.tool, action.arguments) in avoided for action in (*valuable, *worthwhile_drops)):
             raise SeasonPaused(no_alternative)
         return None
@@ -347,19 +360,51 @@ def _choose(
                        else no_alternative if avoided else "mine_descent_no_verified_route")
 
 
+def _special_reward_claimed(raw, kind: str) -> bool | None:
+    row = _mapping(raw)
+    received, consumed = row.get("received"), row.get("chest_consumed")
+    if row.get("kind") != kind or type(received) is not bool or type(consumed) is not bool:
+        return None
+    if kind == "skull_key":
+        return received if received or not consumed else None
+    stamina = _number(row.get("base_max_stamina"))
+    return received if received == consumed and stamina is not None and stamina > 0 else None
+
+
 def _prove_reward(before: Data, after: Data, args: Data, proof: Data) -> bool:
     def original(frame, status):
         matches = [row for row in _rows(frame["mining"].get("rewards")) or () if row.get("state") == status
                    and row.get("id") == args["target_id"] and row.get("target") == args["target"]]
-        return matches[0].get("kind") if len(matches) == 1 else None
+        return matches[0] if len(matches) == 1 else {}
 
     outcome = _mapping(proof.get("after"))
     if (proof.get("status") != "succeeded" or proof.get("target") != args["target"]
             or outcome.get("reward_state") != "consumed" or args["visit_id"] != _site(before)[1]):
         return False
-    kind = original(before, "available")
-    if kind not in {"chest", "coal_bag"} or original(after, "consumed") != kind:
+    source_row = original(before, "available")
+    kind = source_row.get("kind")
+    if kind not in {"chest", "coal_bag"} or original(after, "consumed").get("kind") != kind:
         return False
+    floor, visit = _site(before)
+    if kind == "chest" and (special := _SPECIAL_REWARDS.get(floor)):
+        if not _newer(before, after) or (floor, visit) != _site(after):
+            return False
+        if (source_row.get("native_reward") != special or proof.get("reason") != "mine_reward_collected"
+                or outcome.get("native_reward") != special):
+            return False
+        if any(proof.get(key) != args[key] for key in ("operation_id", "session_id", "control_epoch")):
+            return False
+        source = _mapping(proof.get("before"))
+        for row, state in ((source, "available"), (outcome, "consumed")):
+            if (row.get("floor"), row.get("visit_id"), row.get("target_id"), row.get("target"),
+                    row.get("reward_kind"), row.get("reward_state")) != (floor, visit, args["target_id"], args["target"], "chest", state):
+                return False
+        old, new = before["mining"].get("special_reward"), after["mining"].get("special_reward")
+        if (source.get("special_reward") != old or outcome.get("special_reward") != new
+                or _special_reward_claimed(old, special) is not False or _special_reward_claimed(new, special) is not True
+                or not new["chest_consumed"] or outcome.get("picked_up") != [] or _number(outcome.get("inventory_gain")) != 0):
+            return False
+        return special != "stardrop" or new["base_max_stamina"] == old["base_max_stamina"] + 34
     rows = _rows(outcome.get("picked_up"))
     if not rows or any(not isinstance(row.get("item_id"), str) for row in rows):
         return False
@@ -584,6 +629,12 @@ class MineDescentLoop(SeasonLoop):
     async def run(self, goals, *, resume_control=False):
         food_wait = resume_control and self._paused_food_frame(self.records()) is not None
         result = await self._run_with_read_retries(goals, resume_control=resume_control and not food_wait)
+        if result["status"] == "completed":
+            final = next(row["evidence"]["after"] for row in reversed(self.records()) if row["status"] == "completed")
+            mining = _mapping(final.get("mining"))
+            if (special := _SPECIAL_REWARDS.get(mining.get("floor"))) and (
+                    _special_reward_claimed(mining.get("special_reward"), special) is not True):
+                return {**result, "status": "paused", "reason": _REWARD_UNVERIFIED}
         if result.get("operation_id") is not None or result.get("reason") not in {
             _THREAT_ROUTE, _INTERRUPTED, _FOOD_PENDING, "mine_descent_nearby_monster", "control_changed",
         }:
@@ -749,6 +800,31 @@ class MineDescentLoop(SeasonLoop):
         tool, args, before = (details[key] for key in ("tool", "arguments", "before"))
         if _MARKER not in intent["metadata"]:
             return await super()._finish_intent(records, intent, state, receipt, resume=resume)
+        if tool == "mine_reward" and _site(before)[0] in _SPECIAL_REWARDS:
+            # Coal bags on the same floor still follow ordinary inventory reconciliation.
+            source = next((row for row in _rows(before["mining"].get("rewards")) or ()
+                           if row.get("id") == args["target_id"] and row.get("target") == args["target"]), {})
+            if source.get("kind") == "chest":
+                self._guard(before, state)
+                if not receipt or (receipt.get("status"), receipt.get("reason")) != ("succeeded", "mine_reward_collected"):
+                    raise SeasonPaused(_REWARD_UNVERIFIED)
+                for attempt in range(5):
+                    if _site(state) != _site(before):
+                        raise SeasonPaused("mine_descent_visit_changed")
+                    event = _mapping(_mapping(state.get("social")).get("event_state"))
+                    if (not state.get("menu") and not state.get("menu_state") and event.get("active") is False
+                            and event.get("controllable") is True and _prove_reward(before, state, args, receipt)):
+                        status = "verified" if intent["goal_id"] is not None else "observed"
+                        self._append(records, state, status, intent=intent, after=state, tool=tool,
+                                     verified_by="observation")
+                        return state
+                    if state.get("menu") or state.get("menu_state") or attempt == 4:
+                        break
+                    await asyncio.sleep(self.observe_interval)
+                    observed = await self._observe()
+                    self._guard(state, observed)
+                    state = observed
+                raise SeasonPaused(_REWARD_UNVERIFIED)
         if (tool in ROUTE_TOOLS and receipt
                 and (receipt.get("status"), receipt.get("reason")) == ("failed", "unreachable")):
             self._guard(before, state)
