@@ -57,8 +57,21 @@ result = await run_current_mine_task(
 
 日志会保留续租意图和原生回执。只有操作号、会话、代次与原请求一致，且新帧同时满足原身份、补给授权和回执所证租期，才会用这个真实新帧建立锚点并继续。断线时可用已落盘的回执完成只读核验，丢失回执则保持待核验。续租沿用原有执行与重连预算，外部租期增长仍会暂停。
 
+## 可选的硬壳用镐预算
+
+宿主在初次调用 `mine_survival(mode="enable")` 时可显式传入
+`shell_pickaxe={"max_hits":2,"stamina_reserve":10}`。省略该字段时硬壳用镐关闭。
+`max_hits` 接受 1 至 10 的整数，`stamina_reserve` 接受 0 至 270 的整数。续租沿用原配置及累计用量。
+
+同一个任务在 `MineDescentLimits` 中应带上对应的预算，例如
+`shell_pickaxe=ShellPickaxeLimits(max_hits=2, stamina_reserve=10)`。
+`ShellPickaxeLimits` 可从 `stardew_agent.season_mine_descent` 导入。子预算从总镐击额度中预留，例如总额 14、硬壳预留 2 时，普通采矿最多可用 12 击。硬壳保留体力必须至少达到任务的体力保留量。
+
+宿主按同一原生 `authorization_id` 核对只能追加的实击历史。每击必须对应原生调用、壳值恰减 1，并证明操作后仍满足保留体力。零耗镐击仍占一击。
+硬壳实击计入总镐击账本，矿物收入仍以原采矿与拾取证据核算。重连和续租沿用原子预算。重新启用产生新授权，原任务会暂停核验。效果不明或证据缺失也会交还。
+
 离线回归通过真的 MCP stdio 子进程模拟断线，以及同一模拟游戏状态与日志的接续。
 
 ```sh
-uv run --locked --offline pytest -q tests/test_mine_supervisor_stdio.py tests/test_mine_supervisor_renewal_stdio.py
+uv run --locked --offline pytest -q tests/test_mine_supervisor_stdio.py tests/test_mine_supervisor_renewal_stdio.py tests/test_mine_shell_pickaxe.py
 ```

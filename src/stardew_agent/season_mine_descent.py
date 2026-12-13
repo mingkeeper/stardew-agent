@@ -9,6 +9,9 @@ from time import monotonic
 from typing import Literal
 
 from .host_economy import _context, _inventory, _mapping, _newer, _number, _purchase_space, _rows
+from .mine_shell_pickaxe import (
+    SHELL_PICKAXE_UNVERIFIED, ShellPickaxeLimits, journal_shell_pickaxe_hits, shell_pickaxe_hits, valid_shell_pickaxe,
+)
 from .route_cost import STEP_SECONDS, Clearance, Point, Route, compare_route, neighbors
 from .season_fishing import _clock_minutes
 from .season_loop import (
@@ -144,12 +147,20 @@ class MineDescentLimits:
     min_health: int
     stamina_reserve: int
     objective: Literal["ore", "depth"] = "ore"
+    shell_pickaxe: ShellPickaxeLimits | None = None
+
+    def document(self) -> Data:
+        settings = asdict(self)
+        if self.shell_pickaxe is None:
+            del settings["shell_pickaxe"]
+        return settings
 
 
 @dataclass(frozen=True)
 class _DescentDecision:
     callback: Decide
     objective: Literal["ore", "depth"]
+    shell_pickaxe: Data | None
 
     async def __call__(self, state, plan, records, read):
         return await self.callback(state, plan, records, read)
@@ -633,6 +644,11 @@ def _ladder_defense_phase(before: Data, frame: Data, args: Data) -> str | None:
 def _ledger(state: Data, records: list[Data], terms: Data):
     if records and records[0]["evidence"].get("objective", "ore") != terms["limits"]["objective"]:
         raise SeasonPaused(_OBJECTIVE_CHANGED)
+    settings = terms["limits"]
+    shell = settings.get("shell_pickaxe")
+    if records and records[0]["evidence"].get("shell_pickaxe") != shell:
+        raise SeasonPaused("mine_descent_limits_changed")
+    used_shell_hits = journal_shell_pickaxe_hits(state, records, shell)
     site = _site(state)
     expected = None
     tried = set()
@@ -764,8 +780,10 @@ def _ledger(state: Data, records: list[Data], terms: Data):
         expected = destination
     if (site != expected if expected is not None else site[0] != terms["limits"]["start_floor"]):
         raise SeasonPaused("mine_descent_visit_changed")
+    if shell is not None and hits > settings["max_hits"] - shell["max_hits"]:
+        raise SeasonPaused(SHELL_PICKAXE_UNVERIFIED)
     avoided = {target for target, failures in unreachable.items() if failures >= 2}
-    return actions, hits, tried, interruption_threats, avoided, defended_ladder
+    return actions, hits + used_shell_hits, tried, interruption_threats, avoided, defended_ladder
 
 
 def make_mine_descent_policy(
@@ -777,8 +795,12 @@ def make_mine_descent_policy(
             or limits.max_hits < 0 or limits.min_health < 1 or limits.stamina_reserve < 0
             or limits.objective not in ("ore", "depth")):
         raise ValueError("invalid mine descent limits")
-    terms = {"limits": asdict(limits)}
-    planned = latest = None
+    terms = {"limits": limits.document()}
+    shell = terms["limits"].get("shell_pickaxe")
+    if shell is not None and (not valid_shell_pickaxe(shell) or shell["max_hits"] > limits.max_hits
+                              or shell["stamina_reserve"] < limits.stamina_reserve):
+        raise ValueError("invalid mine shell pickaxe limits")
+    planned = latest = shell_frame = None
     live = False
     capabilities = {}
 
@@ -795,8 +817,9 @@ def make_mine_descent_policy(
                 raise SeasonPaused("mine_descent_reward_capability_unavailable")
         usable = frozenset(tool for tool in tools if capabilities.get(tool, "available") == "available")
         actions, hits, tried, interruption_threats, avoided, defended_ladder = _ledger(state, records, terms)
+        reserved = shell["max_hits"] - _mapping(state["mine_survival"]["shell_pickaxe"])["hits_used"] if shell else 0
         return _choose(state, limits, usable, actions_left=limits.max_actions - actions,
-                       hits_left=limits.max_hits - hits, tried=tried, interruption_threats=interruption_threats,
+                       hits_left=limits.max_hits - hits - reserved, tried=tried, interruption_threats=interruption_threats,
                        avoided=avoided, defended_ladder=defended_ladder)
 
     async def decide(state, _plan, records, _read):
@@ -806,7 +829,7 @@ def make_mine_descent_policy(
         return replace(action, metadata={**action.metadata, _MARKER: terms}) if action is not None else None
 
     async def call(tool, args):
-        nonlocal planned, latest, live, capabilities
+        nonlocal planned, latest, live, capabilities, shell_frame
         if tool != "observe":
             if planned is None:
                 raise SeasonPaused("mine_descent_action_unplanned")
@@ -828,6 +851,9 @@ def make_mine_descent_policy(
             if isinstance(payload, dict) and payload.get("ok") is True and not isinstance(latest, dict):
                 raise SeasonPaused("observation_incomplete")
             if latest is not None:
+                shell_pickaxe_hits(latest, shell, shell_frame)
+                if shell is not None:
+                    shell_frame = latest
                 live = payload.get("backend") == "live"
                 capabilities = _mapping(_mapping(payload.get("capabilities")).get("commands"))
                 if planned is not None:
@@ -839,7 +865,7 @@ def make_mine_descent_policy(
                         planned = (before, records, action, latest)
         return response
 
-    return _DescentDecision(decide, limits.objective), call
+    return _DescentDecision(decide, limits.objective, shell), call
 
 
 class MineDescentLoop(SeasonLoop):
@@ -848,6 +874,8 @@ class MineDescentLoop(SeasonLoop):
     def _append(self, records, state, status, **fields):
         if status == "started" and isinstance(self.decide, _DescentDecision):
             fields["objective"] = self.decide.objective
+            if self.decide.shell_pickaxe is not None:
+                fields["shell_pickaxe"] = self.decide.shell_pickaxe
         return super()._append(records, state, status, **fields)
 
     async def _observe(self, targets=None):
@@ -889,7 +917,7 @@ class MineDescentLoop(SeasonLoop):
 
         self._descent_run_active = True
         self._descent_latest_frame = None
-        self.decide = _DescentDecision(bounded, decision.objective) if isinstance(decision, _DescentDecision) else bounded
+        self.decide = replace(decision, callback=bounded) if isinstance(decision, _DescentDecision) else bounded
         try:
             return await self._run_local_events(goals, records, resume_control=resume_control)
         finally:
