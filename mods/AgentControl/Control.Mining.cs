@@ -100,6 +100,25 @@ internal sealed partial class Control
         => player.Items.Where(item => item is not null).GroupBy(item => (item.QualifiedItemId, item.Quality))
             .ToDictionary(group => group.Key, group => group.Sum(item => item.Stack));
 
+    private static string? UninvokedMiningField(Job job, string reason)
+    {
+        // Walking may affect inventory even if this job never invoked its native tool.
+        if (reason != "mine_survival_interrupted" || job.Request.Command is not ("mine_node" or "mine_scythe")
+            || job.Invoked || job.NavigationInvoked || job.Mining is not { } mine
+            || Game1.isWarping || Game1.currentLocation is not { } location
+            || Game1.player is not { UsingTool: false } farmer
+            || !ReferenceEquals(mine.Location, location) || mine.FarmerId != farmer.UniqueMultiplayerID
+            || mine.Visit != MineWorld.Visit(location))
+            return null;
+        return job.Request.Command switch
+        {
+            "mine_node" when mine is { Hits: 0, Node: { } node }
+                && ReferenceEquals(node, MineWorld.Node(location, job.Request.Target)) => "node_strike",
+            "mine_scythe" when SameUnswungWeed(job, location, farmer) => "scythe_swing",
+            _ => null,
+        };
+    }
+
     private void TickMining(Job job, GameLocation location, Farmer player)
     {
         var request = job.Request;
