@@ -55,6 +55,7 @@ _CLEARANCE_UNVERIFIED = "mine_descent_local_clearance_unverified"
 _CLEARANCE_RETREAT = "mine_descent_local_clearance_retreat"
 _IDLE_EVENT_SAMPLE = "mine_descent_local_event_sample"
 _ARRIVAL_BEFORE_DEFENSE = "mine_arrival_before_defense"
+_COMPLETED_BEFORE_DEFENSE = "mine_completed_before_defense"
 _ENGAGEMENT_STRIKE = "mine_engagement_strike"
 _COMBAT_WAVE_SAMPLE = "mine_descent_combat_wave_sample"
 _CLEARANCE_POLLS = 16
@@ -663,6 +664,76 @@ def _prove_reward(before: Data, after: Data, args: Data, proof: Data) -> bool:
     return bool(received and not old - new and new - old == received)
 
 
+def _completed_local_phase(before: Data, frame: Data, *, arrived=False) -> str | None:
+    old, watch = (_mapping(state.get("mine_survival")) for state in (before, frame))
+    if (old.get("clearance_supported") is not True or watch.get("clearance_supported") is not True
+            or "recovered_epoch" not in old or "recovered_epoch" not in watch):
+        return None
+    anchor = before
+    if arrived:
+        # Receipt validation binds the actual new visit separately. This
+        # comparison concerns only the protection lease and generation.
+        anchor = {**before, "map_id": frame["map_id"], "mining": frame["mining"],
+                  "player": {**before["player"], "map_id": frame["map_id"]}}
+    phase = mine_defense_phase(anchor, frame)
+    if phase == "active":
+        return phase if watch["recovered_epoch"] == old["recovered_epoch"] else None
+    if phase == "calm" and _mapping(watch.get("food")).get("pending") is None and _bag_gains(before, frame) is not None:
+        return phase
+    return None
+
+
+def _mine_completion_before_defense(intent: Data, receipt: Data, frame: Data) -> bool:
+    before, args, tool = (intent["evidence"][key] for key in ("before", "arguments", "tool"))
+    if tool == "mine_transition":
+        if mine_ladder_arrived_during_defense(intent, receipt, frame):
+            return True
+        if (_completed_local_phase(before, frame, arrived=True) != "calm"
+                or (receipt.get("status"), receipt.get("reason")) != ("succeeded", "mine_arrived")):
+            return False
+        floor, visit = _site(before)
+        destination = _site(frame)
+        source = [row for row in _rows(before["mining"].get("transitions")) or ()
+                  if row.get("id") == args["target_id"] and row.get("target") == args["target"]]
+        if (args.get("visit_id") != visit or args.get("destination_level") != floor + 1
+                or destination[0] != floor + 1 or destination[1] == visit or len(source) != 1
+                or source[0].get("kind") != "ladder_down" or source[0].get("destination_level") != floor + 1
+                or _point(frame["player"], frame["map_id"]) is None):
+            return False
+        for key, site, location in (("before", (floor, visit), before["map_id"]), ("after", destination, frame["map_id"])):
+            native = _mapping(receipt.get(key))
+            if ((native.get("floor"), native.get("visit_id")) != site or native.get("target_id") != args["target_id"]
+                    or _point(_mapping(native.get("position")), location) is None):
+                return False
+    elif _completed_local_phase(before, frame) is None:
+        return False
+    if (args.get("operation_id") != intent["operation_id"] or args.get("session_id") != before["session_id"]
+            or args.get("control_epoch") != before["control_epoch"]
+            or any(receipt.get(key) != args[key] for key in ("operation_id", "session_id", "control_epoch", "target"))):
+        return False
+    if tool == "mine_transition":
+        return True
+    # The phase above proved the epoch change. Compare the original effect
+    # fields under their original epoch without replacing the journaled frame.
+    outcome = {**frame, "control_epoch": before["control_epoch"]}
+    if tool == "mine_scythe":
+        return scythe_proved(before, outcome, args, receipt)
+    if tool != "mine_reward" or receipt.get("reason") != "mine_reward_collected":
+        return False
+    floor, visit = _site(before)
+    original = [row for row in _rows(before["mining"].get("rewards")) or ()
+                if row.get("id") == args["target_id"] and row.get("target") == args["target"]]
+    if len(original) != 1:
+        return False
+    for key, reward_state in (("before", "available"), ("after", "consumed")):
+        native = _mapping(receipt.get(key))
+        if ((native.get("floor"), native.get("visit_id"), native.get("target_id"), native.get("target"),
+             native.get("reward_state"), native.get("reward_kind"))
+                != (floor, visit, args["target_id"], args["target"], reward_state, original[0].get("kind"))):
+            return False
+    return _prove_reward(before, outcome, args, receipt)
+
+
 def _ladder_binding(value, args: Data) -> bool:
     proof = _mapping(value)
     return (_number(proof.get("requested_epoch")) == args["control_epoch"]
@@ -839,8 +910,11 @@ def _ledger(state: Data, records: list[Data], terms: Data):
             hits += mine_node_after_defense(intent, proof, after, defense)
             tried.add((origin[1], args["target_id"]))
         elif outcome.get("verified_by") == _ARRIVAL_BEFORE_DEFENSE:
-            if not mine_ladder_arrived_during_defense(intent, proof, after):
+            if not _mine_completion_before_defense(intent, proof, after):
                 raise SeasonPaused("mine_descent_landing_unverified")
+        elif outcome.get("verified_by") == _COMPLETED_BEFORE_DEFENSE:
+            if not _mine_completion_before_defense(intent, proof, after):
+                raise SeasonPaused(_CLEARANCE_UNVERIFIED)
         elif not _newer(before, after) or any(proof.get(key) != args[key] for key in ("operation_id", "session_id", "control_epoch")):
             raise SeasonPaused("mine_descent_evidence_mismatch")
         elif tool == "mine_transition":
@@ -1052,9 +1126,13 @@ class MineDescentLoop(SeasonLoop):
                     return result
                 result = {**result, "operation_id": None}
             before = records[-1]["evidence"].get("observed")
+            first_read = None
             try:
                 if reason == "control_changed":
+                    observed = before
                     before = await self._idle_event_frame(records, before)
+                    if before is not None and before == self._completed_event_anchor(records):
+                        first_read = observed
                 protection = _mapping(_mapping(before).get("mine_survival"))
                 if protection.get("clearance_supported") is not True or protection.get("enabled") is not True:
                     return result
@@ -1082,7 +1160,7 @@ class MineDescentLoop(SeasonLoop):
 
                 current = await self._wait_for_local_clearance(
                     before, after_threat_pause=reason == _THREAT_ROUTE, stamina_wait=stamina_wait,
-                    record_wave=record_wave, records=records,
+                    record_wave=record_wave, records=records, first_read=first_read,
                 )
                 if current is None:
                     return {**result, "reason": _CLEARANCE_TIMEOUT}
@@ -1110,6 +1188,18 @@ class MineDescentLoop(SeasonLoop):
                 return {**result, "reason": str(error)}
         return {**result, "reason": "action_limit"}
 
+    @staticmethod
+    def _completed_event_anchor(records):
+        checkpoint = next((row for row in reversed(records) if row["status"] != "paused"), {})
+        evidence = _mapping(checkpoint.get("evidence"))
+        if (checkpoint.get("status") in COMPLETED_ACTION_STATUSES and evidence.get("verified_by") in {
+            _ARRIVAL_BEFORE_DEFENSE, _COMPLETED_BEFORE_DEFENSE, _ENGAGEMENT_STRIKE,
+        }):
+            frame = evidence.get("after")
+            if _mapping(_mapping(frame).get("mine_survival")).get("state") in _DEFENSE_STATES:
+                return frame
+        return None
+
     async def _idle_event_frame(self, records, observed):
         # An already witnessed serving can be rechecked against its own frame on
         # journal reopen, without granting blanket permission to resume control.
@@ -1123,6 +1213,8 @@ class MineDescentLoop(SeasonLoop):
         if (old_watch.get("clearance_supported") is not True or old_watch.get("enabled") is not True
                 or _context(anchor)[:-1] != _context(observed)[:-1]):
             return None
+        if anchor == self._completed_event_anchor(records):
+            return anchor
         if observed["control_epoch"] == anchor["control_epoch"]:
             # The common loop can record its old frame after a preflight fence.
             latest = self._descent_latest_frame
@@ -1176,7 +1268,8 @@ class MineDescentLoop(SeasonLoop):
         reason = "mine_descent_read_retry_exhausted" if progressed else "mine_descent_no_progress"
         return {**result, "reason": reason}
 
-    async def _wait_for_local_clearance(self, before, *, after_threat_pause, stamina_wait=False, record_wave=None, records=()):
+    async def _wait_for_local_clearance(self, before, *, after_threat_pause, stamina_wait=False,
+                                        record_wave=None, records=(), first_read=None):
         initial = before["mine_survival"]
         site = _site(before)
         minimum = _number(initial.get("min_health"))
@@ -1212,19 +1305,25 @@ class MineDescentLoop(SeasonLoop):
         polls = 0
         combat_progress = False
         progress = _ClearanceProgress()
+        completed_anchor = before == self._completed_event_anchor(records)
         if not stamina_wait:
             progress.observe(before, before, controlled=False)
         while combat_progress or polls < _CLEARANCE_POLLS:
             remaining = deadline - monotonic()
             if remaining <= 0:
                 break
-            async with asyncio.timeout(remaining):
-                await asyncio.sleep(self.observe_interval)
-                current = await self._observe()
+            if first_read is not None:
+                current, first_read = first_read, None
+            else:
+                async with asyncio.timeout(remaining):
+                    await asyncio.sleep(self.observe_interval)
+                    current = await self._observe()
             now = monotonic()
             if now >= deadline:
                 break
             polls += 1
+            if completed_anchor and current == previous:
+                continue
             self._guard(previous, current, resume=True)
             watch = _mapping(current.get("mine_survival"))
             lease = _number(watch.get("remaining_ms"))
@@ -1405,12 +1504,15 @@ class MineDescentLoop(SeasonLoop):
         tool, args, before = (details[key] for key in ("tool", "arguments", "before"))
         if _MARKER not in intent["metadata"]:
             return await super()._finish_intent(records, intent, state, receipt, resume=resume)
-        if (tool == "mine_transition" and receipt and (receipt.get("status"), receipt.get("reason")) == ("succeeded", "mine_arrived")
+        if (tool in {"mine_transition", "mine_scythe", "mine_reward"} and receipt and receipt.get("status") == "succeeded"
                 and before["control_epoch"] != state["control_epoch"]):
             self._guard(before, state, resume=True)
-            if not mine_ladder_arrived_during_defense(intent, receipt, state):
-                raise SeasonPaused("mine_descent_landing_unverified")
-            self._append(records, state, "observed", intent=intent, after=state, tool=tool, verified_by=_ARRIVAL_BEFORE_DEFENSE)
+            if not _mine_completion_before_defense(intent, receipt, state):
+                raise SeasonPaused({"mine_transition": "mine_descent_landing_unverified",
+                                    "mine_scythe": "mine_descent_clearance_unverified",
+                                    "mine_reward": _REWARD_UNVERIFIED}[tool])
+            verified_by = _ARRIVAL_BEFORE_DEFENSE if tool == "mine_transition" else _COMPLETED_BEFORE_DEFENSE
+            self._append(records, state, "observed", intent=intent, after=state, tool=tool, verified_by=verified_by)
             return state
         if tool == "mine_survival" and args.get("mode") == "defend_ladder":
             if not receipt or not _ladder_defense_receipt(args, receipt):
