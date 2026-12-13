@@ -87,6 +87,7 @@ CheckFloor82Pursuit();
 CheckPursuitBudget();
 CheckFloor84Ladder();
 CheckFloor82Brute();
+CheckFloor82EngagementStone();
 Console.WriteLine($"Floor 81 replay: {oldContactFrames} old / {holdContactFrames} hold overlaps at 515 ms. Floor 84 preserves the 80 px synthetic gap at 548 ms. Flight, crowd, and blocked steps passed.");
 
 void CheckFloor82Standoff()
@@ -378,4 +379,65 @@ void CheckFloor82Brute()
     Require(around is { Count: > 6 and <= 12 } && around.Peek() == new Point(4, 7),
         "A known southern route can reach a safe strike stand within the original pursuit budget.");
     Console.WriteLine("Floor 82 frame 74 has no observed strike stand; a synthetic opened detour fits the existing pursuit budget.");
+}
+
+void CheckFloor82EngagementStone()
+{
+    // Frame 64 records the farmer collision grid. Pixel boxes and the
+    // prospective opened stone cells are synthesized for this route test.
+    string[] rows = {
+        ".......####..........",
+        "..###############....",
+        ".#################...",
+        ".#################...",
+        ".#################...",
+        ".###..#.#..#..####...",
+        ".#...#.#.#####.#.#...",
+        "##...#....##..#.##...",
+        "##..###..##...#.##...",
+        "####..#..#.......#...",
+        "##....#....##..###...",
+        "#..#.###.#.#..#......",
+        "#.#.#.#...#..##......",
+        "#...#....##..##......",
+        "####........###......",
+        "..###........##......",
+        "....######...##......",
+        ".........#....#....##",
+        "..........#...#..####",
+        "..........#...#######",
+        "..........#.#.#######",
+        "..........#...#######",
+        "..........##..#####..",
+    };
+    var start = new Point(4, 6);
+    var brute = Body(4, 12);
+    Point[] directions = { new(0, -1), new(1, 0), new(0, 1), new(-1, 0) };
+    Rectangle? NativeGrid(Point p) => p.Y >= 0 && p.Y < rows.Length && p.X >= 0 && p.X < rows[p.Y].Length
+        && rows[p.Y][p.X] == '.' ? Body(p.X, p.Y) : null;
+    var threats = Pack(Threat(brute));
+    Require(Call("EngagementRoute", start, Body(4, 6), directions,
+        (Func<Point, Rectangle?>)NativeGrid, brute, threats, 12, null) is null,
+        "The recorded terrain has no normal bounded approach to the brute.");
+
+    var engagement = bridge.GetType("AgentControl.MineEngagementRoute", throwOnError: true)!;
+    var stone = engagement.GetNestedType("Stone", BindingFlags.NonPublic)!;
+    var stones = (System.Collections.IDictionary)Activator.CreateInstance(typeof(Dictionary<,>).MakeGenericType(typeof(Point), stone))!;
+    void Add(int x, int y, int hits) => stones.Add(new Point(x, y), Activator.CreateInstance(stone, Body(x, y), hits));
+    object? Plan(Array actors, int limit) => engagement.GetMethod("Find", BindingFlags.Static | BindingFlags.NonPublic)!
+        .Invoke(null, new object[] { start, Body(4, 6), directions, (Func<Point, Rectangle?>)NativeGrid, stones, brute, actors, limit });
+    Require(Plan(threats, 12) is null, "No breakable stone is assumed without tool and geometry evidence.");
+    Add(5, 6, 1);
+    Add(3, 9, 2);
+    Add(4, 8, 2);
+    var route = Plan(threats, 12);
+    T Read<T>(string property) => (T)route!.GetType().GetProperty(property)!.GetValue(route)!;
+    Require(route is not null && Read<Point>("Target") == new Point(4, 8) && Read<int>("Hits") == 2
+        && Read<Point[]>("Path").SequenceEqual(new[] { new Point(4, 7) })
+        && Read<Point[]>("EngagementPath")[1] == new Point(4, 8),
+        "The shortest costed strike path requires the southern stone, one native strike at a time.");
+    Require(Plan(threats, 3) is null && Plan(Pack(Threat(brute), Threat(Body(4, 10), flying: true)
+        , Threat(Body(3, 8), flying: true)), 12) is null,
+        "Out-of-budget routes and routes swept by another threat cannot authorize a stone.");
+    Console.WriteLine("Floor 82 frame 64 replay: stone (4,8), stand (4,7), proved approach to the brute after removal.");
 }

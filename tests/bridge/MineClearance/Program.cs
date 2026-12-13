@@ -88,7 +88,7 @@ farmer.Items.Add(copper);
 var world = Assembly.LoadFrom(Path.GetFullPath(args[1])).GetType("AgentControl.MineWorld", throwOnError: true)!;
 var snapshot = world.GetMethod("Snapshot", BindingFlags.Static | BindingFlags.NonPublic)!;
 var selected = world.GetMethod("FirstPickaxe", BindingFlags.Static | BindingFlags.NonPublic)!;
-JsonElement Frame() => JsonSerializer.SerializeToElement(snapshot.Invoke(null, new object?[] { mine, farmer, null }));
+JsonElement Frame() => JsonSerializer.SerializeToElement(snapshot.Invoke(null, new object?[] { mine, farmer, null, null }));
 void Tool(JsonElement frame, int slot, Pickaxe pickaxe, int? hit, int? stamina)
 {
     var row = frame.GetProperty("pickaxe");
@@ -201,6 +201,7 @@ CheckSurvivalCombatEvidence();
 CheckGuardedCrabAndMisses();
 CheckNativeMineIsolation();
 CheckNativeBruteIsolation();
+CheckEngagementNodeOffer();
 Console.WriteLine("Native mine rock and weed classification, tools, durability, visits and observed sweep effects passed.");
 
 void CheckNativeMineIsolation()
@@ -376,6 +377,72 @@ void CheckNativeBruteIsolation()
     Console.WriteLine($"ISOLATED_BRUTE_MISSING {JsonSerializer.Serialize(missing ?? Array.Empty<string>())}");
     farmer.Position = originalPosition;
     farmer.currentLocation = originalLocation;
+}
+
+void CheckEngagementNodeOffer()
+{
+    const BindingFlags fields = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+    var control = world.Assembly.GetType("AgentControl.Control", throwOnError: true)!;
+    var bridge = Activator.CreateInstance(control, nonPublic: true)!;
+    var size = new xTile.Dimensions.Size(12, 18);
+    var tileSize = new xTile.Dimensions.Size(64, 64);
+    var map = new xTile.Map();
+    var back = new xTile.Layers.Layer("Back", map, size, tileSize);
+    var walls = new xTile.Layers.Layer("Buildings", map, size, tileSize);
+    map.AddLayer(back);
+    map.AddLayer(walls);
+    var sheet = new xTile.Tiles.TileSheet("mine", map, "fixture.png", size, tileSize);
+    map.AddTileSheet(sheet);
+    for (int x = 0; x < size.Width; x++)
+    for (int y = 0; y < size.Height; y++)
+    {
+        back.Tiles[x, y] = new xTile.Tiles.StaticTile(back, sheet, xTile.Tiles.BlendMode.Alpha, 0);
+        if (x != 4 || y is < 6 or > 12)
+            walls.Tiles[x, y] = new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1);
+    }
+    var empty = new GameLocation();
+    foreach (var field in new[] { "buildings", "largeTerrainFeatures", "resourceClumps", "furniture", "warps", "doors", "animals", "isFarm", "farmers", "_visitedCollisionTiles" })
+        typeof(GameLocation).GetField(field, fields)!.SetValue(mine, typeof(GameLocation).GetField(field, fields)!.GetValue(empty));
+    mine.Map = map;
+    mine.mineLevel = 82;
+    ((NetString)typeof(GameLocation).GetField("name")!.GetValue(mine)!).Value = "UndergroundMine82";
+    Game1.game1.instanceGameLocation = mine;
+    farmer.currentLocation = mine;
+    farmer.Position = new Vector2(4 * 64, 6 * 64 + 32);
+    typeof(Farmer).GetField("netStamina", fields)!.SetValue(farmer, new NetFloat(40));
+    typeof(Farmer).GetField("maxStamina", fields)!.SetValue(farmer, new NetInt(270));
+    farmer.Items.Clear();
+    farmer.Items.Add(new MeleeWeapon { ItemId = "4" });
+    farmer.Items.Add(new Pickaxe { ItemId = "Pickaxe" });
+    objects.Clear();
+    mine.characters.Clear();
+    var stone = new SObject { ItemId = "751", Name = "Stone", Category = -999,
+        MinutesUntilReady = 2, TileLocation = new Vector2(4, 8) };
+    stone.boundingBox.Value = new Rectangle(4 * 64, 8 * 64, 64, 64);
+    objects.Add(stone.TileLocation, stone);
+    var brute = new ShadowBrute { Health = 160, willDestroyObjectsUnderfoot = false, Position = new Vector2(4, 12) * 64, currentLocation = mine,
+        Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 32 } };
+    mine.characters.Add(brute);
+
+    var planMethod = control.GetMethod("PlanEngagementNode", fields)!;
+    object? Plan() => planMethod.Invoke(bridge, new object[] { mine, farmer });
+    var plan = Plan();
+    Require(plan is not null, "The isolated native corridor must offer its one needed engagement stone.");
+    JObject Evidence(object route) => JObject.FromObject(control.GetMethod("EngagementEvidence", fields)!.Invoke(bridge, new[] { route })!);
+    var evidence = Evidence(plan!);
+    Require((int?)evidence["target"]?["y"] == 8 && (int?)evidence["stand"]?["y"] == 7
+        && (int?)evidence["engagement_stand"]?["y"] == 11 && (int?)evidence["required_hits"] == 2,
+        "The exact runtime serialization must preserve the approach and native clear cost.");
+    stone.MinutesUntilReady = 1;
+    Require(Plan() is { } partial && (int?)Evidence(partial)["required_hits"] == 1,
+        "One remaining hit must be observed freshly after a partial strike.");
+    objects.Remove(stone.TileLocation);
+    Require(Plan() is null, "An opened path hands priority back to local combat without requesting another stone.");
+    objects.Add(stone.TileLocation, stone);
+    brute.Position = new Vector2(4, 7) * 64;
+    Require(Plan() is null, "A changed position within immediate strike range invalidates the offer.");
+    Console.WriteLine($"ENGAGEMENT_NODE_ROUTE {evidence.ToString(Newtonsoft.Json.Formatting.None)}");
+    Console.WriteLine("ENGAGEMENT_NODE_MISSING []");
 }
 
 void CheckSurvivalCombatEvidence()
