@@ -83,6 +83,8 @@ Require(Safe(start, right.Item2, threatLeft) && !Safe(start, right.Item2, threat
     "Rechecking a selected step after a new actor occupies it must stop movement.");
 CheckFloor82Standoff();
 CheckFloor81Engagement();
+CheckFloor82Pursuit();
+CheckPursuitBudget();
 Console.WriteLine($"Floor 81 replay: {oldContactFrames} old / {holdContactFrames} hold overlaps at 515 ms. Floor 84 preserves the 80 px synthetic gap at 548 ms. Flight, crowd, and blocked steps passed.");
 
 void CheckFloor82Standoff()
@@ -140,7 +142,7 @@ void CheckFloor81Engagement()
     Point[] directions = { new(0, -1), new(1, 0), new(0, 1), new(-1, 0) };
     Rectangle? Corridor(Point tile) => tile.Y == 6 && tile.X is >= 9 and <= 14 ? Body(tile.X, tile.Y) : null;
     Stack<Point>? Approach(Func<Point, Rectangle?> cells, params object[] threats)
-        => (Stack<Point>?)Call("EngagementRoute", origin, Body(9, 6), directions, cells, Body(14, 6), Pack(threats), null);
+        => (Stack<Point>?)Call("EngagementRoute", origin, Body(9, 6), directions, cells, Body(14, 6), Pack(threats), 6, null);
     string[] recordedRows =
     {
         "#######...#######.", "##.........#.#####", "..#.....#...#..###",
@@ -161,11 +163,121 @@ void CheckFloor81Engagement()
         "An independent flying threat blocks the selected approach.");
     var near = Body(10, 6);
     Rectangle? Open(Point tile) => Body(tile.X, tile.Y);
-    var alternate = (Stack<Point>?)Call("EngagementRoute", origin, Body(9, 6), directions, (Func<Point, Rectangle?>)Open,
-        near, Pack(Threat(near)), origin);
-    Require(alternate is { Count: > 0 and <= 6 } && alternate.Last() != origin && alternate.All(tile => tile != new Point(10, 6)),
-        "A missed swing can move to a different stand without entering the monster's square.");
+    var alternate = (Point?)Call("LateralStand", origin, Body(9, 6), directions, (Func<Point, Rectangle?>)Open,
+        near, Pack(Threat(near)), new HashSet<Point>());
+    Require(alternate == new Point(9, 5), "A missed swing should find a lateral strike stand.");
+    Require(Call("LateralStand", origin, Body(9, 6), directions, (Func<Point, Rectangle?>)Open,
+        near, Pack(Threat(near), Threat(Body(9, 7), flying: true)), new HashSet<Point> { new(9, 5) }) is null,
+        "A lateral move cannot revisit a stand, enter a flying threat, or back away.");
     Require(Call("LineOpen", Body(9, 6), Body(10, 7), (Func<Point, Rectangle?>)(_ => null)) is false,
         "A ranged threat across a blocked diagonal has no clear line.");
     Console.WriteLine("Floor 81 local engagement replay: four-step approach, wall and flight rejection, alternate stand.");
+}
+
+void CheckFloor82Pursuit()
+{
+    // Frames 102, 110–131: 77 player HP, 3 shaman HP. Frames 116–119
+    // remain at (12,11), then clearance moves north to (12,8) by 121.
+    // Tile collision rows are recorded; pixel boxes are synthesized.
+    string[] rows = { ".......#", "...#....", "........", "#......#", "......#.",
+        ".....##.", ".....##.", ".#..###.", ".....##." };
+    var player = new Point(12, 11);
+    var anchor = new Point(9, 7);
+    var shaman = Body(12, 14);
+    Point[] directions = { new(0, -1), new(1, 0), new(0, 1), new(-1, 0) };
+    Rectangle? Recorded(Point tile) => tile.X is >= 8 and <= 15 && tile.Y is >= 7 and <= 15
+        && rows[tile.Y - 7][tile.X - 8] == '.' ? Body(tile.X, tile.Y) : null;
+    Rectangle? Clipped(Point tile)
+    {
+        var delta = tile - anchor;
+        return delta.X * delta.X + delta.Y * delta.Y <= 36 ? Recorded(tile) : null;
+    }
+    Stack<Point>? Approach(Func<Point, Rectangle?> cells, int budget = 6, HashSet<Point>? visited = null)
+        => (Stack<Point>?)Call("EngagementRoute", player, Body(player.X, player.Y), directions, cells,
+            shaman, Pack(Threat(shaman)), budget, visited);
+    Point firstPlayer = new(9, 11);
+    var firstShaman = Body(10, 13);
+    string[] earlyRows = { "......##", "...#....", "........", "#......#", "......#.",
+        ".....##.", ".....##.", ".#...##.", ".....##." };
+    Rectangle? Early(Point tile) => tile.X is >= 8 and <= 15 && tile.Y is >= 7 and <= 15
+        && earlyRows[tile.Y - 7][tile.X - 8] == '.' ? Body(tile.X, tile.Y) : null;
+    Require(Call("EngagementRoute", firstPlayer, Body(firstPlayer.X, firstPlayer.Y), directions,
+        (Func<Point, Rectangle?>)Early, firstShaman, Pack(Threat(firstShaman)), 6, null) is Stack<Point> { Count: 1 },
+        "Frame 102 also has a nearby strike stand in the recorded collision cells.");
+    Require(Approach(Clipped) is null, "The original anchor rejects the final stand in frame 116.");
+    var route = Approach(Recorded);
+    Require(route is { Count: 2 } && route.Last() == new Point(12, 13),
+        "The current frame permits the two remaining steps to a strike stand.");
+    Require(Approach(Recorded, budget: 1) is null, "A reachable stand still needs the full step budget.");
+    var north = new Point(12, 8);
+    Require(Call("EngagementRoute", north, Body(north.X, north.Y), directions,
+        (Func<Point, Rectangle?>)Recorded, shaman, Pack(Threat(shaman)), 6, null) is Stack<Point> { Count: 5 },
+        "Moving north to the later hold tile increases the distance to a strike stand from two to five.");
+    Require(Approach(tile => tile == new Point(12, 13) ? null : Recorded(tile)) is { Count: 3 } detour
+        && detour.Last() == new Point(11, 13), "A new blockage requires the western detour.");
+    Require(Approach(tile => tile.Y <= 12 ? Recorded(tile) : null) is null,
+        "Missing or blocked strike cells cannot be inferred from the monster tile.");
+    Console.WriteLine("Floor 82 frame 116: fixed anchor finds no stand; current frame reaches the stand in two steps.");
+}
+
+void CheckPursuitBudget()
+{
+    var type = bridge.GetType("AgentControl.MineSurvivalPursuit", throwOnError: true)!;
+    const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+    var pursuit = Activator.CreateInstance(type, nonPublic: true)!;
+    object? Act(string name, params object?[] input) => type.GetMethod(name, instance)!.Invoke(pursuit, input);
+    T Read<T>(string name) => (T)type.GetProperty(name, instance)!.GetValue(pursuit)!;
+    (int, int, int) Priority(int urgency, bool retained, bool blocking, bool special)
+        => ((int, int, int))type.GetMethod("TargetPriority", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, new object[] { urgency, retained, blocking, special })!;
+    Require(Priority(0, false, false, true).CompareTo(Priority(1, true, true, true)) < 0,
+        "An immediate flying threat takes precedence over the wounded shaman.");
+    Require(Priority(2, true, false, false).CompareTo(Priority(2, false, true, true)) < 0,
+        "Among non-immediate reachable targets, retain the wounded target.");
+    var shaman = new object();
+    var bat = new object();
+    Act("Select", shaman, 3);
+    Require(Act("ObserveHealth", 3) is false && Act("ObserveHealth", 2) is true
+        && Act("ObserveHealth", 3) is false && Act("ObserveHealth", 2) is false,
+        "Only a new observed health loss on the tracked target advances the clock.");
+
+    var current = new Point(12, 11);
+    var next = new Point(12, 12);
+    Act("StartStep", current, next, 2);
+    Require(Act("ObserveStep", shaman, current, 1) is false
+        && Act("ObserveStep", shaman, next, 1) is true, "The shorter route counts only after movement.");
+    Act("FinishStep", true);
+    Act("StartStep", next, current, 1);
+    Require(Act("ObserveStep", shaman, current, 0) is false, "A revisited cell cannot extend the clock.");
+    Act("FinishStep", true);
+    Act("StartStep", current, next, 2);
+    Require(Act("ObserveStep", bat, next, 0) is false, "A different target cannot prove pursuit progress.");
+    Act("FinishStep", true);
+    Act("Reset");
+    Act("Select", shaman, 3);
+
+    Point[] directions = { new(0, -1), new(1, 0), new(0, 1), new(-1, 0) };
+    Rectangle? Corridor(Point tile) => tile.Y == 11 && tile.X >= 0 ? Body(tile.X, tile.Y) : null;
+    for (int step = 0; step < 12; step++)
+    {
+        int remaining = Read<int>("Remaining");
+        // The target moves one tile away after each step until the final
+        // attempt, when the target is only one step from a strike stand.
+        var fleeing = Body(current.X + (remaining == 1 ? 2 : 3), current.Y);
+        var route = (Stack<Point>?)Call("EngagementRoute", current, Body(current.X, current.Y), directions,
+            (Func<Point, Rectangle?>)Corridor, fleeing, Pack(Threat(fleeing)), remaining, Read<IReadOnlySet<Point>>("Visited"));
+        Require(route is { Count: > 0 }, "An affordable route to the fleeing target should be considered from the current cell.");
+        next = route!.Peek();
+        Act("StartStep", current, next, route.Count);
+        Require(Act("ObserveStep", shaman, next, route.Count) is false, "Following a fleeing target without gaining ground is not progress.");
+        Act("FinishStep", true);
+        current = next;
+    }
+    Act("Select", bat, 10);
+    var beyond = Body(current.X + 2, current.Y);
+    Require(Read<int>("Remaining") == 0
+        && Call("EngagementRoute", current, Body(current.X, current.Y), directions, (Func<Point, Rectangle?>)Corridor,
+            beyond, Pack(Threat(beyond)), Read<int>("Remaining"), Read<IReadOnlySet<Point>>("Visited")) is null,
+        "Changing targets cannot restore the episode's movement budget.");
+    Console.WriteLine("Pursuit replay: twelve-step episode cap, no extension for an empty swing, unrelated target or backtrack.");
 }

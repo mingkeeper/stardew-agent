@@ -28,17 +28,19 @@ Check(Equals(Call("Owns", "other", "session", 42L), false), "Owner fencing faile
 Check(Equals(Call("Owns", "owner", "new-session", 42L), false), "Session fencing failed");
 Check(Equals(Call("Owns", "owner", "session", 43L), false), "Farmer fencing failed");
 
-bool Track(long now, int hits) => Call("TrackEngagement", now, hits) is true;
-Check(!Track(0, 0) && !Track(2499, 0) && Track(2500, 0) && !Track(2501, 0),
-    "One missed engagement window should request one reposition, without relying on the host.");
-Check(!Track(6000, 1) && !Track(8499, 1) && Track(8500, 1),
-    "Only confirmed damage should postpone repositioning.");
-Check(!Track(14000, 1) && Select(100, false, clear: true, now: 14000) == "Retreat",
+bool Track(long now, bool progressed = false) => Call("TrackEngagement", now, progressed) is true;
+Check(!Track(0) && !Track(2499) && Track(2500),
+    "A stalled engagement should offer a reposition without relying on the host.");
+Call("MarkRepositioned");
+Check(!Track(2501), "A committed reposition may not repeat without progress.");
+Check(!Track(6000, progressed: true) && !Track(8499) && Track(8500),
+    "Verified progress postpones repositioning.");
+Check(!Track(14000) && Select(100, false, clear: true, now: 14000) == "Retreat",
     "A stalled encounter must retreat even when the selected monster steps out of range.");
 Call("ResetEngagement");
-Check(!Track(0, 1) && !Track(6000, 2) && !Track(12000, 3) && !Track(18000, 4)
-    && !Track(22000, 5) && Select(100, true, now: 22000) == "Retreat",
-    "Occasional hits must not create an unbounded pursuit.");
+Check(!Track(0) && !Track(6000, true) && !Track(12000, true) && !Track(18000, true)
+    && !Track(22000, true) && Select(100, true, now: 22000) == "Retreat",
+    "Even confirmed progress must not create an unbounded pursuit.");
 Call("ResetEngagement");
 bool Food(int health, int max = 100) => Call("ObserveFoodNeed", health, max, 0f) is true;
 Check(!Food(50), "Exactly half health must not cause a serving.");

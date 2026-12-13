@@ -18,8 +18,7 @@ internal sealed class MineSurvival
     private int? recoveredEpoch;
     private long? clearSince;
     private long? engagementStarted;
-    private long lastHitAt;
-    private int observedHits;
+    private long lastProgressAt;
     private bool repositioned;
     internal bool EngagementExhausted { get; private set; }
     internal int FoodTrigger { get; private set; }
@@ -121,21 +120,19 @@ internal sealed class MineSurvival
         repositioned = false;
     }
 
-    internal bool TrackEngagement(long now, int confirmedHits)
+    internal bool TrackEngagement(long now, bool progressed)
     {
-        if (engagementStarted is null || confirmedHits > observedHits)
+        if (engagementStarted is null || progressed)
         {
             engagementStarted ??= now;
-            lastHitAt = now;
-            observedHits = confirmedHits;
+            lastProgressAt = now;
             repositioned = false;
         }
-        EngagementExhausted |= now - lastHitAt >= 8000 || now - engagementStarted.Value >= 22000;
-        if (EngagementExhausted || repositioned || now - lastHitAt < 2500)
-            return false;
-        repositioned = true;
-        return true;
+        EngagementExhausted |= now - lastProgressAt >= 8000 || now - engagementStarted.Value >= 22000;
+        return !EngagementExhausted && !repositioned && now - lastProgressAt >= 2500;
     }
+
+    internal void MarkRepositioned() => repositioned = true;
 
     internal bool ObserveFoodNeed(int health, int maxHealth, float stamina)
     {
