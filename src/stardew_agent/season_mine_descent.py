@@ -242,22 +242,21 @@ def _interruption_threat_positions(state: Data, receipt: Data, recovered: Data, 
 
 def _native_route_avoids_threats(start: Point, target: Point, tiles: dict[Point, Data], monsters: set[Point]) -> bool:
     # MineNode and MineTransition use AgentControl.FindRoute. Match its BFS
-    # order on the observed collision plane. An unknown cell ahead of the
-    # chosen stand could change the bridge route and invalidates this proof.
+    # order, allowing unknown cells into the search. A first route that uses
+    # only known cells remains first if any of those unknown cells are closed.
     stands = set(neighbors(target))
     frontier = deque([(start, True)])
     seen = {start, target}
     while frontier and len(seen) <= 16384:
         point, safe = frontier.popleft()
-        if point != start and tiles.get(point, {}).get("route_passable") is not True:
-            return False
         if point in stands:
             return safe and not any(_near_threat(point, monster) for monster in monsters)
         for step in neighbors(point):
-            if step in seen or min(step) < 0 or tiles.get(step, {}).get("route_passable") is False:
+            passable = tiles.get(step, {}).get("route_passable")
+            if step in seen or min(step) < 0 or passable is False:
                 continue
             seen.add(step)
-            frontier.append((step, safe and not any(_near_threat(step, monster) for monster in monsters)))
+            frontier.append((step, safe and passable is True and not any(_near_threat(step, monster) for monster in monsters)))
     return False
 
 
