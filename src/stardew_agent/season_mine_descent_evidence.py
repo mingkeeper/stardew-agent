@@ -23,6 +23,7 @@ _SCYTHE_UNVERIFIED = "mine_descent_scythe_unverified"
 _NO_DESCENT = "mine_descent_cancelled_no_transition"
 _TRANSITION_UNVERIFIED = "mine_descent_transition_unverified"
 _TRANSITION_READY = "mine_descent_transition_resume_ready"
+_TRANSITION_SAMPLE = "mine_descent_transition_defense_sample"
 _DEFENSE_STATES = {"blocked", "defending", "evading", "rechecking", "recovering", "retreating"}
 
 
@@ -166,7 +167,7 @@ def mine_interrupt_observations(records: Sequence[Data], operation: str) -> list
         }:
             break
         if row["status"] == "paused" and row["evidence"].get("reason") in {
-            _INTERRUPTED, _INTERRUPTED_UNVERIFIED, _SCYTHE_UNVERIFIED, _TRANSITION_UNVERIFIED, _TRANSITION_READY,
+            _INTERRUPTED, _INTERRUPTED_UNVERIFIED, _SCYTHE_UNVERIFIED, _TRANSITION_UNVERIFIED, _TRANSITION_READY, _TRANSITION_SAMPLE,
         }:
             if isinstance(frame := row["evidence"].get("observed"), dict):
                 samples.append(frame)
@@ -413,6 +414,72 @@ def scythe_not_invoked(receipt: Data) -> bool:
             and _mapping(receipt.get("after")).get("scythe_swing") == "not_invoked")
 
 
+def _ladder_control_phase(before: Data, current: Data, samples: Sequence[Data], args: Data,
+                          same_ladder: Callable[[Data, Data], bool]) -> str | None:
+    initial = _mapping(before.get("mine_survival"))
+    epoch, minimum, lease = (_number(before.get("control_epoch")), _number(initial.get("min_health")),
+                             _number(initial.get("remaining_ms")))
+    if epoch is None or not minimum or not lease or initial.get("enabled") is not True or initial.get("state") != "watching":
+        return None
+    context, site = _context(before)[:-1], _site(before)
+    previous = before
+    seen = {}
+    for frame in (*samples, current):
+        seq = _number(frame.get("seq"))
+        if frame is not current and seq is not None and (seq <= before["seq"] or seen.get(seq) == frame):
+            continue  # The common loop can also record its earlier pause anchor.
+        watch = _mapping(frame.get("mine_survival"))
+        generation, remaining = _number(frame.get("control_epoch")), _number(watch.get("remaining_ms"))
+        health = _number(_mapping(frame.get("player")).get("health"))
+        if (seq is None or not previous["seq"] < seq <= current["seq"]
+                or _context(frame)[:-1] != context or _site(frame) != site or not same_ladder(frame, args)
+                or generation is None or generation <= epoch or not 0 <= generation - previous["control_epoch"] <= 2
+                or watch.get("enabled") is not True or watch.get("min_health") != minimum
+                or not remaining or remaining > lease or health is None or health <= minimum
+                or watch.get("state") == "retreating" or watch.get("reason") == "combat_stalled_exit_unreachable"):
+            return None
+        offset = generation - epoch
+        active = offset % 2 == 1
+        marker = initial.get("recovered_epoch") if offset == 1 else generation - int(active)
+        # A later incident starts idle and must retain the immediately preceding
+        # native recovery marker, even if its watching frame fell between reads.
+        if (watch.get("interrupted_operation_id", False) != (args["operation_id"] if offset <= 2 else None)
+                or watch.get("recovered_epoch") != marker
+                or (watch.get("state") not in _DEFENSE_STATES if active
+                    else watch.get("state") != "watching" or watch.get("reason") is not None)):
+            return None
+        seen[seq], previous, lease = frame, frame, remaining
+    if active:
+        return "active"
+    event = _mapping(_mapping(current.get("social")).get("event_state"))
+    if (current.get("menu") is not None or current.get("menu_state") or event.get("controllable") is not True
+            or event.get("active") is not False or _mapping(watch.get("food")).get("pending") is not None):
+        return None
+    return "recovered"
+
+
+def _ladder_pickups(before: Data, current: Data, samples: Sequence[Data], operation: str, totals: Counter) -> bool:
+    if _bag_gains(before, current) is None:
+        return False
+    settled = _rows(_mapping(_mapping(current.get("mine_survival")).get("food")).get("consumption")) or ()
+    verified = []
+    for frame in samples:
+        watch = _mapping(frame.get("mine_survival"))
+        food = _mapping(watch.get("food"))
+        pending = food.get("pending")
+        if pending is not None and frame["seq"] > before["seq"]:
+            prior = _rows(food.get("consumption"))
+            if prior is None or len(prior) >= len(settled) or _bag_gains(frame, current) is None:
+                return False
+            # Project only the independently confirmed debit into the in-memory
+            # frame where it posted, keeping ground observations at their real seq.
+            posted = _verified_food_debit(_mapping(pending))
+            food = {**food, "pending": None, "consumption": list(settled[:len(prior) + int(posted)])}
+            frame = {**frame, "mine_survival": {**watch, "food": food}}
+        verified.append(frame)
+    return _observed_other_pickups(before, current, verified, operation, totals)
+
+
 def mine_ladder_recovery(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> str | None:
     tool, before, args = (intent["evidence"][key] for key in ("tool", "before", "arguments"))
     incoming, result = (_mapping(receipt.get(key)) for key in ("before", "after"))
@@ -444,31 +511,10 @@ def mine_ladder_recovery(intent: Data, receipt: Data, current: Data, samples: Se
 
     if totals is None or not same_ladder(before, args):
         return None
-    initial = _mapping(before.get("mine_survival"))
-    if _mapping(current.get("mine_survival")).get("state") in _DEFENSE_STATES:
-        seq, lease = before["seq"], _number(initial.get("remaining_ms"))
-        if initial.get("enabled") is not True or initial.get("state") != "watching" or not _number(initial.get("min_health")):
-            return None
-        for frame in (*samples, current):
-            next_seq = _number(frame.get("seq"))
-            if frame is not current and next_seq is not None and next_seq <= before["seq"]:
-                continue
-            watch = _mapping(frame.get("mine_survival"))
-            remaining = _number(watch.get("remaining_ms"))
-            if (next_seq is None or next_seq <= seq or _context(frame)[:-1] != _context(before)[:-1]
-                    or _site(frame) != (floor, visit) or not same_ladder(frame, args)
-                    or frame["control_epoch"] != before["control_epoch"] + 1
-                    or watch.get("enabled") is not True or watch.get("state") not in _DEFENSE_STATES
-                    or watch.get("interrupted_operation_id") != intent["operation_id"]
-                    or watch.get("recovered_epoch") != initial.get("recovered_epoch")
-                    or watch.get("min_health") != initial.get("min_health") or not remaining or not lease or remaining > lease):
-                return None
-            seq, lease = next_seq, remaining
-        return "active"
-    if (_interrupted_control_recovered(before, current, args, samples, target_proved=same_ladder)
-            and _observed_other_pickups(before, current, samples, intent["operation_id"], totals)):
-        return "recovered"
-    return None
+    phase = _ladder_control_phase(before, current, samples, args, same_ladder)
+    if phase == "recovered" and not _ladder_pickups(before, current, samples, intent["operation_id"], totals):
+        return None
+    return phase
 
 
 def mine_scythe_cancelled(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> bool:

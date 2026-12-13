@@ -16,7 +16,7 @@ from .season_loop import (
 from .season_mine_descent_evidence import (
     _DEFENSE_PENDING, _DEFENSE_STATES, _DEFENSE_UNVERIFIED, _INTERRUPTED,
     _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _INTERRUPTED_UNVERIFIED, _MARKER, _NO_DESCENT, _NO_HIT, _NO_SWING,
-    _SCYTHE_UNVERIFIED, _STALE_REJECTED, _TRANSITION_READY, _TRANSITION_UNVERIFIED,
+    _SCYTHE_UNVERIFIED, _STALE_REJECTED, _TRANSITION_READY, _TRANSITION_SAMPLE, _TRANSITION_UNVERIFIED,
     mine_defense_phase, mine_defense_recovered, mine_interrupt_observations, mine_ladder_recovery,
     mine_interrupted_node, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
     isolated_node_routes, scythe_not_invoked, scythe_proved, threat_distance_squared, _bag_gains,
@@ -688,11 +688,33 @@ class MineDescentLoop(SeasonLoop):
                 self._guard(before, state, resume=True)
                 samples = mine_interrupt_observations(records, intent["operation_id"])
                 phase = mine_ladder_recovery(intent, receipt, state, samples)
+                clearance = _mapping(state.get("mine_survival")).get("clearance_supported") is True
+                if phase in {"active", "recovered"} and clearance:
+                    try:
+                        async with asyncio.timeout(12):
+                            for _ in range(24):
+                                calm_epoch = state["control_epoch"] if phase == "recovered" else None
+                                self._append(records, before, "paused", intent=intent, reason=_TRANSITION_SAMPLE, observed=state)
+                                samples.append(state)
+                                await asyncio.sleep(self.observe_interval)
+                                observed = await self._observe()
+                                self._guard(state, observed, resume=True)
+                                state = observed
+                                phase = mine_ladder_recovery(intent, receipt, state, samples)
+                                if _mapping(state.get("mine_survival")).get("clearance_supported") is not True:
+                                    phase = None
+                                if phase is None or (phase == "recovered" and state["control_epoch"] == calm_epoch):
+                                    break
+                            else:
+                                self._append(records, before, "paused", intent=intent, reason=_TRANSITION_SAMPLE, observed=state)
+                                raise SeasonPaused(_INTERRUPTED)
+                    except TimeoutError:
+                        raise SeasonPaused(_INTERRUPTED) from None
                 if phase == "active":
                     reason = _INTERRUPTED
                 elif phase != "recovered":
                     reason = _TRANSITION_UNVERIFIED
-                elif not resume:
+                elif not resume and not clearance:
                     reason = _TRANSITION_READY
                 else:
                     self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=_NO_DESCENT)
