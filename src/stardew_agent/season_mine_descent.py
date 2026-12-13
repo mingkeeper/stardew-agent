@@ -1,7 +1,7 @@
 """Bounded lower-mine collection and descent over observed native MCP actions."""
 
 import asyncio
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from math import isfinite
@@ -22,6 +22,7 @@ from .season_mine_descent_evidence import (
     isolated_node_routes, scythe_not_invoked, scythe_proved, threat_distance_squared, _bag_gains,
 )
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
+from .season_mine_recovery import ROUTE_REJECTED, ROUTE_TOOLS, RouteTarget, progress_signature, route_origin, route_target, unreachable_proved
 from .season_mine_route import _point
 
 _VALUABLE_NODES = _COPPER_NODES | _COAL_NODES | {
@@ -41,6 +42,13 @@ _CLEARANCE_POLLS = 16
 # This is the explicit total for one descent journal. SeasonLoop still bounds
 # each invocation independently, and the original total remains in the intents.
 _MAX_DESCENT_ACTIONS = 512
+_PREFLIGHT_CHANGED = "mine_descent_preflight_changed"
+_READ_RETRIES = (0.2, 0.5, 1)
+_TRANSIENT_READS = {
+    _PREFLIGHT_CHANGED, "sample_timeout", "observation_incomplete", "observation_unavailable",
+    "mine_descent_targets_unverified",
+}
+_NO_ALTERNATIVE = "mine_descent_no_alternative_route"
 
 
 @dataclass(frozen=True)
@@ -167,6 +175,7 @@ def _target_action(tool: str, row: Data, visit: str, **arguments) -> PlannedActi
 def _choose(
     state: Data, limits: MineDescentLimits, tools: frozenset[str],
     *, actions_left: int, hits_left: int, tried: set[tuple[str, str]], interruption_threats: set[Point],
+    avoided: set[RouteTarget],
 ) -> PlannedAction | None:
     floor, visit = _site(state)
     start, monsters, energy, actions_until_deadline, isolation_required = _safety(state, limits)
@@ -205,7 +214,8 @@ def _choose(
         damage, per_hit = pickaxe
         count = max(1, (durability + damage - 1) // damage)
         strikes[node["id"]] = (count, count * per_hit)
-        if point in blocked and "mine_node" in tools and count <= min(hits_left, 12) and count * per_hit <= energy:
+        if (point in blocked and "mine_node" in tools and ("mine_node", node["id"], point) not in avoided
+                and count <= min(hits_left, 12) and count * per_hit <= energy):
             blockers[point] = (_target_action("mine_node", node, visit, max_hits=count), Clearance(1.2 + .3 * (count - 1), count * per_hit))
     for weed in _rows(mining.get("weeds")) or ():
         point = _point(_mapping(weed.get("target")), location)
@@ -220,6 +230,8 @@ def _choose(
             blockers[point] = (replace(action, metadata={"expected_swings": swings}), Clearance(1.2 * swings, 0))
 
     def route_for(action: PlannedAction, *, diagnostic_weeds: bool = False):
+        if avoided and route_target(action.tool, action.arguments) in avoided:
+            return None
         target = _point(_mapping(action.arguments.get("target")), location)
         if target is None:
             return None
@@ -283,6 +295,8 @@ def _choose(
         proof = isolated_routes.get(row["id"])
         return _target_action("mine_node", row, visit, **({"isolated_route": proof} if proof is not None else {}))
 
+    no_alternative = "mine_descent_action_budget" if actions_left <= 0 else _NO_ALTERNATIVE
+
     rewards = [replace(_target_action("mine_reward", row, visit), metadata={"reward_approach": row["approach"]})
                for row in _rows(mining.get("rewards")) or () if row.get("state") == "available"
                and row.get("kind") in {"chest", "coal_bag"} and isinstance(row.get("id"), str) and row["id"]
@@ -310,6 +324,8 @@ def _choose(
     if floor == limits.finish_floor:
         if isolation_required or (threat_persists and (valuable or rewards or worthwhile_drops)):
             raise SeasonPaused(_THREAT_ROUTE)
+        if avoided and any(route_target(action.tool, action.arguments) in avoided for action in (*valuable, *worthwhile_drops)):
+            raise SeasonPaused(no_alternative)
         return None
 
     ladders = [_target_action("mine_transition", row, visit, destination_level=floor + 1) for row in transitions
@@ -320,12 +336,15 @@ def _choose(
         if not threat_persists and not isolation_required:
             if weeds - blockers.keys() and any(route_for(ladder, diagnostic_weeds=True) is not None for ladder in ladders):
                 raise SeasonPaused("mine_descent_weed_clearance_unavailable")
+            if avoided:
+                raise SeasonPaused(no_alternative)
             raise SeasonPaused("mine_descent_ladder_route_unverified")
     ordinary = [node_action(row) for row in nodes if row.get("item_id") in _SEARCH_STONES
                 and row.get("id") and (visit, row["id"]) not in tried]
     if action := select(ordinary):
         return action
-    raise SeasonPaused(_THREAT_ROUTE if threat_persists or isolation_required else "mine_descent_no_verified_route")
+    raise SeasonPaused(_THREAT_ROUTE if threat_persists or isolation_required
+                       else no_alternative if avoided else "mine_descent_no_verified_route")
 
 
 def _prove_reward(before: Data, after: Data, args: Data, proof: Data) -> bool:
@@ -350,17 +369,20 @@ def _prove_reward(before: Data, after: Data, args: Data, proof: Data) -> bool:
     return bool(received and not old - new and new - old == received)
 
 
-def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, set[tuple[str, str]], set[Point]]:
+def _ledger(state: Data, records: list[Data], terms: Data):
     site = _site(state)
     expected = None
     tried = set()
     actions = hits = 0
+    unreachable = Counter()
+    current_origin = None
     interruption_threats: set[Point] = set()
     receipts = {row["operation_id"]: row["evidence"].get("receipt") for row in records if row["status"] == "receipt"}
     settled = {row["operation_id"]: row["evidence"] for row in records if row["status"] in COMPLETED_ACTION_STATUSES}
     interruptions = {row["operation_id"]: row["evidence"] for row in records if row["status"] == "deferred"
                      and row["evidence"].get("reason") in {
                          _NO_HIT, _NO_SWING, _NO_DESCENT, _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _STALE_REJECTED,
+                         ROUTE_REJECTED,
                      }}
     for intent in records:
         if intent["status"] != "intent" or _MARKER not in intent["metadata"]:
@@ -374,6 +396,18 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
         origin = _site(before)
         if (origin != expected if expected is not None else origin[0] != terms["limits"]["start_floor"]):
             raise SeasonPaused("mine_descent_evidence_mismatch")
+        resolution = interruptions.get(operation, {})
+        if resolution.get("reason") == ROUTE_REJECTED:
+            if not unreachable_proved(intent, proof, resolution["after"]):
+                raise SeasonPaused("effect_unverified")
+            if origin == site:
+                if current_origin is None:
+                    current_origin = route_origin(state)
+                if current_origin is not None and route_origin(before) == current_origin:
+                    unreachable[route_target(tool, args)] += 1
+            actions += 1
+            expected = origin
+            continue
         if proof.get("reason") == "stale_control":
             resolution = interruptions.get(operation, {})
             if (resolution.get("reason") != _STALE_REJECTED
@@ -457,7 +491,8 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
         expected = destination
     if (site != expected if expected is not None else site[0] != terms["limits"]["start_floor"]):
         raise SeasonPaused("mine_descent_visit_changed")
-    return actions, hits, tried, interruption_threats
+    avoided = {target for target, failures in unreachable.items() if failures >= 2}
+    return actions, hits, tried, interruption_threats, avoided
 
 
 def make_mine_descent_policy(
@@ -485,14 +520,15 @@ def make_mine_descent_policy(
             if _rows(_mapping(state.get("mining")).get("rewards")) is None:
                 raise SeasonPaused("mine_descent_reward_capability_unavailable")
         usable = frozenset(tool for tool in tools if capabilities.get(tool, "available") == "available")
-        actions, hits, tried, interruption_threats = _ledger(state, records, terms)
+        actions, hits, tried, interruption_threats, avoided = _ledger(state, records, terms)
         return _choose(state, limits, usable, actions_left=limits.max_actions - actions,
-                       hits_left=limits.max_hits - hits, tried=tried, interruption_threats=interruption_threats)
+                       hits_left=limits.max_hits - hits, tried=tried, interruption_threats=interruption_threats,
+                       avoided=avoided)
 
     async def decide(state, _plan, records, _read):
         nonlocal planned
         action = propose(state, records)
-        planned = (state, list(records), action) if action is not None else None
+        planned = (state, list(records), action, None) if action is not None else None
         return replace(action, metadata={**action.metadata, _MARKER: terms}) if action is not None else None
 
     async def call(tool, args):
@@ -500,27 +536,33 @@ def make_mine_descent_policy(
         if tool != "observe":
             if planned is None:
                 raise SeasonPaused("mine_descent_action_unplanned")
-            before, records, action = planned
+            before, _, action, checked = planned
             planned = None
-            if (latest is None or not _newer(before, latest) or tool != action.tool
-                    or any(args.get(key) != value for key, value in action.arguments.items())
-                    or propose(latest, records) != action):
-                raise SeasonPaused("mine_descent_preflight_changed")
-        response = await call_tool(tool, args)
+            if (latest is None or latest is not checked or not _newer(before, latest) or tool != action.tool
+                    or any(args.get(key) != value for key, value in action.arguments.items())):
+                raise SeasonPaused(_PREFLIGHT_CHANGED)
+        try:
+            response = await call_tool(tool, args)
+        except (SeasonPaused, *TRANSPORT_ERRORS):
+            planned = None
+            raise
         if tool == "observe":
             payload = response if isinstance(response, dict) else response.structuredContent
             latest = payload.get("observation") if isinstance(payload, dict) and payload.get("ok") is True else None
+            if not isinstance(latest, dict):
+                planned = None
+            if isinstance(payload, dict) and payload.get("ok") is True and not isinstance(latest, dict):
+                raise SeasonPaused("observation_incomplete")
             if latest is not None:
                 live = payload.get("backend") == "live"
                 capabilities = _mapping(_mapping(payload.get("capabilities")).get("commands"))
                 if planned is not None:
-                    before, records, action = planned
-                    if "isolated_route" in action.arguments and _newer(before, latest):
-                        # Recheck before SeasonLoop persists the write intent.
-                        planned = None
+                    before, records, action, _ = planned
+                    planned = None
+                    if _newer(before, latest):
                         if propose(latest, records) != action:
-                            raise SeasonPaused(_THREAT_ROUTE)
-                        planned = (before, records, action)
+                            raise SeasonPaused(_THREAT_ROUTE if "isolated_route" in action.arguments else _PREFLIGHT_CHANGED)
+                        planned = (before, records, action, latest)
         return response
 
     return decide, call
@@ -541,7 +583,7 @@ class MineDescentLoop(SeasonLoop):
 
     async def run(self, goals, *, resume_control=False):
         food_wait = resume_control and self._paused_food_frame(self.records()) is not None
-        result = await super().run(goals, resume_control=resume_control and not food_wait)
+        result = await self._run_with_read_retries(goals, resume_control=resume_control and not food_wait)
         if result.get("operation_id") is not None or result.get("reason") not in {
             _THREAT_ROUTE, _INTERRUPTED, _FOOD_PENDING, "mine_descent_nearby_monster", "control_changed",
         }:
@@ -572,6 +614,32 @@ class MineDescentLoop(SeasonLoop):
         # The next preflight starts from the verified epoch. A second hazard
         # gets reported to the caller instead of restarting the wait budget.
         return await super().run(goals)
+
+    async def _run_with_read_retries(self, goals, *, resume_control):
+        signs = []
+        for attempt in range(len(_READ_RETRIES) + 1):
+            result = await super().run(goals, resume_control=resume_control and attempt == 0)
+            if result.get("operation_id") is not None or result.get("reason") not in _TRANSIENT_READS:
+                return result
+            records = self.records()
+            checkpoint = next((row for row in reversed(records) if row["status"] != "paused"), {})
+            if checkpoint.get("status") in {"intent", "receipt"}:
+                return result
+            if records and records[-1]["status"] == "paused":
+                observed = records[-1]["evidence"].get("observed")
+                if isinstance(observed, dict):
+                    try:
+                        signs.append(progress_signature(observed))
+                    except SeasonPaused:
+                        pass
+            if attempt < len(_READ_RETRIES):
+                await asyncio.sleep(_READ_RETRIES[attempt])
+        progressed = any(
+            old is not None and new is not None and old != new
+            for first, last in zip(signs, signs[1:]) for old, new in zip(first, last)
+        )
+        reason = "mine_descent_read_retry_exhausted" if progressed else "mine_descent_no_progress"
+        return {**result, "reason": reason}
 
     async def _wait_for_local_clearance(self, before, *, after_threat_pause):
         initial = before["mine_survival"]
@@ -681,6 +749,13 @@ class MineDescentLoop(SeasonLoop):
         tool, args, before = (details[key] for key in ("tool", "arguments", "before"))
         if _MARKER not in intent["metadata"]:
             return await super()._finish_intent(records, intent, state, receipt, resume=resume)
+        if (tool in ROUTE_TOOLS and receipt
+                and (receipt.get("status"), receipt.get("reason")) == ("failed", "unreachable")):
+            self._guard(before, state)
+            if not unreachable_proved(intent, receipt, state):
+                raise SeasonPaused("effect_unverified")
+            self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=ROUTE_REJECTED)
+            return state
         if resume and tool == "mine_node" and receipt and receipt.get("reason") == "stale_control":
             self._guard(before, state, resume=True)
             if not mine_node_stale_rejected(intent, receipt, state):
