@@ -214,7 +214,8 @@ public sealed class ModEntry : Mod
                     this.control.Menus,
                     this.control.FishingActivity,
                     this.control.Special,
-                    this.control.MineSurvivalActivity
+                    this.control.MineSurvivalActivity,
+                    this.control.ObserveIsolatedNodeRoutes(Game1.currentLocation, Game1.player, this.sessionId)
                 );
                 request.Completion.TrySetResult(payload);
             }

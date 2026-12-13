@@ -205,7 +205,7 @@ internal static class MineWorld
             }
     }
 
-    internal static object? Snapshot(GameLocation location, Farmer player)
+    internal static object? Snapshot(GameLocation location, Farmer player, object[]? isolatedNodeRoutes = null)
     {
         if (Game1.isWarping || player.TilePoint.X < 0 || player.TilePoint.Y < 0 || Visit(location) is not { } visitId)
             return null;
@@ -213,6 +213,7 @@ internal static class MineWorld
         return new
         {
             floor, visit_id = visitId,
+            isolated_node_routes = isolatedNodeRoutes ?? [],
             rewards = MineRewards.Observe(location, player, visitId),
             pickaxe = floor > 0 ? PickaxeEvidence(player) : null,
             scythe = floor > 0 ? ScytheEvidence(player) : null,

@@ -40,6 +40,7 @@ internal sealed partial class Control
         public long? SettlingUntil { get; set; }
         public MineWorld.Transition? ApproachedDownLadder { get; set; }
         public NativeLadderWarp? LadderWarp { get; set; }
+        public IsolationRoute? IsolatedRoute { get; set; }
         public int? DestinationLevel { get; set; }
         public IClickableMenu? TransitionMenu { get; set; }
         public RewardClaim? Reward { get; set; }
@@ -368,6 +369,12 @@ internal sealed partial class Control
             return;
         }
         var (slot, pickaxe) = selected;
+        if (args["isolated_route"] is { } proof && (!NativeIsolationObject(node)
+                || pickaxe.GetType() != typeof(Pickaxe) || !VerifyIsolatedNodeRoute(job, action, location, player, proof)))
+        {
+            Finish(job, job.Invoked ? "unknown" : "failed", "mine_isolated_route_unverified");
+            return;
+        }
         if (!pickaxe.isEfficient.Value && player.Stamina < Math.Max(0, 2 - player.MiningLevel * 0.1f))
         {
             Finish(job, "failed", "energy_low");
