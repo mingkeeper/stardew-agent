@@ -21,7 +21,7 @@ from .season_mine_descent_evidence import (
     _SCYTHE_UNVERIFIED, _STALE_REJECTED, _TRANSITION_READY, _TRANSITION_SAMPLE, _TRANSITION_UNVERIFIED,
     mine_defense_phase, mine_food_same_serving, mine_interrupt_observations, mine_ladder_arrived_during_defense,
     mine_ladder_recovery, mine_node_after_defense,
-    mine_interrupted_node, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
+    mine_interrupted_node, mine_interrupted_work_phase, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
     initial_isolation_watch, isolated_node_routes, scythe_not_invoked, scythe_proved, stamina_food_threshold, stamina_serving_proved,
     threat_distance_squared, _bag_gains, _monster_point,
 )
@@ -1239,6 +1239,46 @@ class MineDescentLoop(SeasonLoop):
         self._append(records, state, status, intent=intent, after=state, tool="mine_node", **evidence)
         return state
 
+    async def _wait_for_interrupted_work(self, records, intent, state, receipt, samples, unverified):
+        before = intent["evidence"]["before"]
+        started = monotonic()
+        hard_stop = started + _COMBAT_CLEARANCE_SECONDS
+        deadline = started + _CLEARANCE_INITIAL_SECONDS
+        progress = _ClearanceProgress()
+        progress.observe(before, before, controlled=False)
+        prior = before
+        polls = 0
+        progressed = False
+        while True:
+            watch = _mapping(state.get("mine_survival"))
+            phase = mine_interrupted_work_phase(intent, receipt, state, samples)
+            if phase == "recovered":
+                return state
+            self._append(records, before, "paused", intent=intent, reason=_INTERRUPTED, observed=state)
+            samples.append(state)
+            if phase == "retreat":
+                raise SeasonPaused(_CLEARANCE_RETREAT)
+            if phase != "active":
+                raise SeasonPaused(unverified)
+            now = monotonic()
+            hard_stop = min(hard_stop, now + watch["remaining_ms"] / 1000)
+            fighting = watch["state"] in {"defending", "evading", "rechecking"}
+            if progress.observe(prior, state, controlled=fighting):
+                progressed = True
+                deadline = max(deadline, now + _COMBAT_IDLE_SECONDS)
+            remaining = min(deadline, hard_stop) - now
+            if (remaining <= 0 or polls >= 2 * _COMBAT_CLEARANCE_SECONDS
+                    or (not progressed and polls >= _CLEARANCE_POLLS)):
+                raise SeasonPaused(_INTERRUPTED)
+            prior = state
+            try:
+                async with asyncio.timeout(remaining):
+                    await asyncio.sleep(self.observe_interval)
+                    state = await self._observe()
+            except TimeoutError:
+                raise SeasonPaused(_INTERRUPTED) from None
+            polls += 1
+
     async def _finish_intent(self, records, intent, state, receipt, *, resume):
         details = intent["evidence"]
         tool, args, before = (details[key] for key in ("tool", "arguments", "before"))
@@ -1358,32 +1398,39 @@ class MineDescentLoop(SeasonLoop):
                     # The common loop's first pause still carries the preflight frame.
                     self._append(records, before, "paused", intent=intent, reason=reason, observed=state)
                 raise SeasonPaused(reason)
-            if tool == "mine_scythe":
-                if not scythe_not_invoked(receipt):
-                    raise SeasonPaused(_SCYTHE_UNVERIFIED)
-                if not resume:
-                    raise SeasonPaused(_INTERRUPTED)
-                self._guard(before, state, resume=True)
-                watch = _mapping(state.get("mine_survival"))
-                if (_context(before)[:-1] == _context(state)[:-1] and _site(before) == _site(state)
-                        and state["control_epoch"] == before["control_epoch"] + 1
-                        and watch.get("enabled") is True and watch.get("interrupted_operation_id") == intent["operation_id"]
-                        and watch.get("state") in _DEFENSE_STATES):
-                    raise SeasonPaused(_INTERRUPTED)
-                samples = mine_interrupt_observations(records, intent["operation_id"])
-                if not mine_scythe_cancelled(intent, receipt, state, samples):
-                    raise SeasonPaused(_SCYTHE_UNVERIFIED)
-                self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=_NO_SWING)
-                return state
-            if not resume or tool != "mine_node":
+            if tool not in {"mine_node", "mine_scythe"}:
                 raise SeasonPaused(_INTERRUPTED)
             self._guard(before, state, resume=True)
-            watch = _mapping(state.get("mine_survival"))
-            if (_context(before)[:-1] == _context(state)[:-1] and _site(before) == _site(state)
-                    and watch.get("enabled") is True and watch.get("state") in _DEFENSE_STATES):
-                raise SeasonPaused(_INTERRUPTED)
             samples = mine_interrupt_observations(records, intent["operation_id"])
-            verified = mine_interrupted_node(intent, receipt, state, samples)
+            clearance = _mapping(before.get("mine_survival")).get("clearance_supported") is True
+            unverified = _SCYTHE_UNVERIFIED if tool == "mine_scythe" else _INTERRUPTED_UNVERIFIED
+            if tool == "mine_scythe" and not scythe_not_invoked(receipt):
+                raise SeasonPaused(unverified)
+            if clearance:
+                state = await self._wait_for_interrupted_work(records, intent, state, receipt, samples, unverified)
+            elif not resume:
+                raise SeasonPaused(_INTERRUPTED)
+            else:
+                watch = _mapping(state.get("mine_survival"))
+                same_interruption = (tool == "mine_node" or (
+                    state["control_epoch"] == before["control_epoch"] + 1
+                    and watch.get("interrupted_operation_id") == intent["operation_id"]
+                ))
+                if (_context(before)[:-1] == _context(state)[:-1] and _site(before) == _site(state)
+                        and same_interruption and watch.get("enabled") is True
+                        and watch.get("state") in _DEFENSE_STATES):
+                    raise SeasonPaused(_INTERRUPTED)
+            try:
+                if tool == "mine_scythe":
+                    if not mine_scythe_cancelled(intent, receipt, state, samples):
+                        raise SeasonPaused(unverified)
+                    verified = {"reason": _NO_SWING}
+                else:
+                    verified = mine_interrupted_node(intent, receipt, state, samples)
+            except SeasonPaused:
+                if clearance:
+                    self._append(records, before, "paused", intent=intent, reason=unverified, observed=state)
+                raise
             self._append(records, state, "deferred", intent=intent, after=state, tool=tool, **verified)
             return state
         if (tool == "mine_node" and receipt and (receipt.get("status"), receipt.get("reason")) == ("succeeded", "node_broken")
