@@ -48,12 +48,14 @@ _FOOD_UNAVAILABLE = {"food_unavailable", "food_not_authorized", "food_slot_chang
 _CLEARANCE_TIMEOUT = "mine_descent_local_clearance_timeout"
 _CLEARANCE_UNVERIFIED = "mine_descent_local_clearance_unverified"
 _CLEARANCE_RETREAT = "mine_descent_local_clearance_retreat"
+_IDLE_EVENT_SAMPLE = "mine_descent_local_event_sample"
 _CLEARANCE_POLLS = 16
 _CLEARANCE_INITIAL_SECONDS = 12
 # The native guard stalls after 8 seconds without a hit and caps engagement
 # at 22 seconds. Allow two seconds for its final clearance observation.
 _COMBAT_IDLE_SECONDS = 8
 _COMBAT_CLEARANCE_SECONDS = 24
+_DESCENT_ROUNDS = 192
 # This is the explicit total for one descent journal. SeasonLoop still bounds
 # each invocation independently, and the original total remains in the intents.
 _MAX_DESCENT_ACTIONS = 512
@@ -842,6 +844,12 @@ class MineDescentLoop(SeasonLoop):
             fields["objective"] = self.decide.objective
         return super()._append(records, state, status, **fields)
 
+    async def _observe(self, targets=None):
+        frame = await super()._observe(targets)
+        if getattr(self, "_descent_run_active", False):
+            self._descent_latest_frame = frame
+        return frame
+
     @staticmethod
     def _paused_food_frame(records):
         for row in reversed(records):
@@ -854,59 +862,163 @@ class MineDescentLoop(SeasonLoop):
 
     async def run(self, goals, *, resume_control=False):
         records = self.records()
-        if (records and isinstance(self.decide, _DescentDecision) and records[0]["run_id"] == self.run_id
+        decision = self.decide
+        if (records and isinstance(decision, _DescentDecision) and records[0]["run_id"] == self.run_id
                 and records[0]["mode"] == self.mode
-                and records[0]["evidence"].get("objective", "ore") != self.decide.objective):
+                and records[0]["evidence"].get("objective", "ore") != decision.objective):
             return {"status": "paused", "reason": _OBJECTIVE_CHANGED, "game_date": None, "operation_id": None}
-        food_wait = resume_control and self._paused_food_frame(records) is not None
-        result = await self._run_with_read_retries(goals, resume_control=resume_control and not food_wait)
-        if result["status"] == "completed":
-            final = next(row["evidence"]["after"] for row in reversed(self.records()) if row["status"] == "completed")
-            mining = _mapping(final.get("mining"))
-            if (special := _SPECIAL_REWARDS.get(mining.get("floor"))) and (
-                    _special_reward_claimed(mining.get("special_reward"), special) is not True):
-                return {**result, "status": "paused", "reason": _REWARD_UNVERIFIED}
-        if result.get("operation_id") is not None or result.get("reason") not in {
-            _THREAT_ROUTE, _LADDER_THREAT, _INTERRUPTED, _FOOD_PENDING, _STAMINA_FOOD_WAIT, "mine_descent_nearby_monster", "control_changed",
-        }:
-            return result
-        records = self.records()
-        if not records or records[-1]["status"] != "paused" or records[-1]["evidence"].get("reason") != result["reason"]:
-            return result
-        # A reopened journal may first see the epoch increment from the original serving.
-        before = (self._paused_food_frame(records[:-1]) if result["reason"] == "control_changed"
-                  else records[-1]["evidence"].get("observed"))
-        protection = _mapping(_mapping(before).get("mine_survival"))
-        if protection.get("clearance_supported") is not True or protection.get("enabled") is not True:
-            return result
-        food = _mapping(protection.get("food"))
-        servings = _rows(food.get("consumption")) or ()
-        trigger = _mapping(food.get("pending")).get("trigger")
-        stamina_wait = (
-            result["reason"] == _STAMINA_FOOD_WAIT or trigger == "stamina"
-            or (result["reason"] == "control_changed" and not trigger and protection.get("state") == "watching"
-                and stamina_food_threshold(food) is not None)
-            or (food.get("pending") is None and protection.get("reason") == "mine_survival_food"
-                and bool(servings) and servings[-1].get("trigger") == "stamina")
-        )
+
+        # SeasonLoop limits each segment to 192 rounds. Share the same ceiling
+        # across the segments that one invocation starts after verified recovery.
+        if getattr(self, "_descent_run_active", False):
+            return {"status": "paused", "reason": "journal_changed", "game_date": None, "operation_id": None}
+        rounds_left = _DESCENT_ROUNDS
+
+        async def bounded(state, plan, entries, read):
+            nonlocal rounds_left
+            if rounds_left == 0:
+                raise SeasonPaused("action_limit")
+            rounds_left -= 1
+            return await decision(state, plan, entries, read)
+
+        self._descent_run_active = True
+        self._descent_latest_frame = None
+        self.decide = _DescentDecision(bounded, decision.objective) if isinstance(decision, _DescentDecision) else bounded
         try:
-            current = await self._wait_for_local_clearance(
-                before, after_threat_pause=result["reason"] == _THREAT_ROUTE, stamina_wait=stamina_wait,
-            )
-            if current is None:
+            return await self._run_local_events(goals, records, resume_control=resume_control)
+        finally:
+            self.decide = decision
+            self._descent_run_active = False
+            self._descent_latest_frame = None
+
+    async def _run_local_events(self, goals, records, *, resume_control):
+        observed_visit = None
+        combat = _ClearanceProgress()
+        stalled = False
+        completed_actions = sum(row["status"] in COMPLETED_ACTION_STATUSES and row["operation_id"] is not None
+                                for row in records)
+        for _ in range(_DESCENT_ROUNDS):
+            food_wait = resume_control and self._paused_food_frame(records) is not None
+            result = await self._run_with_read_retries(goals, resume_control=resume_control and not food_wait)
+            resume_control = False  # Only the caller can authorize the initial takeover.
+            if result["status"] == "completed":
+                final = next(row["evidence"]["after"] for row in reversed(self.records()) if row["status"] == "completed")
+                mining = _mapping(final.get("mining"))
+                if (special := _SPECIAL_REWARDS.get(mining.get("floor"))) and (
+                        _special_reward_claimed(mining.get("special_reward"), special) is not True):
+                    return {**result, "status": "paused", "reason": _REWARD_UNVERIFIED}
+                return result
+            reason = result.get("reason")
+            if reason not in {
+                _THREAT_ROUTE, _LADDER_THREAT, _INTERRUPTED, _FOOD_PENDING, _STAMINA_FOOD_WAIT,
+                "mine_descent_nearby_monster", "control_changed",
+            }:
+                return result
+            records = self.records()
+            if not records or records[-1]["status"] != "paused" or records[-1]["evidence"].get("reason") != reason:
+                return result
+            if (operation := result.get("operation_id")) is not None:
+                # The first fresh read after settling a reopened intent may
+                # fail while SeasonLoop still carries that intent in its result.
+                checkpoint = next(row for row in reversed(records) if row["status"] != "paused")
+                settled = checkpoint["status"] in COMPLETED_ACTION_STATUSES or (
+                    checkpoint["status"] == "deferred" and checkpoint["evidence"].get("reason") in {
+                        _NO_DESCENT, _NO_HIT, _NO_SWING, _INTERRUPTED_DAMAGED, _INTERRUPTED_BROKEN, _STALE_REJECTED, ROUTE_REJECTED,
+                    }
+                )
+                if (records[-1]["operation_id"] != operation or checkpoint["operation_id"] != operation
+                        or not settled or not checkpoint["evidence"].get("after")):
+                    return result
+                result = {**result, "operation_id": None}
+            before = records[-1]["evidence"].get("observed")
+            try:
+                if reason == "control_changed":
+                    before = await self._idle_event_frame(records, before)
+                protection = _mapping(_mapping(before).get("mine_survival"))
+                if protection.get("clearance_supported") is not True or protection.get("enabled") is not True:
+                    return result
+                if reason == "control_changed" and protection.get("state") in _DEFENSE_STATES:
+                    if not any(row["evidence"].get("reason") == _IDLE_EVENT_SAMPLE
+                               and row["evidence"].get("observed") == before for row in reversed(records)):
+                        self._append(records, before, "paused", reason=_IDLE_EVENT_SAMPLE, observed=before)
+                food = _mapping(protection.get("food"))
+                servings = _rows(food.get("consumption")) or ()
+                trigger = _mapping(food.get("pending")).get("trigger")
+                stamina_wait = (
+                    reason == _STAMINA_FOOD_WAIT or trigger == "stamina"
+                    or (reason == "control_changed" and not trigger and protection.get("state") == "watching"
+                        and stamina_food_threshold(food) is not None)
+                    or (food.get("pending") is None and protection.get("reason") == "mine_survival_food"
+                        and bool(servings) and servings[-1].get("trigger") == "stamina")
+                )
+                current = await self._wait_for_local_clearance(
+                    before, after_threat_pause=reason == _THREAT_ROUTE, stamina_wait=stamina_wait,
+                )
+                if current is None:
+                    return {**result, "reason": _CLEARANCE_TIMEOUT}
+
+                visit = _site(current)
+                if visit != observed_visit:
+                    observed_visit, combat = visit, _ClearanceProgress()
+                combat.observe(before, before, controlled=False)
+                damage = combat.observe(before, current, controlled=True)
+                after_food = _mapping(current["mine_survival"].get("food"))
+                completed = sum(row["status"] in COMPLETED_ACTION_STATUSES and row["operation_id"] is not None for row in records)
+                progressed = damage or len(_rows(after_food.get("consumption")) or ()) > len(servings) or completed > completed_actions
+                if stalled and not progressed:
+                    self._append(records, current, "paused", reason="mine_descent_no_progress", observed=current)
+                    return {**result, "reason": "mine_descent_no_progress"}
+                stalled, completed_actions = not progressed, completed
+                self._append(records, current, "resumed", before=before, after=current, verified_by="mine_survival")
+            except _JournalChanged:
+                return {**result, "reason": "journal_changed"}
+            except TimeoutError:
                 return {**result, "reason": _CLEARANCE_TIMEOUT}
-            self._append(records, current, "resumed", before=before, after=current, verified_by="mine_survival")
-        except _JournalChanged:
-            return {**result, "reason": "journal_changed"}
-        except TimeoutError:
-            return {**result, "reason": _CLEARANCE_TIMEOUT}
-        except TRANSPORT_ERRORS:
-            return {**result, "reason": "disconnected"}
-        except SeasonPaused as error:
-            return {**result, "reason": str(error)}
-        # The next preflight starts from the verified epoch. A second hazard
-        # gets reported to the caller instead of restarting the wait budget.
-        return await super().run(goals)
+            except TRANSPORT_ERRORS:
+                return {**result, "reason": "disconnected"}
+            except SeasonPaused as error:
+                return {**result, "reason": str(error)}
+        return {**result, "reason": "action_limit"}
+
+    async def _idle_event_frame(self, records, observed):
+        # An already witnessed serving can be rechecked against its own frame on
+        # journal reopen, without granting blanket permission to resume control.
+        if before := self._paused_food_frame(records[:-1]):
+            return before
+        checkpoint = next((row for row in reversed(records) if row["status"] != "paused"), {})
+        anchor = _mapping(checkpoint.get("evidence")).get("after")
+        if not isinstance(anchor, dict) or not isinstance(observed, dict):
+            return None
+        old_watch = _mapping(anchor.get("mine_survival"))
+        if (old_watch.get("clearance_supported") is not True or old_watch.get("enabled") is not True
+                or _context(anchor)[:-1] != _context(observed)[:-1]):
+            return None
+        if observed["control_epoch"] == anchor["control_epoch"]:
+            # The common loop can record its old frame after a preflight fence.
+            latest = self._descent_latest_frame
+            if latest is not None and latest["seq"] > observed["seq"]:
+                observed = latest
+            else:
+                async with asyncio.timeout(_CLEARANCE_INITIAL_SECONDS):
+                    observed = await self._observe()
+        def local_active(frame):
+            watch = _mapping(frame.get("mine_survival"))
+            if (mine_defense_phase(anchor, frame) != "active" or watch.get("clearance_supported") is not True
+                    or watch.get("recovered_epoch") != old_watch.get("recovered_epoch")):
+                return False
+            self._guard(anchor, frame, resume=True)
+            return True
+
+        if local_active(observed):
+            return observed
+        if mine_defense_phase(anchor, observed) == "calm":
+            for row in reversed(records[:-1]):
+                if row["status"] != "paused":
+                    break
+                if row["evidence"].get("reason") == _IDLE_EVENT_SAMPLE:
+                    sample = row["evidence"].get("observed")
+                    return sample if isinstance(sample, dict) and local_active(sample) else None
+        return None
 
     async def _run_with_read_retries(self, goals, *, resume_control):
         signs = []
