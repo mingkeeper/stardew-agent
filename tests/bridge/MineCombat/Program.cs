@@ -86,6 +86,7 @@ CheckFloor81Engagement();
 CheckFloor82Pursuit();
 CheckPursuitBudget();
 CheckFloor84Ladder();
+CheckFloor82Brute();
 Console.WriteLine($"Floor 81 replay: {oldContactFrames} old / {holdContactFrames} hold overlaps at 515 ms. Floor 84 preserves the 80 px synthetic gap at 548 ms. Flight, crowd, and blocked steps passed.");
 
 void CheckFloor82Standoff()
@@ -328,4 +329,53 @@ void CheckFloor84Ladder()
     Require(route is { Count: > 6 and <= 12 } && route.All(tile => tile != ladder && !monsters.Contains(tile)),
         "A scoped blocker can be proved reachable using the existing episode budget without entering the ladder or a monster.");
     Console.WriteLine("Floor 84 frame 96: nine-step terrain route, two reachable-area blockers, unrelated slimes excluded.");
+}
+
+void CheckFloor82Brute()
+{
+    // Recorded route_passable cells at frame 74. Pixel boxes are synthesized.
+    string[] rows = {
+        ".......####..........",
+        "..###############....",
+        ".#################...",
+        ".#################...",
+        ".#################...",
+        ".###..##......####...",
+        ".##..####..#....##...",
+        "##....###.....####...",
+        "##....#..#...#...#...",
+        "####...#...#.....#...",
+        "###.#...#.##...###...",
+        "#......#.#..#.#......",
+        "#..#.#...#...##......",
+        "#....#.......##......",
+        "####.#..#.#..##......",
+        "..###........##......",
+        "....######...##......",
+        ".........#....#....##",
+        "..........#.#.#..####",
+        "..........#...#######",
+        "..........###.#######",
+        "..........#...#######",
+        "..........#...#####..",
+    };
+    var start = new Point(4, 6);
+    var brute = Body(8, 6);
+    Point[] directions = { new(0, -1), new(1, 0), new(0, 1), new(-1, 0) };
+    Rectangle? Bounds(Point tile) => tile.Y >= 0 && tile.Y < rows.Length && tile.X >= 0 && tile.X < rows[tile.Y].Length
+        && rows[tile.Y][tile.X] == '.' ? Body(tile.X, tile.Y) : null;
+    var threats = Pack(Threat(brute));
+    Stack<Point>? Approach(int limit) => (Stack<Point>?)Call("EngagementRoute", start, Body(start.X, start.Y),
+        directions, (Func<Point, Rectangle?>)Bounds, brute, threats, limit, null);
+    Require(Approach(6) is null, "The original six-step lookahead sees no strike stand.");
+    Require(Approach(12) is null && Approach(483) is null,
+        "The recorded farmer collision cells show no bounded or longer bypass in the sampled area.");
+    Rectangle? OpenDetour(Point tile) => (tile.X == 4 && tile.Y is >= 6 and <= 9)
+        || (tile.Y == 9 && tile.X is >= 4 and <= 9) || (tile.X == 9 && tile.Y is >= 6 and <= 9)
+        ? Body(tile.X, tile.Y) : null;
+    var around = (Stack<Point>?)Call("EngagementRoute", start, Body(start.X, start.Y), directions,
+        (Func<Point, Rectangle?>)OpenDetour, brute, threats, 12, null);
+    Require(around is { Count: > 6 and <= 12 } && around.Peek() == new Point(4, 7),
+        "A known southern route can reach a safe strike stand within the original pursuit budget.");
+    Console.WriteLine("Floor 82 frame 74 has no observed strike stand; a synthetic opened detour fits the existing pursuit budget.");
 }
