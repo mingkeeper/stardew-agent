@@ -1326,6 +1326,7 @@ class MineDescentLoop(SeasonLoop):
             lease = _number(_mapping(state.get("mine_survival")).get("remaining_ms"))
             if lease is None or lease > witnessed["mine_survival"]["remaining_ms"]:
                 raise SeasonPaused(_DEFENSE_UNVERIFIED)
+        serving_deadline = None
         for attempt in range(25):
             phase = mine_defense_phase(before, state)
             if phase == "calm":
@@ -1346,14 +1347,33 @@ class MineDescentLoop(SeasonLoop):
                 self._append(records, before, "paused", intent=intent, reason=_DEFENSE_PENDING, observed=witnessed)
             if attempt == 24:
                 raise SeasonPaused(_DEFENSE_PENDING)
-            await asyncio.sleep(self.observe_interval)
-            observed = await self._observe()
+            wait_seconds = None
+            if pending or previous_pending:
+                now = monotonic()
+                if serving_deadline is None:
+                    serving_deadline = now + _CLEARANCE_INITIAL_SECONDS
+                serving_deadline = min(serving_deadline, now + state["mine_survival"]["remaining_ms"] / 1000)
+                wait_seconds = max(0, serving_deadline - now)
+            try:
+                async with asyncio.timeout(wait_seconds):
+                    await asyncio.sleep(self.observe_interval)
+                    observed = await self._observe()
+            except TimeoutError:
+                if wait_seconds is None:
+                    raise
+                raise SeasonPaused(_DEFENSE_PENDING) from None
             self._guard(state, observed, resume=True)
             if (_number(_mapping(observed.get("mine_survival")).get("remaining_ms")) is None
                     or observed["mine_survival"]["remaining_ms"] > state["mine_survival"]["remaining_ms"]):
                 raise SeasonPaused(_DEFENSE_UNVERIFIED)
             state = observed
-        mine_node_after_defense(intent, receipt, state, witnessed)
+        try:
+            mine_node_after_defense(intent, receipt, state, witnessed)
+        except SeasonPaused as error:
+            food = _mapping(_mapping(_mapping(witnessed).get("mine_survival")).get("food"))
+            if food.get("pending") is not None:
+                self._append(records, before, "paused", intent=intent, reason=str(error), observed=state)
+            raise
         evidence = ({"defense_observed": witnessed} if witnessed is not None
                     else {"verified_by": "native_stamina_food"})
         status = "verified" if intent["goal_id"] is not None else "observed"

@@ -2,12 +2,11 @@
 
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from math import isfinite
 
 from .host_economy import _context, _mapping, _newer, _number, _rows
 from .route_cost import Point, neighbors
 from .season_loop import Data, SeasonPaused, tile_at
-from .season_mine_materials import _guid, _reconcile, _site, _totals
+from .season_mine_materials import _guid, _reconcile, _site, _totals, native_stamina
 from .season_mine_route import _point
 
 _MARKER = "mine_descent"
@@ -176,9 +175,9 @@ def engagement_node_routes(frame: Data, settled_interruption: str | None = None)
         blocked = []
         for row in blockers:
             point = _point(_mapping(row.get("target")), location)
-            hits, cost = _number(row.get("required_hits")), row.get("hit_stamina")
+            hits, cost = _number(row.get("required_hits")), native_stamina(row.get("hit_stamina"))
             if (point is None or point in blocked or tiles.get(point) is not False or not hits
-                    or type(cost) not in (int, float) or not isfinite(cost) or not 0 <= cost <= 2
+                    or cost is None or not 0 <= cost <= 2
                     or not isinstance(row.get("target_id"), str) or not row["target_id"]
                     or not _source(frame, "nodes", row)):
                 break
@@ -323,11 +322,12 @@ def stamina_food_threshold(food: Data) -> int | None:
 def _stamina_food_gain(event: Data, food: Data) -> bool:
     threshold = stamina_food_threshold(food)
     start, end, native_start, native_end = (
-        event.get(key) for key in ("stamina_before", "stamina_after", "native_stamina_before", "native_stamina_after")
+        native_stamina(event.get(key))
+        for key in ("stamina_before", "stamina_after", "native_stamina_before", "native_stamina_after")
     )
     return (threshold is not None and event.get("trigger") == "stamina"
-            and all(type(value) in (float, int) and isfinite(value) for value in (start, end, native_start, native_end))
-            and start <= threshold and end > start and native_end > native_start)
+            and start is not None and end is not None and 0 <= start <= threshold and end > start
+            and start == native_start and end == native_end)
 
 
 def stamina_serving_proved(before: Data, after: Data) -> bool:
@@ -336,16 +336,20 @@ def stamina_serving_proved(before: Data, after: Data) -> bool:
     if prior is None or events is None or len(events) != len(prior) + 1:
         return False
     serving = events[-1]
-    energy = _mapping(after.get("player")).get("energy")
+    energy = native_stamina(_mapping(after.get("player")).get("energy"))
     return ((serving.get("status"), serving.get("reason")) == ("succeeded", "food_consumed")
-            and _stamina_food_gain(serving, new) and type(energy) in (float, int)
-            and energy == serving["stamina_after"] and _bag_gains(before, after) == Counter())
+            and _stamina_food_gain(serving, new)
+            and energy == native_stamina(serving["stamina_after"]) and _bag_gains(before, after) == Counter())
 
 
 def mine_food_same_serving(pending: Data, serving: Data) -> bool:
     keys = ("id", "session_id", "farmer_id", "visit_id", "control_epoch", "item_id", "quality", "slot",
-            "slot_before", "inventory_before", "health_before", "trigger", "stamina_before")
-    return all(pending.get(key) == serving.get(key) for key in keys)
+            "slot_before", "inventory_before", "health_before", "trigger")
+    old, new = pending.get("stamina_before"), serving.get("stamina_before")
+    start = native_stamina(old)
+    stamina_matches = (old is None and new is None and pending.get("trigger") != "stamina"
+                       or start is not None and start == native_stamina(new))
+    return stamina_matches and all(pending.get(key) == serving.get(key) for key in keys)
 
 
 def _unposted_food_debit(event: Data, *, allow_unsampled: bool = False) -> bool:
@@ -496,9 +500,10 @@ def engagement_strike_proved(intent: Data, receipt: Data, frame: Data, records: 
         verified = (status == ("partial", "hit_limit") and (left := _number(remaining)) is not None
                     and 0 < left < durability and _number(current.get("remaining_durability")) == left
                     and current.get("item_id") == target.get("item_id"))
-    energy_before, energy_after = (native.get("stamina") for native in (incoming, result))
-    if (not verified or not all(type(value) in (int, float) and isfinite(value) for value in (energy_before, energy_after))
-            or not 0 <= energy_after <= energy_before or energy_before - energy_after > route["hit_stamina"] + 1e-5):
+    energy_before, energy_after = (native_stamina(native.get("stamina")) for native in (incoming, result))
+    hit_cost = native_stamina(route["hit_stamina"])
+    if (not verified or energy_before is None or energy_after is None or hit_cost is None
+            or not 0 <= energy_after <= energy_before or energy_after < native_stamina(energy_before - hit_cost)):
         raise SeasonPaused("mine_descent_engagement_strike_unverified")
     items = frozenset(row["item_id"] for row in _rows(result.get("picked_up")) or () if isinstance(row.get("item_id"), str))
     _, hits = _reconcile(intent, receipt, frame, items=items, defense_epoch=epoch if epoch != before["control_epoch"] else None)
@@ -582,13 +587,13 @@ def _node_stamina_serving(before: Data, receipt: Data, frame: Data, *, pending: 
         if len(events) != len(prior) + 1 or new.get("pending") is not None:
             return False
         serving = events[-1]
-    native_before = _mapping(receipt.get("before")).get("stamina")
-    native_after = _mapping(receipt.get("after")).get("stamina")
-    energy = frame["player"].get("energy")
-    if (not all(type(value) in (float, int) and isfinite(value)
-                for value in (native_before, native_after, energy, serving.get("stamina_before")))
-            or native_before != before["player"].get("energy") or not 0 <= native_after <= threshold < native_before
-            or serving.get("stamina_before") != native_after or serving.get("trigger") != "stamina"
+    native_before, native_after, opening_energy, energy, start = map(native_stamina, (
+        _mapping(receipt.get("before")).get("stamina"), _mapping(receipt.get("after")).get("stamina"),
+        before["player"].get("energy"), frame["player"].get("energy"), serving.get("stamina_before"),
+    ))
+    if (None in (native_before, native_after, opening_energy, energy, start)
+            or native_before != opening_energy or not 0 <= native_after <= threshold < native_before
+            or start != native_after or serving.get("trigger") != "stamina"
             or _number(serving.get("control_epoch")) != before["control_epoch"] + 1):
         return False
     if pending:
@@ -596,8 +601,7 @@ def _node_stamina_serving(before: Data, receipt: Data, frame: Data, *, pending: 
                 and all(key in serving and serving[key] is None
                         for key in ("stamina_after", "native_stamina_before", "native_stamina_after")))
     return ((serving.get("status"), serving.get("reason")) == ("succeeded", "food_consumed")
-            and _stamina_food_gain(serving, new) and serving["native_stamina_before"] == native_after
-            and energy == serving["stamina_after"] == serving["native_stamina_after"])
+            and _stamina_food_gain(serving, new) and energy == native_stamina(serving["stamina_after"]))
 
 
 def _mine_node_during_defense(intent: Data, receipt: Data, frame: Data, *, pending_serving: bool = False) -> int:

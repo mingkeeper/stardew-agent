@@ -176,7 +176,8 @@ async def test_new_enable_cannot_replace_the_journal_authorization_before_the_fi
 
 @pytest.mark.parametrize("case", [
     "duplicate", "duplicate_target", "wrong_visit", "future_epoch", "missing", "changed_auth", "changed_config", "lost_history",
-    "stale_history", "unknown", "below_reserve", "cost_mismatch", "shell_delta", "exhaustion_overrun",
+    "stale_history", "unknown", "below_reserve", "cost_mismatch", "cost_next_float32",
+    "shell_delta", "exhaustion_overrun",
 ])
 def test_incomplete_native_shell_evidence_is_fenced(case):
     before = world_at_shell_floor().state
@@ -210,6 +211,9 @@ def test_incomplete_native_shell_evidence_is_fenced(case):
         event.update(stamina_before=11, stamina_after=9)
     if case == "cost_mismatch":
         event["stamina_cost"] = 0
+    if case == "cost_next_float32":
+        event["stamina_before"] = 12.000001
+        event["stamina_after"] = 10.0  # one float32 step below the expected 10.000001
     if case == "shell_delta":
         event["shell_after"] = 1
     if case == "exhaustion_overrun":
