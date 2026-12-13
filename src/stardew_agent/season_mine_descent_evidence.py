@@ -108,6 +108,99 @@ def isolated_node_routes(frame: Data) -> dict[str, Data]:
     return verified
 
 
+def settled_engagement_interruption(frame: Data, records: Sequence[Data]) -> str | None:
+    """Identify a retained native interruption marker already settled in this visit."""
+    watch = _mapping(frame.get("mine_survival"))
+    identity = watch.get("interrupted_operation_id")
+    if not isinstance(identity, str) or not identity:
+        return None
+    for row in reversed(records):
+        if row["operation_id"] != identity or row["status"] != "deferred":
+            continue
+        evidence = row["evidence"]
+        after = evidence.get("after")
+        if (evidence.get("reason") in {_NO_DESCENT, _NO_SWING, _NO_HIT, _INTERRUPTED_DAMAGED, _INTERRUPTED_BROKEN}
+                and isinstance(after, dict) and after["seq"] <= frame["seq"]
+                and _context(after) == _context(frame) and _site(after) == _site(frame)):
+            return identity
+    return None
+
+
+def engagement_blockers(proof: Data) -> Sequence[Data]:
+    return (_rows(proof["blockers"]) or ()) if "blockers" in proof else (proof,)
+
+
+def engagement_node_routes(frame: Data, settled_interruption: str | None = None) -> list[Data]:
+    """Validate a native route and its ordered blocking rocks in this observation."""
+    mining = _mapping(frame.get("mining"))
+    proofs = _rows(mining.get("engagement_node_routes"))
+    watch = _mapping(frame.get("mine_survival"))
+    epoch = _number(frame.get("control_epoch"))
+    if (not proofs or epoch is None or watch.get("clearance_supported") is not True
+            or watch.get("enabled") is not True or watch.get("state") != "watching" or watch.get("reason") is not None
+            or watch.get("interrupted_operation_id", False) not in (None, settled_interruption)
+            or (epoch != _number(watch.get("recovered_epoch")) and not initial_isolation_watch(watch, epoch))):
+        return []
+    _, visit = _site(frame)
+    location = frame["map_id"]
+    start = _point(_mapping(frame.get("player")), location)
+    if start is None:
+        return []
+    actors = {}
+    for row in _rows(mining.get("monsters")) or ():
+        identity, point = row.get("id"), _monster_point(_mapping(row.get("target")), location)
+        if not isinstance(identity, str) or not identity or point is None or identity in actors or not _number(row.get("health")):
+            return []
+        actors[identity] = point
+    tiles = {point: row.get("route_passable") for row in _rows(frame.get("tiles")) or ()
+             if row.get("same_frame") is True and row.get("in_bounds") is True
+             and (point := _point(row, location)) is not None}
+    verified = []
+    for proof in proofs:
+        target, stand, attack = (_point(_mapping(proof.get(key)), location)
+                                 for key in ("target", "stand", "engagement_stand"))
+        walk, engage = (_rows(proof.get(key)) for key in ("path", "engagement_path"))
+        monster_id = proof.get("monster_id")
+        monster = actors.get(monster_id) if isinstance(monster_id, str) else None
+        if (proof.get("visit_id") != visit or _number(proof.get("control_epoch")) != epoch
+                or _point(_mapping(proof.get("start")), location) != start
+                or target is None or stand is None or attack is None or walk is None or not engage
+                or len(engage) > 12
+                or monster is None or min(monster) < 0 or threat_distance_squared(start, monster) > 36
+                or tiles.get(target) is not False):
+            continue
+        blockers = engagement_blockers(proof)
+        fields = ("target_id", "target", "required_hits", "hit_stamina")
+        if (not 1 <= len(blockers) <= 2 or any(blockers[0].get(key) != proof.get(key) for key in fields)):
+            continue
+        blocked = []
+        for row in blockers:
+            point = _point(_mapping(row.get("target")), location)
+            hits, cost = _number(row.get("required_hits")), row.get("hit_stamina")
+            if (point is None or point in blocked or tiles.get(point) is not False or not hits
+                    or type(cost) not in (int, float) or not isfinite(cost) or not 0 <= cost <= 2
+                    or not isinstance(row.get("target_id"), str) or not row["target_id"]
+                    or not _source(frame, "nodes", row)):
+                break
+            blocked.append(point)
+        if len(blocked) != len(blockers):
+            continue
+        steps = [_point(step, location) for step in engage]
+        approach = [_point(step, location) for step in walk]
+        if (len(steps) <= len(approach) or steps[:len(approach)] != approach or steps[len(approach)] != target
+                or (approach[-1] if approach else start) != stand or steps[-1] != attack
+                or [step for step in steps if step in blocked] != blocked
+                or len(set([start, *steps])) != len(steps) + 1 or monster in steps
+                or any(step is None or (step not in blocked and tiles.get(step) is not True)
+                       or step not in neighbors(previous) for previous, step in zip([start, *steps], steps))
+                or any(abs(point[0] - monster[0]) + abs(point[1] - monster[1]) <= 2 for point in [start, *approach])
+                or any(threat_distance_squared(step, point) <= 36 for identity, point in actors.items()
+                       if identity != monster_id for step in (start, *steps))):
+            continue
+        verified.append(dict(proof))
+    return verified
+
+
 def _source(frame: Data, field: str, args: Data) -> Data:
     rows = _rows(_mapping(frame.get("mining")).get(field))
     if rows is None:
@@ -367,6 +460,49 @@ def mine_defense_phase(before: Data, frame: Data) -> str | None:
             and event.get("active") is False and event.get("controllable") is True):
         return "calm"
     return None
+
+
+def engagement_strike_proved(intent: Data, receipt: Data, frame: Data, records: Sequence[Data]) -> int:
+    before, args = (intent["evidence"][key] for key in ("before", "arguments"))
+    route = _mapping(args.get("engagement_route"))
+    target = _source(before, "nodes", args)
+    incoming, result = (_mapping(receipt.get(key)) for key in ("before", "after"))
+    durability = _number(target.get("remaining_durability"))
+    status = (receipt.get("status"), receipt.get("reason"))
+    broken = status == ("succeeded", "node_broken")
+    epoch = frame["control_epoch"]
+    pickaxe = _pickaxe_identity(before)
+    watch = _mapping(frame.get("mine_survival"))
+    approved = engagement_node_routes(before, settled_engagement_interruption(before, records))
+    if (route not in approved or any(route[key] != args[key] for key in ("target", "target_id", "visit_id"))
+            or args.get("max_hits") != 1 or _number(result.get("hits")) != 1 or _number(incoming.get("hits")) != 0
+            or incoming.get("node_present") is not True or not durability
+            or _number(incoming.get("remaining_durability")) != durability
+            or "remaining_durability" not in result or pickaxe is None or pickaxe != _pickaxe_identity(frame)
+            or watch.get("clearance_supported") is not True or watch.get("enabled") is not True):
+        raise SeasonPaused("mine_descent_engagement_strike_unverified")
+    if epoch != before["control_epoch"]:
+        phase = mine_defense_phase(before, frame)
+        if (not broken or phase not in {"active", "calm"}
+                or (phase == "active" and watch.get("recovered_epoch") != before["mine_survival"].get("recovered_epoch"))):
+            raise SeasonPaused("mine_descent_engagement_strike_unverified")
+    elif watch.get("state") != "watching":
+        raise SeasonPaused("mine_descent_engagement_strike_unverified")
+    remaining = result["remaining_durability"]
+    if broken:
+        verified = (remaining is None or _number(remaining) == 0) and _mine_tile_vacated(frame, args)
+    else:
+        current = _source(frame, "nodes", args)
+        verified = (status == ("partial", "hit_limit") and (left := _number(remaining)) is not None
+                    and 0 < left < durability and _number(current.get("remaining_durability")) == left
+                    and current.get("item_id") == target.get("item_id"))
+    energy_before, energy_after = (native.get("stamina") for native in (incoming, result))
+    if (not verified or not all(type(value) in (int, float) and isfinite(value) for value in (energy_before, energy_after))
+            or not 0 <= energy_after <= energy_before or energy_before - energy_after > route["hit_stamina"] + 1e-5):
+        raise SeasonPaused("mine_descent_engagement_strike_unverified")
+    items = frozenset(row["item_id"] for row in _rows(result.get("picked_up")) or () if isinstance(row.get("item_id"), str))
+    _, hits = _reconcile(intent, receipt, frame, items=items, defense_epoch=epoch if epoch != before["control_epoch"] else None)
+    return hits
 
 
 def mine_ladder_arrived_during_defense(intent: Data, receipt: Data, frame: Data) -> bool:

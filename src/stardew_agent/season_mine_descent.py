@@ -25,7 +25,8 @@ from .season_mine_descent_evidence import (
     mine_defense_phase, mine_food_same_serving, mine_interrupt_observations, mine_ladder_arrived_during_defense,
     mine_ladder_recovery, mine_node_after_defense,
     mine_interrupted_node, mine_interrupted_work_phase, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
-    initial_isolation_watch, isolated_node_routes, scythe_not_invoked, scythe_proved, stamina_food_threshold, stamina_serving_proved,
+    engagement_blockers, engagement_node_routes, engagement_strike_proved, initial_isolation_watch, isolated_node_routes,
+    scythe_not_invoked, scythe_proved, settled_engagement_interruption, stamina_food_threshold, stamina_serving_proved,
     threat_distance_squared, _bag_gains, _monster_point,
 )
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
@@ -54,6 +55,7 @@ _CLEARANCE_UNVERIFIED = "mine_descent_local_clearance_unverified"
 _CLEARANCE_RETREAT = "mine_descent_local_clearance_retreat"
 _IDLE_EVENT_SAMPLE = "mine_descent_local_event_sample"
 _ARRIVAL_BEFORE_DEFENSE = "mine_arrival_before_defense"
+_ENGAGEMENT_STRIKE = "mine_engagement_strike"
 _COMBAT_WAVE_SAMPLE = "mine_descent_combat_wave_sample"
 _CLEARANCE_POLLS = 16
 _CLEARANCE_INITIAL_SECONDS = 12
@@ -297,28 +299,75 @@ def _strike_seconds(hits: int) -> float:
     return 1.2 + .3 * (hits - 1)
 
 
+def _choose_engagement_node(state, tools, *, budget, energy, hits_left, avoided, settled_interruption):
+    proofs = engagement_node_routes(state, settled_interruption)
+    if not proofs:
+        raise SeasonPaused(_THREAT_ROUTE)
+    if "mine_node" not in tools:
+        raise SeasonPaused("mine_descent_tool_unavailable")
+    pickaxe = _pickaxe(state)
+    if pickaxe is None:
+        raise SeasonPaused("mine_descent_pickaxe_unverified")
+    damage, cost = pickaxe
+    nodes = {row["id"]: row for row in state["mining"]["nodes"]}
+    candidates = []
+    for proof in proofs:
+        hits = stamina = 0
+        for blocker in engagement_blockers(proof):
+            node = nodes[blocker["target_id"]]
+            remaining = _number(node.get("remaining_durability"))
+            if (not remaining or (remaining + damage - 1) // damage != blocker["required_hits"]
+                    or blocker["hit_stamina"] > cost
+                    or route_target("mine_node", blocker) in avoided):
+                break
+            hits += blocker["required_hits"]
+            stamina += blocker["required_hits"] * blocker["hit_stamina"]
+        else:
+            action = _target_action("mine_node", nodes[proof["target_id"]], proof["visit_id"],
+                                    max_hits=1, engagement_route=proof)
+            candidates.append((action, hits, stamina, len(proof["engagement_path"])))
+    if not candidates:
+        raise SeasonPaused(_THREAT_ROUTE)
+    in_budget = [option for option in candidates if option[1] <= min(hits_left, budget)]
+    if not in_budget:
+        raise SeasonPaused("mine_descent_engagement_budget")
+    feasible = [option for option in in_budget if option[2] <= energy]
+    if not feasible:
+        raise SeasonPaused("mine_descent_stamina_limit")
+    return min(feasible, key=lambda option: (
+        option[3] * STEP_SECONDS + option[1] * _strike_seconds(1),
+        option[1], option[0].arguments["target_id"],
+    ))[0]
+
+
 def _choose(
     state: Data, limits: MineDescentLimits, tools: frozenset[str],
     *, actions_left: int, hits_left: int, tried: set[tuple[str, str]], interruption_threats: set[Point],
-    avoided: set[RouteTarget], defended_ladder: bool = False,
+    avoided: set[RouteTarget], defended_ladder: bool = False, settled_interruption: str | None = None,
 ) -> PlannedAction | None:
     floor, visit = _site(state)
     if floor > limits.finish_floor:
         raise SeasonPaused("mine_descent_visit_changed")
     depth = limits.objective == "depth"
     start, monsters, energy, actions_until_deadline, isolation_required = _safety(state, limits)
-    isolated_routes = isolated_node_routes(state) if isolation_required else {}
-    if isolation_required and not isolated_routes:
+    mining = state["mining"]
+    engagement_supported = "engagement_node_routes" in mining
+    isolated_routes = isolated_node_routes(state) if isolation_required and not engagement_supported else {}
+    if isolation_required and not engagement_supported and not isolated_routes:
         raise SeasonPaused(_THREAT_ROUTE)
     threat_persists = bool(interruption_threats)
     budget = min(actions_left, actions_until_deadline)
     inventory = _inventory(state.get("inventory"))
-    mining = state["mining"]
     nodes, drops, transitions = (_rows(mining.get("nodes")), _rows(state.get("pickups")), _rows(mining.get("transitions")))
     if inventory is None or any(rows is None for rows in (nodes, drops, transitions)):
         raise SeasonPaused("mine_descent_targets_unverified")
     if budget > 0 and hits_left > 0 and (nodes or floor < limits.finish_floor) and _stamina_food_ready(state, inventory):
         raise SeasonPaused(_STAMINA_FOOD_WAIT)
+    if isolation_required and engagement_supported:
+        if budget <= 0:
+            raise SeasonPaused("mine_descent_action_budget" if actions_left <= 0 else "mine_descent_time_limit")
+        return _choose_engagement_node(state, tools, budget=budget, energy=energy, hits_left=hits_left,
+                                       avoided=avoided, settled_interruption=settled_interruption)
 
     location = state["map_id"]
     tiles = {point: row for row in _rows(state.get("tiles")) or ()
@@ -748,7 +797,13 @@ def _ledger(state: Data, records: list[Data], terms: Data):
             raise SeasonPaused("mine_descent_operation_unverified")
         destination = _site(after)
         defense = outcome.get("defense_observed")
-        if defense is not None or outcome.get("verified_by") == "native_stamina_food":
+        if "engagement_route" in args:
+            if outcome.get("verified_by") != _ENGAGEMENT_STRIKE:
+                raise SeasonPaused("mine_descent_engagement_strike_unverified")
+            hits += engagement_strike_proved(intent, proof, after, records)
+            if proof.get("status") == "succeeded":
+                tried.add((origin[1], args["target_id"]))
+        elif defense is not None or outcome.get("verified_by") == "native_stamina_food":
             if tool != "mine_node" or defense is not None and not isinstance(defense, dict):
                 raise SeasonPaused(_DEFENSE_UNVERIFIED)
             hits += mine_node_after_defense(intent, proof, after, defense)
@@ -820,7 +875,8 @@ def make_mine_descent_policy(
         reserved = shell["max_hits"] - _mapping(state["mine_survival"]["shell_pickaxe"])["hits_used"] if shell else 0
         return _choose(state, limits, usable, actions_left=limits.max_actions - actions,
                        hits_left=limits.max_hits - hits - reserved, tried=tried, interruption_threats=interruption_threats,
-                       avoided=avoided, defended_ladder=defended_ladder)
+                       avoided=avoided, defended_ladder=defended_ladder,
+                       settled_interruption=settled_engagement_interruption(state, records))
 
     async def decide(state, _plan, records, _read):
         nonlocal planned
@@ -861,7 +917,8 @@ def make_mine_descent_policy(
                     planned = None
                     if _newer(before, latest):
                         if propose(latest, records) != action:
-                            raise SeasonPaused(_THREAT_ROUTE if "isolated_route" in action.arguments else _PREFLIGHT_CHANGED)
+                            route_bound = "isolated_route" in action.arguments or "engagement_route" in action.arguments
+                            raise SeasonPaused(_THREAT_ROUTE if route_bound else _PREFLIGHT_CHANGED)
                         planned = (before, records, action, latest)
         return response
 
@@ -995,7 +1052,7 @@ class MineDescentLoop(SeasonLoop):
 
                 current = await self._wait_for_local_clearance(
                     before, after_threat_pause=reason == _THREAT_ROUTE, stamina_wait=stamina_wait,
-                    record_wave=record_wave,
+                    record_wave=record_wave, records=records,
                 )
                 if current is None:
                     return {**result, "reason": _CLEARANCE_TIMEOUT}
@@ -1089,7 +1146,7 @@ class MineDescentLoop(SeasonLoop):
         reason = "mine_descent_read_retry_exhausted" if progressed else "mine_descent_no_progress"
         return {**result, "reason": reason}
 
-    async def _wait_for_local_clearance(self, before, *, after_threat_pause, stamina_wait=False, record_wave=None):
+    async def _wait_for_local_clearance(self, before, *, after_threat_pause, stamina_wait=False, record_wave=None, records=()):
         initial = before["mine_survival"]
         site = _site(before)
         minimum = _number(initial.get("min_health"))
@@ -1105,8 +1162,11 @@ class MineDescentLoop(SeasonLoop):
             raise SeasonPaused(_CLEARANCE_UNVERIFIED)
         epoch = before["control_epoch"] - int(active_at_start)
         last_recovered = initial.get("recovered_epoch")
+        acknowledged = (settled_engagement_interruption(before, records)
+                        if "engagement_node_routes" in before["mining"] else None)
         same_epoch_wait = (after_threat_pause and initial.get("state") == "watching"
-                           and initial.get("interrupted_operation_id", False) is None and initial.get("reason") is None)
+                           and initial.get("interrupted_operation_id", False) in (None, acknowledged)
+                           and initial.get("reason") is None)
         post_combat = same_epoch_wait and _number(last_recovered) == epoch
         first_watch = same_epoch_wait and initial_isolation_watch(initial, epoch)
         origin = _point(before["player"], before["map_id"])
@@ -1165,7 +1225,7 @@ class MineDescentLoop(SeasonLoop):
                 recovered = post_combat and _number(watch.get("recovered_epoch")) == epoch
                 initial_proof = first_watch and initial_isolation_watch(watch, generation)
                 clear = ((recovered or initial_proof) and watch.get("clearance_supported") is True
-                         and watch.get("interrupted_operation_id", False) is None and watch.get("reason") is None
+                         and watch.get("interrupted_operation_id", False) in (None, acknowledged) and watch.get("reason") is None
                          and _mapping(watch.get("food")).get("pending") is None
                          and health == old_health and origin is not None
                          and _point(current["player"], current["map_id"]) == origin
@@ -1175,7 +1235,9 @@ class MineDescentLoop(SeasonLoop):
                     if recovered and _rows(_mapping(current.get("mining")).get("monsters")) in ([], ()):
                         sample = {}
                     else:
-                        sample = isolated_node_routes(current) or None
+                        mining = _mapping(current.get("mining"))
+                        sample = (engagement_node_routes(current, acknowledged) if "engagement_node_routes" in mining
+                                  else isolated_node_routes(current)) or None
                 if sample is not None and sample == clear_sample:
                     return current
                 clear_sample = sample
@@ -1460,6 +1522,13 @@ class MineDescentLoop(SeasonLoop):
                     self._append(records, before, "paused", intent=intent, reason=unverified, observed=state)
                 raise
             self._append(records, state, "deferred", intent=intent, after=state, tool=tool, **verified)
+            return state
+        if tool == "mine_node" and "engagement_route" in args:
+            if not receipt:
+                raise SeasonPaused("mine_descent_engagement_strike_unverified")
+            self._guard(before, state, resume=True)
+            engagement_strike_proved(intent, receipt, state, records)
+            self._append(records, state, "observed", intent=intent, after=state, tool=tool, verified_by=_ENGAGEMENT_STRIKE)
             return state
         if (tool == "mine_node" and receipt and (receipt.get("status"), receipt.get("reason")) == ("succeeded", "node_broken")
                 and before["control_epoch"] != state["control_epoch"]):
