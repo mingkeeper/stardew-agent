@@ -22,7 +22,7 @@ void Check(bool valid, string reason)
 }
 
 Check(Select(100, true) == "Watch", "High threat alone cannot activate protection");
-Call("Enable", "owner", "session", 42L, 30, 40, 0L);
+Call("Enable", "owner", "session", 42L, 30, 40, 0L, null);
 Check(Equals(Call("Owns", "owner", "session", 42L), true), "Original control identity must match");
 Check(Equals(Call("Owns", "other", "session", 42L), false), "Owner fencing failed");
 Check(Equals(Call("Owns", "owner", "new-session", 42L), false), "Session fencing failed");
@@ -40,7 +40,7 @@ Check(!Track(0, 1) && !Track(6000, 2) && !Track(12000, 3) && !Track(18000, 4)
     && !Track(22000, 5) && Select(100, true, now: 22000) == "Retreat",
     "Occasional hits must not create an unbounded pursuit.");
 Call("ResetEngagement");
-bool Food(int health, int max = 100) => Call("ObserveFoodNeed", health, max) is true;
+bool Food(int health, int max = 100) => Call("ObserveFoodNeed", health, max, 0f) is true;
 Check(!Food(50), "Exactly half health must not cause a serving.");
 Check(!Food(55) && !Food(52), "The previously observed above-half values must not cause food consumption.");
 Check(Food(49) && Equals(Read("FoodTrigger"), 49) && Equals(Read("FoodTarget"), 50),
@@ -86,7 +86,7 @@ foreach (string reason in new[] { "player_takeover", "left_mine", "mine_survival
     Check(!Food(49), "A revoked lease cannot eat even below half health");
     Check(Equals(Read("Reason"), reason), "Revocation reason is missing");
     Check(RecoveredEpoch() is null, "Revocation must clear the last recovery epoch");
-    Call("Enable", "owner", "session", 42L, 30, 5, 50_000L);
+    Call("Enable", "owner", "session", 42L, 30, 5, 50_000L, null);
     Check(Read("Interrupted") is null, "An explicit new lease must not inherit old interruption evidence");
     Check(RecoveredEpoch() is null, "Re-enabling must not look like recovery from an intervention");
 }

@@ -12,9 +12,10 @@ internal sealed partial class Control
 
     partial void TickMineSurvivalFood(GameLocation location, Farmer player, long now, int epoch, int targetHealth,
         bool canStart, ref bool handling)
-        => handling = survivalFood.Tick(location, player, now, epoch, targetHealth, mineSurvival.MinHealth, canStart);
+        => handling = survivalFood.Tick(location, player, now, epoch, targetHealth, mineSurvival.MinHealth, canStart,
+            mineSurvival.FoodStaminaThreshold);
 
     partial void CancelMineSurvivalFood(Farmer? player, string reason) => survivalFood.Cancel(player, reason);
 
-    partial void SnapshotMineSurvivalFood(ref object? evidence) => evidence = survivalFood.Snapshot();
+    partial void SnapshotMineSurvivalFood(ref object? evidence) => evidence = survivalFood.Snapshot(mineSurvival.FoodStaminaThreshold);
 }

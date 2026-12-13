@@ -99,7 +99,7 @@ void CheckFloor82Standoff()
     var guardType = bridge.GetType("AgentControl.MineSurvival", throwOnError: true)!;
     const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
     var guard = Activator.CreateInstance(guardType, nonPublic: true)!;
-    guardType.GetMethod("Enable", instance)!.Invoke(guard, new object[] { "fixture", "session", 1L, 55, 120, 0L });
+    guardType.GetMethod("Enable", instance)!.Invoke(guard, new object?[] { "fixture", "session", 1L, 55, 120, 0L, null });
     guardType.GetMethod("Interrupt", instance)!.Invoke(guard, new object[] { "mine-node" });
     Rectangle? Observed(Point tile) => tile.X >= 0 && tile.X < 12 && tile.Y >= 4 && tile.Y < 15
         && rows[tile.Y - 4][tile.X] == '.' ? Body(tile.X, tile.Y) : null;

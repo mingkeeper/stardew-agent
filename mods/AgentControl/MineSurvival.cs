@@ -24,13 +24,14 @@ internal sealed class MineSurvival
     internal bool EngagementExhausted { get; private set; }
     internal int FoodTrigger { get; private set; }
     internal int FoodTarget { get; private set; }
+    internal int? FoodStaminaThreshold { get; private set; }
 
     internal bool Active => Owner is not null;
     internal bool Expired(long now) => Active && now >= ExpiresAt;
     internal bool Owns(string owner, string session, long farmer)
         => Owner == owner && Session == session && Farmer == farmer;
 
-    internal void Enable(string owner, string session, long farmer, int minHealth, int seconds, long now)
+    internal void Enable(string owner, string session, long farmer, int minHealth, int seconds, long now, int? foodStaminaThreshold)
     {
         Owner = owner;
         Session = session;
@@ -43,6 +44,7 @@ internal sealed class MineSurvival
         clearSince = null;
         ResetEngagement();
         FoodTrigger = FoodTarget = 0;
+        FoodStaminaThreshold = foodStaminaThreshold;
         Set("watching", null);
     }
 
@@ -135,14 +137,17 @@ internal sealed class MineSurvival
         return true;
     }
 
-    internal bool ObserveFoodNeed(int health, int maxHealth)
+    internal bool ObserveFoodNeed(int health, int maxHealth, float stamina)
     {
         FoodTarget = maxHealth / 2 + maxHealth % 2;
         FoodTrigger = Math.Max(0, FoodTarget - 1);
-        return Active && health > MinHealth && BelowHalfHealth(health, maxHealth);
+        return Active && health > MinHealth
+            && (BelowHalfHealth(health, maxHealth) || LowFoodStamina(stamina, FoodStaminaThreshold));
     }
 
     internal static bool BelowHalfHealth(int health, int maxHealth) => 2L * health < maxHealth;
+
+    internal static bool LowFoodStamina(float stamina, int? threshold) => threshold is int limit && stamina <= limit;
 
     internal object Snapshot(long now, object? combat = null) => new
     {

@@ -50,6 +50,16 @@ internal sealed partial class Control
     {
         var args = request.ActionArgs is { } json ? JObject.Parse(json) : new JObject();
         string? mode = ReadId(args["mode"]);
+        var staminaOption = args["food_stamina_threshold"];
+        var allowlist = args["food_allowlist"];
+        int? foodStaminaThreshold = null;
+        if (staminaOption is not null)
+        {
+            if (mode != "enable" || allowlist is not JArray { Count: > 0 }
+                || !ReadInt(staminaOption, out int threshold) || threshold is < 1 or > 24)
+                return Result(request, "failed", "invalid_mine_food_stamina_threshold");
+            foodStaminaThreshold = threshold;
+        }
         bool current = mineSurvival.Owns(request.Owner, request.Session, player.UniqueMultiplayerID);
         long now = Environment.TickCount64;
         if (mode == "disable")
@@ -67,7 +77,7 @@ internal sealed partial class Control
                 return Result(request, "failed", "mine_survival_floor_required");
             if (mode == "renew")
             {
-                if (args["food_allowlist"] is not null)
+                if (allowlist is not null)
                     return Result(request, "failed", "invalid_mine_food_allowlist");
                 if (!current)
                     return Result(request, "failed", "mine_survival_not_enabled");
@@ -79,12 +89,12 @@ internal sealed partial class Control
                     return Result(request, "failed", "control_busy");
                 if (!ReadInt(args["min_health"], out int minHealth) || minHealth is < 1 or > 999 || minHealth >= player.maxHealth)
                     return Result(request, "failed", "invalid_mine_survival_limits");
-                var allowlist = args["food_allowlist"];
                 bool accepted = allowlist is null or JArray { Count: 0 };
                 ConfigureMineSurvivalFood(allowlist, request.Session, player.UniqueMultiplayerID, ref accepted);
                 if (!accepted)
                     return Result(request, "failed", "invalid_mine_food_allowlist");
-                mineSurvival.Enable(request.Owner, request.Session, player.UniqueMultiplayerID, minHealth, seconds, now);
+                mineSurvival.Enable(request.Owner, request.Session, player.UniqueMultiplayerID, minHealth, seconds, now,
+                    foodStaminaThreshold);
                 survivalRetryAt = 0;
                 survivalCombat.Reset(player.health);
             }
@@ -212,7 +222,7 @@ internal sealed partial class Control
         if (Game1.isWarping || !InBounds(location, player.TilePoint))
             return false;
         long now = Environment.TickCount64;
-        bool wantsFood = mineSurvival.ObserveFoodNeed(player.health, player.maxHealth);
+        bool wantsFood = mineSurvival.ObserveFoodNeed(player.health, player.maxHealth, player.Stamina);
         if (!ReferenceEquals(survivalLocation, location))
         {
             if (survivalJob is { } old)

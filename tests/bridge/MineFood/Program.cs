@@ -117,8 +117,8 @@ Check(Slot(25) == 0, "A completed delivery no longer reserves supplies");
 
 object? Call(string name, params object?[] parameters) => type.GetMethod(name, members)!.Invoke(food, parameters);
 bool Tick(long now, int epoch = 7, bool canStart = true)
-    => (bool)Call("Tick", shaft, farmer, now, epoch, 50, 30, canStart)!;
-JsonElement Snapshot() => JsonSerializer.SerializeToElement(Call("Snapshot"));
+    => (bool)Call("Tick", shaft, farmer, now, epoch, 50, 30, canStart, null)!;
+JsonElement Snapshot() => JsonSerializer.SerializeToElement(Call("Snapshot", (object?)null));
 JsonElement Last() => Snapshot().GetProperty("consumption").EnumerateArray().Last();
 
 // Replace only the animation-start body in the offline fixture. The native held-item
@@ -148,6 +148,7 @@ farmer.CanMove = true;
 Check(Tick(4), "Own the settlement frame for a verified serving");
 var receipt = Last();
 Check(receipt.GetProperty("status").GetString() == "succeeded" && receipt.GetProperty("quantity").GetInt32() == 1
+    && receipt.GetProperty("trigger").GetString() == "health"
     && receipt.GetProperty("health_before").GetInt32() == 49 && receipt.GetProperty("health_after").GetInt32() == 44
     && receipt.GetProperty("native_health_before").GetInt32() == 18 && receipt.GetProperty("native_health_after").GetInt32() == 52,
     "Concurrent damage must not erase native serving and debit evidence");
@@ -203,13 +204,20 @@ fixture.Patch(AccessTools.DeclaredMethod(typeof(Farmer), nameof(Farmer.showNotCa
 
 var policyType = type.Assembly.GetType("AgentControl.MineSurvival", true)!;
 var policy = Activator.CreateInstance(policyType, nonPublic: true)!;
-policyType.GetMethod("Enable", members)!.Invoke(policy, new object[] { "owner", "cheese-fixture", 1L, 30, 120, 100L });
+int? staminaThreshold = null;
+void ConfigurePolicy(int? threshold)
+{
+    staminaThreshold = threshold;
+    policyType.GetMethod("Enable", members)!.Invoke(policy, new object?[] { "owner", "cheese-fixture", 1L, 30, 120, 100L, threshold });
+}
+ConfigurePolicy(null);
+void Stamina(float value) => ((NetFloat)typeof(Farmer).GetField("netStamina", members)!.GetValue(farmer)!).Value = value;
 bool DecideAndTick(long now, bool safe = true)
 {
     bool wants = (bool)policyType.GetMethod("ObserveFoodNeed", members)!
-        .Invoke(policy, new object[] { farmer.health, farmer.maxHealth })!;
+        .Invoke(policy, new object[] { farmer.health, farmer.maxHealth, farmer.Stamina })!;
     int target = (int)policyType.GetProperty("FoodTarget", members)!.GetValue(policy)!;
-    return (bool)Call("Tick", shaft, farmer, now, 7, target, 30, safe && wants)!;
+    return (bool)Call("Tick", shaft, farmer, now, 7, target, 30, safe && wants, staminaThreshold)!;
 }
 
 int originalAttempts = Fixture.Attempts;
@@ -238,25 +246,49 @@ Check(!DecideAndTick(106) && Fixture.Attempts == originalAttempts,
 unlisted.OnUnhold = null;
 cheese.Stack = 10;
 
+ConfigurePolicy(24);
+farmer.health = 100;
+Stamina(24.5f);
+Check(!DecideAndTick(107), "Fractional stamina just above threshold cannot trigger");
+Stamina(24);
+Check(!DecideAndTick(108, safe: false), "Stamina need cannot override an unsafe frame");
+farmer.health = 30;
+Check(!DecideAndTick(109), "Stamina need cannot override the hard retreat floor");
+farmer.health = 100;
+unlisted.OnUnhold = _ => Stamina(25);
+Check(!DecideAndTick(110) && cheese.Stack == 10 && Fixture.Attempts == originalAttempts,
+    "Recheck stamina after native slot selection");
+unlisted.OnUnhold = null;
+
 for (int portion = 1; portion <= 10; portion++)
 {
     long now = 100 + portion * 10;
-    if (portion != 3)
-        farmer.health = 49;
+    bool staminaTriggered = portion % 2 != 0;
+    farmer.health = portion == 1 ? 100 : 49;
+    Stamina(staminaTriggered ? 24 : 25);
     Check(DecideAndTick(now) && DecideAndTick(now + 1) && Fixture.Attempts == originalAttempts + portion,
         "A low safe frame starts only one native serving before completion");
     var frame = Snapshot().GetProperty("pending");
     Check(frame.GetProperty("slot_before").GetInt32() == 11 - portion
-        && frame.GetProperty("slot_after").GetInt32() == 10 - portion, "Exactly one cheese was debited");
+        && frame.GetProperty("slot_after").GetInt32() == 10 - portion
+        && frame.GetProperty("trigger").GetString() == (staminaTriggered ? "stamina" : "health")
+        && frame.GetProperty("stamina_before").GetSingle() == (staminaTriggered ? 24 : 25)
+        && frame.GetProperty("stamina_after").ValueKind == JsonValueKind.Null, "Exactly one cheese was debited");
     object?[] native = { farmer, null };
     type.GetMethod("BeforeDoneEating", statics)!.Invoke(null, native);
     Check(native[1] is not null, "The completion must bind to this exact cheese");
     farmer.health = Math.Min(farmer.maxHealth, farmer.health + cheese.healthRecoveredOnConsumption());
+    Stamina(50);
     type.GetMethod("AfterDoneEating", statics)!.Invoke(null, native);
     farmer.health = portion == 2 ? 49 : 50; // Damage may land after native healing but before the next observation.
     farmer.isEating = false;
     farmer.CanMove = true;
     Check(DecideAndTick(now + 2), "The verified serving owns the settlement frame");
+    var settled = Last();
+    Check(settled.GetProperty("stamina_after").GetSingle() == 50
+        && settled.GetProperty("native_stamina_after").GetSingle() == 50
+        && settled.GetProperty("native_stamina_before").GetSingle() == (staminaTriggered ? 24 : 25),
+        "Retain observed stamina and native before/after stamina alongside the debit");
     if (farmer.health == 50)
         Check(!DecideAndTick(now + 3), "At half, stop instead of pursuing more recovery or stamina");
 }
@@ -271,8 +303,30 @@ var servings = Snapshot().GetProperty("consumption").EnumerateArray().ToArray();
 Check(servings.Length == 10 && servings.All(serving => serving.GetProperty("item_id").GetString() == "(O)424"
     && serving.GetProperty("quality").GetInt32() == 0 && serving.GetProperty("quantity").GetInt32() == 1),
     "Retain ten independent ordinary-cheese debits");
+Check(Configure(JArray.Parse("[{\"item_id\":\"(O)424\",\"reserve\":0}]"), "stamina-unverified"), "Authorize a separate fixture session");
+var replacement = Stock("424", 50, 2);
+farmer.Items[1] = replacement;
+farmer.health = 49;
+Stamina(24);
+Check(DecideAndTick(215) && DecideAndTick(216) && replacement.Stack == 1, "Both triggers share one pending debit");
+object?[] missingStamina = { farmer, null };
+type.GetMethod("BeforeDoneEating", statics)!.Invoke(null, missingStamina);
+Check(missingStamina[1] is not null, "Bind even a completion with incomplete effect evidence");
+farmer.health = 100;
+type.GetMethod("AfterDoneEating", statics)!.Invoke(null, missingStamina);
+farmer.isEating = false;
+farmer.CanMove = true;
+Check(!DecideAndTick(217) && !DecideAndTick(218) && replacement.Stack == 1,
+    "Healing without native stamina gain cannot confirm a stamina serving or retry");
+var unknownStamina = Last();
+Check(unknownStamina.GetProperty("status").GetString() == "unknown"
+    && unknownStamina.GetProperty("reason").GetString() == "food_effect_unverified"
+    && unknownStamina.GetProperty("debit_verified").GetBoolean(),
+    "An unverified stamina effect retains the observed debit");
+
 Console.WriteLine("Mine food permission, reserve, selection, native debit, damage, expiry, takeover, ambiguity and refusal passed");
 Console.WriteLine("Strict half-health food threshold, per-serving reassessment and ten-cheese limit passed");
+Console.WriteLine("Stamina threshold, shared debits, native stamina evidence and unknown-effect fence passed");
 
 static void Check(bool valid, string reason)
 {
