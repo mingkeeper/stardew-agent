@@ -17,6 +17,7 @@ internal sealed class MineSurvival
     internal string? Interrupted { get; private set; }
     private int? recoveredEpoch;
     private long? clearSince;
+    private long? nextClearanceAt;
 
     internal bool Active => Owner is not null;
     internal bool Expired(long now) => Active && now >= ExpiresAt;
@@ -97,8 +98,19 @@ internal sealed class MineSurvival
 
     internal void Set(string state, string? reason)
     {
+        if (reason is not ("holding_range" or "clearance_unreachable"))
+            nextClearanceAt = null;
         State = state;
         Reason = reason;
+    }
+
+    internal bool ClearanceDue(long now)
+    {
+        nextClearanceAt ??= now + 650;
+        if (now < nextClearanceAt)
+            return false;
+        nextClearanceAt = now + 400;
+        return true;
     }
 
     internal object Snapshot(long now, object? combat = null) => new

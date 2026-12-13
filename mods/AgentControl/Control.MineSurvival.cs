@@ -203,9 +203,17 @@ internal sealed partial class Control
         if (survivalJob is { } current)
         {
             bool unavailable = current.Request.Command == "move_to"
-                && (Game1.eventUp || Game1.activeClickableMenu is not null || player.controller is not null);
-            bool blocked = current.Route?.pathToEndPoint is { Count: > 0 } path
-                && !MineSurvivalSpacing.SafeStep(body, RouteBounds(player, path.Peek()), survivalThreats);
+                && (Game1.eventUp || Game1.activeClickableMenu is not null || player.controller is not null
+                    || current.IsSurvivalClearance && (response == MineSurvival.Response.Retreat || current.Elapsed.ElapsedMilliseconds >= 4000));
+            bool blocked = false;
+            if (!unavailable && current.Route?.pathToEndPoint is { Count: > 0 } path)
+            {
+                var next = path.Peek();
+                var nextBounds = RouteBounds(player, next);
+                blocked = current.IsSurvivalClearance
+                    ? !RoutePassable(location, player, next) || !MineSurvivalSpacing.SafeClearanceStep(body, nextBounds, survivalThreats)
+                    : !MineSurvivalSpacing.SafeStep(body, nextBounds, survivalThreats);
+            }
             if (current.Request.Command == "move_to" && strike.Facing is not null)
                 Finish(current, "cancelled", "dodge_yielded_to_strike");
             else if (unavailable || blocked)
@@ -293,16 +301,39 @@ internal sealed partial class Control
             .Select(tile => (tile, RouteBounds(player, tile))), survivalThreats) : null;
         if (dodge is { } destination)
         {
-            var move = new Job(SurvivalRequest(location, destination, "move_to", null)) { IsSurvival = true };
-            survivalJob = move;
-            mineSurvival.Set("evading", null);
-            survivalCombat.Evade();
-            StartRoute(move, location, player, new Stack<Point>([destination]));
+            StartSurvivalMove(location, player, new Stack<Point>([destination]), clearance: false);
             return true;
         }
-        mineSurvival.Set(close || response != MineSurvival.Response.Fight ? "blocked" : "defending",
-            response == MineSurvival.Response.Retreat ? "mine_exit_unreachable" : evade ? "dodge_unreachable" : "holding_range");
+        if (!evade && response == MineSurvival.Response.Fight)
+        {
+            if (mineSurvival.ClearanceDue(now))
+            {
+                var route = MineSurvivalSpacing.ClearanceRoute(player.TilePoint, body, Directions,
+                    tile => InBounds(location, tile) && RoutePassable(location, player, tile) ? RouteBounds(player, tile) : null,
+                    survivalThreats);
+                if (route is { Count: > 0 })
+                {
+                    StartSurvivalMove(location, player, route, clearance: true);
+                    return true;
+                }
+                mineSurvival.Set("blocked", "clearance_unreachable");
+            }
+            else if (mineSurvival.Reason != "clearance_unreachable")
+                mineSurvival.Set("defending", "holding_range");
+            return true;
+        }
+        mineSurvival.Set("blocked", response == MineSurvival.Response.Retreat ? "mine_exit_unreachable" : "dodge_unreachable");
         return true;
+    }
+
+    private void StartSurvivalMove(GameLocation location, Farmer player, Stack<Point> path, bool clearance)
+    {
+        var move = new Job(SurvivalRequest(location, path.Last(), "move_to", null))
+            { IsSurvival = true, IsSurvivalClearance = clearance };
+        survivalJob = move;
+        mineSurvival.Set("evading", clearance ? "making_space" : null);
+        survivalCombat.Evade();
+        StartRoute(move, location, player, path);
     }
 
     private Request SurvivalRequest(GameLocation location, Point target, string command, string? args)

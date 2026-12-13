@@ -76,6 +76,48 @@ internal static class MineSurvivalSpacing
         return best;
     }
 
+    internal static bool SafeClearanceStep(Rectangle from, Rectangle to, IReadOnlyList<Threat> threats)
+        => SafeStep(from, to, threats) && threats.All(threat =>
+        {
+            if (!Nearby(to, threat, clearing: true))
+                return true;
+            if (!Nearby(from, threat, clearing: true))
+                return false;
+            int gap = GapSquared(to, threat.Sweep);
+            // Allow small turns around an obstruction, but keep well outside contact range.
+            return gap >= 96 * 96 && Math.Sqrt(gap) + 32 >= Math.Sqrt(GapSquared(from, threat.Sweep));
+        });
+
+    internal static Stack<Point>? ClearanceRoute(Point origin, Rectangle body, IReadOnlyList<Point> directions,
+        Func<Point, Rectangle?> passableBounds, IReadOnlyList<Threat> threats)
+    {
+        var parents = new Dictionary<Point, Point> { [origin] = origin };
+        var frontier = new Queue<(Point Tile, Rectangle Bounds, int Steps)>();
+        frontier.Enqueue((origin, body, 0));
+        while (frontier.TryDequeue(out var current))
+        {
+            if (current.Steps > 0 && !threats.Any(threat => Nearby(current.Bounds, threat, clearing: true)))
+            {
+                var path = new Stack<Point>();
+                for (var tile = current.Tile; tile != origin; tile = parents[tile])
+                    path.Push(tile);
+                return path;
+            }
+            if (current.Steps == 8)
+                continue;
+            foreach (var direction in directions)
+            {
+                var next = current.Tile + direction;
+                if (parents.ContainsKey(next) || passableBounds(next) is not { } bounds
+                    || !SafeClearanceStep(current.Bounds, bounds, threats))
+                    continue;
+                parents.Add(next, current.Tile);
+                frontier.Enqueue((next, bounds, current.Steps + 1));
+            }
+        }
+        return null;
+    }
+
     internal static int? StrikeFacing(Rectangle player, Rectangle target)
     {
         if (GapSquared(player, target) > 48 * 48)
