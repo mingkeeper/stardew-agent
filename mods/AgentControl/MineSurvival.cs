@@ -18,6 +18,7 @@ internal sealed class MineSurvival
     private int? recoveredEpoch;
     private long? clearSince;
     private long? engagementStarted;
+    private TimeSpan combatTime;
     private long lastProgressAt;
     private bool repositioned;
     internal bool EngagementExhausted { get; private set; }
@@ -116,8 +117,16 @@ internal sealed class MineSurvival
     internal void ResetEngagement()
     {
         engagementStarted = null;
+        combatTime = TimeSpan.Zero;
         EngagementExhausted = false;
         repositioned = false;
+    }
+
+    internal long AdvanceCombatTime(TimeSpan elapsed, bool frozen)
+    {
+        if (!frozen && elapsed > TimeSpan.Zero)
+            combatTime += elapsed;
+        return (long)combatTime.TotalMilliseconds;
     }
 
     internal bool TrackEngagement(long now, bool progressed)

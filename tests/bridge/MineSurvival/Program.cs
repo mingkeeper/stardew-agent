@@ -42,6 +42,15 @@ Check(!Track(0) && !Track(6000, true) && !Track(12000, true) && !Track(18000, tr
     && !Track(22000, true) && Select(100, true, now: 22000) == "Retreat",
     "Even confirmed progress must not create an unbounded pursuit.");
 Call("ResetEngagement");
+long Advance(int milliseconds, bool frozen = false)
+    => (long)Call("AdvanceCombatTime", TimeSpan.FromMilliseconds(milliseconds), frozen)!;
+Check(!Track(Advance(100)) && !Track(Advance(19000, frozen: true)),
+    "A frozen world must spend none of its combat clock.");
+Check(Call("Expired", 41000L) is true, "Freezing the world must not pause the wall-clock lease.");
+Check(Select(30, true, now: 19000) == "Retreat", "The original hard health floor still requests retreat.");
+Check(Track(Advance(2500)) && !Track(Advance(5500)) && Select(100, true, now: 27100) == "Retreat",
+    "Active updates still advance the no-progress retreat deadline.");
+Call("ResetEngagement");
 bool Food(int health, int max = 100) => Call("ObserveFoodNeed", health, max, 0f) is true;
 Check(!Food(50), "Exactly half health must not cause a serving.");
 Check(!Food(55) && !Food(52), "The previously observed above-half values must not cause food consumption.");

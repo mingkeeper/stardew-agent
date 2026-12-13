@@ -151,6 +151,48 @@ internal static class MineSurvivalSpacing
         return true;
     }
 
+    // Null means the terrain route is unknown or outside this short engagement.
+    // An empty result means a route exists with the same two-tile margin as the host.
+    internal static int[]? LadderBlockers(Point start, Point ladder, IReadOnlyList<Point> directions,
+        Func<Point, bool> passable, IReadOnlyList<Point> monsters, int stepLimit)
+    {
+        static bool Near(Point a, Point b) => Math.Abs(a.X - b.X) + Math.Abs(a.Y - b.Y) <= 2;
+        Stack<Point>? Route(Func<Point, bool> allowed)
+        {
+            var parent = new Dictionary<Point, Point> { [start] = start };
+            var frontier = new Queue<(Point Tile, int Distance)>();
+            frontier.Enqueue((start, 0));
+            while (frontier.TryDequeue(out var next))
+            {
+                if (directions.Contains(ladder - next.Tile) && allowed(next.Tile))
+                {
+                    var route = new Stack<Point>();
+                    for (var tile = next.Tile; tile != start; tile = parent[tile])
+                        route.Push(tile);
+                    route.Push(start);
+                    return route;
+                }
+                if (next.Distance >= stepLimit)
+                    continue;
+                foreach (var direction in directions)
+                {
+                    var tile = next.Tile + direction;
+                    if (tile == ladder || parent.ContainsKey(tile) || !passable(tile) || !allowed(tile))
+                        continue;
+                    parent.Add(tile, next.Tile);
+                    frontier.Enqueue((tile, next.Distance + 1));
+                }
+            }
+            return null;
+        }
+
+        if (Route(_ => true) is not { } terrain)
+            return null;
+        if (Route(tile => monsters.All(monster => !Near(tile, monster))) is not null)
+            return [];
+        return Enumerable.Range(0, monsters.Count).Where(i => terrain.Any(tile => Near(tile, monsters[i]))).ToArray();
+    }
+
     internal static bool CanStrike(Rectangle from, Rectangle target, Func<Point, Rectangle?> passable)
         => StrikeFacing(from, target) is not null && LineOpen(from, target, passable);
 
@@ -184,7 +226,7 @@ internal static class MineSurvivalSpacing
                     path.Push(tile);
                 return path;
             }
-            if (current.Steps >= Math.Min(6, maxSteps))
+            if (current.Steps >= maxSteps)
                 continue;
             foreach (var direction in directions)
             {

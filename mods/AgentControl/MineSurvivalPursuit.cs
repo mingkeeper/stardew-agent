@@ -5,7 +5,7 @@ namespace AgentControl;
 internal sealed class MineSurvivalPursuit
 {
     // Shared by all targets until the intervention ends, including failed movement attempts.
-    private const int StepLimit = 12;
+    internal const int StepLimit = 12;
     private readonly HashSet<Point> visited = [];
     private (object Target, Point Destination, int Distance)? step;
     private int health;

@@ -85,6 +85,7 @@ CheckFloor82Standoff();
 CheckFloor81Engagement();
 CheckFloor82Pursuit();
 CheckPursuitBudget();
+CheckFloor84Ladder();
 Console.WriteLine($"Floor 81 replay: {oldContactFrames} old / {holdContactFrames} hold overlaps at 515 ms. Floor 84 preserves the 80 px synthetic gap at 548 ms. Flight, crowd, and blocked steps passed.");
 
 void CheckFloor82Standoff()
@@ -285,4 +286,46 @@ void CheckPursuitBudget()
             beyond, Pack(Threat(beyond)), Read<int>("Remaining"), Read<IReadOnlySet<Point>>("Visited")) is null,
         "Changing targets cannot restore the episode's movement budget.");
     Console.WriteLine("Pursuit replay: twelve-step episode cap, no extension for an empty swing, unrelated target or backtrack.");
+}
+
+void CheckFloor84Ladder()
+{
+    // Floor 84 frame 96. Passable cells and tile positions are recorded;
+    // pixel boxes are synthesized. The next recorded frame is already in
+    // the lobby, so this exercises geometry rather than the missing combat.
+    string[] rows = {
+        ".###########........", "##############......", "###############.....", "###############.....",
+        "###.......#####.....", "#..#.#..#...###.....", "...#.......#..#.....", "..............#.....",
+        "..........#..##.....", "#..........##.#.....", "##..##..##...######.", ".##...#...###.######",
+        "..##..####....######", "####...##.....######", "####....#######.####",
+    };
+    var player = new Point(18, 4);
+    var ladder = new Point(23, 9);
+    Point[] monsters = { new(23, 8), new(24, 6), new(2, 14), new(4, 12) };
+    Point[] directions = { new(0, -1), new(1, 0), new(0, 1), new(-1, 0) };
+    bool Passable(Point tile) => tile.X is >= 12 and < 32 && tile.Y >= 0 && tile.Y < rows.Length
+        && rows[tile.Y][tile.X - 12] == '.';
+    int[]? Blockers(Point from, Point target, Point[] live, int budget = 12)
+        => (int[]?)Call("LadderBlockers", from, target, directions, (Func<Point, bool>)Passable, live, budget);
+
+    Require(Blockers(player, ladder, Array.Empty<Point>(), 8) is null && Blockers(player, ladder, Array.Empty<Point>(), 9) is { Length: 0 },
+        "The recorded terrain proves a nine-step route to a ladder stand.");
+    Require(Blockers(player, ladder, monsters) is { } blockers && blockers.SequenceEqual(new[] { 0, 1 }),
+        "Two tiles of safety margin obstruct the route; distant slimes must not become targets.");
+    Require(Blockers(player, ladder, new[] { new Point(15, 14) }) is { Length: 0 },
+        "An unrelated monster or one that moved away must not hold a safe ladder.");
+    Require(Blockers(player, new Point(31, 14), monsters) is null,
+        "Terrain outside the bounded approach cannot authorize pursuit.");
+
+    var guard = Body(player.X, player.Y);
+    Rectangle? Bounds(Point tile) => Passable(tile) ? Body(tile.X, tile.Y) : null;
+    var threats = Pack(monsters.Select(tile => Threat(Body(tile.X, tile.Y))).ToArray());
+    var metalHead = Body(monsters[0].X, monsters[0].Y);
+    Stack<Point>? Approach(int lookahead) => (Stack<Point>?)Call("EngagementRoute", player, guard, directions,
+        (Func<Point, Rectangle?>)Bounds, metalHead, threats, lookahead, new HashSet<Point>());
+    Require(Approach(6) is null, "The ordinary lookahead cannot reach the ladder's front blocker.");
+    var route = Approach(12);
+    Require(route is { Count: > 6 and <= 12 } && route.All(tile => tile != ladder && !monsters.Contains(tile)),
+        "A scoped blocker can be proved reachable using the existing episode budget without entering the ladder or a monster.");
+    Console.WriteLine("Floor 84 frame 96: nine-step terrain route, two reachable-area blockers, unrelated slimes excluded.");
 }
