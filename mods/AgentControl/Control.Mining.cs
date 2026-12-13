@@ -38,6 +38,7 @@ internal sealed partial class Control
         public long NextAction { get; set; }
         public long NextPathAttempt { get; set; }
         public long? SettlingUntil { get; set; }
+        public MineWorld.Transition? ApproachedDownLadder { get; set; }
         public int? DestinationLevel { get; set; }
         public IClickableMenu? TransitionMenu { get; set; }
         public RewardClaim? Reward { get; set; }
@@ -100,10 +101,10 @@ internal sealed partial class Control
         => player.Items.Where(item => item is not null).GroupBy(item => (item.QualifiedItemId, item.Quality))
             .ToDictionary(group => group.Key, group => group.Sum(item => item.Stack));
 
-    private static string? UninvokedMiningField(Job job, string reason)
+    private static string? UninvokedMiningField(Job job, string status, string reason)
     {
         // Walking may affect inventory even if this job never invoked its native tool.
-        if (reason != "mine_survival_interrupted" || job.Request.Command is not ("mine_node" or "mine_scythe")
+        if (reason != "mine_survival_interrupted" || job.Request.Command is not ("mine_node" or "mine_scythe" or "mine_transition")
             || job.Invoked || job.NavigationInvoked || job.Mining is not { } mine
             || Game1.isWarping || Game1.currentLocation is not { } location
             || Game1.player is not { UsingTool: false } farmer
@@ -115,9 +116,23 @@ internal sealed partial class Control
             "mine_node" when mine is { Hits: 0, Node: { } node }
                 && ReferenceEquals(node, MineWorld.Node(location, job.Request.Target)) => "node_strike",
             "mine_scythe" when SameUnswungWeed(job, location, farmer) => "scythe_swing",
+            "mine_transition" when status == "unknown"
+                && SameUnenteredDownLadder(job, mine, location, farmer) => "ladder_transition",
             _ => null,
         };
     }
+
+    private static bool SameUnenteredDownLadder(Job job, MiningJob mine, GameLocation location, Farmer farmer)
+        => mine is { ApproachedDownLadder: { Kind: "ladder_down" } ladder, DestinationLevel: null, TransitionMenu: null }
+            && ladder.Id == mine.TargetId && ladder.Tile == job.Request.Target
+            && MineWorld.Floor(location) is int floor && floor is > 0 and < 120 && ladder.Destination == floor + 1
+            && job.Request.ActionArgs is { } raw && ReadInt(JObject.Parse(raw)["destination_level"], out int destination)
+            && destination == ladder.Destination
+            && Game1.locationRequest is null && !SpecialWorld.Transitioning && !Game1.globalFade
+            && Game1.fadeToBlackAlpha <= 0 && Game1.afterFade is null
+            && !Game1.eventUp && !Game1.dialogueUp && farmer.controller is null
+            && Game1.activeClickableMenu is null && Game1.overlayMenu is null && Game1.nextClickableMenu is { Count: 0 }
+            && MineWorld.Transitions(location).Contains(ladder);
 
     private void TickMining(Job job, GameLocation location, Farmer player)
     {
@@ -567,6 +582,8 @@ internal sealed partial class Control
             Finish(job, "succeeded", "already_on_floor");
             return;
         }
+        if (entry.Kind == "ladder_down")
+            action.ApproachedDownLadder ??= entry;
         if (!ApproachMine(job, action, location, player, entry.Tile, adjacent: true))
             return;
         action.DestinationLevel = destination;
