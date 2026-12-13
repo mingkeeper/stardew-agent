@@ -18,7 +18,7 @@ from test_season_mine_descent import GOALS, LIMITS, TOOLS, DescentWorld, host, t
 @pytest.mark.parametrize("case", [
     "battle", "wrong_monster", "wrong_visit", "missing_tile", "empty_proof",
     "low_hits", "low_stamina", "moves", "moves_while_waiting", "takeover", "interrupted", "interrupted_then_clear",
-    "unknown_history",
+    "unknown_history", "cost_next_float32",
 ])
 async def test_certified_mine_engagement(tmp_path, objective, case):
     world = DescentWorld()
@@ -32,6 +32,8 @@ async def test_certified_mine_engagement(tmp_path, objective, case):
     state["player"].update(tile(82, 4, 6))
     if case == "low_stamina":
         state["player"]["energy"] = LIMITS.stamina_reserve + 3
+    if case == "cost_next_float32":
+        state["player"]["energy"] = 20
     state["tiles"] = [terrain(82, 4, y, "n" if y == 8 else ".") for y in range(6, 12)]
     state["tiles"] += [terrain(82, 5, 6, "n"), *(terrain(82, x, 6, ".") for x in range(6, 10))]
     mine["nodes"] = [
@@ -108,6 +110,8 @@ async def test_certified_mine_engagement(tmp_path, objective, case):
             status, reason = ("succeeded", "node_broken") if broken else ("partial", "hit_limit")
             after = {**shared, "hits": 1, "node_present": not broken,
                      "remaining_durability": None if broken else node["remaining_durability"], "stamina": state["player"]["energy"]}
+            if case == "cost_next_float32":
+                after["stamina"] = 17.999998
             if broken:
                 mine["nodes"].remove(node)
                 state["tiles"][2]["route_passable"] = True
@@ -137,8 +141,10 @@ async def test_certified_mine_engagement(tmp_path, objective, case):
     elif case == "interrupted":
         assert len(requests) == 1 and not observed
         assert any(row["status"] == "deferred" and row["operation_id"] == original for row in loop.records())
-    elif case == "takeover":
+    elif case in {"takeover", "cost_next_float32"}:
         assert len(requests) == 1 and not observed and result["status"] == "paused"
+        if case == "cost_next_float32":
+            assert result["reason"] == "mine_descent_engagement_strike_unverified"
     else:
         assert not requests and not observed
         if case == "moves_while_waiting":

@@ -1,11 +1,10 @@
 """Authorization and native strike evidence for the optional mine shell pickaxe."""
 
 from dataclasses import dataclass
-from math import isfinite
 
 from .host_economy import _context, _mapping, _number, _rows
 from .season_loop import Data, SeasonPaused
-from .season_mine_materials import _guid, _site
+from .season_mine_materials import _guid, _site, native_stamina
 
 SHELL_PICKAXE_UNVERIFIED = "mine_descent_shell_pickaxe_unverified"
 
@@ -28,15 +27,15 @@ def shell_pickaxe_authorized(snapshot: Data, config: Data) -> bool:
 
 
 def _native_strike(event: Data, reserve: int) -> bool:
-    before, after, cost = (event.get(key) for key in ("stamina_before", "stamina_after", "stamina_cost"))
+    before, after, cost = (native_stamina(event.get(key)) for key in ("stamina_before", "stamina_after", "stamina_cost"))
     old, new = (_number(event.get(key)) for key in ("shell_before", "shell_after"))
     return (event.get("native_invoked") is True and (event.get("status"), event.get("reason")) == (
                 "succeeded", "shell_pickaxe_hit",
             )
             and old is not None and old > 0 and new == old - 1
-            and all(type(value) in (int, float) and isfinite(value) for value in (before, after, cost))
+            and None not in (before, after, cost)
             and before >= after >= reserve and cost >= 0 and (cost == 0) == (before == after)
-            and abs(after - (before - cost)) <= 0.001)
+            and after == native_stamina(before - cost))
 
 
 def shell_pickaxe_hits(frame: Data, config: Data | None, previous: Data | None = None) -> int:

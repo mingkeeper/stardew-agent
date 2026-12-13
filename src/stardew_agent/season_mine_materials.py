@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
+from struct import pack, unpack
 from typing import Literal
 from uuid import UUID
 
@@ -49,6 +50,17 @@ def _stock(state: Mapping, *, items: frozenset[str] | tuple[str, ...] = _MATERIA
             if item.quantity:
                 stock[item.item_id, item.quality] += item.quantity
     return stock
+
+
+def native_stamina(value: object) -> float | None:
+    # The receipt emits a native float's shortest decimal; observe can emit
+    # the same value promoted to double. Compare the native values exactly.
+    if type(value) not in (float, int):
+        return None
+    try:
+        return unpack("!f", pack("!f", value))[0] if isfinite(value) else None
+    except OverflowError:
+        return None
 
 
 def _site(state: Mapping) -> tuple[int, str]:

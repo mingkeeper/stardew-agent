@@ -4,6 +4,9 @@ from dataclasses import replace
 
 import pytest
 
+from stardew_agent.season_mine_descent_evidence import mine_food_same_serving, stamina_serving_proved
+from stardew_agent.season_mine_materials import native_stamina
+
 from test_season_mine_descent import DescentWorld, GOALS, LIMITS, host, stack
 
 LIMITS = replace(LIMITS, start_floor=82, finish_floor=83, max_hits=6, stamina_reserve=1)
@@ -147,3 +150,30 @@ async def test_last_serving_is_verified_but_cannot_waive_the_stamina_budget(tmp_
     assert result["reason"] == "mine_descent_stamina_limit" and result["operation_id"] is None
     assert world.servings == 1 and world.cheese["quantity"] == 0 and not world.writes
     assert any(row["evidence"].get("verified_by") == "mine_survival" for row in loop.records())
+
+
+@pytest.mark.anyio
+async def test_standalone_pending_and_terminal_use_native_stamina_precision():
+    world = StaminaWorld(refill=131.49994)
+    before = (await world.call("observe", {}))["observation"]
+    pending_frame = (await world.call("observe", {}))["observation"]
+    pending = pending_frame["mine_survival"]["food"]["pending"]
+    await world.call("observe", {})
+    after = (await world.call("observe", {}))["observation"]
+    serving = after["mine_survival"]["food"]["consumption"][0]
+    pending["stamina_before"] = 6.499934673309326
+    serving.update(stamina_before=6.4999347, native_stamina_before=6.4999347)
+    before["player"]["energy"] = 6.499934673309326
+    pending_frame["player"]["energy"] = before["player"]["energy"]
+    after["player"]["energy"] = 131.49993896484375
+    assert mine_food_same_serving(pending, serving)
+    assert stamina_serving_proved(before, after) and stamina_serving_proved(pending_frame, after)
+    after["player"]["energy"] = 131.4999542236328
+    assert not stamina_serving_proved(pending_frame, after)
+    serving["stamina_before"] = 6.4999352
+    assert not mine_food_same_serving(pending, serving)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf"), 1e40, 10**400, True, "6.5"])
+def test_native_stamina_rejects_non_finite_or_non_numeric_values(value):
+    assert native_stamina(value) is None
