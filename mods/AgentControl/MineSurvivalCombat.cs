@@ -1,4 +1,5 @@
 using HarmonyLib;
+using Microsoft.Xna.Framework;
 using StardewValley;
 using StardewValley.Monsters;
 using StardewValley.Tools;
@@ -20,18 +21,43 @@ internal sealed class MineSurvivalCombat
     private int health;
     private int? lowHealth;
     private Swing? last;
+    private const int MaxMissesPerStand = 2;
+    private readonly Dictionary<(Monster Actor, Point Stand, Point Target), int> misses = new();
+
+    internal static bool ShellGuarding(Monster target)
+        => target.GetType() == typeof(RockCrab) && target is RockCrab { shellGone.Value: false, Sprite: { } sprite }
+            && sprite.currentFrame % 4 == 0;
+
+    internal bool StalledAt(Monster target, Point stand)
+        => misses.GetValueOrDefault((target, stand, target.TilePoint)) >= MaxMissesPerStand;
+
+    internal bool CanStrikeAt(Monster target, Point stand)
+        => !ShellGuarding(target) && !target.isInvincible() && !StalledAt(target, stand);
+
+    internal void ResetMisses() => misses.Clear();
+
+    internal void ClearMisses(Monster target)
+    {
+        foreach (var key in misses.Keys.Where(key => ReferenceEquals(key.Actor, target)).ToArray())
+            misses.Remove(key);
+    }
 
     internal int ConfirmedHits => confirmedHits;
 
-    private sealed class Swing(string target, string item, string? visit, int? floor, int playerHealth)
+    private sealed class Swing(Monster actor, Point stand, string item, string? visit, int? floor, int playerHealth)
     {
-        internal string Target { get; } = target;
+        internal string Target { get; } = MineWorld.Id(actor);
+        internal Monster Actor { get; } = actor;
+        internal Point Stand { get; } = stand;
+        internal Point ActorTile { get; } = actor.TilePoint;
         internal string Weapon { get; } = item;
         internal string? Visit { get; } = visit;
         internal int? Floor { get; } = floor;
         internal int HealthBefore { get; } = playerHealth;
         internal long? FirstNativeMs { get; set; }
         internal int Frames { get; set; }
+        internal bool TargetDamaged { get; set; }
+        internal int? ConsecutiveNoDamage { get; set; }
         internal string State { get; set; } = "requested";
         internal Hit[] LastHits { get; set; } = [];
     }
@@ -55,6 +81,7 @@ internal sealed class MineSurvivalCombat
         End("reset");
         requests = nativeFrames = confirmedHits = evasions = 0;
         last = null;
+        ResetMisses();
         lowHealth = health;
         this.health = health ?? 0;
     }
@@ -67,7 +94,7 @@ internal sealed class MineSurvivalCombat
         startedAt = now;
         requests++;
         string? visit = MineWorld.Visit(location);
-        last = new Swing(MineWorld.Id(target), weapon.QualifiedItemId, visit, MineWorld.Floor(location), farmer.health);
+        last = new Swing(target, farmer.TilePoint, weapon.QualifiedItemId, visit, MineWorld.Floor(location), farmer.health);
         active = this;
     }
 
@@ -79,8 +106,16 @@ internal sealed class MineSurvivalCombat
         location = null;
         farmer = null;
         weapon = null;
-        if (last is { } swing)
-            swing.State = state == "finished" && swing.Frames == 0 ? "no_native_frame" : state;
+        if (last is not { } swing)
+            return;
+        swing.State = state == "finished" && swing.Frames == 0 ? "no_native_frame" : state;
+        if (swing.TargetDamaged)
+            ClearMisses(swing.Actor);
+        if (swing.State != "finished")
+            return;
+        var key = (swing.Actor, swing.Stand, swing.ActorTile);
+        int count = swing.TargetDamaged ? 0 : misses[key] = misses.GetValueOrDefault(key) + 1;
+        swing.ConsecutiveNoDamage = count;
     }
 
     internal void Evade() => evasions++;
@@ -103,8 +138,9 @@ internal sealed class MineSurvivalCombat
     {
         if (__state is not { } frame || active != frame.Owner || frame.Owner.last != frame.Swing)
             return;
-        var hits = frame.Before.Where(row => row.Monster.Health < row.Health)
-            .Select(row => new Hit(MineWorld.Id(row.Monster), row.Health, Math.Max(0, row.Monster.Health))).ToArray();
+        var changed = frame.Before.Where(row => row.Monster.Health < row.Health).ToArray();
+        frame.Swing.TargetDamaged |= changed.Any(row => ReferenceEquals(row.Monster, frame.Swing.Actor));
+        var hits = changed.Select(row => new Hit(MineWorld.Id(row.Monster), row.Health, Math.Max(0, row.Monster.Health))).ToArray();
         if (hits.Length == 0)
             return;
         frame.Owner.confirmedHits += hits.Length;
@@ -121,6 +157,7 @@ internal sealed class MineSurvivalCombat
             visit_id = swing.Visit, floor = swing.Floor,
             first_native_frame_ms = swing.FirstNativeMs, native_damage_frames = swing.Frames,
             state = swing.State, hits = swing.LastHits,
+            target_damaged = swing.TargetDamaged, consecutive_no_damage = swing.ConsecutiveNoDamage,
         },
     };
 }

@@ -198,6 +198,7 @@ Require(coverage.Contains(new Point(6, 4)) && coverage.Contains(new Point(7, 4))
 Require(BeforeDamage(farmer) is null, "A missing object remained eligible for effect evidence.");
 CheckInterruptedMining();
 CheckSurvivalCombatEvidence();
+CheckGuardedCrabAndMisses();
 CheckNativeMineIsolation();
 CheckNativeBruteIsolation();
 Console.WriteLine("Native mine rock and weed classification, tools, durability, visits and observed sweep effects passed.");
@@ -427,6 +428,78 @@ void CheckSurvivalCombatEvidence()
     Call("Reset", new object?[] { null });
     Require(Call("Snapshot") is null, "A new session must clear prior combat evidence.");
     Console.WriteLine($"Native damage replay: requests 1, damage frames 2, confirmed HP changes 1 (205 to {slime.Health}).");
+}
+
+void CheckGuardedCrabAndMisses()
+{
+    var type = world.Assembly.GetType("AgentControl.MineSurvivalCombat", throwOnError: true)!;
+    var guard = Activator.CreateInstance(type, nonPublic: true)!;
+    const BindingFlags methods = BindingFlags.Static | BindingFlags.Instance | BindingFlags.NonPublic;
+    object? Call(string name, params object?[] values) => type.GetMethod(name, methods)!.Invoke(guard, values);
+    var arena = new GameLocation();
+    var crab = new RockCrab { Name = "Lava Crab", Health = 120, currentLocation = arena, Sprite = new AnimatedSprite() };
+    var other = new Monster { Name = "Lava Crab", Health = 120, currentLocation = arena };
+    arena.characters.Add(crab);
+    arena.characters.Add(other);
+    var weapon = (MeleeWeapon)farmer.Items[0];
+    var stand = farmer.TilePoint;
+    bool Ready(Monster actor, Point tile) => Call("CanStrikeAt", actor, tile) is true;
+    void Start(Monster target) => Call("Start", arena, farmer, weapon, target, 0L);
+    object? Frame()
+    {
+        object?[] values = { weapon, arena, farmer, null };
+        Call("BeforeDamage", values);
+        return values[3];
+    }
+    Call("Reset", 100);
+    crab.Sprite.currentFrame = 0;
+    Require(!Ready(crab, stand) && Ready(other, stand),
+        "A guarded native crab yields to a damageable nearby actor with the same display name.");
+    int blocked = crab.takeDamage(25, 0, 0, false, 0, farmer);
+    Require(blocked == 0 && crab.Health == 120, "Vanilla confirms no ordinary damage on the closed frame.");
+
+    crab.Sprite.currentFrame = 1;
+    Require(Ready(crab, stand) && crab.takeDamage(5, 0, 0, false, 0, farmer) > 0,
+        "An exposed native crab can take ordinary damage even before it loses its shell.");
+    crab.Sprite.currentFrame = 16;
+    crab.shellGone.Value = true;
+    Require(Ready(crab, stand) && crab.takeDamage(5, 0, 0, false, 0, farmer) > 0,
+        "A shell-free crab can take damage on an otherwise guarded frame.");
+    crab.shellGone.Value = false;
+    crab.Sprite.currentFrame = 1;
+
+    Start(crab);
+    Call("End", "finished");
+    Start(crab);
+    Call("AfterDamage", Frame());
+    Call("End", "interrupted");
+    Require(Ready(crab, stand), "No-frame and interrupted attempts cannot exhaust a pose.");
+
+    Start(crab);
+    for (int frame = 0; frame < 6; frame++)
+        Call("AfterDamage", Frame());
+    Call("End", "finished");
+    Require(Ready(crab, stand), "Six native frames in one swing count as one complete miss.");
+    Start(crab);
+    var splash = Frame();
+    other.takeDamage(1, 0, 0, false, 0, farmer);
+    Call("AfterDamage", splash);
+    Call("End", "finished");
+    Require(!Ready(crab, stand) && Ready(other, stand) && Ready(crab, stand + new Point(0, 1)),
+        "Two complete misses exhaust that target at this pose; splash damage leaves the other actor actionable.");
+
+    Start(crab);
+    var hit = Frame();
+    crab.takeDamage(5, 0, 0, false, 0, farmer);
+    Call("AfterDamage", hit);
+    splash = Frame();
+    other.takeDamage(1, 0, 0, false, 0, farmer);
+    Call("AfterDamage", splash);
+    Call("End", "finished");
+    var finish = JObject.FromObject(Call("Snapshot")!)["last_swing"];
+    Require(Ready(crab, stand) && (bool?)finish?["target_damaged"] == true && (int?)finish?["consecutive_no_damage"] == 0,
+        "Actual native damage to the selected actor survives a later splash frame and clears its miss history.");
+    Console.WriteLine("Native RockCrab replay: guarded, exposed and shell-free; completed misses, splash and takeover checked.");
 }
 
 void CheckInterruptedMining()
