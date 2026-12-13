@@ -20,7 +20,7 @@ from .season_mine_descent_evidence import (
     _SCYTHE_UNVERIFIED, _STALE_REJECTED, _TRANSITION_READY, _TRANSITION_SAMPLE, _TRANSITION_UNVERIFIED,
     mine_defense_phase, mine_defense_recovered, mine_interrupt_observations, mine_ladder_recovery,
     mine_interrupted_node, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
-    isolated_node_routes, scythe_not_invoked, scythe_proved, threat_distance_squared, _bag_gains,
+    isolated_node_routes, scythe_not_invoked, scythe_proved, threat_distance_squared, _bag_gains, _monster_point,
 )
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
 from .season_mine_recovery import ROUTE_REJECTED, ROUTE_TOOLS, RouteTarget, progress_signature, route_origin, route_target, unreachable_proved
@@ -93,24 +93,28 @@ def _interruption_threat_positions(state: Data, receipt: Data, recovered: Data, 
     goal = _point(target, location)
     if stopped is None or goal is None or _context(state)[:-1] != _context(recovered)[:-1] or _site(state) != _site(recovered):
         return set()
-    earlier = (recovered,) if approach_from is None else (approach_from, recovered)
-    tracked = {row["id"] for frame in earlier for row in _rows(_mapping(frame.get("mining")).get("monsters")) or ()
-               if isinstance(row.get("id"), str) and row["id"]
-               and (point := _point(_mapping(row.get("target")), location)) is not None and _near_threat(stopped, point)}
+    def positions(frame):
+        rows = _rows(_mapping(frame.get("mining")).get("monsters"))
+        if rows is None:
+            raise SeasonPaused(_THREAT_ROUTE)
+        result = {}
+        for row in rows:
+            identity, point = row.get("id"), _monster_point(_mapping(row.get("target")), location)
+            if not isinstance(identity, str) or not identity or identity in result or point is None:
+                raise SeasonPaused(_THREAT_ROUTE)
+            result[identity] = point
+        return result
+
+    recovered_positions = positions(recovered)
+    earlier = (recovered_positions,) if approach_from is None else (positions(approach_from), recovered_positions)
+    tracked = {identity for frame in earlier for identity, point in frame.items() if _near_threat(stopped, point)}
     if not tracked:
         return set()
-    current = _rows(_mapping(state.get("mining")).get("monsters"))
-    if current is None or any(not isinstance(row.get("id"), str) or not row["id"] for row in current):
-        raise SeasonPaused(_THREAT_ROUTE)
     approach = (stopped, goal) if approach_from is None else (stopped, goal, *neighbors(goal))
-    relevant = {row["id"]: point for row in current if row["id"] in tracked
-                and (point := _point(_mapping(row.get("target")), location)) is not None
+    relevant = {identity: point for identity, point in positions(state).items() if identity in tracked
                 and any(_near_threat(tile, point) for tile in approach)}
     # A short move by the same threat does not clear the route it just interrupted.
-    return set(relevant.values()) | {
-        point for row in _rows(_mapping(recovered.get("mining")).get("monsters")) or ()
-        if row.get("id") in relevant and (point := _point(_mapping(row.get("target")), location)) is not None
-    }
+    return set(relevant.values()) | {point for identity, point in recovered_positions.items() if identity in relevant}
 
 
 def _native_route_avoids_threats(start: Point, target: Point, tiles: dict[Point, Data], monsters: set[Point]) -> bool:
@@ -157,7 +161,7 @@ def _safety(state: Data, limits: MineDescentLimits) -> tuple[Point, set[Point], 
         raise SeasonPaused("mine_descent_risk_unverified")
     points = set()
     for row in monsters:
-        point = _point(_mapping(row.get("target")), state["map_id"])
+        point = _monster_point(_mapping(row.get("target")), state["map_id"])
         if point is None or _number(row.get("health")) is None:
             raise SeasonPaused("mine_descent_risk_unverified")
         if row["health"] > 0:

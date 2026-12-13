@@ -2,7 +2,7 @@
 
 from .host_economy import _context, _mapping, _newer, _number, _rows
 from .season_loop import Data
-from .season_mine_descent_evidence import _backpack
+from .season_mine_descent_evidence import _backpack, _monster_point
 from .season_mine_materials import _site
 from .season_mine_route import _point
 
@@ -11,10 +11,10 @@ ROUTE_TOOLS = {"mine_node": ("nodes", "node_present"), "mine_pickup": ("pickups"
 RouteTarget = tuple[str, str, tuple[int, int] | None]
 
 
-def _targets(state: Data, rows, keys):
+def _targets(state: Data, rows, keys, *, point=_point):
     if rows is None or any(not isinstance(row.get("id"), str) for row in rows):
         return None
-    return {row.get("id"): (_point(_mapping(row.get("target")), state["map_id"]), *(row.get(key) for key in keys))
+    return {row.get("id"): (point(_mapping(row.get("target")), state["map_id"]), *(row.get(key) for key in keys))
             for row in rows}
 
 
@@ -25,7 +25,7 @@ def progress_signature(state: Data):
         _site(state), _point(player, state["map_id"]), player.get("health"),
         _targets(state, _rows(mining.get("nodes")), ("remaining_durability",)),
         _targets(state, _rows(mining.get("weeds")), ("remaining_durability",)),
-        _targets(state, _rows(mining.get("monsters")), ("health",)),
+        _targets(state, _rows(mining.get("monsters")), ("health",), point=_monster_point),
         _targets(state, _rows(mining.get("rewards")), ("state",)),
         _targets(state, _rows(mining.get("transitions")), ("destination_level",)),
         _targets(state, _rows(state.get("pickups")), ("item_id", "quality", "quantity", "chunk_count")),
@@ -42,7 +42,7 @@ def route_origin(state: Data):
              for tile in tiles if tile.get("same_frame") is True and tile.get("in_bounds") is True
              and (point := _point(tile, location)) is not None}
     threats = _rows(_mapping(state.get("mining")).get("monsters")) or ()
-    monsters = _targets(state, [row for row in threats if _number(row.get("health"))], ())
+    monsters = _targets(state, [row for row in threats if _number(row.get("health"))], (), point=_monster_point)
     return _context(state)[:-1], _site(state), _point(_mapping(state.get("player")), location), plane, monsters
 
 
