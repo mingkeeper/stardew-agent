@@ -19,7 +19,8 @@ from .season_mine_descent_evidence import (
     _DEFENSE_PENDING, _DEFENSE_STATES, _DEFENSE_UNVERIFIED, _INTERRUPTED,
     _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _INTERRUPTED_UNVERIFIED, _MARKER, _NO_DESCENT, _NO_HIT, _NO_SWING,
     _SCYTHE_UNVERIFIED, _STALE_REJECTED, _TRANSITION_READY, _TRANSITION_SAMPLE, _TRANSITION_UNVERIFIED,
-    mine_defense_phase, mine_food_same_serving, mine_interrupt_observations, mine_ladder_recovery, mine_node_after_defense,
+    mine_defense_phase, mine_food_same_serving, mine_interrupt_observations, mine_ladder_arrived_during_defense,
+    mine_ladder_recovery, mine_node_after_defense,
     mine_interrupted_node, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
     isolated_node_routes, scythe_not_invoked, scythe_proved, stamina_food_threshold, stamina_serving_proved,
     threat_distance_squared, _bag_gains, _monster_point,
@@ -49,6 +50,8 @@ _CLEARANCE_TIMEOUT = "mine_descent_local_clearance_timeout"
 _CLEARANCE_UNVERIFIED = "mine_descent_local_clearance_unverified"
 _CLEARANCE_RETREAT = "mine_descent_local_clearance_retreat"
 _IDLE_EVENT_SAMPLE = "mine_descent_local_event_sample"
+_ARRIVAL_BEFORE_DEFENSE = "mine_arrival_before_defense"
+_COMBAT_WAVE_SAMPLE = "mine_descent_combat_wave_sample"
 _CLEARANCE_POLLS = 16
 _CLEARANCE_INITIAL_SECONDS = 12
 # The native guard stalls after 8 seconds without a hit and caps engagement
@@ -734,6 +737,9 @@ def _ledger(state: Data, records: list[Data], terms: Data):
                 raise SeasonPaused(_DEFENSE_UNVERIFIED)
             hits += mine_node_after_defense(intent, proof, after, defense)
             tried.add((origin[1], args["target_id"]))
+        elif outcome.get("verified_by") == _ARRIVAL_BEFORE_DEFENSE:
+            if not mine_ladder_arrived_during_defense(intent, proof, after):
+                raise SeasonPaused("mine_descent_landing_unverified")
         elif not _newer(before, after) or any(proof.get(key) != args[key] for key in ("operation_id", "session_id", "control_epoch")):
             raise SeasonPaused("mine_descent_evidence_mismatch")
         elif tool == "mine_transition":
@@ -956,8 +962,12 @@ class MineDescentLoop(SeasonLoop):
                     or (food.get("pending") is None and protection.get("reason") == "mine_survival_food"
                         and bool(servings) and servings[-1].get("trigger") == "stamina")
                 )
+                def record_wave(frame):
+                    self._append(records, frame, "paused", reason=_COMBAT_WAVE_SAMPLE, observed=frame)
+
                 current = await self._wait_for_local_clearance(
                     before, after_threat_pause=reason == _THREAT_ROUTE, stamina_wait=stamina_wait,
+                    record_wave=record_wave,
                 )
                 if current is None:
                     return {**result, "reason": _CLEARANCE_TIMEOUT}
@@ -1051,7 +1061,7 @@ class MineDescentLoop(SeasonLoop):
         reason = "mine_descent_read_retry_exhausted" if progressed else "mine_descent_no_progress"
         return {**result, "reason": reason}
 
-    async def _wait_for_local_clearance(self, before, *, after_threat_pause, stamina_wait=False):
+    async def _wait_for_local_clearance(self, before, *, after_threat_pause, stamina_wait=False, record_wave=None):
         initial = before["mine_survival"]
         site = _site(before)
         minimum = _number(initial.get("min_health"))
@@ -1066,6 +1076,7 @@ class MineDescentLoop(SeasonLoop):
         if active_at_start and initial.get("interrupted_operation_id") is not None:
             raise SeasonPaused(_CLEARANCE_UNVERIFIED)
         epoch = before["control_epoch"] - int(active_at_start)
+        last_recovered = initial.get("recovered_epoch")
         post_combat = (after_threat_pause and initial.get("state") == "watching"
                        and _number(initial.get("recovered_epoch")) == epoch
                        and initial.get("interrupted_operation_id", False) is None and initial.get("reason") is None)
@@ -1143,7 +1154,16 @@ class MineDescentLoop(SeasonLoop):
                 continue
             if watch.get("interrupted_operation_id", False) is not None:
                 raise SeasonPaused(_CLEARANCE_UNVERIFIED)
-            if generation == epoch + 1 and state in _DEFENSE_STATES and watch.get("recovered_epoch") == initial.get("recovered_epoch"):
+            if (not stamina_wait and active_at_start and prior["control_epoch"] == epoch + 1
+                    and generation == epoch + 3 and state in _DEFENSE_STATES
+                    and _number(watch.get("recovered_epoch")) == epoch + 2):
+                # Native recovery can fall between reads. The next idle
+                # intervention must carry the exact intervening recovery ID.
+                epoch += 2
+                last_recovered = epoch
+                if record_wave is not None:
+                    record_wave(current)
+            if generation == epoch + 1 and state in _DEFENSE_STATES and watch.get("recovered_epoch") == last_recovered:
                 if stamina_wait and (state != "recovering" or watch.get("reason") != "mine_survival_food"
                                      or (food.get("pending") is not None
                                          and _mapping(food["pending"]).get("trigger") != "stamina")):
@@ -1222,6 +1242,13 @@ class MineDescentLoop(SeasonLoop):
         tool, args, before = (details[key] for key in ("tool", "arguments", "before"))
         if _MARKER not in intent["metadata"]:
             return await super()._finish_intent(records, intent, state, receipt, resume=resume)
+        if (tool == "mine_transition" and receipt and (receipt.get("status"), receipt.get("reason")) == ("succeeded", "mine_arrived")
+                and before["control_epoch"] != state["control_epoch"]):
+            self._guard(before, state, resume=True)
+            if not mine_ladder_arrived_during_defense(intent, receipt, state):
+                raise SeasonPaused("mine_descent_landing_unverified")
+            self._append(records, state, "observed", intent=intent, after=state, tool=tool, verified_by=_ARRIVAL_BEFORE_DEFENSE)
+            return state
         if tool == "mine_survival" and args.get("mode") == "defend_ladder":
             if not receipt or not _ladder_defense_receipt(args, receipt):
                 raise SeasonPaused(_LADDER_DEFENSE)

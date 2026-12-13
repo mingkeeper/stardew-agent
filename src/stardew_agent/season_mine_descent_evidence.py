@@ -363,6 +363,48 @@ def mine_defense_phase(before: Data, frame: Data) -> str | None:
     return None
 
 
+def mine_ladder_arrived_during_defense(intent: Data, receipt: Data, frame: Data) -> bool:
+    """Verify a completed descent before settling the destination's idle defense."""
+    before, args = (intent["evidence"][key] for key in ("before", "arguments"))
+    epoch = _number(before.get("control_epoch"))
+    first_seq, observed_seq = (_number(row.get("seq")) for row in (before, frame))
+    if (intent["evidence"].get("tool") != "mine_transition"
+            or (receipt.get("status"), receipt.get("reason")) != ("succeeded", "mine_arrived")
+            or args.get("operation_id") != intent["operation_id"] or not _receipt_identity(args, receipt)
+            or args.get("session_id") != before.get("session_id")
+            or epoch is None or any(_number(row.get("control_epoch")) != epoch for row in (args, receipt))
+            or _number(frame.get("control_epoch")) != epoch + 1 or first_seq is None or observed_seq is None
+            or observed_seq <= first_seq):
+        return False
+    floor, visit = _site(before)
+    destination = _site(frame)
+    source = _source(before, "transitions", args)
+    if (args.get("visit_id") != visit or source.get("kind") != "ladder_down"
+            or _number(args.get("destination_level")) != floor + 1 or source.get("destination_level") != floor + 1
+            or destination[0] != floor + 1 or destination[1] == visit):
+        return False
+    for native, (level, visit_id), location in (
+        (_mapping(receipt.get("before")), (floor, visit), before["map_id"]),
+        (_mapping(receipt.get("after")), destination, frame["map_id"]),
+    ):
+        if ((_number(native.get("floor")), native.get("visit_id")) != (level, visit_id)
+                or native.get("target_id") != args["target_id"]
+                or _point(_mapping(native.get("position")), location) is None):
+            return False
+    old, watch = (_mapping(state.get("mine_survival")) for state in (before, frame))
+    original_lease, remaining, minimum = (_number(old.get("remaining_ms")), _number(watch.get("remaining_ms")),
+                                          _number(old.get("min_health")))
+    context = _context(before)
+    return (all(context[:-1]) and _context(frame)[:-1] == context[:-1]
+            and _point(_mapping(frame.get("player")), frame["map_id"]) is not None
+            and old.get("enabled") is True and old.get("clearance_supported") is True and old.get("state") == "watching"
+            and watch.get("enabled") is True and watch.get("clearance_supported") is True
+            and watch.get("state") in _DEFENSE_STATES and watch.get("interrupted_operation_id", False) is None
+            and "recovered_epoch" in watch and "recovered_epoch" in old and watch["recovered_epoch"] == old["recovered_epoch"]
+            and bool(minimum and original_lease and remaining)
+            and _number(watch.get("min_health")) == minimum and remaining <= original_lease)
+
+
 def mine_node_stale_rejected(intent: Data, receipt: Data, current: Data) -> bool:
     tool, before, args = (intent["evidence"][key] for key in ("tool", "before", "arguments"))
     if tool != "mine_node" or mine_defense_phase(before, current) != "calm":
