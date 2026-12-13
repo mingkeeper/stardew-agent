@@ -1297,6 +1297,62 @@ async def test_local_clearance_wait_is_bounded_and_uses_only_fresh_natural_recov
             assert reads == 17
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("change", ["gone", "one_empty_frame", "stationary", "moving", "unknown", "no_marker",
+                                    "takeover", "new_threat_at_preflight"])
+async def test_mine_recovers_only_after_repeated_empty_monster_reads_in_recovered_epoch(tmp_path, change):
+    world = DescentWorld()
+    world.reenter(82)
+    state = world.state
+    state["control_epoch"] = 6
+    watch = state["mine_survival"]
+    watch.update(clearance_supported=True, min_health=35, recovered_epoch=None if change == "no_marker" else 6,
+                 interrupted_operation_id=None, reason=None)
+    monster = {"id": "surviving-sludge", "health": 205, "target": tile(82, 5, 1)}
+    state["mining"]["monsters"] = [monster]
+    native = world.call
+    reads = 0
+
+    async def call(tool, args):
+        nonlocal reads
+        if tool == "observe":
+            reads += 1
+            if reads == 2:
+                if change == "moving":
+                    monster["target"] = tile(82, 7, 1)
+                elif change == "unknown":
+                    del state["mining"]["monsters"]
+                elif change != "stationary":
+                    state["mining"]["monsters"] = []
+            if reads == 3:
+                if change == "one_empty_frame":
+                    state["mining"]["monsters"] = [monster]
+                if change == "takeover":
+                    state["control_epoch"] = 7
+            if reads == 5 and change == "new_threat_at_preflight":
+                state["mining"]["monsters"] = [monster]
+        return await native(tool, args)
+
+    world.call = call
+    loop = host(world, tmp_path / "post-combat.sqlite", replace(LIMITS, start_floor=82, finish_floor=83))
+    result = await loop.run(GOALS)
+    if change == "gone":
+        assert result["status"] == "completed"
+        assert [tool for _, tool, _ in world.writes] == ["mine_node", "mine_transition"]
+        assert all(args["control_epoch"] == 6 for _, _, args in world.writes)
+        resumed = next(row["evidence"] for row in loop.records() if row["status"] == "resumed")
+        assert resumed["after"]["seq"] == resumed["before"]["seq"] + 2
+    else:
+        assert not world.writes
+        if change in {"stationary", "one_empty_frame", "moving", "unknown", "no_marker"}:
+            assert result["reason"] == "mine_descent_local_clearance_timeout"
+            assert reads == 17
+        elif change == "takeover":
+            assert result["reason"] == "mine_descent_local_clearance_unverified"
+        else:
+            assert result["reason"] == "mine_descent_threat_route_unverified"
+
+
 @pytest.mark.parametrize("fault", [None, "unknown_healing", "no_debit", "unapproved", "reserve", "wrong_slot", "wrong_farmer",
                                   "wrong_visit", "different_epoch", "wrong_total", "duplicate"])
 def test_native_food_debit_does_not_count_as_mining_inventory_gain(fault):
