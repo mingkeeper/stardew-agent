@@ -182,9 +182,10 @@ def mine_interrupt_observations(records: Sequence[Data], operation: str) -> list
     return samples
 
 
-def _bag_gains(before: Data, after: Data) -> Counter | None:
+def _bag_gains(before: Data, after: Data, *, pending_serving: bool = False) -> Counter | None:
     first, last = _backpack(before), _backpack(after)
-    if first is None or last is None or first[0] != last[0] or not _apply_food_debits(before, after, *first):
+    if (first is None or last is None or first[0] != last[0]
+            or not _apply_food_debits(before, after, *first, pending_serving=pending_serving)):
         return None
     delta = Counter()
     for slot in first[1].keys() | last[1].keys():
@@ -242,7 +243,20 @@ def stamina_serving_proved(before: Data, after: Data) -> bool:
             and energy == serving["stamina_after"] and _bag_gains(before, after) == Counter())
 
 
-def _apply_food_debits(before: Data, after: Data, capacity: int, slots: dict) -> bool:
+def mine_food_same_serving(pending: Data, serving: Data) -> bool:
+    keys = ("id", "session_id", "farmer_id", "visit_id", "control_epoch", "item_id", "quality", "slot",
+            "slot_before", "inventory_before", "health_before", "trigger", "stamina_before")
+    return all(pending.get(key) == serving.get(key) for key in keys)
+
+
+def _unposted_food_debit(event: Data, *, allow_unsampled: bool = False) -> bool:
+    unchanged = all(_number(event.get(f"{key}_after")) == _number(event.get(f"{key}_before"))
+                    for key in ("slot", "inventory"))
+    unsampled = allow_unsampled and all(key in event and event[key] is None for key in ("slot_after", "inventory_after"))
+    return event.get("debit_verified") is False and event.get("quantity") is None and (unchanged or unsampled)
+
+
+def _apply_food_debits(before: Data, after: Data, capacity: int, slots: dict, *, pending_serving: bool) -> bool:
     old, new = (_mapping(_mapping(frame.get("mine_survival")).get("food")) for frame in (before, after))
     if not old and not new:
         return True
@@ -255,12 +269,18 @@ def _apply_food_debits(before: Data, after: Data, capacity: int, slots: dict) ->
     reserves = {row["item_id"]: _number(row.get("reserve")) for row in allowlist
                 if isinstance(row.get("item_id"), str) and row["item_id"].startswith("(O)")}
     ids = [row.get("id") for row in events]
-    if (len(reserves) != len(allowlist) or any(reserve is None for reserve in reserves.values())
-            or any(not isinstance(value, str) or not value for value in ids) or len(set(ids)) != len(ids)):
-        return False
     added = events[len(prior):]
     starting, ending = old.get("pending"), new.get("pending")
-    if ending is not None and (ending != starting or added or before["control_epoch"] != after["control_epoch"]):
+    new_pending = pending_serving and starting is None and isinstance(ending, dict)
+    if new_pending:
+        if added or ending.get("status") != "pending":
+            return False
+        ids.append(ending.get("id"))
+        added = [ending]
+    elif ending is not None and (ending != starting or added or before["control_epoch"] != after["control_epoch"]):
+        return False
+    if (len(reserves) != len(allowlist) or any(reserve is None for reserve in reserves.values())
+            or any(not isinstance(value, str) or not value for value in ids) or len(set(ids)) != len(ids)):
         return False
     if not added and starting is None:
         return True
@@ -271,22 +291,17 @@ def _apply_food_debits(before: Data, after: Data, capacity: int, slots: dict) ->
         pending = _mapping(starting)
         batch = pending.get("id")
         item = pending.get("item_id")
-        stable = ("id", "session_id", "farmer_id", "visit_id", "control_epoch", "item_id", "quality",
-                  "slot", "slot_before", "inventory_before", "health_before", "trigger", "stamina_before")
         if (pending.get("status") != "pending" or not isinstance(batch, str) or not batch or batch in ids[:len(prior)]
                 or not isinstance(item, str) or item not in reserves
                 or any(_number(pending.get(key)) is None for key in ("control_epoch", "slot", "quality"))
                 or pending["slot"] >= capacity
                 or pending["control_epoch"] != before["control_epoch"] or pending.get("session_id") != before["session_id"]
                 or pending.get("visit_id") != _site(before)[1] or pending.get("farmer_id") != before["player"]["farmer_id"]
-                or (added and any(pending.get(key) != added[0].get(key) for key in stable))
+                or (added and not mine_food_same_serving(pending, added[0]))
                 or (not added and ending is None)):
             return False
         paid_at_start = _verified_food_debit(pending)
-        unchanged = (pending.get("debit_verified") is False and pending.get("quantity") is None
-                     and all(_number(pending.get(f"{key}_after")) == _number(pending.get(f"{key}_before"))
-                             for key in ("slot", "inventory")))
-        if (not (paid_at_start or unchanged)
+        if (not (paid_at_start or _unposted_food_debit(pending, allow_unsampled=pending_serving))
                 or not _food_stock_matches(pending, slots, reserves[item], posted=paid_at_start)):
             return False
 
@@ -295,20 +310,21 @@ def _apply_food_debits(before: Data, after: Data, capacity: int, slots: dict) ->
         generation, slot, quality = (_number(event.get(key)) for key in ("control_epoch", "slot", "quality"))
         item = event.get("item_id")
         posted = index == 0 and paid_at_start
+        unpaid = new_pending and _unposted_food_debit(event, allow_unsampled=True)
         if (not isinstance(item, str) or item not in reserves or quality is None or slot is None or slot >= capacity
-                or not _verified_food_debit(event)
+                or not (unpaid or _verified_food_debit(event))
                 or (event.get("trigger") == "stamina" and (
                     stamina_food_threshold(new) is None
                     or event.get("status") == "succeeded" and not _stamina_food_gain(event, new)))
-                or (event.get("status"), event.get("reason")) not in {
+                or (not new_pending and (event.get("status"), event.get("reason")) not in {
                     ("succeeded", "food_consumed"), ("unknown", "food_effect_unverified"),
-                }
+                })
                 or event.get("session_id") != before["session_id"] or event.get("visit_id") != _site(before)[1]
                 or event.get("farmer_id") != before["player"]["farmer_id"]
                 or generation is None or not epoch <= generation <= after["control_epoch"]
                 or not _food_stock_matches(event, slots, reserves[item], posted=posted)):
             return False
-        if not posted:
+        if not posted and not unpaid:
             if event["slot_after"]:
                 slots[slot] = item, event["slot_after"], quality
             else:
@@ -366,30 +382,97 @@ def mine_node_stale_rejected(intent: Data, receipt: Data, current: Data) -> bool
             and bool(_source(before, "nodes", args)))
 
 
-def mine_node_before_defense(intent: Data, receipt: Data, active: Data) -> int:
+def _node_stamina_serving(before: Data, receipt: Data, frame: Data, *, pending: bool) -> bool:
+    watching, current = (state["mine_survival"] for state in (before, frame))
+    old, new = (_mapping(watch.get("food")) for watch in (watching, current))
+    threshold = stamina_food_threshold(new)
+    prior, events = (_rows(food.get("consumption")) for food in (old, new))
+    if threshold is None or old.get("pending") is not None or prior is None or events is None:
+        return False
+    if pending:
+        if (current.get("state") != "recovering" or current.get("reason") != "mine_survival_food"
+                or current.get("recovered_epoch") != watching.get("recovered_epoch") or events != prior):
+            return False
+        serving = _mapping(new.get("pending"))
+    else:
+        if len(events) != len(prior) + 1 or new.get("pending") is not None:
+            return False
+        serving = events[-1]
+    native_before = _mapping(receipt.get("before")).get("stamina")
+    native_after = _mapping(receipt.get("after")).get("stamina")
+    energy = frame["player"].get("energy")
+    if (not all(type(value) in (float, int) and isfinite(value)
+                for value in (native_before, native_after, energy, serving.get("stamina_before")))
+            or native_before != before["player"].get("energy") or not 0 <= native_after <= threshold < native_before
+            or serving.get("stamina_before") != native_after or serving.get("trigger") != "stamina"
+            or _number(serving.get("control_epoch")) != before["control_epoch"] + 1):
+        return False
+    if pending:
+        return (energy >= native_after and serving.get("status") == "pending"
+                and all(key in serving and serving[key] is None
+                        for key in ("stamina_after", "native_stamina_before", "native_stamina_after")))
+    return ((serving.get("status"), serving.get("reason")) == ("succeeded", "food_consumed")
+            and _stamina_food_gain(serving, new) and serving["native_stamina_before"] == native_after
+            and energy == serving["stamina_after"] == serving["native_stamina_after"])
+
+
+def _mine_node_during_defense(intent: Data, receipt: Data, frame: Data, *, pending_serving: bool = False) -> int:
     before, args = (intent["evidence"][key] for key in ("before", "arguments"))
     incoming, result = (_mapping(receipt.get(key)) for key in ("before", "after"))
-    if (mine_defense_phase(before, active) != "active"
-            or (receipt.get("status"), receipt.get("reason")) != ("succeeded", "node_broken")
+    if ((receipt.get("status"), receipt.get("reason")) != ("succeeded", "node_broken")
             or incoming.get("node_present") is not True or _number(incoming.get("hits")) != 0
-            or not _source(before, "nodes", args) or not _mine_tile_vacated(active, args)):
+            or not _source(before, "nodes", args) or not _mine_tile_vacated(frame, args)):
         raise SeasonPaused(_DEFENSE_UNVERIFIED)
-    gains = _bag_gains(before, active)
+    gains = _bag_gains(before, frame, pending_serving=pending_serving)
     if gains is None:
         raise SeasonPaused(_DEFENSE_UNVERIFIED)
     reported = _rows(result.get("picked_up")) or ()
     items = frozenset(row["item_id"] for row in reported if isinstance(row.get("item_id"), str))
-    confirmed, hits = _reconcile(intent, receipt, active, items=items, defense_epoch=active["control_epoch"])
+    confirmed, hits = _reconcile(intent, receipt, frame, items=items, defense_epoch=frame["control_epoch"])
     if gains != confirmed:
         raise SeasonPaused(_DEFENSE_UNVERIFIED)
     return hits
 
 
-def mine_defense_recovered(intent: Data, active: Data, current: Data) -> bool:
+def mine_node_before_defense(intent: Data, receipt: Data, active: Data) -> int:
+    before = intent["evidence"]["before"]
+    if mine_defense_phase(before, active) != "active" or active["mine_survival"].get("state") == "retreating":
+        raise SeasonPaused(_DEFENSE_UNVERIFIED)
+    food = _mapping(active["mine_survival"].get("food"))
+    pending_serving = food.get("pending") is not None
+    if pending_serving and not _node_stamina_serving(before, receipt, active, pending=True):
+        raise SeasonPaused(_DEFENSE_UNVERIFIED)
+    return _mine_node_during_defense(intent, receipt, active, pending_serving=pending_serving)
+
+
+def mine_defense_recovered(intent: Data, active: Data, current: Data, *, pending_serving: bool = False) -> bool:
     before, args = (intent["evidence"][key] for key in ("before", "arguments"))
     return (mine_defense_phase(before, current) == "calm" and current["seq"] > active["seq"]
             and current["mine_survival"]["remaining_ms"] <= active["mine_survival"]["remaining_ms"]
-            and _mine_tile_vacated(current, args) and _bag_gains(active, current) == Counter())
+            and _mine_tile_vacated(current, args)
+            and _bag_gains(active, current, pending_serving=pending_serving) == Counter())
+
+
+def mine_node_after_defense(intent: Data, receipt: Data, current: Data, active: Data | None) -> int:
+    before = intent["evidence"]["before"]
+    if mine_defense_phase(before, current) != "calm":
+        raise SeasonPaused(_DEFENSE_UNVERIFIED)
+    food = _mapping(current["mine_survival"].get("food"))
+    old_food = _mapping(before["mine_survival"].get("food"))
+    new_events = (_rows(food.get("consumption")) or ())[len(_rows(old_food.get("consumption")) or ()):]
+    new_stamina = any(event.get("trigger") == "stamina" for event in new_events)
+    if active is not None:
+        hits = mine_node_before_defense(intent, receipt, active)
+        pending = _mapping(_mapping(active["mine_survival"].get("food")).get("pending"))
+        if not mine_defense_recovered(intent, active, current, pending_serving=bool(pending)):
+            raise SeasonPaused(_DEFENSE_UNVERIFIED)
+        if not new_stamina and not pending:
+            return hits
+    # A calm-only journal can close only on the bridge's own completed serving
+    # at the intervening epoch, tied to the stamina left by this exact strike.
+    if not _node_stamina_serving(before, receipt, current, pending=False):
+        raise SeasonPaused(_DEFENSE_UNVERIFIED)
+    return _mine_node_during_defense(intent, receipt, current)
 
 
 def _mine_tile_vacated(frame: Data, args: Data) -> bool:
