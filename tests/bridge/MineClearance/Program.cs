@@ -474,6 +474,7 @@ void CheckInterruptedMining()
     CheckInterruptedLadder();
     CheckLadderArrival();
     CheckLocalProtectionConfiguration();
+    CheckLadderDefenseAuthorization();
 
     void CheckLadderArrival()
     {
@@ -589,6 +590,65 @@ void CheckInterruptedMining()
             Require((string?)Run(scenario)["status"] == "unknown", $"Unverified ladder arrival was accepted for {scenario}.");
         Require((string?)Run("no-danger-no-callback")["reason"] == "mine_arrival_unverified",
             "Without a threat, observing the expected floor alone must still be unverified.");
+    }
+
+    void CheckLadderDefenseAuthorization()
+    {
+        var guard = Activator.CreateInstance(controlType, nonPublic: true)!;
+        var handle = controlType.GetMethod("Handle")!;
+        mine.mineLevel = 84;
+        ((NetString)typeof(GameLocation).GetField("name")!.GetValue(mine)!).Value = "UndergroundMine84";
+        Game1.game1.instanceGameLocation = mine;
+        farmer.currentLocation = mine;
+        farmer.health = farmer.maxHealth = 100;
+        var buildings = mine.Map.GetLayer("Buildings");
+        buildings.Tiles[14, 7] = new xTile.Tiles.StaticTile(buildings, mine.Map.GetTileSheet("mine"),
+            xTile.Tiles.BlendMode.Alpha, 173);
+        var visit = (string)world.GetMethod("Visit", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, new object[] { mine })!;
+        var transitions = (System.Collections.IEnumerable)world.GetMethod("Transitions", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, new object[] { mine })!;
+        var ladder = transitions.Cast<object>().Single(entry => Equals(entry.GetType().GetProperty("Tile")!.GetValue(entry), new Point(14, 7)));
+        var arguments = new JObject {
+            ["mode"] = "defend_ladder", ["visit_id"] = visit, ["target_id"] = (string)ladder.GetType().GetProperty("Id")!.GetValue(ladder)!,
+            ["target"] = new JObject { ["map_id"] = mine.NameOrUniqueName, ["x"] = 14, ["y"] = 7 },
+            ["destination_level"] = 85,
+        };
+        JObject Submit(string operation, JObject options, int epoch = 0, bool poll = false, string owner = "fixture-owner")
+            => JObject.FromObject(handle.Invoke(guard, new object[] { new JObject {
+                ["op"] = "mine_survival", ["operation_id"] = operation, ["session_id"] = "fixture-session",
+                ["control_epoch"] = epoch, ["poll"] = poll, ["owner"] = owner, ["action_args"] = options,
+            }, "fixture-session" })!);
+        Require((string?)Submit("unowned", arguments)["reason"] == "mine_survival_not_enabled",
+            "A ladder intent cannot enable protection.");
+        Require((string?)Submit("enable-ladder", new JObject { ["mode"] = "enable", ["min_health"] = 30, ["lease_seconds"] = 30 })["status"] == "succeeded",
+            "The fixture requires an enabled owner-bound lease.");
+        var wrong = (JObject)arguments.DeepClone();
+        wrong["visit_id"] = "old-visit";
+        Require((string?)Submit("old-visit", wrong)["reason"] == "mine_ladder_defense_invalid_target",
+            "Old visits cannot authorize the ladder.");
+        wrong = (JObject)arguments.DeepClone();
+        wrong["destination_level"] = 86;
+        Require((string?)Submit("wrong-floor", wrong)["reason"] == "mine_ladder_defense_invalid_target",
+            "A wrong floor cannot authorize the ladder.");
+        var accepted = Submit("ladder-intent", arguments);
+        var evidence = accepted["after"]?["ladder_defense"];
+        Require((string?)accepted["reason"] == "mine_ladder_defense_armed" && (int?)accepted["control_epoch"] == 0
+            && (string?)evidence?["state"] == "armed" && (string?)evidence?["visit_id"] == visit,
+            "Arming records the exact ladder intent without changing control or invoking the ladder.");
+        Require((string?)Submit("same-visit-new-id", arguments)["reason"] == "mine_ladder_defense_already_requested",
+            "A second operation ID may not restart defense for this visit.");
+        controlType.GetProperty("Epoch")!.SetValue(guard, 1);
+        Require(JToken.DeepEquals(accepted, Submit("ladder-intent", arguments, poll: true)),
+            "Receipt recovery must preserve the original authorization even after the control epoch changes.");
+        Require((string?)Submit("different-owner", arguments, epoch: 1, owner: "another-owner")["reason"] == "control_busy",
+            "Ladder defense may only be owned by the survival lease holder.");
+        var refresh = controlType.GetMethod("RefreshLadderDefense", members)!;
+        refresh.Invoke(guard, new object[] { mine, farmer.TilePoint, (Func<Point, Rectangle?>)(_ => throw new InvalidOperationException()),
+            Environment.TickCount64 });
+        var after = JObject.FromObject(controlType.GetProperty("MineSurvivalActivity", members)!.GetValue(guard)!);
+        Require((string?)after["ladder_defense"]?["state"] == "ended" && (string?)after["ladder_defense"]?["reason"] == "ladder_context_changed",
+            "An unrelated epoch change must discard pending movement before querying the path.");
     }
 
     void CheckLocalProtectionConfiguration()
