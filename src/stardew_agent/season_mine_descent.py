@@ -19,7 +19,7 @@ from .season_mine_descent_evidence import (
     _DEFENSE_PENDING, _DEFENSE_STATES, _DEFENSE_UNVERIFIED, _INTERRUPTED,
     _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _INTERRUPTED_UNVERIFIED, _MARKER, _NO_DESCENT, _NO_HIT, _NO_SWING,
     _SCYTHE_UNVERIFIED, _STALE_REJECTED, _TRANSITION_READY, _TRANSITION_SAMPLE, _TRANSITION_UNVERIFIED,
-    mine_defense_phase, mine_defense_recovered, mine_interrupt_observations, mine_ladder_recovery,
+    mine_defense_phase, mine_food_same_serving, mine_interrupt_observations, mine_ladder_recovery, mine_node_after_defense,
     mine_interrupted_node, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
     isolated_node_routes, scythe_not_invoked, scythe_proved, stamina_food_threshold, stamina_serving_proved,
     threat_distance_squared, _bag_gains, _monster_point,
@@ -727,13 +727,10 @@ def _ledger(state: Data, records: list[Data], terms: Data):
             raise SeasonPaused("mine_descent_operation_unverified")
         destination = _site(after)
         defense = outcome.get("defense_observed")
-        if defense is not None:
-            if tool != "mine_node" or not isinstance(defense, dict):
+        if defense is not None or outcome.get("verified_by") == "native_stamina_food":
+            if tool != "mine_node" or defense is not None and not isinstance(defense, dict):
                 raise SeasonPaused(_DEFENSE_UNVERIFIED)
-            count = mine_node_before_defense(intent, proof, defense)
-            if not mine_defense_recovered(intent, defense, after):
-                raise SeasonPaused(_DEFENSE_UNVERIFIED)
-            hits += count
+            hits += mine_node_after_defense(intent, proof, after, defense)
             tried.add((origin[1], args["target_id"]))
         elif not _newer(before, after) or any(proof.get(key) != args[key] for key in ("operation_id", "session_id", "control_epoch")):
             raise SeasonPaused("mine_descent_evidence_mismatch")
@@ -1060,35 +1057,47 @@ class MineDescentLoop(SeasonLoop):
     async def _finish_node_after_defense(self, records, intent, state, receipt):
         before = intent["evidence"]["before"]
         self._guard(before, state, resume=True)
-        phase = mine_defense_phase(before, state)
-        witnessed = next((row["evidence"]["observed"] for row in records
+        witnessed = next((row["evidence"]["observed"] for row in reversed(records)
                           if row["operation_id"] == intent["operation_id"] and row["status"] == "paused"
                           and row["evidence"].get("reason") == _DEFENSE_PENDING), None)
-        if phase is None or (phase == "calm" and witnessed is None):
-            raise SeasonPaused(_DEFENSE_UNVERIFIED)
-        if witnessed is None:
-            witnessed = state
+        if witnessed is not None:
             mine_node_before_defense(intent, receipt, witnessed)
-            self._append(records, before, "paused", intent=intent, reason=_DEFENSE_PENDING, observed=witnessed)
-        else:
-            mine_node_before_defense(intent, receipt, witnessed)
-        for _ in range(24):
+            self._guard(witnessed, state, resume=True)
+            lease = _number(_mapping(state.get("mine_survival")).get("remaining_ms"))
+            if lease is None or lease > witnessed["mine_survival"]["remaining_ms"]:
+                raise SeasonPaused(_DEFENSE_UNVERIFIED)
+        for attempt in range(25):
+            phase = mine_defense_phase(before, state)
             if phase == "calm":
                 break
+            if phase != "active" or state["mine_survival"].get("state") == "retreating":
+                raise SeasonPaused(_DEFENSE_UNVERIFIED)
+            food = _mapping(state["mine_survival"].get("food"))
+            pending = _mapping(food.get("pending"))
+            previous_food = _mapping(_mapping(_mapping(witnessed).get("mine_survival")).get("food"))
+            previous_pending = _mapping(previous_food.get("pending"))
+            paid, was_paid = (serving.get("debit_verified") is True for serving in (pending, previous_pending))
+            if pending and previous_pending and (not mine_food_same_serving(previous_pending, pending) or was_paid and not paid):
+                raise SeasonPaused(_DEFENSE_UNVERIFIED)
+            if witnessed is None or pending:
+                mine_node_before_defense(intent, receipt, state)
+            if witnessed is None or pending and (not previous_pending or paid and not was_paid):
+                witnessed = state
+                self._append(records, before, "paused", intent=intent, reason=_DEFENSE_PENDING, observed=witnessed)
+            if attempt == 24:
+                raise SeasonPaused(_DEFENSE_PENDING)
             await asyncio.sleep(self.observe_interval)
             observed = await self._observe()
             self._guard(state, observed, resume=True)
-            phase = mine_defense_phase(before, observed)
-            if (phase is None or observed["seq"] <= state["seq"]
+            if (_number(_mapping(observed.get("mine_survival")).get("remaining_ms")) is None
                     or observed["mine_survival"]["remaining_ms"] > state["mine_survival"]["remaining_ms"]):
                 raise SeasonPaused(_DEFENSE_UNVERIFIED)
             state = observed
-        if phase == "active":
-            raise SeasonPaused(_DEFENSE_PENDING)
-        if not mine_defense_recovered(intent, witnessed, state):
-            raise SeasonPaused(_DEFENSE_UNVERIFIED)
+        mine_node_after_defense(intent, receipt, state, witnessed)
+        evidence = ({"defense_observed": witnessed} if witnessed is not None
+                    else {"verified_by": "native_stamina_food"})
         status = "verified" if intent["goal_id"] is not None else "observed"
-        self._append(records, state, status, intent=intent, after=state, tool="mine_node", defense_observed=witnessed)
+        self._append(records, state, status, intent=intent, after=state, tool="mine_node", **evidence)
         return state
 
     async def _finish_intent(self, records, intent, state, receipt, *, resume):
