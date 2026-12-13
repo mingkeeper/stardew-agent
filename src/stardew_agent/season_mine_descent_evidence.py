@@ -18,6 +18,9 @@ _DEFENSE_UNVERIFIED = "mine_descent_defense_unverified"
 _STALE_REJECTED = "mine_descent_stale_control_rejected"
 _NO_SWING = "mine_descent_cancelled_no_swing"
 _SCYTHE_UNVERIFIED = "mine_descent_scythe_unverified"
+_NO_DESCENT = "mine_descent_cancelled_no_transition"
+_TRANSITION_UNVERIFIED = "mine_descent_transition_unverified"
+_TRANSITION_READY = "mine_descent_transition_resume_ready"
 _DEFENSE_STATES = {"blocked", "defending", "evading", "rechecking", "retreating"}
 
 
@@ -90,10 +93,12 @@ def mine_interrupt_observations(records: Sequence[Data], operation: str) -> list
         if row["operation_id"] != operation:
             continue
         if row["status"] == "deferred" and row["evidence"].get("reason") in {
-            _NO_HIT, _NO_SWING, _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED,
+            _NO_HIT, _NO_SWING, _NO_DESCENT, _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED,
         }:
             break
-        if row["status"] == "paused" and row["evidence"].get("reason") in {_INTERRUPTED, _INTERRUPTED_UNVERIFIED, _SCYTHE_UNVERIFIED}:
+        if row["status"] == "paused" and row["evidence"].get("reason") in {
+            _INTERRUPTED, _INTERRUPTED_UNVERIFIED, _SCYTHE_UNVERIFIED, _TRANSITION_UNVERIFIED, _TRANSITION_READY,
+        }:
             if isinstance(frame := row["evidence"].get("observed"), dict):
                 samples.append(frame)
     return samples
@@ -248,6 +253,64 @@ def _interrupted_control_recovered(before: Data, current: Data, args: Data, samp
 def scythe_not_invoked(receipt: Data) -> bool:
     return (receipt.get("status") in {"unknown", "cancelled"} and receipt.get("reason") == _INTERRUPTED
             and _mapping(receipt.get("after")).get("scythe_swing") == "not_invoked")
+
+
+def mine_ladder_recovery(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> str | None:
+    tool, before, args = (intent["evidence"][key] for key in ("tool", "before", "arguments"))
+    incoming, result = (_mapping(receipt.get(key)) for key in ("before", "after"))
+    if (tool != "mine_transition" or (receipt.get("status"), receipt.get("reason")) != ("unknown", _INTERRUPTED)
+            or result.get("ladder_transition") != "not_invoked" or not _receipt_identity(args, receipt)):
+        return None
+    floor, visit = _site(before)
+    destination = floor + 1
+    if (args.get("operation_id") != intent["operation_id"] or args.get("visit_id") != visit
+            or any(args.get(key) != before.get(key) for key in ("session_id", "control_epoch"))
+            or destination > 120 or _number(args.get("destination_level")) != destination
+            or _number(result.get("destination_level")) != destination):
+        return None
+    for native in (incoming, result):
+        position = _mapping(native.get("position"))
+        if (native.get("floor") != floor or native.get("visit_id") != visit or native.get("target_id") != args["target_id"]
+                or _number(native.get("hits")) != 0 or any(native.get(key) != [] for key in ("picked_up", "pickup_batches"))
+                or position.get("map_id") != before["map_id"]
+                or any(_number(position.get(axis)) is None for axis in ("x", "y"))):
+            return None
+    gains = _rows(result.get("inventory_gains"))
+    if incoming.get("inventory_gains") != [] or gains is None:
+        return None
+    totals = _totals(gains, items=frozenset(row["item_id"] for row in gains if isinstance(row.get("item_id"), str)))
+
+    def same_ladder(frame: Data, arguments: Data) -> bool:
+        ladder = _source(frame, "transitions", arguments)
+        return ladder.get("kind") == "ladder_down" and _number(ladder.get("destination_level")) == destination
+
+    if totals is None or not same_ladder(before, args):
+        return None
+    initial = _mapping(before.get("mine_survival"))
+    if _mapping(current.get("mine_survival")).get("state") in _DEFENSE_STATES:
+        seq, lease = before["seq"], _number(initial.get("remaining_ms"))
+        if initial.get("enabled") is not True or initial.get("state") != "watching" or not _number(initial.get("min_health")):
+            return None
+        for frame in (*samples, current):
+            next_seq = _number(frame.get("seq"))
+            if frame is not current and next_seq is not None and next_seq <= before["seq"]:
+                continue
+            watch = _mapping(frame.get("mine_survival"))
+            remaining = _number(watch.get("remaining_ms"))
+            if (next_seq is None or next_seq <= seq or _context(frame)[:-1] != _context(before)[:-1]
+                    or _site(frame) != (floor, visit) or not same_ladder(frame, args)
+                    or frame["control_epoch"] != before["control_epoch"] + 1
+                    or watch.get("enabled") is not True or watch.get("state") not in _DEFENSE_STATES
+                    or watch.get("interrupted_operation_id") != intent["operation_id"]
+                    or watch.get("recovered_epoch") != initial.get("recovered_epoch")
+                    or watch.get("min_health") != initial.get("min_health") or not remaining or not lease or remaining > lease):
+                return None
+            seq, lease = next_seq, remaining
+        return "active"
+    if (_interrupted_control_recovered(before, current, args, samples, target_proved=same_ladder)
+            and _observed_other_pickups(before, current, samples, intent["operation_id"], totals)):
+        return "recovered"
+    return None
 
 
 def mine_scythe_cancelled(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> bool:

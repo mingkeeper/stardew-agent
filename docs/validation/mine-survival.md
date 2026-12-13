@@ -38,6 +38,14 @@
 
 离线回放保留原 `unknown` 回执和此前失败的续跑记录，追加一次结案后在下一次动作预检前停止。合成用例覆盖有实收及地面剩余的不同批次、重复与预存 GUID、原生数量或品质冲突、背包缺失或同堆叠数量歧义，以及人工接管后继续暂停。
 
+### 走近下层梯子时的中断
+
+83 层记录 `98b3c023…` 中，农夫走向 `(14, 17)` 的下层梯子时在 `(10, 18)` 被保护打断。代次 6 恢复警戒时，原梯子和附近的 Shadow Shaman 仍在。旧回执缺少未进入原生转场的证据，离线回放明确停在 `mine_descent_transition_unverified`。
+
+新桥回执的 `after.ladder_transition: "not_invoked"` 和 `after.destination_level` 只支持普通矿井的相邻下层梯子。宿主同时核对原操作、同档同访问、同一梯子和保护自然恢复，并独立核对走路拾取。结案耗用一次尝试预算，之后按当前位置和已观察的怪物重新寻路。新的下梯命令仍须核验原生到达回执和新访问。
+
+宿主仅在同一梯子操作返回 `mine_survival_interrupted` 且同会话同访问的绑定保护仍在避险、租约有效时轮询。继续恢复时使用同一本日志，调用 `run(..., resume_control=True)` 可留存避险观测。转为 `watching` 后进行一次显式恢复。`mine_descent_transition_resume_ready` 可直接显式恢复。`mine_descent_transition_unverified` 表示原操作仍缺少有效证据；`mine_descent_threat_route_unverified` 表示已从当前观测规划，但缺少安全路线。遇到这两种结果或控制身份改变时结束本轮自动续跑。
+
 离线验收使用 AgentControl Release 和无图形状态机夹具。夹具的中间威胁帧是合成数据，覆盖没有动作请求时的风险优先级、阈值、原所有者、临时中断、恢复、租约和接管。实际史莱姆反应距离、动态路线和真实离场效果仍需用独立测试档验证。
 
 ```sh

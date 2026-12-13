@@ -12,8 +12,9 @@ from .season_fishing import _clock_minutes
 from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, PlannedAction, SeasonLoop, SeasonPaused
 from .season_mine_descent_evidence import (
     _DEFENSE_PENDING, _DEFENSE_STATES, _DEFENSE_UNVERIFIED, _INTERRUPTED,
-    _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _INTERRUPTED_UNVERIFIED, _MARKER, _NO_HIT, _NO_SWING,
-    _SCYTHE_UNVERIFIED, _STALE_REJECTED, mine_defense_phase, mine_defense_recovered, mine_interrupt_observations,
+    _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _INTERRUPTED_UNVERIFIED, _MARKER, _NO_DESCENT, _NO_HIT, _NO_SWING,
+    _SCYTHE_UNVERIFIED, _STALE_REJECTED, _TRANSITION_READY, _TRANSITION_UNVERIFIED,
+    mine_defense_phase, mine_defense_recovered, mine_interrupt_observations, mine_ladder_recovery,
     mine_interrupted_node, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
     scythe_not_invoked, scythe_proved,
 )
@@ -322,7 +323,7 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
     settled = {row["operation_id"]: row["evidence"] for row in records if row["status"] in COMPLETED_ACTION_STATUSES}
     interruptions = {row["operation_id"]: row["evidence"] for row in records if row["status"] == "deferred"
                      and row["evidence"].get("reason") in {
-                         _NO_HIT, _NO_SWING, _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _STALE_REJECTED,
+                         _NO_HIT, _NO_SWING, _NO_DESCENT, _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _STALE_REJECTED,
                      }}
     for intent in records:
         if intent["status"] != "intent" or _MARKER not in intent["metadata"]:
@@ -346,6 +347,16 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
             continue
         if proof.get("reason") == _INTERRUPTED:
             resolution = interruptions.get(operation)
+            if tool == "mine_transition":
+                samples = mine_interrupt_observations(records, operation)
+                if (resolution is None or resolution.get("reason") != _NO_DESCENT
+                        or mine_ladder_recovery(intent, proof, resolution["after"], samples) != "recovered"):
+                    raise SeasonPaused(_TRANSITION_UNVERIFIED)
+                threat_persists |= _interruption_threat_present(state, proof, resolution["after"], args["target"],
+                                                                approach_from=before)
+                actions += 1
+                expected = origin
+                continue
             if tool == "mine_scythe":
                 samples = mine_interrupt_observations(records, operation)
                 if (resolution is None or resolution.get("reason") != _NO_SWING
@@ -518,6 +529,24 @@ class MineDescentLoop(SeasonLoop):
             self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=_STALE_REJECTED)
             return state
         if receipt and receipt.get("reason") == _INTERRUPTED:
+            if tool == "mine_transition":
+                self._guard(before, state, resume=True)
+                samples = mine_interrupt_observations(records, intent["operation_id"])
+                phase = mine_ladder_recovery(intent, receipt, state, samples)
+                if phase == "active":
+                    reason = _INTERRUPTED
+                elif phase != "recovered":
+                    reason = _TRANSITION_UNVERIFIED
+                elif not resume:
+                    reason = _TRANSITION_READY
+                else:
+                    self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=_NO_DESCENT)
+                    return state
+                if (not resume and records[-1]["status"] == "receipt"
+                        and _mapping(receipt.get("after")).get("ladder_transition") == "not_invoked"):
+                    # The common loop's first pause still carries the preflight frame.
+                    self._append(records, before, "paused", intent=intent, reason=reason, observed=state)
+                raise SeasonPaused(reason)
             if tool == "mine_scythe":
                 if not scythe_not_invoked(receipt):
                     raise SeasonPaused(_SCYTHE_UNVERIFIED)

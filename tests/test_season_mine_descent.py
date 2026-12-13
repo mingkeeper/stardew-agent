@@ -404,6 +404,101 @@ async def test_floor_81_scythe_interruption_resumes_only_with_native_no_swing_pr
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("fault", [None, "budget", "ready", "walk_pickup", "independent_pickup", "legacy", "invoked",
+                                  "cancelled", "wrong_destination", "changed_ladder", "wrong_visit", "takeover",
+                                  "unknown_pickup", "bad_active_lease"])
+async def test_lower_ladder_can_settle_without_repeating_the_unsafe_approach(tmp_path, fault):
+    world = DescentWorld()
+    world.reenter(83)
+    state = world.state
+    mine = state["mining"]
+    state["player"].update(tile(83, 1, 0))
+    state["tiles"] = [terrain(83, x, 0, ".") for x in range(13)]
+    ladder = mine["transitions"][0]
+    ladder["target"] = tile(83, 9, 1)
+    mine["monsters"] = [{"id": "shaman", "health": 80, "target": tile(83, 7, 5)}]
+    watch = state["mine_survival"]
+    watch.update(min_health=55, interrupted_operation_id=None, recovered_epoch=None, reason=None)
+    native_call = world.call
+    calls = []
+
+    async def call(tool, args):
+        calls.append(tool)
+        if tool == "observe" or world.writes:
+            return await native_call(tool, args)
+        assert tool == "mine_transition" and args["destination_level"] == 84
+        world.writes.append((83, tool, deepcopy(args)))
+        state["control_epoch"] = 2 if fault == "ready" else 1
+        watch.update(state="watching" if fault == "ready" else "evading", interrupted_operation_id=args["operation_id"],
+                     recovered_epoch=2 if fault == "ready" else None, remaining_ms=61_000 if fault == "bad_active_lease" else 59_000)
+        state["player"].update(tile(83, 4, 0))
+        base = {"floor": 83, "visit_id": args["visit_id"], "target_id": args["target_id"], "hits": 0,
+                "picked_up": [], "pickup_batches": [], "inventory_gains": [], "ground": []}
+        after = {**base, "position": tile(83, 4, 0), "destination_level": 85 if fault == "wrong_destination" else 84}
+        if fault != "legacy":
+            after["ladder_transition"] = "invoked" if fault == "invoked" else "not_invoked"
+        if fault == "walk_pickup":
+            world.gain("(O)771", 1)
+            after["inventory_gains"] = [stack("(O)771")]
+        if fault == "independent_pickup":
+            state["pickups"] = [stack("(O)767", id="c" * 32, target=tile(83, 2, 0), mine_level=83, chunk_count=1)]
+        return {"operation_id": args["operation_id"], "session_id": args["session_id"], "control_epoch": 0,
+                "target": args["target"], "status": "cancelled" if fault == "cancelled" else "unknown",
+                "reason": "mine_survival_interrupted", "before": {**base, "position": tile(83, 1, 0)}, "after": after}
+
+    world.call = call
+    journal = tmp_path / "ladder-interruption.sqlite"
+    limits = replace(LIMITS, start_floor=83, finish_floor=84, max_actions=2 if fault == "budget" else 3, max_hits=1)
+    loop = host(world, journal, limits)
+    original = await loop.run(GOALS)
+    operation = original["operation_id"]
+    unverified = "mine_descent_transition_unverified"
+    immediate = {"legacy", "invoked", "cancelled", "wrong_destination", "bad_active_lease"}
+    assert original["reason"] == ("mine_descent_transition_resume_ready" if fault == "ready" else
+                                  unverified if fault in immediate else "mine_survival_interrupted")
+    if fault in {None, "walk_pickup", "independent_pickup"}:
+        assert (await loop.run(GOALS, resume_control=True))["reason"] == "mine_survival_interrupted"
+    if fault == "bad_active_lease":
+        watch["remaining_ms"] = 59_000
+        assert (await loop.run(GOALS, resume_control=True))["reason"] == unverified
+    state["control_epoch"] = 2
+    watch.update(state="watching", recovered_epoch=None if fault == "takeover" else 2, remaining_ms=58_000)
+    state["player"].update(tile(83, 1, 0))
+    mine["monsters"][0]["target"] = tile(83, 8, 5)
+    # Even a calm watcher faces the same shaman near the old ladder approach.
+    world.node("safe-ore", "(O)764", 1, 1)
+    if fault == "changed_ladder":
+        ladder["id"] = "replacement-ladder"
+    if fault == "wrong_visit":
+        mine["visit_id"] = "revisited-83"
+    if fault in {"independent_pickup", "unknown_pickup"}:
+        state["pickups"] = []
+        world.gain("(O)767", 1)
+    count = len(calls)
+    result = await host(world, journal, limits).run(GOALS, resume_control=True)
+    records = [row for row in loop.records() if row["operation_id"] == operation]
+    settled = [row["evidence"]["reason"] for row in records if row["status"] == "deferred"]
+    if fault in immediate | {"changed_ladder", "wrong_visit", "takeover", "unknown_pickup"}:
+        assert result["reason"] == unverified and result["operation_id"] == operation
+        assert calls[count:] == ["observe"] and len(world.writes) == 1 and not settled
+        return
+
+    assert result["reason"] == "mine_descent_threat_route_unverified" and result["operation_id"] is None
+    assert settled == ["mine_descent_cancelled_no_transition"]
+    assert not any(row["status"] in {"observed", "verified"} for row in records)
+    assert [tool for _, tool, _ in world.writes] == ["mine_transition", "mine_node"]
+    assert world.writes[1][2]["target_id"] == "safe-ore" and state["mining"]["floor"] == 83
+    mine["monsters"][0]["target"] = tile(83, 19, 9)
+    result = await host(world, journal, limits).run(GOALS)
+    if fault == "budget":
+        assert result["reason"] == "mine_descent_action_budget" and len(world.writes) == 2
+    else:
+        assert result["status"] == "completed" and state["mining"]["floor"] == 84
+        _, tool, args = world.writes[-1]
+        assert tool == "mine_transition" and args["control_epoch"] == 2 and args["operation_id"] != operation
+
+
+@pytest.mark.anyio
 async def test_sweep_can_clear_the_source_without_proving_the_ladder_route(tmp_path):
     world = DescentWorld()
     world.reenter(81)
