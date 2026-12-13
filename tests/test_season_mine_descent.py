@@ -435,6 +435,81 @@ async def test_finished_floor_82_node_waits_for_defense_and_never_replays(tmp_pa
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("fault", [None, "unknown", "missing_receipt", "simulated_receipt", "native_outcome",
+                                   "wrong_epoch", "wrong_target", "wrong_receipt_map", "wrong_session_receipt", "takeover",
+                                   "later_recovery", "wrong_visit", "wrong_save", "wrong_farmer", "wrong_date",
+                                   "wrong_session", "fresh_lease", "interrupted_operation"])
+async def test_floor_82_stale_control_replans_only_after_matching_natural_recovery(tmp_path, fault):
+    world = DescentWorld()
+    world.reenter(82)
+    watch = world.state["mine_survival"]
+    watch.update(min_health=55, reason=None, interrupted_operation_id=None, recovered_epoch=None)
+    limits = replace(LIMITS, start_floor=82, finish_floor=83, max_actions=4, max_hits=1)
+    journal = tmp_path / "stale.sqlite"
+    native_call = world.call
+    rejected = {}
+
+    async def call(tool, args):
+        if tool == "observe" or world.writes:
+            return await native_call(tool, args)
+        assert tool == "mine_node" and args["target_id"] == "nearest" and args["control_epoch"] == 0
+        world.writes.append((82, tool, deepcopy(args)))
+        world.state["control_epoch"] = 1
+        watch.update(state="defending", remaining_ms=59_000)
+        if fault == "missing_receipt":
+            raise ConnectionError("receipt lost")
+        rejected.update(backend="live", schema=1, operation_id=args["operation_id"], session_id=args["session_id"],
+                        target=args["target"], status="failed", reason="stale_control", control_epoch=1,
+                        position=tile(82, 0, 0), before=None, after=None, route=None)
+        rejected.update({"unknown": {"status": "unknown"}, "native_outcome": {"after": {"hits": 0}},
+                         "simulated_receipt": {"backend": "fake"}, "wrong_epoch": {"control_epoch": 0},
+                         "wrong_target": {"target": tile(82, 2, 1)},
+                         "wrong_receipt_map": {"position": tile(81, 0, 0)},
+                         "wrong_session_receipt": {"session_id": "other"}}.get(fault, {}))
+        return rejected
+
+    world.call = call
+    first = await host(world, journal, limits).run(GOALS)
+    operation = world.writes[0][2]["operation_id"]
+    assert first["operation_id"] == operation
+    assert first["reason"] == ("disconnected" if fault == "missing_receipt" else "control_changed")
+    active = await host(world, journal, limits).run(GOALS, resume_control=True)
+    assert active["reason"] == "effect_unverified" and active["operation_id"] == operation
+    assert len(world.writes) == 1
+
+    world.state["control_epoch"] = 3 if fault == "later_recovery" else 2
+    watch.update(state="watching", recovered_epoch=None if fault == "takeover" else world.state["control_epoch"],
+                 remaining_ms=61_000 if fault == "fresh_lease" else 55_000,
+                 interrupted_operation_id="another-operation" if fault == "interrupted_operation" else None)
+    world.state.update({"wrong_save": {"save_key": "other"}, "wrong_session": {"session_id": "other"},
+                        "wrong_date": {"game_date": "Spring 2, Year 1"}}.get(fault, {}))
+    if fault == "wrong_farmer":
+        world.state["player"]["farmer_id"] = "other"
+    if fault == "wrong_visit":
+        world.state["mining"]["visit_id"] = "different-82"
+    # A newly visible valuable drop changes the next decision after recovery.
+    world.state["pickups"].append(stack("(O)384", id="a" * 32, target=tile(82, 2, 1), mine_level=82, chunk_count=1))
+    loop = host(world, journal, limits)
+    if fault is None:
+        assert (await loop.run(GOALS))["reason"] == "control_changed" and len(world.writes) == 1
+    outcome = await loop.run(GOALS, resume_control=True)
+    records = [row for row in loop.records() if row["operation_id"] == operation]
+    deferred = [row for row in records if row["status"] == "deferred"]
+    if fault is None:
+        assert outcome["status"] == "completed"
+        assert [tool for _, tool, _ in world.writes] == ["mine_node", "mine_pickup", "mine_node", "mine_transition"]
+        assert all(args["operation_id"] != operation and args["control_epoch"] == 2 for _, _, args in world.writes[1:])
+        settlement, = deferred
+        assert settlement["evidence"]["reason"] == "mine_descent_stale_control_rejected"
+        assert not any(row["status"] in {"observed", "verified"} for row in records)
+        assert [row["evidence"]["receipt"] for row in records if row["status"] == "receipt"] == [rejected]
+    else:
+        reason = {"wrong_save": "save_mismatch", "wrong_farmer": "save_mismatch", "wrong_date": "date_mismatch"}
+        assert outcome["reason"] == reason.get(fault, "effect_unverified") and outcome["operation_id"] == operation
+        assert len(world.writes) == 1 and not deferred
+
+
+@pytest.mark.anyio
 async def test_unknown_effect_after_risk_interruption_is_never_replayed(tmp_path):
     world = DescentWorld()
     world.interrupt_hit = True
