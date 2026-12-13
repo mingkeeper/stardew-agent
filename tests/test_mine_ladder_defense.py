@@ -16,7 +16,8 @@ from test_season_mine_descent import GOALS, LIMITS, TOOLS, DescentWorld, host, t
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("case", ["cleared", "still_blocked", "refused", "takeover", "wrong_target",
-                                 "geometry", "unobserved", "legacy", "alternative", "lost_transport", "budget"])
+                                 "geometry", "unobserved", "legacy", "alternative", "lost_transport", "budget",
+                                 "previous_visit", "native_blocked"])
 async def test_ladder_fight_requires_observed_geometry_and_never_replays_request(tmp_path, case):
     world = DescentWorld()
     world.reenter(84)
@@ -26,6 +27,8 @@ async def test_ladder_fight_requires_observed_geometry_and_never_replays_request
     watch.update(clearance_supported=True, min_health=35, recovered_epoch=None, interrupted_operation_id=None, reason=None)
     if case != "legacy":
         watch["ladder_defense_supported"] = True
+    if case == "previous_visit":
+        watch["ladder_defense"] = {"visit_id": "previous-visit", "state": "cleared"}
     state["mining"]["monsters"] = [{"id": "threat", "health": 120, "target": tile(84, 6, 2)}]
     if case == "geometry":
         state["tiles"][-1]["route_passable"] = False
@@ -49,6 +52,8 @@ async def test_ladder_fight_requires_observed_geometry_and_never_replays_request
                     raise ConnectionError("lost first observation after registration")
                 if case == "wrong_target":
                     defense["target_id"] = "different"
+                elif case == "native_blocked":
+                    defense.update(state="blocked", reason="ladder_route_unknown")
                 elif case == "takeover":
                     state["control_epoch"] = 3
                     watch["recovered_epoch"] = 3
@@ -57,7 +62,7 @@ async def test_ladder_fight_requires_observed_geometry_and_never_replays_request
                     state["control_epoch"] = 1
                     watch.update(state="defending", reason="approaching_threat", remaining_ms=59_000)
                     defense["state"] = "engaging"
-            if polls == 2 and case in {"cleared", "still_blocked", "lost_transport", "budget"}:
+            if polls == 2 and case in {"cleared", "still_blocked", "lost_transport", "budget", "previous_visit"}:
                 state["control_epoch"] = 2
                 watch.update(state="watching", recovered_epoch=2, reason=None, remaining_ms=58_000)
                 defense["state"] = "cleared"
@@ -87,7 +92,7 @@ async def test_ladder_fight_requires_observed_geometry_and_never_replays_request
         assert result["reason"] == "disconnected" and result["operation_id"] == registered["operation_id"]
         loop = host(world, journal, limits, tools=tools)
         result = await loop.run(GOALS, resume_control=True)
-    if case in {"cleared", "alternative", "lost_transport"}:
+    if case in {"cleared", "alternative", "lost_transport", "previous_visit"}:
         assert result["status"] == "completed"
         if case == "alternative":
             assert [args["target_id"] for _, _, args in world.writes] == ["alternate"]
@@ -107,6 +112,7 @@ async def test_ladder_fight_requires_observed_geometry_and_never_replays_request
         assert result["reason"] == {
             "budget": "mine_descent_action_budget",
             "still_blocked": "mine_descent_local_clearance_timeout",
+            "native_blocked": "ladder_route_unknown",
         }.get(case, "mine_descent_ladder_defense_unverified")
         assert world.state["mining"]["floor"] == 84
 

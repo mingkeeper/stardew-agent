@@ -492,9 +492,12 @@ def _choose(
                 if budget <= 0:
                     raise SeasonPaused("mine_descent_action_budget" if actions_left <= 0 else "mine_descent_time_limit")
                 protection = _mapping(state.get("mine_survival"))
+                previous_defense = protection.get("ladder_defense")
+                previous_visit = _mapping(previous_defense).get("visit_id")
                 if (not defended_ladder and "mine_survival" in tools and protection.get("enabled") is True
                         and protection.get("clearance_supported") is True
-                        and protection.get("ladder_defense_supported") is True and protection.get("ladder_defense") is None):
+                        and protection.get("ladder_defense_supported") is True
+                        and (previous_defense is None or isinstance(previous_visit, str) and previous_visit and previous_visit != visit)):
                     return PlannedAction(None, "mine_survival", {**ladder.arguments, "mode": "defend_ladder"})
                 raise SeasonPaused(_LADDER_THREAT)
             if weeds - blockers.keys() and any(route_for(ladder, diagnostic_weeds=True) is not None for ladder in ladders):
@@ -1106,7 +1109,10 @@ class MineDescentLoop(SeasonLoop):
                                          verified_by="ladder_defense")
                             return state
                         if phase != "waiting":
-                            raise SeasonPaused(_LADDER_THREAT if phase == "blocked" else _LADDER_DEFENSE)
+                            reason = _mapping(_mapping(state.get("mine_survival")).get("ladder_defense")).get("reason")
+                            raise SeasonPaused(reason if phase == "blocked" and reason in {
+                                "ladder_route_unknown", "ladder_engagement_unreachable", "ladder_weapon_missing",
+                            } else _LADDER_DEFENSE)
                         await asyncio.sleep(self.observe_interval)
                         observed = await self._observe()
                         self._guard(state, observed, resume=True)
