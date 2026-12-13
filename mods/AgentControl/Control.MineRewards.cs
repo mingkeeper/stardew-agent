@@ -24,8 +24,7 @@ internal sealed partial class Control
         internal long CollectAfter { get; set; }
         internal bool Invoked { get; set; }
         internal bool PromptContinued { get; set; }
-        internal string? Special { get; } = item is SpecialItem { which.Value: SpecialItem.skullKey } && mine.mineLevel == 120 ? "skull_key"
-            : item.QualifiedItemId == "(O)434" && mine.mineLevel == 100 ? "stardrop" : null;
+        internal string? Special { get; } = MineRewards.SpecialKind(mine.mineLevel, item);
 
         internal string? State(GameLocation location, Farmer farmer)
             => ReferenceEquals(location, mine) && MineWorld.Visit(location) == visit
@@ -34,11 +33,11 @@ internal sealed partial class Control
         internal bool NativeReward(Farmer farmer) => Special switch
         {
             "skull_key" => !KeyBefore && farmer.hasSkullKey,
-            "stardrop" => !FruitBefore && farmer.mailReceived.Contains("CF_Mines") && farmer.maxStamina.Value > StaminaBefore,
+            "stardrop" => !FruitBefore && farmer.mailReceived.Contains("CF_Mines") && farmer.maxStamina.Value == StaminaBefore + 34,
             _ => false,
         };
 
-        internal bool NeedsPickupPrompt => target.Chest is not null && Special is null;
+        internal bool NeedsPickupPrompt => target.Chest is not null;
         internal DialogueBox? PickupPrompt() => MineRewards.RewardDialogue(item, player, visit, Expected);
 
         internal int Quantity(GameLocation location, Farmer farmer)
@@ -68,6 +67,7 @@ internal sealed partial class Control
                 inventory_gain = state is null ? (int?)null : net,
                 picked_up = proved > 0 ? new[] { new { item_id = item.QualifiedItemId, quality = item.Quality, quantity = proved } } : [],
                 native_reward = Invoked && state == "consumed" && NativeReward(farmer) ? Special : null,
+                special_reward = Special is not null && state is not null ? MineRewards.SpecialSnapshot(location, farmer) : null,
                 drop_ids = Drops.Keys.Select(id => id.ToString("N")).ToArray(),
             };
         }

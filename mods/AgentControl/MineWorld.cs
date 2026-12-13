@@ -213,6 +213,7 @@ internal static class MineWorld
         return new
         {
             floor, visit_id = visitId,
+            special_reward = MineRewards.SpecialSnapshot(location, player),
             isolated_node_routes = isolatedNodeRoutes ?? [],
             rewards = MineRewards.Observe(location, player, visitId),
             pickaxe = floor > 0 ? PickaxeEvidence(player) : null,
