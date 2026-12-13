@@ -27,7 +27,8 @@ internal sealed class MineFood
     private sealed record Receipt(string id, string session_id, int control_epoch, string visit_id, string farmer_id,
         int slot, string item_id, int quality, string status, string? reason, bool debit_verified, int? quantity,
         long inventory_before, long? inventory_after, int slot_before, int? slot_after,
-        int health_before, int? health_after, int? native_health_before, int? native_health_after);
+        int health_before, int? health_after, int? native_health_before, int? native_health_after,
+        string trigger, float stamina_before, float? stamina_after, float? native_stamina_before, float? native_stamina_after);
 
     private sealed class Serving(Farmer player, GameLocation location, Choice choice, long now, Receipt receipt)
     {
@@ -36,7 +37,7 @@ internal sealed class MineFood
         internal Choice Choice { get; } = choice;
         internal long StartedAt { get; } = now;
         internal Receipt Evidence { get; set; } = receipt;
-        internal (int Before, int After)? NativeHealth { get; set; }
+        internal (int HealthBefore, int HealthAfter, float StaminaBefore, float StaminaAfter)? NativeEffect { get; set; }
     }
 
     internal bool TryConfigure(JToken? foodAllowlist, string sessionId, long farmerId)
@@ -68,15 +69,17 @@ internal sealed class MineFood
         return true;
     }
 
-    internal object Snapshot() => new
+    internal object Snapshot(int? staminaThreshold) => new
     {
         food_allowlist = allowances.Select(pair => new { item_id = pair.Key, reserve = pair.Value }).ToArray(),
+        food_stamina_threshold = staminaThreshold,
         reason,
         pending = pending?.Evidence,
         consumption = history.ToArray(),
     };
 
-    internal bool Tick(GameLocation location, Farmer player, long now, int controlEpoch, int targetHealth, int minHealth, bool canStart)
+    internal bool Tick(GameLocation location, Farmer player, long now, int controlEpoch, int targetHealth, int minHealth,
+        bool canStart, int? staminaThreshold)
     {
         if (pending is { } serving)
         {
@@ -94,10 +97,11 @@ internal sealed class MineFood
             }
             if (player.isEating)
                 return true;
-            bool verified = serving.Evidence.debit_verified && serving.NativeHealth.HasValue;
+            bool verified = serving.Evidence.debit_verified && serving.NativeEffect is { } effect
+                && (serving.Evidence.trigger != "stamina" || effect.StaminaAfter > effect.StaminaBefore);
             Finish(serving, player, verified ? "succeeded" : "unknown",
                 verified ? "food_consumed" : "food_effect_unverified");
-            // Consume the settlement frame too. The scheduler checks health again on the next tick.
+            // Consume the settlement frame too. The scheduler reassesses on the next tick.
             return verified;
         }
 
@@ -107,22 +111,28 @@ internal sealed class MineFood
             return Block("food_effect_unverified");
         if (history.Count >= HistoryLimit)
             return Block("food_history_full");
-        int needed = Math.Min(targetHealth, player.maxHealth) - player.health;
-        if (needed <= 0 || !MineSurvival.BelowHalfHealth(player.health, player.maxHealth))
+        if (Trigger(player, staminaThreshold) is null)
             return Block("food_target_met");
-        if (!canStart || location is not MineShaft || MineWorld.Floor(location) is not > 0
-            || !ReferenceEquals(location, player.currentLocation) || !ReferenceEquals(player, Game1.player)
-            || player.health <= minHealth || !player.CanMove || player.UsingTool || player.isEating || player.controller is not null
-            || player.netItemStowed.Value || player.TemporaryItem is not null || Game1.isWarping || Game1.fadeToBlack
-            || Game1.eventUp || Game1.CurrentEvent is not null || Game1.dialogueUp || Game1.activeClickableMenu is not null
-            || Game1.currentMinigame is not null)
+        if (!canStart || !SafeWindow(location, player, minHealth))
             return Block("food_no_safe_window");
         if (history.LastOrDefault() is { status: "failed", reason: { } refusal })
             return Block(refusal);
-        if (Select(player, needed) is not { } choice)
+        if (Select(player, Math.Max(0, Math.Min(targetHealth, player.maxHealth) - player.health)) is not { } choice)
             return Block("food_unavailable");
-        return Start(player, location, choice, now, controlEpoch, minHealth);
+        return Start(player, location, choice, now, controlEpoch, minHealth, staminaThreshold);
     }
+
+    private static string? Trigger(Farmer player, int? staminaThreshold)
+        => MineSurvival.LowFoodStamina(player.Stamina, staminaThreshold) ? "stamina"
+            : MineSurvival.BelowHalfHealth(player.health, player.maxHealth) ? "health" : null;
+
+    private static bool SafeWindow(GameLocation location, Farmer player, int minHealth)
+        => location is MineShaft && MineWorld.Floor(location) is > 0
+            && ReferenceEquals(location, player.currentLocation) && ReferenceEquals(player, Game1.player)
+            && player.health > minHealth && player.CanMove && !player.UsingTool && !player.isEating && player.controller is null
+            && !player.netItemStowed.Value && player.TemporaryItem is null && !Game1.isWarping && !Game1.fadeToBlack
+            && !Game1.eventUp && Game1.CurrentEvent is null && !Game1.dialogueUp && Game1.activeClickableMenu is null
+            && Game1.currentMinigame is null;
 
     internal void Cancel(Farmer? player, string reason)
     {
@@ -162,7 +172,7 @@ internal sealed class MineFood
             .ThenBy(choice => choice.Food.Quality).ThenBy(choice => choice.Slot).FirstOrDefault();
     }
 
-    private bool Start(Farmer player, GameLocation location, Choice choice, long now, int epoch, int minHealth)
+    private bool Start(Farmer player, GameLocation location, Choice choice, long now, int epoch, int minHealth, int? staminaThreshold)
     {
         if (nativeServing is not null)
             return Block("food_no_safe_window");
@@ -188,14 +198,20 @@ internal sealed class MineFood
             return Block("food_slot_changed");
         }
         // Native slot selection may run held-item callbacks before the serving is started.
-        if (player.health <= minHealth || !MineSurvival.BelowHalfHealth(player.health, player.maxHealth))
+        if (!SafeWindow(location, player, minHealth))
         {
             player.CurrentToolIndex = previousSlot;
-            return Block(player.health <= minHealth ? "food_no_safe_window" : "food_target_met");
+            return Block("food_no_safe_window");
+        }
+        if (Trigger(player, staminaThreshold) is not { } trigger)
+        {
+            player.CurrentToolIndex = previousSlot;
+            return Block("food_target_met");
         }
         var receipt = new Receipt(Guid.NewGuid().ToString("N"), session!, epoch, MineWorld.Visit(location)!, player.Name,
             choice.Slot, food.QualifiedItemId, food.Quality, "pending", null, false, null,
-            Count(player, food.QualifiedItemId, food.Quality), null, food.Stack, null, player.health, null, null, null);
+            Count(player, food.QualifiedItemId, food.Quality), null, food.Stack, null, player.health, null, null, null,
+            trigger, player.Stamina, null, null, null);
         var serving = new Serving(player, location, choice, now, receipt);
         pending = nativeServing = serving;
         reason = null;
@@ -248,11 +264,14 @@ internal sealed class MineFood
 
     private void Finish(Serving serving, Farmer? player, string status, string why)
     {
+        bool sameFarmerAndLocation = ReferenceEquals(player, serving.Player)
+            && ReferenceEquals(player?.currentLocation, serving.Location);
         history.Add(serving.Evidence with
         {
-            status = status, reason = why, health_after = ReferenceEquals(player, serving.Player)
-                && ReferenceEquals(player?.currentLocation, serving.Location) ? player!.health : null,
-            native_health_before = serving.NativeHealth?.Before, native_health_after = serving.NativeHealth?.After,
+            status = status, reason = why, health_after = sameFarmerAndLocation ? player!.health : null,
+            native_health_before = serving.NativeEffect?.HealthBefore, native_health_after = serving.NativeEffect?.HealthAfter,
+            stamina_after = sameFarmerAndLocation ? player!.Stamina : null,
+            native_stamina_before = serving.NativeEffect?.StaminaBefore, native_stamina_after = serving.NativeEffect?.StaminaAfter,
         });
         if (status == "unknown")
         {
@@ -269,16 +288,16 @@ internal sealed class MineFood
         => player.Items.Where(item => item?.QualifiedItemId == id && (quality is null || item.Quality == quality))
             .Sum(item => (long)item.Stack);
 
-    private static void BeforeDoneEating(Farmer __instance, out (Serving Serving, int Health)? __state)
+    private static void BeforeDoneEating(Farmer __instance, out (Serving Serving, int Health, float Stamina)? __state)
         => __state = nativeServing is { } serving && ReferenceEquals(__instance, serving.Player)
             && ReferenceEquals(__instance.currentLocation, serving.Location)
             && ReferenceEquals(__instance.itemToEat, serving.Choice.Food)
             && ReferenceEquals(__instance.mostRecentlyGrabbedItem, serving.Choice.Food)
-            && !serving.NativeHealth.HasValue ? (serving, __instance.health) : null;
+            && !serving.NativeEffect.HasValue ? (serving, __instance.health, __instance.Stamina) : null;
 
-    private static void AfterDoneEating(Farmer __instance, (Serving Serving, int Health)? __state)
+    private static void AfterDoneEating(Farmer __instance, (Serving Serving, int Health, float Stamina)? __state)
     {
         if (__state is { } proof && ReferenceEquals(nativeServing, proof.Serving))
-            proof.Serving.NativeHealth = (proof.Health, __instance.health);
+            proof.Serving.NativeEffect = (proof.Health, __instance.health, proof.Stamina, __instance.Stamina);
     }
 }

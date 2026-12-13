@@ -597,11 +597,13 @@ void CheckInterruptedMining()
         var handleSurvival = controlType.GetMethod("HandleMineSurvival", members)!;
         farmer.health = farmer.maxHealth = 100;
         mine.mineLevel = 83;
-        JObject Enable(string operation, string mode, JArray? food = null)
+        JObject Enable(string operation, string mode, JArray? food = null, JToken? stamina = null)
         {
             var options = new JObject { ["mode"] = mode, ["min_health"] = 30, ["lease_seconds"] = 30 };
             if (food is not null)
                 options["food_allowlist"] = food;
+            if (stamina is not null)
+                options["food_stamina_threshold"] = stamina;
             var request = Activator.CreateInstance(requestType, "fixture-owner", operation, "fixture-session", 0,
                 "mine_survival", mine.NameOrUniqueName, farmer.TilePoint, null, null, null, null,
                 options.ToString(Newtonsoft.Json.Formatting.None))!;
@@ -610,12 +612,25 @@ void CheckInterruptedMining()
 
         var allowlist = new JArray(new JObject { ["item_id"] = "(O)424", ["reserve"] = 0 });
         bool hasNativeFood = world.Assembly.GetType("AgentControl.MineFood") is not null;
-        var authorized = Enable("food-explicit", "enable", allowlist);
+        foreach (var bad in new[] { new JValue(0), new JValue(25), new JValue(24.0), new JValue(true), JValue.CreateNull() })
+            Require((string?)Enable("bad-stamina", "enable", allowlist, bad)["reason"] == "invalid_mine_food_stamina_threshold",
+                "Reject out-of-range and non-integer stamina thresholds.");
+        Require((string?)Enable("no-provisions", "enable", stamina: new JValue(1))["reason"] == "invalid_mine_food_stamina_threshold"
+            && (string?)Enable("empty-provisions", "enable", new JArray(), new JValue(24))["reason"] == "invalid_mine_food_stamina_threshold",
+            "An explicit stamina threshold requires nonempty authorization.");
+        var authorized = Enable("food-explicit", "enable", allowlist, hasNativeFood ? new JValue(24) : null);
         if (hasNativeFood)
         {
             Require((string?)authorized["status"] == "succeeded"
+                && (int?)authorized["after"]?["food"]?["food_stamina_threshold"] == 24
                 && JToken.DeepEquals(authorized["after"]?["food"]?["food_allowlist"], allowlist),
                 "The real public bridge must pass the explicit reserve to the native food instance.");
+            Require((string?)Enable("stamina-renew", "renew", stamina: new JValue(1))["reason"]
+                == "invalid_mine_food_stamina_threshold"
+                && (string?)Enable("stamina-disable", "disable", stamina: new JValue(1))["reason"]
+                == "invalid_mine_food_stamina_threshold"
+                && (int?)Enable("renew-existing", "renew")["after"]?["food"]?["food_stamina_threshold"] == 24,
+                "Renew must preserve the threshold and only enable can specify it.");
         }
         else
         {
