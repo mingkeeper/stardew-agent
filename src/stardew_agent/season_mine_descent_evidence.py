@@ -2,6 +2,7 @@
 
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from math import isfinite
 
 from .host_economy import _context, _mapping, _newer, _number, _rows
 from .route_cost import Point, neighbors
@@ -214,6 +215,33 @@ def _verified_food_debit(event: Data) -> bool:
             and _number(event.get("inventory_after")) == total - 1)
 
 
+def stamina_food_threshold(food: Data) -> int | None:
+    threshold = _number(food.get("food_stamina_threshold"))
+    return threshold if threshold and threshold <= 24 else None
+
+
+def _stamina_food_gain(event: Data, food: Data) -> bool:
+    threshold = stamina_food_threshold(food)
+    start, end, native_start, native_end = (
+        event.get(key) for key in ("stamina_before", "stamina_after", "native_stamina_before", "native_stamina_after")
+    )
+    return (threshold is not None and event.get("trigger") == "stamina"
+            and all(type(value) in (float, int) and isfinite(value) for value in (start, end, native_start, native_end))
+            and start <= threshold and end > start and native_end > native_start)
+
+
+def stamina_serving_proved(before: Data, after: Data) -> bool:
+    old, new = (_mapping(_mapping(frame.get("mine_survival")).get("food")) for frame in (before, after))
+    prior, events = (_rows(food.get("consumption")) for food in (old, new))
+    if prior is None or events is None or len(events) != len(prior) + 1:
+        return False
+    serving = events[-1]
+    energy = _mapping(after.get("player")).get("energy")
+    return ((serving.get("status"), serving.get("reason")) == ("succeeded", "food_consumed")
+            and _stamina_food_gain(serving, new) and type(energy) in (float, int)
+            and energy == serving["stamina_after"] and _bag_gains(before, after) == Counter())
+
+
 def _apply_food_debits(before: Data, after: Data, capacity: int, slots: dict) -> bool:
     old, new = (_mapping(_mapping(frame.get("mine_survival")).get("food")) for frame in (before, after))
     if not old and not new:
@@ -221,6 +249,7 @@ def _apply_food_debits(before: Data, after: Data, capacity: int, slots: dict) ->
     prior, events = (_rows(food.get("consumption")) for food in (old, new))
     allowlist = _rows(new.get("food_allowlist"))
     if (prior is None or events is None or allowlist is None or old.get("food_allowlist") != allowlist
+            or old.get("food_stamina_threshold") != new.get("food_stamina_threshold")
             or events[:len(prior)] != prior):
         return False
     reserves = {row["item_id"]: _number(row.get("reserve")) for row in allowlist
@@ -243,7 +272,7 @@ def _apply_food_debits(before: Data, after: Data, capacity: int, slots: dict) ->
         batch = pending.get("id")
         item = pending.get("item_id")
         stable = ("id", "session_id", "farmer_id", "visit_id", "control_epoch", "item_id", "quality",
-                  "slot", "slot_before", "inventory_before", "health_before")
+                  "slot", "slot_before", "inventory_before", "health_before", "trigger", "stamina_before")
         if (pending.get("status") != "pending" or not isinstance(batch, str) or not batch or batch in ids[:len(prior)]
                 or not isinstance(item, str) or item not in reserves
                 or any(_number(pending.get(key)) is None for key in ("control_epoch", "slot", "quality"))
@@ -268,6 +297,9 @@ def _apply_food_debits(before: Data, after: Data, capacity: int, slots: dict) ->
         posted = index == 0 and paid_at_start
         if (not isinstance(item, str) or item not in reserves or quality is None or slot is None or slot >= capacity
                 or not _verified_food_debit(event)
+                or (event.get("trigger") == "stamina" and (
+                    stamina_food_threshold(new) is None
+                    or event.get("status") == "succeeded" and not _stamina_food_gain(event, new)))
                 or (event.get("status"), event.get("reason")) not in {
                     ("succeeded", "food_consumed"), ("unknown", "food_effect_unverified"),
                 }

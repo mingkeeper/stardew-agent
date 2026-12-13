@@ -20,7 +20,8 @@ from .season_mine_descent_evidence import (
     _SCYTHE_UNVERIFIED, _STALE_REJECTED, _TRANSITION_READY, _TRANSITION_SAMPLE, _TRANSITION_UNVERIFIED,
     mine_defense_phase, mine_defense_recovered, mine_interrupt_observations, mine_ladder_recovery,
     mine_interrupted_node, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
-    isolated_node_routes, scythe_not_invoked, scythe_proved, threat_distance_squared, _bag_gains, _monster_point,
+    isolated_node_routes, scythe_not_invoked, scythe_proved, stamina_food_threshold, stamina_serving_proved,
+    threat_distance_squared, _bag_gains, _monster_point,
 )
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
 from .season_mine_recovery import ROUTE_REJECTED, ROUTE_TOOLS, RouteTarget, progress_signature, route_origin, route_target, unreachable_proved
@@ -38,6 +39,9 @@ _SPECIAL_REWARDS = {100: "stardrop", 120: "skull_key"}
 _REWARD_UNVERIFIED = "mine_descent_reward_unverified"
 _THREAT_ROUTE = "mine_descent_threat_route_unverified"
 _FOOD_PENDING = "mine_descent_food_pending"
+_STAMINA_FOOD_WAIT = "mine_descent_stamina_food_wait"
+_FOOD_UNAVAILABLE = {"food_unavailable", "food_not_authorized", "food_slot_changed", "food_history_full",
+                     "food_effect_unverified", "food_context_changed"}
 _CLEARANCE_TIMEOUT = "mine_descent_local_clearance_timeout"
 _CLEARANCE_UNVERIFIED = "mine_descent_local_clearance_unverified"
 _CLEARANCE_RETREAT = "mine_descent_local_clearance_retreat"
@@ -186,6 +190,19 @@ def _pickaxe(state: Data) -> tuple[int, int] | None:
     return damage, cost
 
 
+def _stamina_food_ready(state: Data, inventory) -> bool:
+    food = _mapping(_mapping(state.get("mine_survival")).get("food"))
+    threshold = stamina_food_threshold(food)
+    if threshold is None or state["player"]["energy"] > threshold or food.get("reason") in _FOOD_UNAVAILABLE:
+        return False
+    return any(
+        isinstance(item := row.get("item_id"), str) and item.startswith("(O)")
+        and (reserve := _number(row.get("reserve"))) is not None
+        and (count := inventory.quantity_of(item)) is not None and count > reserve
+        for row in _rows(food.get("food_allowlist")) or ()
+    )
+
+
 def _target_action(tool: str, row: Data, visit: str, **arguments) -> PlannedAction:
     return PlannedAction(None, tool, {"target": row["target"], "visit_id": visit, "target_id": row["id"], **arguments})
 
@@ -214,6 +231,8 @@ def _choose(
     nodes, drops, transitions = (_rows(mining.get("nodes")), _rows(state.get("pickups")), _rows(mining.get("transitions")))
     if inventory is None or any(rows is None for rows in (nodes, drops, transitions)):
         raise SeasonPaused("mine_descent_targets_unverified")
+    if budget > 0 and hits_left > 0 and (nodes or floor < limits.finish_floor) and _stamina_food_ready(state, inventory):
+        raise SeasonPaused(_STAMINA_FOOD_WAIT)
 
     location = state["map_id"]
     tiles = {point: row for row in _rows(state.get("tiles")) or ()
@@ -674,7 +693,7 @@ class MineDescentLoop(SeasonLoop):
             if row["status"] != "paused" or row["operation_id"] is not None:
                 break
             evidence = row["evidence"]
-            if evidence.get("reason") == _FOOD_PENDING:
+            if evidence.get("reason") in {_FOOD_PENDING, _STAMINA_FOOD_WAIT}:
                 return evidence.get("observed")
         return None
 
@@ -693,7 +712,7 @@ class MineDescentLoop(SeasonLoop):
                     _special_reward_claimed(mining.get("special_reward"), special) is not True):
                 return {**result, "status": "paused", "reason": _REWARD_UNVERIFIED}
         if result.get("operation_id") is not None or result.get("reason") not in {
-            _THREAT_ROUTE, _INTERRUPTED, _FOOD_PENDING, "mine_descent_nearby_monster", "control_changed",
+            _THREAT_ROUTE, _INTERRUPTED, _FOOD_PENDING, _STAMINA_FOOD_WAIT, "mine_descent_nearby_monster", "control_changed",
         }:
             return result
         records = self.records()
@@ -705,9 +724,21 @@ class MineDescentLoop(SeasonLoop):
         protection = _mapping(_mapping(before).get("mine_survival"))
         if protection.get("clearance_supported") is not True or protection.get("enabled") is not True:
             return result
+        food = _mapping(protection.get("food"))
+        servings = _rows(food.get("consumption")) or ()
+        trigger = _mapping(food.get("pending")).get("trigger")
+        stamina_wait = (
+            result["reason"] == _STAMINA_FOOD_WAIT or trigger == "stamina"
+            or (result["reason"] == "control_changed" and not trigger and protection.get("state") == "watching"
+                and stamina_food_threshold(food) is not None)
+            or (food.get("pending") is None and protection.get("reason") == "mine_survival_food"
+                and bool(servings) and servings[-1].get("trigger") == "stamina")
+        )
         try:
             async with asyncio.timeout(12):
-                current = await self._wait_for_local_clearance(before, after_threat_pause=result["reason"] == _THREAT_ROUTE)
+                current = await self._wait_for_local_clearance(
+                    before, after_threat_pause=result["reason"] == _THREAT_ROUTE, stamina_wait=stamina_wait,
+                )
             if current is None:
                 return {**result, "reason": _CLEARANCE_TIMEOUT}
             self._append(records, current, "resumed", before=before, after=current, verified_by="mine_survival")
@@ -749,7 +780,7 @@ class MineDescentLoop(SeasonLoop):
         reason = "mine_descent_read_retry_exhausted" if progressed else "mine_descent_no_progress"
         return {**result, "reason": reason}
 
-    async def _wait_for_local_clearance(self, before, *, after_threat_pause):
+    async def _wait_for_local_clearance(self, before, *, after_threat_pause, stamina_wait=False):
         initial = before["mine_survival"]
         site = _site(before)
         minimum = _number(initial.get("min_health"))
@@ -767,6 +798,7 @@ class MineDescentLoop(SeasonLoop):
                        and initial.get("interrupted_operation_id", False) is None and initial.get("reason") is None)
         origin = _point(before["player"], before["map_id"])
         clear_sample = None
+        serving_sample = None
         previous = before
         for _ in range(_CLEARANCE_POLLS):
             await asyncio.sleep(self.observe_interval)
@@ -785,6 +817,12 @@ class MineDescentLoop(SeasonLoop):
                 raise SeasonPaused("mine_descent_health_limit")
             if state == "retreating" or watch.get("reason") == "combat_stalled_exit_unreachable":
                 raise SeasonPaused(_CLEARANCE_RETREAT)
+            food = _mapping(watch.get("food"))
+            if stamina_wait:
+                if stamina_food_threshold(food) != stamina_food_threshold(_mapping(initial.get("food"))):
+                    raise SeasonPaused(_CLEARANCE_UNVERIFIED)
+                if generation == epoch and state == "watching" and food.get("reason") in _FOOD_UNAVAILABLE:
+                    raise SeasonPaused("mine_descent_" + food["reason"])
             previous = current
             if generation == epoch and not active_at_start and state == "watching":
                 # Require two full reads showing either an empty floor or an
@@ -809,11 +847,22 @@ class MineDescentLoop(SeasonLoop):
             if watch.get("interrupted_operation_id", False) is not None:
                 raise SeasonPaused(_CLEARANCE_UNVERIFIED)
             if generation == epoch + 1 and state in _DEFENSE_STATES and watch.get("recovered_epoch") == initial.get("recovered_epoch"):
+                if stamina_wait and (state != "recovering" or watch.get("reason") != "mine_survival_food"
+                                     or (food.get("pending") is not None
+                                         and _mapping(food["pending"]).get("trigger") != "stamina")):
+                    raise SeasonPaused(_CLEARANCE_UNVERIFIED)
+                if stamina_wait and serving_sample is None and food.get("pending") is not None:
+                    serving_sample = current
                 active_at_start = True
                 continue
             if (generation == epoch + 2 and state == "watching" and _number(watch.get("recovered_epoch")) == generation
-                    and watch.get("reason") is None and _mapping(watch.get("food")).get("pending") is None
-                    and _bag_gains(before, current) is not None):
+                    and watch.get("reason") is None and food.get("pending") is None):
+                if stamina_wait:
+                    if (not stamina_serving_proved(before, current)
+                            or serving_sample is not None and not stamina_serving_proved(serving_sample, current)):
+                        raise SeasonPaused(_CLEARANCE_UNVERIFIED)
+                elif _bag_gains(before, current) is None:
+                    raise SeasonPaused(_CLEARANCE_UNVERIFIED)
                 return current
             raise SeasonPaused(_CLEARANCE_UNVERIFIED)
         return None
