@@ -21,6 +21,8 @@ internal sealed class MineSurvivalCombat
     private int? lowHealth;
     private Swing? last;
 
+    internal int ConfirmedHits => confirmedHits;
+
     private sealed class Swing(string target, string item, string? visit, int? floor, int playerHealth)
     {
         internal string Target { get; } = target;

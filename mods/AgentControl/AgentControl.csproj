@@ -14,4 +14,9 @@
     <PackageReference Include="Pathoschild.Stardew.ModBuildConfig" Version="4.3.0" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
   </ItemGroup>
+
+  <!-- The battle scheduler and native food support can land independently. -->
+  <ItemGroup Condition="!Exists('$(MSBuildProjectDirectory)/MineFood.cs')">
+    <Compile Remove="Control.MineFoodBinding.cs" />
+  </ItemGroup>
 </Project>
