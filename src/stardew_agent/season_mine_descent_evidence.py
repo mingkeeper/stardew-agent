@@ -648,8 +648,10 @@ def mine_interrupted_break(intent: Data, receipt: Data, current: Data, samples: 
 
     ground = _ground_drops({**before, "pickups": result.get("ground")}, operation)
     batches, picked, gains = (_rows(result.get(key)) for key in ("pickup_batches", "picked_up", "inventory_gains"))
+    # An explicitly empty native drop report leaves pickup credit unknown.
+    # The bound strike and the recovered visit still prove the removed node.
     if (result.get("node_present") is not False or pickaxe is None or ground is None or batches is None
-            or not (ground or batches) or not _interrupted_control_recovered(before, current, args, samples, target_proved=broken)):
+            or not _interrupted_control_recovered(before, current, args, samples, target_proved=broken)):
         raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
     items = frozenset(row["item_id"] for rows in (batches, picked, gains) for row in rows or ()
                       if isinstance(row.get("item_id"), str))
