@@ -22,6 +22,7 @@ from .contracts import (
     MINING_COMMANDS, MINE_SURVIVAL_COMMAND, SOCIAL_COMMANDS, SPECIAL_COMMANDS, TileRef, WRITE_COMMANDS,
     build_observation_envelope,
 )
+from .mine_shell_pickaxe import shell_pickaxe_authorized, valid_shell_pickaxe
 from .skills.farming import action_request, run_action, run_action_request, run_batch
 from .skills.fishing import FISHING_FIELDS, FISHING_TARGETS
 from .skills.homestead import BATCH_ACTIONS, HOMESTEAD_FIELDS, HOMESTEAD_OPTIONAL_FIELDS, MENU_COMMANDS, TARGETLESS_COMMANDS
@@ -258,6 +259,15 @@ MINE_SURVIVAL_TOOL = types.Tool(
             "lease_seconds": {"type": "integer", "minimum": 1, "maximum": 120},
             "min_health": {"type": "integer", "minimum": 1, "maximum": 999},
             "food_stamina_threshold": {"type": "integer", "minimum": 1, "maximum": 24},
+            "shell_pickaxe": {
+                "type": "object",
+                "properties": {
+                    "max_hits": {"type": "integer", "minimum": 1, "maximum": 10},
+                    "stamina_reserve": {"type": "integer", "minimum": 0, "maximum": 270},
+                },
+                "required": ["max_hits", "stamina_reserve"],
+                "additionalProperties": False,
+            },
             "food_allowlist": {
                 "type": "array", "maxItems": 32, "items": {
                     "type": "object", "additionalProperties": False, "required": ["item_id", "reserve"],
@@ -277,13 +287,13 @@ MINE_SURVIVAL_TOOL = types.Tool(
              }}},
             {"properties": {"mode": {"const": "renew"}}, "required": ["lease_seconds"],
              "not": {"anyOf": [{"required": ["min_health"]}, {"required": ["food_allowlist"]},
-                               {"required": ["food_stamina_threshold"]}]}},
+                               {"required": ["food_stamina_threshold"]}, {"required": ["shell_pickaxe"]}]}},
             {"properties": {"mode": {"const": "disable"}},
              "not": {"anyOf": [{"required": ["lease_seconds"]}, {"required": ["min_health"]},
-                               {"required": ["food_allowlist"]}, {"required": ["food_stamina_threshold"]}]}},
+                               {"required": ["food_allowlist"]}, {"required": ["food_stamina_threshold"]}, {"required": ["shell_pickaxe"]}]}},
             {"properties": {"mode": {"const": "defend_ladder"}}, "required": list(_LADDER_DEFENSE_FIELDS),
              "not": {"anyOf": [{"required": [key]} for key in
-                               ("lease_seconds", "min_health", "food_allowlist", "food_stamina_threshold")]}},
+                               ("lease_seconds", "min_health", "food_allowlist", "food_stamina_threshold", "shell_pickaxe")]}},
         ],
     },
     annotations=types.ToolAnnotations(readOnlyHint=False, idempotentHint=True),
@@ -480,6 +490,11 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                         or not arguments.get("food_allowlist")):
                     return _result({"status": "failed", "reason": "invalid_mine_food_stamina_threshold"}, is_error=True)
                 action_args["food_stamina_threshold"] = threshold
+            if "shell_pickaxe" in arguments:
+                shell = arguments["shell_pickaxe"]
+                if arguments["mode"] != "enable" or not valid_shell_pickaxe(shell):
+                    return _result({"status": "failed", "reason": "invalid_mine_shell_pickaxe"}, is_error=True)
+                action_args["shell_pickaxe"] = shell
             if "food_allowlist" in arguments:
                 food = arguments["food_allowlist"]
                 if len({entry["item_id"] for entry in food}) != len(food):
@@ -492,6 +507,19 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                 action_args=action_args,
             )
             receipt = await run_action_request(backend, request)
+            if arguments["mode"] == "enable" and receipt["status"] == "succeeded":
+                snapshot = receipt.get("after")
+                returned = snapshot.get("shell_pickaxe") if isinstance(snapshot, dict) else None
+                requested = action_args.get("shell_pickaxe")
+                if requested is None:
+                    confirmed = returned is None or (isinstance(returned, dict) and returned.get("enabled") is False
+                                                     and returned.get("authorization_id") is None)
+                else:
+                    confirmed = (isinstance(returned, dict) and shell_pickaxe_authorized(returned, requested)
+                                 and type(returned.get("hits_used")) is int and returned["hits_used"] == 0
+                                 and returned.get("strikes") == [])
+                if not confirmed:
+                    receipt = {**receipt, "status": "unknown", "reason": "shell_pickaxe_configuration_unverified"}
             if "food_stamina_threshold" in action_args and receipt["status"] == "succeeded":
                 snapshot = receipt.get("after")
                 food = snapshot.get("food") if isinstance(snapshot, dict) else None

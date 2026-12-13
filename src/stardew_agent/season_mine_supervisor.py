@@ -6,7 +6,6 @@ import re
 import sqlite3
 from collections.abc import Mapping
 from contextlib import closing
-from dataclasses import asdict
 from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -20,6 +19,7 @@ from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED
 
 from .host_economy import _mapping, _number
+from .mine_shell_pickaxe import shell_pickaxe_hits
 from .season.contracts import SeasonPlan
 from .season_loop import TRANSPORT_ERRORS, Data, SeasonPaused
 from .season_mine_descent import (
@@ -70,13 +70,14 @@ def _check_task(records: list[Data], goals: SeasonPlan, run_id: str, mode: str, 
     opening = records[0]
     if (opening["status"] != "started" or opening["run_id"] != run_id or opening["mode"] != mode
             or opening["evidence"]["goals"] != goals.model_dump(mode="json")
-            or opening["evidence"].get("objective", "ore") != limits.objective):
+            or opening["evidence"].get("objective", "ore") != limits.objective
+            or opening["evidence"].get("shell_pickaxe") != limits.document().get("shell_pickaxe")):
         raise SeasonPaused("mine_supervisor_task_changed")
     for row in records:
         if row["status"] != "intent":
             continue
         saved = _mapping(_mapping(row["metadata"].get("mine_descent")).get("limits"))
-        if {"objective": "ore", **saved} != asdict(limits):
+        if {"objective": "ore", **saved} != limits.document():
             raise SeasonPaused("mine_supervisor_task_changed")
 
 
@@ -120,6 +121,7 @@ def _check_protection(current: Data, limits: MineDescentLimits, anchor: Data | N
     if (watch.get("enabled") is not True or not lease
             or (_number(watch.get("min_health")) or 0) < limits.min_health):
         raise SeasonPaused("mine_supervisor_lease_unverified")
+    shell_pickaxe_hits(current, limits.document().get("shell_pickaxe"), anchor)
     if anchor is not None:
         if anchor["session_id"] != current["session_id"]:
             raise SeasonPaused("session_changed")
@@ -193,7 +195,8 @@ def _renewal_ceiling(before: Data, args: Data, receipt: Data) -> int:
             or reported.get("enabled") is not True or reported.get("state") != "watching"
             or reported.get("reason") is not None or _mapping(reported.get("food")).get("pending") is not None
             or any(reported.get(key) != old.get(key) for key in ("interrupted_operation_id", "recovered_epoch"))
-            or not _same_lease_settings(old, reported)):
+            or not _same_lease_settings(old, reported)
+            or old.get("shell_pickaxe") != reported.get("shell_pickaxe")):
         raise SeasonPaused(_RENEW_UNVERIFIED)
     return ceiling
 
@@ -227,7 +230,7 @@ async def _renew_lease(client, loop, records, checkpoint, current, limits, secon
         receipt = evidence["receipt"]
     else:
         _check_renewal_idle(current, _short_lease_frame(last), limits)
-        _ledger(current, records, {"limits": asdict(limits)})
+        _ledger(current, records, {"limits": limits.document()})
         expires = sample_started + current["mine_survival"]["remaining_ms"] / 1000
         if monotonic() >= expires:
             raise SeasonPaused("mine_supervisor_lease_unverified")
@@ -355,7 +358,7 @@ async def supervise_mine_descent(
     goals = goals.model_copy(deep=True) if isinstance(goals, SeasonPlan) else SeasonPlan.model_validate(goals)
     journal = journal.resolve()
     # Bind restarts to the original task and connection parameters without storing secrets.
-    settings = (run_id, mode, goals.model_dump(mode="json"), asdict(limits), server.model_dump(mode="json"))
+    settings = (run_id, mode, goals.model_dump(mode="json"), limits.document(), server.model_dump(mode="json"))
     binding = sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
     guard_path = journal.with_name(journal.name + ".supervisor-lock")
     metadata_path = journal.with_name(journal.name + ".supervisor")
@@ -390,7 +393,7 @@ async def supervise_mine_descent(
                         floor, _ = _site(final)
                         if floor != limits.finish_floor:
                             return _paused("mine_supervisor_visit_changed", checkpoint)
-                        _ledger(final, records, {"limits": asdict(limits)})
+                        _ledger(final, records, {"limits": limits.document()})
                         mining = final["mining"]
                         reward = _SPECIAL_REWARDS.get(floor)
                         if reward and _special_reward_claimed(mining.get("special_reward"), reward) is not True:
