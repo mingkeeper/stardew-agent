@@ -937,6 +937,11 @@ class MineDescentLoop(SeasonLoop):
                 protection = _mapping(_mapping(before).get("mine_survival"))
                 if protection.get("clearance_supported") is not True or protection.get("enabled") is not True:
                     return result
+                if (observed_visit is not None and protection.get("state") == "watching" and reason in {
+                    _THREAT_ROUTE, _LADDER_THREAT, "mine_descent_nearby_monster",
+                }):
+                    # A second route veto alone does not witness a new local event.
+                    return result
                 if reason == "control_changed" and protection.get("state") in _DEFENSE_STATES:
                     if not any(row["evidence"].get("reason") == _IDLE_EVENT_SAMPLE
                                and row["evidence"].get("observed") == before for row in reversed(records)):
