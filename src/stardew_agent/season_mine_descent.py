@@ -12,9 +12,9 @@ from .season_fishing import _clock_minutes
 from .season_loop import COMPLETED_ACTION_STATUSES, CallTool, Data, Decide, PlannedAction, SeasonLoop, SeasonPaused
 from .season_mine_descent_evidence import (
     _DEFENSE_PENDING, _DEFENSE_STATES, _DEFENSE_UNVERIFIED, _INTERRUPTED,
-    _INTERRUPTED_BROKEN, _INTERRUPTED_UNVERIFIED, _MARKER, _NO_HIT, _NO_SWING, _SCYTHE_UNVERIFIED, _STALE_REJECTED,
-    mine_defense_phase, mine_defense_recovered, mine_hit_cancelled, mine_interrupt_observations,
-    mine_interrupted_break, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
+    _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _INTERRUPTED_UNVERIFIED, _MARKER, _NO_HIT, _NO_SWING,
+    _SCYTHE_UNVERIFIED, _STALE_REJECTED, mine_defense_phase, mine_defense_recovered, mine_interrupt_observations,
+    mine_interrupted_node, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
     scythe_not_invoked, scythe_proved,
 )
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
@@ -321,7 +321,9 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
     receipts = {row["operation_id"]: row["evidence"].get("receipt") for row in records if row["status"] == "receipt"}
     settled = {row["operation_id"]: row["evidence"] for row in records if row["status"] in COMPLETED_ACTION_STATUSES}
     interruptions = {row["operation_id"]: row["evidence"] for row in records if row["status"] == "deferred"
-                     and row["evidence"].get("reason") in {_NO_HIT, _NO_SWING, _INTERRUPTED_BROKEN, _STALE_REJECTED}}
+                     and row["evidence"].get("reason") in {
+                         _NO_HIT, _NO_SWING, _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _STALE_REJECTED,
+                     }}
     for intent in records:
         if intent["status"] != "intent" or _MARKER not in intent["metadata"]:
             continue
@@ -358,17 +360,16 @@ def _ledger(state: Data, records: list[Data], terms: Data) -> tuple[int, int, se
                 raise SeasonPaused(_INTERRUPTED)
             resumed = resolution["after"]
             samples = mine_interrupt_observations(records, operation)
-            if resolution["reason"] == _INTERRUPTED_BROKEN:
-                count, batches = mine_interrupted_break(intent, proof, resumed, samples)
-                if (resolution.get("hits") != count or resolution.get("pickup_batches", []) != batches
-                        or resolution.get("pickup_status") != ("verified" if batches else "unknown")):
-                    raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
-                hits += count
+            verified = mine_interrupted_node(intent, proof, resumed, samples)
+            if any(resolution.get(key, [] if key == "pickup_batches" else None) != value for key, value in verified.items()):
+                raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
+            hits += verified.get("hits", 0)
+            if verified["reason"] == _INTERRUPTED_BROKEN:
                 tried.add((origin[1], args["target_id"]))
-            elif not mine_hit_cancelled(before, resumed, args, proof, samples=samples):
-                raise SeasonPaused(_INTERRUPTED)
             else:
-                threat_persists |= _interruption_threat_present(state, proof, resumed, args["target"])
+                threat_persists |= _interruption_threat_present(
+                    state, proof, resumed, args["target"], approach_from=before if verified["reason"] == _INTERRUPTED_DAMAGED else None,
+                )
             actions += 1
             expected = origin
             continue
@@ -537,19 +538,13 @@ class MineDescentLoop(SeasonLoop):
             if not resume or tool != "mine_node":
                 raise SeasonPaused(_INTERRUPTED)
             self._guard(before, state, resume=True)
-            samples = mine_interrupt_observations(records, intent["operation_id"])
-            if receipt.get("status") == "unknown" and _number(_mapping(receipt.get("after")).get("hits")):
-                watch = _mapping(state.get("mine_survival"))
-                if _site(before) == _site(state) and watch.get("enabled") is True and watch.get("state") in _DEFENSE_STATES:
-                    raise SeasonPaused(_INTERRUPTED)
-                hits, batches = mine_interrupted_break(intent, receipt, state, samples)
-                self._append(records, state, "deferred", intent=intent, after=state, tool=tool,
-                             reason=_INTERRUPTED_BROKEN, hits=hits, pickup_batches=batches,
-                             pickup_status="verified" if batches else "unknown")
-                return state
-            if not mine_hit_cancelled(before, state, args, receipt, samples=samples):
+            watch = _mapping(state.get("mine_survival"))
+            if (_context(before)[:-1] == _context(state)[:-1] and _site(before) == _site(state)
+                    and watch.get("enabled") is True and watch.get("state") in _DEFENSE_STATES):
                 raise SeasonPaused(_INTERRUPTED)
-            self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=_NO_HIT)
+            samples = mine_interrupt_observations(records, intent["operation_id"])
+            verified = mine_interrupted_node(intent, receipt, state, samples)
+            self._append(records, state, "deferred", intent=intent, after=state, tool=tool, **verified)
             return state
         if (tool == "mine_node" and receipt and (receipt.get("status"), receipt.get("reason")) == ("succeeded", "node_broken")
                 and before["control_epoch"] != state["control_epoch"]):

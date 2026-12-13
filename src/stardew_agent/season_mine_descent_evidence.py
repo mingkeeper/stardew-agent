@@ -11,6 +11,7 @@ _MARKER = "mine_descent"
 _NO_HIT = "mine_descent_cancelled_no_hit"
 _INTERRUPTED = "mine_survival_interrupted"
 _INTERRUPTED_BROKEN = "mine_descent_interrupted_node_broken"
+_INTERRUPTED_DAMAGED = "mine_descent_interrupted_node_damaged"
 _INTERRUPTED_UNVERIFIED = "mine_descent_interrupted_node_unverified"
 _DEFENSE_PENDING = "mine_descent_defense_pending"
 _DEFENSE_UNVERIFIED = "mine_descent_defense_unverified"
@@ -88,7 +89,9 @@ def mine_interrupt_observations(records: Sequence[Data], operation: str) -> list
     for row in records:
         if row["operation_id"] != operation:
             continue
-        if row["status"] == "deferred" and row["evidence"].get("reason") in {_NO_HIT, _NO_SWING, _INTERRUPTED_BROKEN}:
+        if row["status"] == "deferred" and row["evidence"].get("reason") in {
+            _NO_HIT, _NO_SWING, _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED,
+        }:
             break
         if row["status"] == "paused" and row["evidence"].get("reason") in {_INTERRUPTED, _INTERRUPTED_UNVERIFIED, _SCYTHE_UNVERIFIED}:
             if isinstance(frame := row["evidence"].get("observed"), dict):
@@ -285,8 +288,35 @@ def mine_scythe_cancelled(intent: Data, receipt: Data, current: Data, samples: S
             and _observed_other_pickups(before, current, samples, args["operation_id"], totals))
 
 
-def mine_interrupted_break(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> tuple[int, list[Data]]:
-    """Verify the removed node and any separately confirmed native pickups."""
+def _pickaxe_identity(frame: Data) -> tuple[int, str, int] | None:
+    tool = _mapping(_mapping(frame.get("mining")).get("pickaxe"))
+    slot, damage = (_number(tool.get(key)) for key in ("slot", "hit_damage"))
+    item = tool.get("item_id")
+    bag = _backpack(frame)
+    if (slot is None or not damage or not isinstance(item, str) or not item
+            or bag is None or bag[1].get(slot, ())[:2] != (item, 1)):
+        return None
+    return slot, item, damage
+
+
+def mine_interrupted_node(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> Data:
+    """Settle a proven interruption without retrying the original operation."""
+    tool, before, args = (intent["evidence"][key] for key in ("tool", "before", "arguments"))
+    if tool != "mine_node" or args.get("operation_id") != intent["operation_id"]:
+        raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
+    outcome = _mapping(receipt.get("after"))
+    if not _number(outcome.get("hits")):
+        if not mine_hit_cancelled(before, current, args, receipt, samples=samples):
+            raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
+        return {"reason": _NO_HIT}
+    if outcome.get("node_present") is False:
+        hits, batches = mine_interrupted_break(intent, receipt, current, samples)
+        return {"reason": _INTERRUPTED_BROKEN, "hits": hits, "pickup_batches": batches,
+                "pickup_status": "verified" if batches else "unknown"}
+    return _mine_interrupted_damage(intent, receipt, current, samples)
+
+
+def _interrupted_strike(intent: Data, receipt: Data) -> int:
     before, args = (intent["evidence"][key] for key in ("before", "arguments"))
     incoming, result = (_mapping(receipt.get(key)) for key in ("before", "after"))
     floor, visit = _site(before)
@@ -301,13 +331,51 @@ def mine_interrupted_break(intent: Data, receipt: Data, current: Data, samples: 
                    for frame in (incoming, result))
             or any(incoming.get(key) != [] for key in ("picked_up", "pickup_batches", "inventory_gains"))
             or incoming.get("node_present") is not True or _number(incoming.get("hits")) != 0
-            or result.get("node_present") is not False or result.get("node_strike") == "not_invoked"
+            or result.get("node_strike") == "not_invoked"
             or not hits or limit is None or hits > limit):
         raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
+    return hits
+
+
+def _mine_interrupted_damage(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> Data:
+    before, args = (intent["evidence"][key] for key in ("before", "arguments"))
+    hits = _interrupted_strike(intent, receipt)
+    result = _mapping(receipt.get("after"))
+    original = _source(before, "nodes", args)
+    durability = _number(original.get("remaining_durability"))
+    pickaxe = _pickaxe_identity(before)
+    stopped = _mapping(result.get("position"))
+    if (not durability or not original.get("item_id") or pickaxe is None or result.get("node_present") is not True
+            or stopped.get("map_id") != before["map_id"] or any(_number(stopped.get(axis)) is None for axis in ("x", "y"))
+            or any(result.get(key) != [] for key in ("picked_up", "pickup_batches", "inventory_gains", "ground"))):
+        raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
+    remaining = durability - hits * pickaxe[2]
+
+    def damaged(frame: Data, arguments: Data) -> bool:
+        node = _source(frame, "nodes", arguments)
+        return (node.get("item_id") == original["item_id"] and _number(node.get("remaining_durability")) == remaining
+                and _pickaxe_identity(frame) == pickaxe and _bag_gains(before, frame) is not None)
+
+    if remaining <= 0 or not _interrupted_control_recovered(before, current, args, samples, target_proved=damaged):
+        raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
+    return {"reason": _INTERRUPTED_DAMAGED, "hits": hits, "remaining_durability": remaining, "pickup_batches": []}
+
+
+def mine_interrupted_break(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> tuple[int, list[Data]]:
+    """Verify the removed node and any separately confirmed native pickups."""
+    before, args = (intent["evidence"][key] for key in ("before", "arguments"))
+    hits = _interrupted_strike(intent, receipt)
+    result = _mapping(receipt.get("after"))
+    operation = intent["operation_id"]
+    pickaxe = _pickaxe_identity(before)
+
+    def broken(frame: Data, arguments: Data) -> bool:
+        return _mine_tile_vacated(frame, arguments) and _pickaxe_identity(frame) == pickaxe
+
     ground = _ground_drops({**before, "pickups": result.get("ground")}, operation)
     batches, picked, gains = (_rows(result.get(key)) for key in ("pickup_batches", "picked_up", "inventory_gains"))
-    if (ground is None or batches is None or not (ground or batches)
-            or not _interrupted_control_recovered(before, current, args, samples)):
+    if (result.get("node_present") is not False or pickaxe is None or ground is None or batches is None
+            or not (ground or batches) or not _interrupted_control_recovered(before, current, args, samples, target_proved=broken)):
         raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
     items = frozenset(row["item_id"] for rows in (batches, picked, gains) for row in rows or ()
                       if isinstance(row.get("item_id"), str))
@@ -404,18 +472,7 @@ def mine_hit_cancelled(before: Data, current: Data, args: Data, receipt: Data, *
     if (not attested and receipt.get("status") != "cancelled" or receipt.get("reason") != _INTERRUPTED
             or not _receipt_identity(args, receipt)):
         return False
-    old_context, new_context = _context(before), _context(current)
-    old_epoch, new_epoch = map(_number, (old_context[-1], new_context[-1]))
-    old_seq, new_seq = map(_number, (before.get("seq"), current.get("seq")))
-    watch = _mapping(current.get("mine_survival"))
-    event = _mapping(_mapping(current.get("social")).get("event_state"))
-    if (old_context[:-1] != new_context[:-1] or not all(old_context[:-1]) or old_epoch is None or new_epoch is None
-            or new_epoch <= old_epoch or args["control_epoch"] != old_epoch or args["session_id"] != old_context[-2]
-            or old_seq is None or new_seq is None or new_seq <= old_seq
-            or watch.get("enabled") is not True or watch.get("state") != "watching" or not _number(watch.get("remaining_ms"))
-            or watch.get("interrupted_operation_id") not in (None, args["operation_id"])
-            or event.get("controllable") is not True or event.get("active") is not False
-            or current.get("menu") is not None or current.get("menu_state")):
+    if any(args[key] != before[key] for key in ("control_epoch", "session_id")):
         return False
     try:
         floor, visit = _site(before)
@@ -432,15 +489,23 @@ def mine_hit_cancelled(before: Data, current: Data, args: Data, receipt: Data, *
         native = _mapping(frame)
         if (native.get("floor") != floor or native.get("visit_id") != visit or native.get("target_id") != args["target_id"]
                 or native.get("node_present") is False or _number(native.get("hits")) != 0
+                or native.get("node_strike") not in (None, "not_invoked")
                 or any(native.get(field) != [] for field in ("picked_up", "pickup_batches"))
                 or (not attested or index == 0) and native.get("inventory_gains") != []):
             return False
     source = _source(before, "nodes", args)
-    refreshed = _source(current, "nodes", args)
     bag = _backpack(before)
     durability = _number(source.get("remaining_durability"))
-    if (durability is None or durability != _number(refreshed.get("remaining_durability"))
-            or not source.get("item_id") or source["item_id"] != refreshed.get("item_id") or bag is None):
+    pickaxe = _pickaxe_identity(before)
+    if durability is None or not source.get("item_id") or bag is None or pickaxe is None:
+        return False
+
+    def intact(frame: Data, arguments: Data) -> bool:
+        refreshed = _source(frame, "nodes", arguments)
+        return (durability == _number(refreshed.get("remaining_durability"))
+                and source["item_id"] == refreshed.get("item_id") and _pickaxe_identity(frame) == pickaxe)
+
+    if not _interrupted_control_recovered(before, current, args, samples, target_proved=intact):
         return False
     if not attested:
         return bag == _backpack(current)

@@ -198,7 +198,7 @@ class DescentWorld(World):
                 self.interrupt_hit = False
                 proof = {**before, "hits": 0, "node_present": True, "picked_up": [], "pickup_batches": [], "inventory_gains": []}
                 state["control_epoch"] += 1
-                state["mine_survival"].update(state="responding", interrupted_operation_id=args["operation_id"])
+                state["mine_survival"].update(state="defending", interrupted_operation_id=args["operation_id"])
                 if status == "not_invoked":
                     return {**ticket, "status": "unknown", "reason": "mine_survival_interrupted", "before": proof,
                             "after": {**proof, "node_strike": "not_invoked"}}
@@ -714,8 +714,96 @@ async def test_floor_83_interrupted_broken_node_credits_only_verified_batches(tm
         assert len(world.writes) == 1 and reads == before_reads + 2
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", [None, "hit_budget", "durability", "changed_midway", "wrong_node", "tool", "tool_slot",
+                                  "receipt", "missing_position", "pickup", "takeover", "epoch_jump", "renewed_lease",
+                                  "wrong_visit", "wrong_save"])
+async def test_interrupted_partial_hit_replans_from_exact_remaining_durability(tmp_path, fault):
+    world = DescentWorld()
+    world.reenter(82)
+    state = world.state
+    mine = state["mining"]
+    source = mine["nodes"][0]
+    source.update(remaining_durability=4, item_id="(O)764")
+    watch = state["mine_survival"]
+    watch.update(min_health=55, reason=None, interrupted_operation_id=None, recovered_epoch=None)
+    native_call = world.call
+    calls = []
+
+    async def call(tool, args):
+        calls.append(tool)
+        if tool == "observe" or world.writes:
+            return await native_call(tool, args)
+        assert tool == "mine_node" and args["target_id"] == "nearest" and args["max_hits"] == 2
+        world.writes.append((82, tool, deepcopy(args)))
+        source["remaining_durability"] = 2 if fault in {"durability", "changed_midway"} else 1
+        state["player"]["energy"] -= 2
+        state["control_epoch"] = 1
+        watch.update(state="defending", interrupted_operation_id=args["operation_id"], remaining_ms=59_500)
+        frame = {"floor": 82, "visit_id": args["visit_id"], "target_id": args["target_id"], "node_present": True,
+                 "picked_up": [], "pickup_batches": [], "inventory_gains": [], "ground": []}
+        after = {**frame, "hits": 1, "position": tile(82, 0, 0)}
+        if fault == "receipt":
+            after["node_strike"] = "not_invoked"
+        if fault == "missing_position":
+            after.pop("position")
+        if fault == "pickup":
+            after["picked_up"] = [stack("(O)767", 2)]
+        return {"operation_id": args["operation_id"], "session_id": args["session_id"], "control_epoch": 0,
+                "target": args["target"], "status": "unknown", "reason": "mine_survival_interrupted",
+                "before": {**frame, "hits": 0}, "after": after}
+
+    world.call = call
+    journal = tmp_path / "partial-node.sqlite"
+    limits = replace(LIMITS, start_floor=82, finish_floor=83, max_hits=2)
+    loop = host(world, journal, limits)
+    first = await loop.run(GOALS)
+    operation = first["operation_id"]
+    assert first["reason"] == "mine_survival_interrupted"
+    assert (await loop.run(GOALS, resume_control=True))["reason"] == "mine_survival_interrupted"
+
+    state["control_epoch"] = 4 if fault == "epoch_jump" else 2
+    watch.update(state="watching", recovered_epoch=None if fault == "takeover" else state["control_epoch"],
+                 remaining_ms=61_000 if fault == "renewed_lease" else 58_000)
+    world.gain("(O)767", 2)
+    if fault == "changed_midway":
+        source["remaining_durability"] = 1
+    if fault == "wrong_node":
+        source["id"] = "replacement"
+    if fault == "tool":
+        mine["pickaxe"]["hit_damage"] = 2
+    if fault == "tool_slot":
+        mine["pickaxe"]["slot"] = 1
+    if fault == "wrong_visit":
+        mine["visit_id"] = "different-visit"
+    if fault == "wrong_save":
+        state["save_key"] = "another-save"
+    if fault == "hit_budget":
+        world.node("extra-ore", "(O)764", 4, 1)
+    n = len(calls)
+    result = await host(world, journal, limits).run(GOALS, resume_control=True)
+    original = [row for row in loop.records() if row["operation_id"] == operation]
+    settled = [row["evidence"] for row in original if row["status"] == "deferred"]
+    if fault not in {None, "hit_budget"}:
+        assert result["reason"] == ("save_mismatch" if fault == "wrong_save" else "mine_descent_interrupted_node_unverified")
+        assert result["operation_id"] == operation and calls[n:] == ["observe"] and not settled
+        return
+
+    evidence, = settled
+    assert evidence["reason"] == "mine_descent_interrupted_node_damaged"
+    assert evidence["hits"] == evidence["remaining_durability"] == 1 and evidence["pickup_batches"] == []
+    assert [row["evidence"]["receipt"]["status"] for row in original if row["status"] == "receipt"] == ["unknown"]
+    _, tool, args = world.writes[1]
+    assert tool == "mine_node" and args["target_id"] == "nearest" and args["max_hits"] == 1
+    assert args["operation_id"] != operation and args["control_epoch"] == 2
+    if fault == "hit_budget":
+        assert result["reason"] == "mine_descent_hit_budget" and len(world.writes) == 2
+    else:
+        assert result["status"] == "completed" and world.writes[-1][1] == "mine_transition"
+
+
 @pytest.mark.parametrize("change", [None, "pre_tick", "node_not_bound", "unknown", "inventory", "hit",
-                                    "durability", "epoch", "visit", "session", "target"])
+                                    "durability", "epoch", "visit", "session", "target", "takeover", "tool"])
 def test_floor_82_native_snapshots_distinguish_unknown_from_proven_cancellation(change):
     # Anonymized line 109 and surrounding observations. Only the asserted fields are retained.
     world = DescentWorld()
@@ -727,10 +815,11 @@ def test_floor_82_native_snapshots_distinguish_unknown_from_proven_cancellation(
     before["mining"]["nodes"][0]["target"] = target
     before["player"].update(tile(82, 12, 19), energy=246)
     before.update(seq=98, control_epoch=3)
+    before["mine_survival"].update(min_health=55, interrupted_operation_id=None, recovered_epoch=3, reason=None)
     current = deepcopy(before)
-    current.update(seq=99, control_epoch=7)
+    current.update(seq=99, control_epoch=5)
     current["player"].update(tile(82, 24, 23))
-    current["mine_survival"]["interrupted_operation_id"] = None
+    current["mine_survival"].update(interrupted_operation_id="original", recovered_epoch=5, remaining_ms=58_000)
     args = {"operation_id": "original", "session_id": before["session_id"], "control_epoch": 3, "visit_id": "visit-82",
             "target_id": "gold", "target": target, "max_hits": 6}
     native = {"floor": 82, "visit_id": "visit-82", "target_id": "gold", "node_present": True,
@@ -756,6 +845,10 @@ def test_floor_82_native_snapshots_distinguish_unknown_from_proven_cancellation(
         current["session_id"] = "later-session"
     if change == "target":
         receipt["after"]["target_id"] = "other-node"
+    if change == "takeover":
+        current["mine_survival"].update(recovered_epoch=None, interrupted_operation_id=None)
+    if change == "tool":
+        current["mining"]["pickaxe"]["slot"] = 1
     assert mine_hit_cancelled(before, current, args, receipt) is (change in {None, "pre_tick", "node_not_bound"})
 
 
@@ -768,8 +861,10 @@ def floor_82_interruption():
     target = tile(82, 4, 10)
     before["mining"]["nodes"][0]["target"] = target
     before.update(seq=22, control_epoch=0, game_time=620)
+    before["mine_survival"].update(min_health=55, interrupted_operation_id=None, recovered_epoch=None, reason=None)
     current = deepcopy(before)
-    current.update(seq=27, control_epoch=3)
+    current.update(seq=27, control_epoch=2)
+    current["mine_survival"].update(interrupted_operation_id="interrupted", recovered_epoch=2, remaining_ms=58_000)
     args = {"operation_id": "interrupted", "session_id": before["session_id"], "control_epoch": 0,
             "visit_id": "visit-82", "target_id": "gold", "target": target, "max_hits": 2}
     native = {"floor": 82, "visit_id": "visit-82", "target_id": "gold", "node_present": True, "hits": 0,
@@ -850,7 +945,8 @@ def test_no_strike_receipt_can_explain_exact_incidental_gains_before_the_first_n
     current["inventory"]["items"].append(stack("(O)771", slot=8))
     assert mine_hit_cancelled(before, current, args, receipt)
     intermediate = deepcopy(current)
-    intermediate["seq"] -= 1
+    intermediate.update(seq=current["seq"] - 1, control_epoch=1)
+    intermediate["mine_survival"].update(state="defending", recovered_epoch=None)
     intermediate["inventory"]["items"].pop()
     assert not mine_hit_cancelled(before, current, args, receipt, samples=[intermediate])
     current["inventory"]["items"][-1]["quantity"] = 2
@@ -866,13 +962,15 @@ def test_attested_no_strike_only_accepts_observed_independent_floor_82_pickups(c
     # and line 41 the second gain. The final sample is the resumed watch.
     drop = stack("(O)771", id="a" * 32, target=tile(82, 8, 12), mine_level=82, chunk_count=1)
     first = deepcopy(current)
-    first.update(seq=30, pickups=[drop])
-    second = deepcopy(current)
-    second.update(seq=32, control_epoch=4,
+    first.update(seq=30, control_epoch=1, pickups=[drop])
+    first["mine_survival"].update(state="defending", recovered_epoch=None)
+    second = deepcopy(first)
+    second.update(seq=32,
                   pickups=[stack("(O)92", id="b" * 32, target=tile(82, 5, 13), mine_level=82, chunk_count=1)])
     second["inventory"]["items"].append(stack("(O)771", slot=8))
     current = deepcopy(second)
-    current.update(seq=36, pickups=[])
+    current.update(seq=36, control_epoch=2, pickups=[])
+    current["mine_survival"].update(state="watching", recovered_epoch=2)
     current["inventory"]["items"].append(stack("(O)92", slot=9))
     samples = [first, second]
     if change == "missing_sample":
@@ -899,6 +997,8 @@ async def test_proven_no_strike_replans_after_a_separately_observed_pickup(tmp_p
     world = DescentWorld()
     world.reenter(82)
     world.interrupt_hit = "not_invoked"
+    watch = world.state["mine_survival"]
+    watch.update(min_health=40, interrupted_operation_id=None, recovered_epoch=None, reason=None)
     limits = replace(LIMITS, start_floor=82, finish_floor=83, max_actions=2, max_hits=1)
     journal = tmp_path / "attested-replan.sqlite"
     result = await host(world, journal, limits).run(GOALS)
@@ -906,14 +1006,14 @@ async def test_proven_no_strike_replans_after_a_separately_observed_pickup(tmp_p
     assert result["reason"] == "mine_survival_interrupted"
     world.state["pickups"].append(stack("(O)771", id="a" * 32, target=tile(82, 2, 1), mine_level=82, chunk_count=1))
     assert (await host(world, journal, limits).run(GOALS, resume_control=True))["reason"] == "mine_survival_interrupted"
-    world.state["control_epoch"] = 3
-    world.state["mine_survival"]["state"] = "watching"
+    world.state["control_epoch"] = 2
+    watch.update(state="watching", recovered_epoch=2, remaining_ms=58_000)
     world.state["pickups"].clear()
     world.gain("(O)771", 1)
     world.ladder()
     assert (await host(world, journal, limits).run(GOALS, resume_control=True))["status"] == "completed"
     assert [tool for _, tool, _ in world.writes] == ["mine_node", "mine_transition"]
-    assert world.writes[-1][2]["operation_id"] != operation and world.writes[-1][2]["control_epoch"] == 3
+    assert world.writes[-1][2]["operation_id"] != operation and world.writes[-1][2]["control_epoch"] == 2
     rows = host(world, journal, limits).records()
     deferred, = [row for row in rows if row["status"] == "deferred" and row["operation_id"] == operation]
     assert "metrics" not in deferred["evidence"]
@@ -924,18 +1024,20 @@ async def test_verified_no_hit_replans_after_resuming_with_new_epoch(tmp_path):
     world = DescentWorld()
     world.reenter(82)
     world.interrupt_hit = "cancelled"
+    watch = world.state["mine_survival"]
+    watch.update(min_health=40, interrupted_operation_id=None, recovered_epoch=None, reason=None)
     limits = replace(LIMITS, start_floor=82, finish_floor=83, max_actions=4, max_hits=1)
     journal = tmp_path / "replan.sqlite"
     first = await host(world, journal, limits).run(GOALS)
     assert first["reason"] == "mine_survival_interrupted"
     assert (await host(world, journal, limits).run(GOALS, resume_control=True))["reason"] == "mine_survival_interrupted"
-    world.state["control_epoch"] = 7
-    world.state["mine_survival"]["state"] = "watching"
+    world.state["control_epoch"] = 2
+    watch.update(state="watching", recovered_epoch=2, remaining_ms=58_000)
     world.state["pickups"].append(stack("(O)384", id="a" * 32, target=tile(82, 2, 1), mine_level=82, chunk_count=1))
     assert (await host(world, journal, limits).run(GOALS, resume_control=True))["status"] == "completed"
     assert [tool for _, tool, _ in world.writes] == ["mine_node", "mine_pickup", "mine_node", "mine_transition"]
     assert sum(args["operation_id"] == first["operation_id"] for _, _, args in world.writes) == 1
-    assert all(args["control_epoch"] == 7 for _, _, args in world.writes[1:])
+    assert all(args["control_epoch"] == 2 for _, _, args in world.writes[1:])
     assert [row["status"] for row in host(world, journal, limits).records() if row["operation_id"] == first["operation_id"]] == [
         "intent", "receipt", "paused", "paused", "deferred", "resumed",
     ]
