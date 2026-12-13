@@ -47,10 +47,10 @@ internal static class MineEngagementRoute
                 return null;
             Rectangle? WithClearing(Point tile)
                 => current.Blockers.Any(blocker => blocker.Target == tile) ? stones[tile].Bounds : passable(tile);
-            if (MineSurvivalSpacing.CanStrike(current.Bounds, monster, WithClearing))
+            // A zero-blocker label is not clearance evidence. The shared
+            // direct-route check owns free approaches and their lookahead.
+            if (current.Blockers.Length > 0 && MineSurvivalSpacing.CanStrike(current.Bounds, monster, WithClearing))
             {
-                if (current.Blockers.Length == 0)
-                    return null;
                 int first = Array.IndexOf(current.Path, current.Blockers[0].Target);
                 return new(current.Path[..first], current.Path, current.Blockers);
             }
@@ -64,11 +64,13 @@ internal static class MineEngagementRoute
                 if (stones.TryGetValue(next, out var stone))
                 {
                     if (current.Blockers.Length < 2 && current.Hits + stone.Hits <= hitLimit
-                        && MineSurvivalSpacing.SafeStep(current.Bounds, stone.Bounds, threats))
+                        && MineSurvivalSpacing.SafeEngagementStep(current.Bounds, stone.Bounds, monster, threats,
+                            tile => tile == next ? stone.Bounds : WithClearing(tile), allowCloseStep: true))
                         Enqueue(new(next, stone.Bounds, [.. current.Path, next], [.. current.Blockers, new(next, stone.Hits)],
                             current.Hits + stone.Hits));
                 }
-                else if (passable(next) is { } bounds && MineSurvivalSpacing.SafeStep(current.Bounds, bounds, threats))
+                else if (passable(next) is { } bounds
+                    && MineSurvivalSpacing.SafeEngagementStep(current.Bounds, bounds, monster, threats, WithClearing, allowCloseStep: true))
                     Enqueue(new(next, bounds, [.. current.Path, next], current.Blockers, current.Hits));
             }
         }

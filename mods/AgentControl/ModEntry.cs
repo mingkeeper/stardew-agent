@@ -203,6 +203,7 @@ public sealed class ModEntry : Mod
                     continue;
                 }
 
+                var engagementRoutes = this.control.ObserveEngagementNodeRoutes(Game1.currentLocation, Game1.player, this.sessionId);
                 object payload = Sampler.Sample(
                     Game1.currentLocation,
                     Game1.player,
@@ -216,7 +217,7 @@ public sealed class ModEntry : Mod
                     this.control.Special,
                     this.control.MineSurvivalActivity,
                     this.control.ObserveIsolatedNodeRoutes(Game1.currentLocation, Game1.player, this.sessionId),
-                    this.control.ObserveEngagementNodeRoutes(Game1.currentLocation, Game1.player, this.sessionId)
+                    engagementRoutes
                 );
                 request.Completion.TrySetResult(payload);
             }

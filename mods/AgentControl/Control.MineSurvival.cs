@@ -46,6 +46,8 @@ internal sealed partial class Control
                 evidence["food"] = JToken.FromObject(food);
             evidence["shell_pickaxe"] = JToken.FromObject(survivalShellPickaxe.Snapshot());
             evidence["ladder_defense_supported"] = true;
+            if (engagementProbe is not null)
+                evidence["engagement_probe"] = JToken.FromObject(engagementProbe);
             if (ladderDefense is not null)
                 evidence["ladder_defense"] = JToken.FromObject(ladderDefense.Snapshot());
             return evidence;
@@ -54,6 +56,7 @@ internal sealed partial class Control
 
     private Receipt HandleMineSurvival(Request request, Farmer player, GameLocation location)
     {
+        engagementProbe = null;
         var args = request.ActionArgs is { } json ? JObject.Parse(json) : new JObject();
         string? mode = ReadId(args["mode"]);
         var staminaOption = args["food_stamina_threshold"];
@@ -280,6 +283,7 @@ internal sealed partial class Control
         // Native collision sampling can change horse movement during a fence check.
         bool canSampleLadder = !Game1.eventUp && location.currentEvent is null && Game1.activeClickableMenu is null
             && player.controller is null && !player.isRidingHorse();
+        Rectangle? AttackPassable(Point tile) => EngagementTerrainKnown(location, tile) ? Passable(tile) : null;
         RefreshLadderDefense(location, player.TilePoint, Passable, now, canSampleLadder);
         bool OnLadderRoute(Monster monster) => ladderDefense is { Pending: true } defense && defense.Blockers.Contains(monster);
         // Settle a naturally completed swing before choosing this frame's action.
@@ -353,13 +357,9 @@ internal sealed partial class Control
                 availableSteps++;
             foreach (var row in ready)
             {
-                // A bound ladder or a nearby native ground brute can justify a detour.
-                // Both still use the same episode budget and one checked step at a time.
-                bool detour = row.Ladder || WithinEngagementRange(player.TilePoint, row.Target.TilePoint)
-                    && GroundBrute(row.Target);
-                int lookahead = detour ? availableSteps : Math.Min(6, availableSteps);
-                var route = MineSurvivalSpacing.EngagementRoute(player.TilePoint, body, Directions, Passable,
-                    row.Body, survivalThreats, lookahead, survivalPursuit.Visited);
+                int lookahead = EngagementLookahead(player.TilePoint, row.Target, availableSteps, row.Ladder);
+                var route = MineSurvivalSpacing.EngagementRoute(player.TilePoint, body, Directions, AttackPassable,
+                    row.Body, survivalThreats, lookahead, survivalPursuit.Visited, IsolationEligible(row.Target));
                 if (route is null)
                     continue;
                 survivalApproach = (row.Target, route.Count > 0 ? route.Peek() : null, route.Count);
@@ -376,7 +376,9 @@ internal sealed partial class Control
         bool approach = plan && survivalApproach is { Next: Point nextTile } nextApproach
             && survivalPlanFrom == player.TilePoint
             && ready.Any(row => ReferenceEquals(row.Target, nextApproach.Target))
-            && Passable(nextTile) is { } nextBody && MineSurvivalSpacing.SafeStep(body, nextBody, survivalThreats);
+            && AttackPassable(nextTile) is { } nextBody && survivalActors.TryGetValue(nextApproach.Target, out var approachThreat)
+            && MineSurvivalSpacing.SafeEngagementStep(body, nextBody, approachThreat.Body, survivalThreats, AttackPassable,
+                IsolationEligible(nextApproach.Target));
         if (ladderDefense is { Pending: true, Blockers.Length: > 0 } guarded && shellBlocker is null
             && (slot < 0 || replan && survivalApproach is null))
             guarded.Set("blocked", slot < 0 ? "ladder_weapon_missing" : "ladder_engagement_unreachable");
@@ -399,7 +401,7 @@ internal sealed partial class Control
             && !player.UsingTool && player.CanMove && Context.IsPlayerFree;
         bool guardedContact = candidates.Any(row => row.Guarded && body.Intersects(row.Threat.Sweep));
         var strike = response == MineSurvival.Response.Fight && playerFree && now >= survivalRetrySwingAt
-            ? ready.Where(row => (!guardedContact || row.Urgency == 0) && MineSurvivalSpacing.LineOpen(body, row.Body, Passable))
+            ? ready.Where(row => (!guardedContact || row.Urgency == 0) && MineSurvivalSpacing.LineOpen(body, row.Body, AttackPassable))
                 .Select(row => (row.Target, row.Body, Facing: MineSurvivalSpacing.StrikeFacing(body, row.Body)))
                 .FirstOrDefault(row => row.Facing is not null)
             : default;
@@ -418,9 +420,15 @@ internal sealed partial class Control
             {
                 var next = path.Peek();
                 var nextBounds = RouteBounds(player, next);
-                blocked = current.IsSurvivalClearance
-                    ? !RoutePassable(location, player, next) || !MineSurvivalSpacing.SafeClearanceStep(body, nextBounds, survivalThreats)
-                    : !RoutePassable(location, player, next) || !MineSurvivalSpacing.SafeStep(body, nextBounds, survivalThreats);
+                if (current.IsSurvivalApproach && !survivalPursuit.IsSideStep)
+                    blocked = AttackPassable(next) is null || survivalPursuit.Target is not Monster approachActor
+                        || !survivalActors.TryGetValue(approachActor, out var movingThreat)
+                        || !MineSurvivalSpacing.SafeEngagementStep(body, nextBounds, movingThreat.Body, survivalThreats, AttackPassable,
+                            IsolationEligible(approachActor));
+                else
+                    blocked = !RoutePassable(location, player, next) || (current.IsSurvivalClearance
+                        ? !MineSurvivalSpacing.SafeClearanceStep(body, nextBounds, survivalThreats)
+                        : !MineSurvivalSpacing.SafeStep(body, nextBounds, survivalThreats));
             }
             bool yieldToStrike = strike.Facing is not null && (!current.IsSurvivalApproach || !survivalPursuit.IsSideStep
                 || !ReferenceEquals(strike.Target, survivalPursuit.Target));
@@ -562,7 +570,7 @@ internal sealed partial class Control
                 survivalRetrySwingAt = now + 150;
             return true;
         }
-        if (!close && response == MineSurvival.Response.Fight && approach && survivalPursuit.Remaining > 0
+        if (response == MineSurvival.Response.Fight && approach && survivalPursuit.Remaining > 0
             && survivalApproach is { Next: Point approachTile } pursuit)
         {
             survivalPursuit.Select(pursuit.Target, pursuit.Target.Health);

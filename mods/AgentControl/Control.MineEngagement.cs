@@ -14,12 +14,31 @@ internal sealed partial class Control
         Point Start, Monster Monster, EngagementStone[] Stones, Pickaxe Tool, int HitDamage, int HitStamina, MineEngagementRoute.Plan Plan);
 
     private EngagementNodeRoute? offeredEngagement;
+    private object? engagementProbe;
+
+    private static bool EngagementTerrainKnown(GameLocation location, Point tile)
+        => InBounds(location, tile) && location.Map.GetLayer("Back")?.Tiles[tile.X, tile.Y] is not null
+            && (!location.Objects.TryGetValue(tile.ToVector2(), out var obstacle)
+                || obstacle.TileLocation == tile.ToVector2()
+                    && obstacle.boundingBox.Value.Location == new Point(tile.X * 64, tile.Y * 64));
+
+    private static int EngagementLookahead(Point start, Monster target, int remaining, bool ladder = false)
+        => ladder || WithinEngagementRange(start, target.TilePoint) && IsolationEligible(target)
+            ? remaining : Math.Min(6, remaining);
 
     internal object[] ObserveEngagementNodeRoutes(GameLocation location, Farmer player, string session)
     {
+        engagementProbe = null;
         if (active is not null)
             return [];
-        offeredEngagement = CanReadIsolation(location, player, session) ? PlanEngagementNode(location, player) : null;
+        if (!CanReadIsolation(location, player, session))
+        {
+            offeredEngagement = null;
+            if (mineSurvival.Active && mineSurvival.State == "watching" && mineSurvival.Session == session)
+                engagementProbe = new { reason = "context_unverified", control_epoch = Epoch, projectiles = location.projectiles.Count };
+            return [];
+        }
+        offeredEngagement = PlanEngagementNodeCore(location, player, observe: true);
         return offeredEngagement is { } route ? [EngagementEvidence(route)] : [];
     }
 
@@ -44,15 +63,42 @@ internal sealed partial class Control
     }
 
     private EngagementNodeRoute? PlanEngagementNode(GameLocation location, Farmer player)
+        => PlanEngagementNodeCore(location, player, observe: false);
+
+    private EngagementNodeRoute? PlanEngagementNodeCore(GameLocation location, Farmer player, bool observe)
     {
+        void Record(string reason, Monster? monster = null, int? freeSteps = null, int? stones = null)
+        {
+            if (!observe)
+                return;
+            static object Box(Rectangle bounds) => new { x = bounds.X, y = bounds.Y, width = bounds.Width, height = bounds.Height };
+            engagementProbe = new
+            {
+                reason, control_epoch = Epoch, visit_id = MineWorld.Visit(location),
+                farmer_bounds = Box(player.GetBoundingBox()), free_steps = freeSteps, clearable_stones = stones,
+                target = monster is null ? null : new
+                {
+                    id = MineWorld.Id(monster), bounds = Box(monster.GetBoundingBox()),
+                    ground_eligible = IsolationEligible(monster), charging = monster.isCharging, flying = monster.isGlider.Value,
+                    ready_to_jump = monster is GreenSlime slime ? (int?)slime.readyToJump : null,
+                    lookahead = EngagementLookahead(player.TilePoint, monster, survivalPursuit.Remaining),
+                },
+            };
+        }
         if (MineWorld.Visit(location) is not { } visit || MineWorld.FirstPickaxe(player) is not { Tool: { } tool }
             || tool.GetType() != typeof(Pickaxe) || tool.UpgradeLevel is < 0 or > 4
             || !player.Items.Any(item => item is MeleeWeapon weapon && !weapon.isScythe()))
+        {
+            Record("equipment_unavailable");
             return null;
+        }
         long damage = Math.Max(1L, tool.UpgradeLevel + 1L) + tool.additionalPower.Value;
         int stamina = tool.isEfficient.Value ? 0 : 2;
         if (damage is <= 0 or > int.MaxValue || player.Stamina < stamina)
+        {
+            Record("pickaxe_cost_unavailable");
             return null;
+        }
 
         var start = player.TilePoint;
         var body = player.GetBoundingBox();
@@ -61,37 +107,56 @@ internal sealed partial class Control
                 survivalActors.TryGetValue(monster, out var previous) ? previous.Body : monster.GetBoundingBox(),
                 Environment.TickCount64 - survivalSampleAt, monster.isGlider.Value))).ToArray();
         var threats = actors.Select(row => row.Threat).ToArray();
-        var nearby = actors.Where(row => WithinEngagementRange(start, row.Monster.TilePoint)).ToArray();
-        var back = location.Map.GetLayer("Back");
+        var nearby = actors.Where(row => WithinEngagementRange(start, row.Monster.TilePoint))
+            .OrderBy(row => MineSurvivalSpacing.GapSquared(body, row.Threat.Sweep)).ToArray();
         var bounds = new Dictionary<Point, Rectangle?>();
         Rectangle? Passable(Point tile)
         {
             if (!bounds.TryGetValue(tile, out var result))
-                bounds[tile] = result = InBounds(location, tile) && back?.Tiles[tile.X, tile.Y] is not null
-                    && RoutePassable(location, player, tile) ? RouteBounds(player, tile) : null;
+                bounds[tile] = result = EngagementTerrainKnown(location, tile) && RoutePassable(location, player, tile) ? RouteBounds(player, tile) : null;
             return result;
         }
 
         int steps = survivalPursuit.Remaining;
-        if (steps <= 0 || nearby.Length == 0
-            || actors.Any(row => MineSurvivalSpacing.Nearby(body, row.Threat, clearing: false) && row.Threat.Flying)
-            || nearby.Any(row => MineSurvivalSpacing.LineOpen(body, row.Threat.Body, Passable)
-                && (MineSurvivalSpacing.GapSquared(body, row.Threat.Sweep) <= 96 * 96
-                    || row.Monster is ShadowShaman or SquidKid or Skeleton))
-            || nearby.Any(row => survivalCombat.CanStrikeAt(row.Monster, start)
-                && MineSurvivalSpacing.EngagementRoute(start, body, Directions, Passable,
-                row.Threat.Body, threats, GroundBrute(row.Monster) ? steps : Math.Min(6, steps), survivalPursuit.Visited) is not null))
+        if (steps <= 0 || nearby.Length == 0)
+        {
+            Record(steps <= 0 ? "step_budget" : "no_nearby_monster", nearby.FirstOrDefault().Monster);
             return null;
+        }
+        var priority = actors.FirstOrDefault(row => MineSurvivalSpacing.Nearby(body, row.Threat, clearing: false) && row.Threat.Flying);
+        if (priority.Monster is null)
+            priority = nearby.FirstOrDefault(row => MineSurvivalSpacing.LineOpen(body, row.Threat.Body, Passable)
+                && (MineSurvivalSpacing.GapSquared(body, row.Threat.Sweep) <= 96 * 96
+                    || row.Monster is ShadowShaman or SquidKid or Skeleton));
+        if (priority.Monster is not null)
+        {
+            Record("threat_has_priority", priority.Monster);
+            return null;
+        }
+        foreach (var row in nearby)
+        {
+            if (survivalCombat.CanStrikeAt(row.Monster, start)
+                && MineSurvivalSpacing.EngagementRoute(start, body, Directions, Passable, row.Threat.Body, threats,
+                    EngagementLookahead(start, row.Monster, steps), survivalPursuit.Visited, IsolationEligible(row.Monster)) is { } direct)
+            {
+                Record("free_route", row.Monster, freeSteps: direct.Count);
+                return null;
+            }
+        }
+        var eligible = nearby.Where(row => IsolationEligible(row.Monster)).ToArray();
+        if (eligible.Length == 0)
+        {
+            Record("ground_state_unverified", nearby[0].Monster);
+            return null;
+        }
 
         var stones = new Dictionary<Point, MineEngagementRoute.Stone>();
         foreach (var pair in location.Objects.Pairs)
         {
             var tile = pair.Key.ToPoint();
             var node = pair.Value;
-            if (!InBounds(location, tile) || back?.Tiles[tile.X, tile.Y] is null
-                || Math.Abs(start.X - tile.X) + Math.Abs(start.Y - tile.Y) > steps
-                || !NativeIsolationObject(node) || !node.IsBreakableStone()
-                || node.TileLocation != pair.Key || node.MinutesUntilReady <= 0 || node.isPassable())
+            if (!EngagementTerrainKnown(location, tile) || Math.Abs(start.X - tile.X) + Math.Abs(start.Y - tile.Y) > steps
+                || !NativeIsolationObject(node) || !node.IsBreakableStone() || node.MinutesUntilReady <= 0 || node.isPassable())
                 continue;
             var tileBounds = RouteBounds(player, tile);
             if (location.isCollidingWithWarpOrDoor(tileBounds, player) is not null
@@ -106,7 +171,7 @@ internal sealed partial class Control
         }
         int hitLimit = stamina == 0 ? 24 : (int)Math.Min(24, player.Stamina / stamina);
         EngagementNodeRoute? best = null;
-        foreach (var row in nearby.Where(row => IsolationEligible(row.Monster)))
+        foreach (var row in eligible)
         {
             var plan = MineEngagementRoute.Find(start, body, Directions, Passable, stones, row.Threat.Body, threats, steps, hitLimit);
             if (plan is null || best is not null && best.Plan.Cost <= plan.Cost)
@@ -117,6 +182,8 @@ internal sealed partial class Control
                 best = new(location, visit, Epoch, Environment.TickCount64 + 3000, start, row.Monster, ordered,
                     tool, (int)damage, stamina, plan);
         }
+        Record(best is not null ? "clearance_route" : stones.Count == 0 ? "no_verified_stone" : "no_clearance_route",
+            best?.Monster ?? eligible[0].Monster, stones: stones.Count);
         return best;
     }
 
