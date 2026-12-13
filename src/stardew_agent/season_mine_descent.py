@@ -38,6 +38,9 @@ _CLEARANCE_TIMEOUT = "mine_descent_local_clearance_timeout"
 _CLEARANCE_UNVERIFIED = "mine_descent_local_clearance_unverified"
 _CLEARANCE_RETREAT = "mine_descent_local_clearance_retreat"
 _CLEARANCE_POLLS = 16
+# This is the explicit total for one descent journal. SeasonLoop still bounds
+# each invocation independently, and the original total remains in the intents.
+_MAX_DESCENT_ACTIONS = 512
 
 
 @dataclass(frozen=True)
@@ -462,7 +465,8 @@ def make_mine_descent_policy(
 ) -> tuple[Decide, CallTool]:
     """Supply these callbacks to MineDescentLoop, retaining its journal across restarts."""
     if (not 1 <= limits.start_floor <= limits.finish_floor <= 120 or _clock_minutes(limits.finish_by) is None
-            or not 1 <= limits.max_actions <= 192 or limits.max_hits < 0 or limits.min_health < 1 or limits.stamina_reserve < 0):
+            or not 1 <= limits.max_actions <= _MAX_DESCENT_ACTIONS
+            or limits.max_hits < 0 or limits.min_health < 1 or limits.stamina_reserve < 0):
         raise ValueError("invalid mine descent limits")
     terms = {"limits": asdict(limits)}
     planned = latest = None
