@@ -13,38 +13,49 @@ namespace AgentControl;
 internal sealed partial class Control
 {
     private sealed record IsolationRoute(Point Start, Point[] Path, string[] Monsters);
-    private readonly Dictionary<Monster, (Vector2 Position, long Since, long Last)> quietMineSlimes
+    private readonly Dictionary<Monster, (Vector2 Position, long Since, long Last)> isolationSamples
         = new(ReferenceEqualityComparer.Instance);
     private int isolationEpoch = -1;
 
     private static bool NativeIsolationObject(SObject item)
         => item.GetType() == typeof(SObject) || item.GetType() == typeof(ColoredObject);
 
-    private static bool QuietSlime(Monster monster) => monster.GetType() == typeof(GreenSlime)
-        && monster is GreenSlime { Name: "Sludge", stackedSlimes.Value: 0, readyToJump: -1, isCharging: false, controller: null,
-            willDestroyObjectsUnderfoot: false, xVelocity: 0, yVelocity: 0, blockedInterval: < 3500 } slime
-        && !slime.isGlider.Value && slime.speed + slime.addedSpeed is >= 0 and <= 12
-        && slime.shouldCollideWithBuildingLayer(Game1.currentLocation);
+    private static bool OrdinaryGroundCollision(Monster monster)
+        => !monster.isGlider.Value && !monster.isCharging && monster.controller is null
+            && !monster.willDestroyObjectsUnderfoot && monster.xVelocity == 0 && monster.yVelocity == 0
+            && monster.blockedInterval < 3500 && monster.speed + monster.addedSpeed is >= 0 and <= 12
+            && monster.shouldCollideWithBuildingLayer(Game1.currentLocation);
 
-    private void SampleQuietMineSlimes(IEnumerable<Monster> monsters, long now)
+    private static bool QuietSlime(Monster monster) => monster.GetType() == typeof(GreenSlime)
+        && monster is GreenSlime { Name: "Sludge", stackedSlimes.Value: 0, readyToJump: -1 }
+        && OrdinaryGroundCollision(monster);
+
+    // Exact vanilla type inherits Monster's collision-respecting movement and contact damage.
+    // Neither display name nor a stationary sample can prove that a type respects the barrier.
+    private static bool GroundBrute(Monster monster)
+        => monster.GetType() == typeof(ShadowBrute) && OrdinaryGroundCollision(monster);
+
+    private static bool IsolationEligible(Monster monster) => QuietSlime(monster) || GroundBrute(monster);
+
+    private void SampleIsolationMonsters(IEnumerable<Monster> monsters, long now)
     {
         if (isolationEpoch != Epoch)
         {
-            quietMineSlimes.Clear();
+            isolationSamples.Clear();
             isolationEpoch = Epoch;
         }
-        foreach (var monster in quietMineSlimes.Keys.Where(monster => !survivalActors.ContainsKey(monster)).ToArray())
-            quietMineSlimes.Remove(monster);
+        foreach (var monster in isolationSamples.Keys.Where(monster => !survivalActors.ContainsKey(monster)).ToArray())
+            isolationSamples.Remove(monster);
         foreach (var monster in monsters)
         {
-            if (!QuietSlime(monster))
-                quietMineSlimes.Remove(monster);
+            if (!IsolationEligible(monster))
+                isolationSamples.Remove(monster);
             else
             {
                 var position = monster.Position;
-                long since = quietMineSlimes.TryGetValue(monster, out var old) && old.Position == position
+                long since = isolationSamples.TryGetValue(monster, out var old) && old.Position == position
                     && now - old.Last <= 250 ? old.Since : now;
-                quietMineSlimes[monster] = (position, since, now);
+                isolationSamples[monster] = (position, since, now);
             }
         }
     }
@@ -68,7 +79,7 @@ internal sealed partial class Control
 
     internal object[] ObserveIsolatedNodeRoutes(GameLocation location, Farmer player, string session)
     {
-        if (!CanReadIsolation(location, player, session) || active is not null || quietMineSlimes.Count == 0
+        if (!CanReadIsolation(location, player, session) || active is not null || isolationSamples.Count == 0
             || MineWorld.Visit(location) is not { } visit || MineWorld.FirstPickaxe(player)?.Tool.GetType() != typeof(Pickaxe))
             return [];
         var start = player.TilePoint;
@@ -145,19 +156,19 @@ internal sealed partial class Control
                 && !WithinEngagementRange(target, monster.TilePoint)
                 && !path.Any(tile => WithinEngagementRange(tile, monster.TilePoint)))
                 continue;
-            if (!IsolatedSlime(location, player, monster, accepted?.Start ?? start, target, path, now))
+            if (!IsolatedGroundMonster(location, player, monster, accepted?.Start ?? start, target, path, now))
                 return null;
             ids.Add(id);
         }
         return ids.OrderBy(id => id, StringComparer.Ordinal).ToArray();
     }
 
-    private bool IsolatedSlime(GameLocation location, Farmer player, Monster monster, Point origin, Point target, Point[] path, long now)
+    private bool IsolatedGroundMonster(GameLocation location, Farmer player, Monster monster, Point origin, Point target, Point[] path, long now)
     {
         var box = monster.GetBoundingBox();
         var cell = new Point(box.Center.X / 64, box.Center.Y / 64);
         return cell == monster.TilePoint && box.Width is > 0 and <= 64 && box.Height is > 0 and <= 64
-            && QuietSlime(monster) && quietMineSlimes.TryGetValue(monster, out var sample) && sample.Position == monster.Position
+            && IsolationEligible(monster) && isolationSamples.TryGetValue(monster, out var sample) && sample.Position == monster.Position
             && now - sample.Since >= 500 && now - sample.Last <= 250
             && MineIsolation.Separated(cell, origin, player.TilePoint, target, path,
                 tile => InBounds(location, tile), tile => FullMineBarrier(location, monster, tile));
@@ -180,7 +191,12 @@ internal sealed partial class Control
                 && obstacle.TileLocation == tile.ToVector2() && obstacle.boundingBox.Value.Contains(cell) && monster.collideWith(obstacle);
         // A full tile classification is required before the native point probe;
         // partial objects and movable actors can never certify a boundary.
-        return solid && location.isCollidingPosition(new Rectangle(cell.Center.X, cell.Center.Y, 1, 1),
-            Game1.viewport, false, monster.DamageToFarmer, false, monster, pathfinding: true, skipCollisionEffects: true);
+        var point = new Rectangle(cell.Center.X, cell.Center.Y, 1, 1);
+        return solid
+            && location.isCollidingPosition(point, Game1.viewport, false, monster.DamageToFarmer, false, monster,
+                pathfinding: true, skipCollisionEffects: true)
+            && (monster.GetType() != typeof(ShadowBrute)
+                || location.isCollidingPosition(point, Game1.viewport, false, monster.DamageToFarmer, false, monster,
+                    pathfinding: false, skipCollisionEffects: true));
     }
 }

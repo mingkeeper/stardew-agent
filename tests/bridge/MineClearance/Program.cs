@@ -199,6 +199,7 @@ Require(BeforeDamage(farmer) is null, "A missing object remained eligible for ef
 CheckInterruptedMining();
 CheckSurvivalCombatEvidence();
 CheckNativeMineIsolation();
+CheckNativeBruteIsolation();
 Console.WriteLine("Native mine rock and weed classification, tools, durability, visits and observed sweep effects passed.");
 
 void CheckNativeMineIsolation()
@@ -275,6 +276,105 @@ void CheckNativeMineIsolation()
         && (string?)evidence["monster_ids"]?[0] == "fixture-sludge", "The bridge must serialize the exact scoped route.");
     Console.WriteLine($"ISOLATED_ROUTE {evidence.ToString(Newtonsoft.Json.Formatting.None)}");
     Console.WriteLine("Floor 81 isolated Sludge replay passed with native collision, prospective removal and charge fences.");
+}
+
+void CheckNativeBruteIsolation()
+{
+    const BindingFlags staticMethods = BindingFlags.Static | BindingFlags.NonPublic;
+    const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+    var control = world.Assembly.GetType("AgentControl.Control", throwOnError: true)!;
+    var proof = control.GetMethod("ProveIsolation", instance)!;
+    var sample = control.GetMethod("SampleIsolationMonsters", instance)!;
+    var idOf = world.GetMethod("Id", staticMethods)!;
+    var ground = control.GetMethod("GroundBrute", staticMethods)!;
+    var bridge = Activator.CreateInstance(control, nonPublic: true)!;
+
+    // Reconstruct the recorded farmer (4,6) and ground threat (8,6).
+    // Tile collision for the actor and its combat flags are constructed,
+    // since the recording only exposes the farmer's route_passable.
+    var start = new Point(4, 6);
+    var node = new Point(2, 6);
+    var plug = new Point(7, 6);
+    var farPlug = new Point(8, 10);
+    var path = new[] { new Point(3, 6) };
+    var location = new GameLocation { Map = new xTile.Map() };
+    ((NetString)typeof(GameLocation).GetField("name")!.GetValue(location)!).Value = "UndergroundMine82";
+    var size = new xTile.Dimensions.Size(20, 20);
+    var tileSize = new xTile.Dimensions.Size(64, 64);
+    var layer = new xTile.Layers.Layer("Buildings", location.Map, size, tileSize);
+    location.Map.AddLayer(new xTile.Layers.Layer("Back", location.Map, size, tileSize));
+    location.Map.AddLayer(layer);
+    var sheet = new xTile.Tiles.TileSheet("mine", location.Map, "fixture.png", size, tileSize);
+    location.Map.AddTileSheet(sheet);
+    var walls = Enumerable.Range(7, 3).SelectMany(y => new[] { new Point(7, y), new Point(9, y) })
+        .Append(new Point(8, 5)).Append(new Point(9, 6));
+    foreach (var cell in walls)
+        layer.Tiles[cell.X, cell.Y] = new xTile.Tiles.StaticTile(layer, sheet, xTile.Tiles.BlendMode.Alpha, 1);
+
+    SObject AddStone(Point cell)
+    {
+        var stone = new SObject { ItemId = "751", Name = "Stone", Category = -999, TileLocation = cell.ToVector2() };
+        stone.boundingBox.Value = new Rectangle(cell.X * 64, cell.Y * 64, 64, 64);
+        location.Objects.Add(cell.ToVector2(), stone);
+        return stone;
+    }
+    var barrier = AddStone(plug);
+    var farBarrier = AddStone(farPlug);
+    var brute = new ShadowBrute { Name = "localized fixture", Position = new Vector2(8 * 64, 6 * 64),
+        Sprite = new AnimatedSprite(), Health = 160, willDestroyObjectsUnderfoot = false };
+    brute.Sprite.SpriteWidth = 16;
+    brute.currentLocation = location;
+    location.characters.Add(brute);
+    var originalPosition = farmer.Position;
+    var originalLocation = farmer.currentLocation;
+    farmer.Position = start.ToVector2() * 64;
+    farmer.currentLocation = location;
+    Require(ground.Invoke(null, new object[] { brute }) is true
+        && ground.Invoke(null, new object[] { new ShadowShaman { Name = "Shadow Brute" } }) is false
+        && ground.Invoke(null, new object[] { new Bat { Name = "Shadow Brute" } }) is false,
+        "Exact native ground behavior is required; display names and stationary ranged or flying actors confer no proof.");
+    var sampleAt = Environment.TickCount64;
+    var actors = (System.Collections.IDictionary)control.GetField("survivalActors", instance)!.GetValue(bridge)!;
+    var spacing = world.Assembly.GetType("AgentControl.MineSurvivalSpacing", throwOnError: true)!;
+    var bounds = brute.GetBoundingBox();
+    actors.Add(brute, spacing.GetMethod("Predict", staticMethods)!
+        .Invoke(null, new object[] { bounds, bounds, 16L, false })!);
+    foreach (long elapsed in new[] { 600L, 400L, 200L, 0L })
+        sample.Invoke(bridge, new object[] { new Monster[] { brute }, sampleAt - elapsed });
+
+    string[]? Prove(Point candidate, Point[] approach)
+        => (string[]?)proof.Invoke(bridge, new object?[] { location, farmer, candidate, approach, null });
+    string actorId = (string)idOf.Invoke(null, new object[] { brute })!;
+    var monsters = Prove(node, path);
+    Require(monsters is { Length: 1 } && monsters[0] == actorId,
+        "Native terrain and a full collision stone seal the grounded brute while the farmer moves west.");
+    Require(Prove(node, new[] { new Point(5, 6) }) is null,
+        "Walking toward the actor cannot produce isolation evidence.");
+    Require(Prove(farPlug, Array.Empty<Point>()) is null && ReferenceEquals(location.Objects[farPlug.ToVector2()], farBarrier),
+        "Even an equally distant stone cannot be struck if its prospective removal opens the seal. The probe preserves the stone.");
+    brute.isCharging = true;
+    Require(Prove(node, path) is null, "A charging actor bypasses stone and wall collision.");
+    brute.isCharging = false;
+    brute.isGlider.Value = true;
+    Require(Prove(node, path) is null, "An exact brute with a flying flag remains a threat.");
+    brute.isGlider.Value = false;
+    brute.willDestroyObjectsUnderfoot = true;
+    Require(Prove(node, path) is null, "An actor enabled to destroy the obstacle cannot certify it.");
+    brute.willDestroyObjectsUnderfoot = false;
+    brute.blockedInterval = 5000;
+    Require(Prove(node, path) is null, "A pending native charge cannot certify the seal.");
+    brute.blockedInterval = 0;
+    barrier.boundingBox.Value = new Rectangle(7 * 64, 6 * 64, 48, 64);
+    var missing = Prove(node, path);
+    Require(missing is null, "Partial object collision is not a durable full-cell barrier.");
+
+    var route = Activator.CreateInstance(control.GetNestedType("IsolationRoute", BindingFlags.NonPublic)!, start, path, monsters)!;
+    var evidence = JObject.FromObject(control.GetMethod("IsolationEvidence", instance)!.Invoke(bridge,
+        new[] { location, "fixture-visit-82", "fixture-west-node", (object)node, route })!);
+    Console.WriteLine($"ISOLATED_BRUTE_ROUTE {evidence.ToString(Newtonsoft.Json.Formatting.None)}");
+    Console.WriteLine($"ISOLATED_BRUTE_MISSING {JsonSerializer.Serialize(missing ?? Array.Empty<string>())}");
+    farmer.Position = originalPosition;
+    farmer.currentLocation = originalLocation;
 }
 
 void CheckSurvivalCombatEvidence()

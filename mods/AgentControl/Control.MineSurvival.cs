@@ -153,7 +153,7 @@ internal sealed partial class Control
         survivalRetrySwingAt = 0;
         survivalSampleAt = 0;
         survivalActors.Clear();
-        quietMineSlimes.Clear();
+        isolationSamples.Clear();
         survivalThreats = [];
         ResetSurvivalEngagement();
     }
@@ -179,7 +179,7 @@ internal sealed partial class Control
             current.Add(monster, MineSurvivalSpacing.Predict(body, previous, now - survivalSampleAt, monster.isGlider.Value));
         }
         survivalActors = current;
-        SampleQuietMineSlimes(current.Keys, now);
+        SampleIsolationMonsters(current.Keys, now);
         survivalThreats = current.Values.ToArray();
         survivalSampleAt = now;
     }
@@ -314,9 +314,11 @@ internal sealed partial class Control
             {
                 if (row.Urgency != priority)
                     break;
-                // A bound ladder can prove a longer approach up front. It still
-                // spends the same episode budget and executes one checked step at a time.
-                int lookahead = row.Ladder ? availableSteps : Math.Min(6, availableSteps);
+                // A bound ladder or a nearby native ground brute can justify a detour.
+                // Both still use the same episode budget and one checked step at a time.
+                bool detour = row.Ladder || WithinEngagementRange(player.TilePoint, row.Target.TilePoint)
+                    && GroundBrute(row.Target);
+                int lookahead = detour ? availableSteps : Math.Min(6, availableSteps);
                 var route = MineSurvivalSpacing.EngagementRoute(player.TilePoint, body, Directions, Passable,
                     row.Body, survivalThreats, lookahead, survivalPursuit.Visited);
                 if (route is null)
