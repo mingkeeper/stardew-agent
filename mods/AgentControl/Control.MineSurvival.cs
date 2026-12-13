@@ -13,7 +13,11 @@ internal sealed partial class Control
     private Job? survivalJob;
     private GameLocation? survivalLocation;
     private long survivalRetryAt;
-    private bool survivalDodgeNext;
+    private MeleeWeapon? survivalWeapon;
+    private long survivalNextSwingAt;
+    private long survivalSampleAt;
+    private Dictionary<Monster, Rectangle> survivalPreviousBodies = new();
+    private MineSurvivalSpacing.Threat[] survivalThreats = [];
     private string? survivalRejectedExit;
 
     internal object MineSurvivalActivity => mineSurvival.Snapshot(Environment.TickCount64);
@@ -66,9 +70,9 @@ internal sealed partial class Control
             Finish(response, response.Invoked ? "unknown" : "cancelled", reason);
         if (mineSurvival.Active)
             mineSurvival.Disable(reason);
+        ResetSurvivalSpacing();
         survivalLocation = null;
         survivalRetryAt = 0;
-        survivalDodgeNext = false;
         survivalRejectedExit = null;
     }
 
@@ -83,8 +87,47 @@ internal sealed partial class Control
             Epoch++;
     }
 
-    private static int TileDistance(Point first, Point second)
-        => Math.Abs(first.X - second.X) + Math.Abs(first.Y - second.Y);
+    private void ReleaseSurvivalWeapon()
+    {
+        if (survivalWeapon is { } weapon && Game1.player is { UsingTool: true } player
+            && player.UniqueMultiplayerID == mineSurvival.Farmer && ReferenceEquals(player.CurrentTool, weapon)
+            && ReferenceEquals(survivalLocation, Game1.currentLocation))
+            player.completelyStopAnimatingOrDoingAction();
+        survivalWeapon = null;
+    }
+
+    private void ResetSurvivalSpacing()
+    {
+        ReleaseSurvivalWeapon();
+        survivalNextSwingAt = 0;
+        survivalSampleAt = 0;
+        survivalPreviousBodies.Clear();
+        survivalThreats = [];
+    }
+
+    private void SampleSurvivalThreats(GameLocation location, long now)
+    {
+        var current = new Dictionary<Monster, Rectangle>();
+        var threats = new List<MineSurvivalSpacing.Threat>();
+        foreach (var monster in location.characters.OfType<Monster>())
+        {
+            if (monster.Health <= 0)
+                continue;
+            var body = monster.GetBoundingBox();
+            current.Add(monster, body);
+            threats.Add(MineSurvivalSpacing.Predict(body, survivalPreviousBodies.GetValueOrDefault(monster, body),
+                now - survivalSampleAt, monster.isGlider.Value));
+        }
+        survivalPreviousBodies = current;
+        survivalThreats = threats.ToArray();
+        survivalSampleAt = now;
+    }
+
+    private bool SurvivalTileOccupied(Farmer player, Point tile)
+    {
+        var bounds = RouteBounds(player, tile);
+        return survivalThreats.Any(threat => bounds.Intersects(threat.Sweep));
+    }
 
     private bool TickMineSurvival()
     {
@@ -113,31 +156,39 @@ internal sealed partial class Control
         }
         if (Game1.isWarping || !InBounds(location, player.TilePoint))
             return false;
+        long now = Environment.TickCount64;
         if (!ReferenceEquals(survivalLocation, location))
         {
             if (survivalJob is { } old)
                 Finish(old, old.Invoked ? "unknown" : "cancelled", "stale_mine_visit");
+            ResetSurvivalSpacing();
             survivalLocation = location;
             survivalRetryAt = 0;
-            survivalDodgeNext = false;
             survivalRejectedExit = null;
         }
 
-        Monster[] monsters = location.characters.OfType<Monster>().Where(monster => monster.Health > 0).ToArray();
-        Monster? nearest = monsters.MinBy(monster => TileDistance(monster.TilePoint, player.TilePoint));
-        int distance = nearest is null ? int.MaxValue : TileDistance(nearest.TilePoint, player.TilePoint);
-        var response = mineSurvival.Select(player.health, distance,
-            player.Items.Any(item => item is MeleeWeapon weapon && !weapon.isScythe()));
+        SampleSurvivalThreats(location, now);
+        var body = player.GetBoundingBox();
+        int slot = Enumerable.Range(0, player.Items.Count).FirstOrDefault(
+            i => At(player.Items, i) is MeleeWeapon weapon && !weapon.isScythe(), -1);
+        var response = mineSurvival.Select(player.health,
+            survivalThreats.Any(threat => MineSurvivalSpacing.Nearby(body, threat, clearing: false)),
+            !survivalThreats.Any(threat => MineSurvivalSpacing.Nearby(body, threat, clearing: true)),
+            slot >= 0, now);
         if (survivalJob is { } current)
         {
-            if (current.Request.Command == "mine_engage" && (response != MineSurvival.Response.Fight
-                || current.Mining?.Monster is { } target && TileDistance(target.TilePoint, player.TilePoint) > MineSurvival.ThreatDistance))
-                Finish(current, current.Invoked ? "unknown" : "cancelled", "mine_survival_recheck");
+            bool unavailable = current.Request.Command == "move_to"
+                && (Game1.eventUp || Game1.activeClickableMenu is not null || player.controller is not null);
+            bool blocked = current.Route?.pathToEndPoint is { Count: > 0 } path
+                && !MineSurvivalSpacing.SafeStep(body, RouteBounds(player, path.Peek()), survivalThreats);
+            if (unavailable || blocked)
+                Finish(current, current.Invoked ? "unknown" : "cancelled", "mine_survival_route_changed");
             else if (current.Request.Command == "move_to")
             {
-                if (!FollowRoute(current, player))
-                    Finish(current, player.TilePoint == current.Request.Target ? "succeeded" : "failed", "dodge_finished");
-                return true;
+                FollowRoute(current, player);
+                if (current.Route is not null)
+                    return true;
+                Finish(current, player.TilePoint == current.Request.Target ? "succeeded" : "failed", "dodge_finished");
             }
             else
             {
@@ -145,12 +196,12 @@ internal sealed partial class Control
                 return true;
             }
         }
-        if (response == MineSurvival.Response.Watch)
+        if (response == MineSurvival.Response.Watch && (!mineSurvival.Intervening || !player.UsingTool))
         {
+            survivalWeapon = null;
             if (mineSurvival.Calm(Epoch + 1))
             {
                 Epoch++;
-                survivalDodgeNext = false;
                 survivalRejectedExit = null;
             }
             return false;
@@ -166,53 +217,76 @@ internal sealed partial class Control
                     ? "unknown" : "cancelled", "mine_survival_interrupted");
             Epoch++;
         }
-        if (Game1.eventUp || Game1.activeClickableMenu is not null || player.controller is not null
-            || player.UsingTool || !player.CanMove || !Context.IsPlayerFree)
+
+        if (response is MineSurvival.Response.Watch or MineSurvival.Response.Hold)
+        {
+            mineSurvival.Set("rechecking", "waiting_for_clearance");
+            return true;
+        }
+        if (Game1.eventUp || Game1.activeClickableMenu is not null || player.controller is not null)
         {
             mineSurvival.Set("blocked", "player_busy");
             return true;
         }
-        if (Environment.TickCount64 < survivalRetryAt)
-            return true;
-        string? visit = MineWorld.Visit(location);
-        if (visit is null)
-            return true;
 
-        if (response == MineSurvival.Response.Retreat)
+        var close = survivalThreats.Any(threat => MineSurvivalSpacing.GapSquared(body, threat.Sweep) <= 24 * 24);
+        bool evade = close || response is MineSurvival.Response.Dodge or MineSurvival.Response.Retreat;
+        Point? dodge = evade ? MineSurvivalSpacing.BestStep(body, Directions.Select(direction => player.TilePoint + direction)
+            .Where(tile => InBounds(location, tile) && RoutePassable(location, player, tile))
+            .Select(tile => (tile, RouteBounds(player, tile))), survivalThreats) : null;
+        if (survivalWeapon is not null && (response == MineSurvival.Response.Retreat
+            || dodge is not null && survivalThreats.Any(threat => body.Intersects(threat.Sweep))))
+            ReleaseSurvivalWeapon();
+        if (player.UsingTool || !player.CanMove || !Context.IsPlayerFree)
+        {
+            if (survivalWeapon is null)
+                mineSurvival.Set("blocked", "player_busy");
+            return true;
+        }
+        survivalWeapon = null;
+
+        if (response == MineSurvival.Response.Retreat && now >= survivalRetryAt && MineWorld.Visit(location) is { } visit)
         {
             var exit = MineWorld.Transitions(location)
                 .Where(entry => entry.Kind == "exit" && entry.Destination == 0 && entry.Id != survivalRejectedExit)
-                .Select(entry => (Entry: entry, Path: FindRoute(location, player, entry.Tile, adjacent: true)))
+                .Select(entry => (Entry: entry, Path: FindRoute(location, player, entry.Tile, adjacent: true,
+                    blockedByThreat: tile => SurvivalTileOccupied(player, tile))))
                 .Where(candidate => candidate.Path is not null).OrderBy(candidate => candidate.Path!.Count).FirstOrDefault();
             if (exit.Entry is { } portal)
             {
-                StartSurvivalMining(location, player, visit, portal.Id, portal.Tile, "mine_transition",
-                    new JObject { ["destination_level"] = 0 }, "retreating");
+                StartSurvivalRetreat(location, player, visit, portal);
+                return true;
+            }
+            survivalRetryAt = now + 150;
+        }
+
+        if (dodge is { } destination)
+        {
+            var move = new Job(SurvivalRequest(location, destination, "move_to", null)) { IsSurvival = true };
+            survivalJob = move;
+            mineSurvival.Set("evading", null);
+            StartRoute(move, location, player, new Stack<Point>([destination]));
+            return true;
+        }
+        if (response == MineSurvival.Response.Fight && now >= survivalNextSwingAt
+            && At(player.Items, slot) is MeleeWeapon blade)
+        {
+            var target = survivalThreats.OrderBy(threat => MineSurvivalSpacing.GapSquared(body, threat.Body))
+                .FirstOrDefault(threat => MineSurvivalSpacing.StrikeFacing(body, threat.Body) is not null);
+            if (target.Body != Rectangle.Empty && MineSurvivalSpacing.StrikeFacing(body, target.Body) is int facing)
+            {
+                mineSurvival.Set("defending", null);
+                survivalWeapon = blade;
+                survivalNextSwingAt = now + 500;
+                player.faceDirection(facing);
+                player.CurrentToolIndex = slot;
+                player.lastClick = target.Body.Center.ToVector2();
+                player.BeginUsingTool();
                 return true;
             }
         }
-        else if (response == MineSurvival.Response.Fight && nearest is not null && !survivalDodgeNext)
-        {
-            StartSurvivalMining(location, player, visit, MineWorld.Id(nearest), nearest.TilePoint, "mine_engage",
-                new JObject { ["min_health"] = mineSurvival.MinHealth, ["timeout_seconds"] = 2 }, "defending");
-            return true;
-        }
-
-        survivalDodgeNext = false;
-        foreach (Point direction in Directions)
-        {
-            Point target = player.TilePoint + direction;
-            if (distance == int.MaxValue || monsters.Min(monster => TileDistance(monster.TilePoint, target)) <= distance
-                || !InBounds(location, target) || !RoutePassable(location, player, target))
-                continue;
-            var dodge = new Job(SurvivalRequest(location, target, "move_to", null)) { IsSurvival = true };
-            survivalJob = dodge;
-            mineSurvival.Set("evading", null);
-            StartRoute(dodge, location, player, new Stack<Point>([target]));
-            return true;
-        }
-        mineSurvival.Set("blocked", response == MineSurvival.Response.Retreat ? "mine_exit_unreachable" : "dodge_unreachable");
-        survivalRetryAt = Environment.TickCount64 + 650;
+        mineSurvival.Set(close || response != MineSurvival.Response.Fight ? "blocked" : "defending",
+            response == MineSurvival.Response.Retreat ? "mine_exit_unreachable" : evade ? "dodge_unreachable" : "holding_range");
         return true;
     }
 
@@ -220,15 +294,13 @@ internal sealed partial class Control
         => new(mineSurvival.Owner!, Guid.NewGuid().ToString("N"), mineSurvival.Session!, Epoch,
             command, location.NameOrUniqueName, target, null, null, null, null, args);
 
-    private void StartSurvivalMining(GameLocation location, Farmer player, string visit, string targetId, Point target,
-        string command, JObject args, string state)
+    private void StartSurvivalRetreat(GameLocation location, Farmer player, string visit, MineWorld.Transition portal)
     {
-        args["visit_id"] = visit;
-        args["target_id"] = targetId;
-        var job = new Job(SurvivalRequest(location, target, command, args.ToString(Newtonsoft.Json.Formatting.None)))
+        var args = new JObject { ["destination_level"] = 0, ["visit_id"] = visit, ["target_id"] = portal.Id };
+        var job = new Job(SurvivalRequest(location, portal.Tile, "mine_transition", args.ToString(Newtonsoft.Json.Formatting.None)))
             { IsSurvival = true };
         survivalJob = job;
-        mineSurvival.Set(state, null);
+        mineSurvival.Set("retreating", null);
         TickMining(job, location, player);
     }
 }

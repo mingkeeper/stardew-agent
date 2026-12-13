@@ -13,14 +13,15 @@ object? RecoveredEpoch()
     var snapshot = Call("Snapshot", 1L)!;
     return snapshot.GetType().GetProperty("recovered_epoch")!.GetValue(snapshot);
 }
-string Select(int health, int distance, bool weapon = true) => Call("Select", health, distance, weapon)!.ToString()!;
+string Select(int health, bool nearby, bool clear = false, bool weapon = true, long now = 0)
+    => Call("Select", health, nearby, clear, weapon, now)!.ToString()!;
 void Check(bool valid, string reason)
 {
     if (!valid)
         throw new InvalidOperationException(reason);
 }
 
-Check(Select(100, 0) == "Watch", "High threat alone cannot activate protection");
+Check(Select(100, true) == "Watch", "High threat alone cannot activate protection");
 Call("Enable", "owner", "session", 42L, 30, 40, 0L);
 Check(Equals(Call("Owns", "owner", "session", 42L), true), "Original control identity must match");
 Check(Equals(Call("Owns", "other", "session", 42L), false), "Owner fencing failed");
@@ -29,16 +30,23 @@ Check(Equals(Call("Owns", "owner", "session", 43L), false), "Farmer fencing fail
 
 // Same initial layout as the reported floor-81 incident. Intermediate frames are
 // synthetic; the protection must react before the next host request, not at zero HP.
-Check(Select(100, 6) == "Watch", "A distant monster must not seize movement");
-Check(Select(100, 4) == "Fight", "A closing monster must trigger on the first threatening frame");
-Check(Select(100, 4, false) == "Dodge", "An unarmed farmer should evade");
-Check(Select(30, 1) == "Retreat" && Select(18, 20) == "Retreat", "Low health must prefer leaving even after contact is lost");
-Check(Select(0, 0) == "Watch", "No new action is allowed once incapacitated");
+Check(Select(100, false, clear: true) == "Watch", "A distant monster must not seize movement");
+Check(Select(100, true) == "Fight", "A closing monster must trigger on the first threatening frame");
+Check(Select(100, true, weapon: false) == "Dodge", "An unarmed farmer should evade");
+Check(Select(30, true) == "Retreat" && Select(18, false, clear: true) == "Retreat",
+    "Low health must prefer leaving even after contact is lost");
+Check(Select(0, true) == "Watch", "No new action is allowed once incapacitated");
 
 Check(Equals(Call("Interrupt", "existing-operation"), true), "Initial danger must fence existing work");
 Check(Equals(Call("Interrupt", "other-operation"), false), "Repeated danger must not replay interruption");
 Check(Equals(Read("Interrupted"), "existing-operation"), "Original operation evidence must survive");
 Check(RecoveredEpoch() is null, "Intervention must not claim recovery");
+Check(Select(100, false, now: 200) == "Dodge", "Crossing only the entry boundary must not resume mining");
+Check(Select(100, false, clear: true, now: 300) == "Hold", "The first clear frame must not resume mining");
+Check(Select(100, true, now: 700) == "Fight", "An approaching monster must reset the clearance wait");
+Check(Select(100, false, clear: true, now: 750) == "Hold"
+    && Select(100, false, clear: true, now: 1199) == "Hold"
+    && Select(100, false, clear: true, now: 1200) == "Watch", "Only a continuous clear period permits recovery");
 Check(Equals(Call("Calm", 2), true) && Equals(Call("Calm", 3), false), "Only the first safe frame releases control");
 Check(Equals(RecoveredEpoch(), 2), "Only native recovery attests the new control epoch");
 Check(Equals(Read("Interrupted"), "existing-operation"), "Re-reading must preserve original interruption evidence");
@@ -52,7 +60,7 @@ foreach (string reason in new[] { "player_takeover", "left_mine", "mine_survival
 {
     Call("Disable", reason);
     Check(Equals(Read("Active"), false) && Equals(Read("Intervening"), false), "Revocation must release ownership");
-    Check(Select(18, 0) == "Watch", "A revoked lease cannot attack or retreat");
+    Check(Select(18, true) == "Watch", "A revoked lease cannot attack or retreat");
     Check(Equals(Read("Reason"), reason), "Revocation reason is missing");
     Check(RecoveredEpoch() is null, "Revocation must clear the last recovery epoch");
     Call("Enable", "owner", "session", 42L, 30, 5, 50_000L);

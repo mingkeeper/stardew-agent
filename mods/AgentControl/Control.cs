@@ -693,7 +693,8 @@ internal sealed partial class Control
         job.WaitUntil = Environment.TickCount64 + 1500;
     }
 
-    private static Stack<Point>? FindRoute(GameLocation location, Farmer player, Point target, bool adjacent, Point? blocked = null)
+    private static Stack<Point>? FindRoute(GameLocation location, Farmer player, Point target, bool adjacent, Point? blocked = null,
+        Func<Point, bool>? blockedByThreat = null)
     {
         var start = player.TilePoint;
         var visited = new Dictionary<Point, Point> { [start] = start };
@@ -713,7 +714,7 @@ internal sealed partial class Control
                 Point next = point + offset;
                 if (visited.ContainsKey(next) || next == blocked || adjacent && next == target || !InBounds(location, next))
                     continue;
-                if (!RoutePassable(location, player, next))
+                if (blockedByThreat?.Invoke(next) == true || !RoutePassable(location, player, next))
                     continue;
                 visited.Add(next, point);
                 frontier.Enqueue(next);
@@ -897,12 +898,10 @@ internal sealed partial class Control
         if (job.IsSurvival)
         {
             survivalJob = null;
-            survivalRetryAt = Environment.TickCount64 + 450;
-            if (status != "succeeded" && reason != "mine_survival_recheck")
+            if (job.Request.Command == "mine_transition" && status != "succeeded")
             {
-                if (job.Request.Command == "mine_engage")
-                    survivalDodgeNext = true;
-                else if (job.Request.Command == "mine_transition" && job.Invoked)
+                survivalRetryAt = Environment.TickCount64 + 150;
+                if (job.Invoked)
                     survivalRejectedExit = job.Mining?.TargetId;
             }
             mineSurvival.Set("rechecking", reason);
