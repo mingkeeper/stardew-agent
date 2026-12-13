@@ -853,7 +853,7 @@ internal sealed partial class Control
 
     private void Finish(Job job, string status, string reason, object? after = null, int? receiptEpoch = null)
     {
-        string? uninvokedMiningField = UninvokedMiningField(job, reason);
+        string? uninvokedMiningField = UninvokedMiningField(job, status, reason);
         ReleaseRoute(job);
         if (job.SpecialArcade is not null)
             ArcadeInput.ReleaseKey();
@@ -880,6 +880,8 @@ internal sealed partial class Control
                 {
                     var evidence = JObject.FromObject(after);
                     evidence[uninvokedMiningField] = "not_invoked";
+                    if (uninvokedMiningField == "ladder_transition")
+                        evidence["destination_level"] = mining.ApproachedDownLadder!.Destination;
                     after = evidence;
                 }
             }

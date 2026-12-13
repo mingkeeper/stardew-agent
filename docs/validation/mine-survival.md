@@ -44,3 +44,11 @@
 dotnet build mods/AgentControl/AgentControl.csproj -c Release -p:GamePath="$ISOLATED_GAME_REFERENCES" -p:EnableModDeploy=false -p:EnableModZip=false
 dotnet run --project tests/bridge/MineSurvival -c Release -- "$PWD/mods/AgentControl/bin/Release/net6.0/AgentControl.dll"
 ```
+
+### 下层梯子的中断证据
+
+83 层脱敏记录中，本次意图指向 `(14, 17)` 的 84 层梯子。原回执记录从 `(6, 22)` 走到 `(10, 18)`、保护中断和 `unknown`。控制代次后来从 4 增至 6，同一日志仍保留该暂停。原回执没有未发起转场的证明。
+
+普通矿井的下层请求在走近前绑定原版梯子。保护中断时，桥核对同一农夫、访问、梯子实例和目的层，排除原版调用、待决目标层、传送、淡变及菜单。在这些条件满足时，原 `unknown` 回执的 `after` 额外给出 `ladder_transition: "not_invoked"` 和 `destination_level`。既有位置、库存净增、已归因拾取及地面证据分别保留。旧回执不补签，已进入原版转换时仍按原回执规则处理。
+
+离线夹具重放旧回执的 83 层坐标及恢复代次，并用原生 xTile 梯子验证同貌替换、其他目的层、跨访问、待决转场、淡变和排队菜单等反例。实际保护打断后从原日志继续下层仍需独立实机复验。

@@ -393,6 +393,103 @@ void CheckInterruptedMining()
         "A stale visit must suppress no-swing proof.");
     Require(Interrupted("left-original-visit", changedVisit: true)["after"]?["node_strike"] is null,
         "A stale visit must suppress no-strike proof.");
+
+    CheckInterruptedLadder();
+
+    void CheckInterruptedLadder()
+    {
+        ((NetString)typeof(GameLocation).GetField("name")!.GetValue(mine)!).Value = "UndergroundMine83";
+        var fade = typeof(Game1).GetField("screenFade", BindingFlags.Static | BindingFlags.NonPublic)!;
+        fade.SetValue(null, FormatterServices.GetUninitializedObject(fade.FieldType));
+        Game1.nextClickableMenu = new();
+        var emptyLocation = new GameLocation();
+        foreach (string fieldName in new[] { "buildings", "furniture" })
+        {
+            var field = typeof(GameLocation).GetField(fieldName, members)!;
+            field.SetValue(mine, field.GetValue(emptyLocation));
+        }
+        var target = new Point(14, 17);
+        var tileSize = new xTile.Dimensions.Size(16, 16);
+        var buildings = new xTile.Layers.Layer("Buildings", mine.Map, new xTile.Dimensions.Size(20, 24), tileSize);
+        var sheet = new xTile.Tiles.TileSheet("mine", mine.Map, "fixture.png", new xTile.Dimensions.Size(20, 20), tileSize);
+        mine.Map.AddTileSheet(sheet);
+        mine.Map.AddLayer(buildings);
+        xTile.Tiles.StaticTile NewLadder() => new(buildings, sheet, xTile.Tiles.BlendMode.Alpha, 173);
+        var original = NewLadder();
+        buildings.Tiles[target.X, target.Y] = original;
+        var transitions = world.GetMethod("Transitions", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var entry = ((System.Collections.IEnumerable)transitions.Invoke(null, new object[] { mine })!).Cast<object>().Single();
+        string ladderId = (string)entry.GetType().GetProperty("Id")!.GetValue(entry)!;
+        string ladderVisit = (string)world.GetMethod("Visit", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, new object[] { mine })!;
+
+        JObject InterruptLadder(string operation, Action<object, object>? beforeStop = null,
+            string status = "unknown", int level = 84)
+        {
+            controlType.GetProperty("Epoch")!.SetValue(control, 4);
+            var args = new JObject { ["visit_id"] = ladderVisit, ["target_id"] = ladderId, ["destination_level"] = level };
+            var request = Activator.CreateInstance(requestType, "fixture-owner", operation, "fixture-session", 4,
+                "mine_transition", mine.NameOrUniqueName, target, null, null, null, null,
+                args.ToString(Newtonsoft.Json.Formatting.None))!;
+            var job = Activator.CreateInstance(jobType, request)!;
+            var mining = Activator.CreateInstance(miningJobType, mine, farmer, ladderVisit, ladderId)!;
+            miningJobType.GetProperty("EffectTile")!.SetValue(mining, target);
+            miningJobType.GetProperty("ApproachedDownLadder")?.SetValue(mining, entry);
+            jobType.GetProperty("Mining")!.SetValue(job, mining);
+            jobType.GetProperty("RouteAttempts")!.SetValue(job, 1);
+            farmer.Position = new Vector2(6, 22) * 64;
+            jobType.GetProperty("NavigationBefore")!.SetValue(job, miningJobType.GetMethod("Evidence")!
+                .Invoke(mining, new object[] { mine, farmer }));
+            farmer.Position = new Vector2(10, 18) * 64;
+            beforeStop?.Invoke(job, mining);
+            finish.Invoke(control, new object?[] { job, status, "mine_survival_interrupted", null, null });
+            controlType.GetProperty("Epoch")!.SetValue(control, 6);
+            var raw = new JObject
+            {
+                ["op"] = "mine_transition", ["owner"] = "fixture-owner", ["operation_id"] = operation,
+                ["session_id"] = "fixture-session", ["control_epoch"] = 4, ["poll"] = true, ["action_args"] = args,
+                ["target"] = new JObject { ["map_id"] = mine.NameOrUniqueName, ["x"] = target.X, ["y"] = target.Y },
+            };
+            var receipt = JObject.FromObject(handle.Invoke(control, new object[] { raw, "fixture-session" })!);
+            Require((string?)receipt["status"] == status && (string?)receipt["operation_id"] == operation
+                && (int?)receipt["control_epoch"] == 4, "The cached ladder interruption changed its status or original identity.");
+            return receipt;
+        }
+
+        var walking = InterruptLadder("ladder-walking", (_, _) => farmer.Items.Add(new SObject { ItemId = "751", Stack = 1 }));
+        Require((int?)walking["before"]?["position"]?["x"] == 6 && (int?)walking["after"]?["position"]?["x"] == 10
+            && walking["after"]?["inventory_gains"] is JArray { Count: 1 }
+            && walking["after"]?["pickup_batches"] is JArray { Count: 0 },
+            "Ladder approach must retain movement and distinguish inventory gain from attributable pickup.");
+        Require((string?)walking["after"]?["ladder_transition"] == "not_invoked"
+            && (int?)walking["after"]?["destination_level"] == 84,
+            "Floor 83 walk interruption lacks a native pre-invocation ladder receipt.");
+        Require(InterruptLadder("ladder-cancelled", status: "cancelled")["after"]?["ladder_transition"] is null,
+            "A cancelled request must not gain the new unknown-recovery marker.");
+        Require(InterruptLadder("ladder-different-destination", level: 85)["after"]?["ladder_transition"] is null,
+            "A different destination must not reuse the observed ladder.");
+        Require(InterruptLadder("ladder-invoked", (job, _) => jobType.GetProperty("Invoked")!.SetValue(job, true))
+            ["after"]?["ladder_transition"] is null, "An invoked native exit cannot gain no-invocation proof.");
+        Require(InterruptLadder("ladder-pending-level", (_, mining) => miningJobType.GetProperty("DestinationLevel")!.SetValue(mining, 84))
+            ["after"]?["ladder_transition"] is null, "A pending target floor must suppress proof.");
+        var menu = (StardewValley.Menus.DialogueBox)FormatterServices.GetUninitializedObject(typeof(StardewValley.Menus.DialogueBox));
+        Require(InterruptLadder("ladder-tracked-menu", (_, mining) => miningJobType.GetProperty("TransitionMenu")!.SetValue(mining, menu))
+            ["after"]?["ladder_transition"] is null, "An unclosed transition menu must suppress proof.");
+        Require(InterruptLadder("ladder-fade", (_, _) => Game1.fadeToBlackAlpha = 0.005f)["after"]?["ladder_transition"] is null,
+            "A nonzero fade prevents transition recovery.");
+        Game1.fadeToBlackAlpha = 0;
+        Require(InterruptLadder("ladder-pending-warp", (_, _) => Game1.locationRequest = new LocationRequest("fixture", false, null))
+            ["after"]?["ladder_transition"] is null, "A pending native warp prevents transition recovery.");
+        Game1.locationRequest = null;
+        Require(InterruptLadder("ladder-queued-menu", (_, _) => Game1.nextClickableMenu.Add(menu))
+            ["after"]?["ladder_transition"] is null, "A queued menu prevents transition recovery.");
+        Game1.nextClickableMenu.Clear();
+        Require(InterruptLadder("ladder-replaced", (_, _) => buildings.Tiles[target.X, target.Y] = NewLadder())
+            ["after"]?["ladder_transition"] is null, "A same-looking replacement cannot supply the original ladder identity.");
+        buildings.Tiles[target.X, target.Y] = original;
+        Require(InterruptLadder("ladder-stale-visit", (_, _) => mine.mineLevel = 84)["after"]?["ladder_transition"] is null,
+            "A changed visit cannot supply the original ladder identity.");
+    }
 }
 
 static int? Number(JsonElement row, string name) =>
