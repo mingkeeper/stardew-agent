@@ -4,8 +4,7 @@ namespace AgentControl;
 internal sealed class MineSurvival
 {
     internal const string Command = "mine_survival";
-    internal const int ThreatDistance = 4;
-    internal enum Response { Watch, Fight, Retreat, Dodge }
+    internal enum Response { Watch, Hold, Fight, Retreat, Dodge }
 
     internal string? Owner { get; private set; }
     internal string? Session { get; private set; }
@@ -17,6 +16,7 @@ internal sealed class MineSurvival
     internal string? Reason { get; private set; }
     internal string? Interrupted { get; private set; }
     private int? recoveredEpoch;
+    private long? clearSince;
 
     internal bool Active => Owner is not null;
     internal bool Expired(long now) => Active && now >= ExpiresAt;
@@ -33,6 +33,7 @@ internal sealed class MineSurvival
         Intervening = false;
         Interrupted = null;
         recoveredEpoch = null;
+        clearSince = null;
         Set("watching", null);
     }
 
@@ -44,6 +45,7 @@ internal sealed class MineSurvival
         ExpiresAt = 0;
         Intervening = false;
         recoveredEpoch = null;
+        clearSince = null;
         Set("disabled", reason);
     }
 
@@ -53,15 +55,24 @@ internal sealed class MineSurvival
         Interrupted = null;
     }
 
-    internal Response Select(int health, int nearest, bool weapon)
+    internal Response Select(int health, bool nearby, bool clear, bool weapon, long now)
     {
         if (!Active || health <= 0)
             return Response.Watch;
         if (health <= MinHealth)
+        {
+            clearSince = null;
             return Response.Retreat;
-        if (nearest > ThreatDistance)
+        }
+        if (!Intervening && !nearby)
             return Response.Watch;
-        return weapon ? Response.Fight : Response.Dodge;
+        if (Intervening && clear)
+        {
+            clearSince ??= now;
+            return now - clearSince >= 450 ? Response.Watch : Response.Hold;
+        }
+        clearSince = null;
+        return weapon && nearby ? Response.Fight : Response.Dodge;
     }
 
     internal bool Interrupt(string? operation)
@@ -78,6 +89,7 @@ internal sealed class MineSurvival
         if (!Intervening)
             return false;
         Intervening = false;
+        clearSince = null;
         recoveredEpoch = nextEpoch;
         Set("watching", null);
         return true;

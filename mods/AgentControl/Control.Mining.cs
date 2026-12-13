@@ -219,7 +219,8 @@ internal sealed partial class Control
         bool combat = action.Monster is not null;
         if (combat && Environment.TickCount64 < action.NextPathAttempt)
             return false;
-        if (++job.RouteAttempts > 3 || FindRoute(location, player, tile, adjacent) is not { Count: > 0 } path)
+        if (++job.RouteAttempts > 3 || FindRoute(location, player, tile, adjacent,
+                blockedByThreat: job.IsSurvival ? next => SurvivalTileOccupied(player, next) : null) is not { Count: > 0 } path)
         {
             if (combat)
             {
