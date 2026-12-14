@@ -813,9 +813,7 @@ def _single_strike_proved(intent: Data, receipt: Data, frame: Data, hit_stamina,
     if (not verified or energy_before is None or energy_after is None or hit_cost is None
             or not 0 <= energy_after <= energy_before or energy_after < native_stamina(energy_before - hit_cost)):
         raise SeasonPaused(reason)
-    items = frozenset(row["item_id"] for row in _rows(result.get("picked_up")) or () if isinstance(row.get("item_id"), str))
-    _, hits = _reconcile(intent, receipt, frame, items=items, defense_epoch=epoch if epoch != before["control_epoch"] else None)
-    return hits
+    return _confirmed_node_hits(intent, receipt, frame)
 
 
 def engagement_revocation_proved(intent: Data, receipt: Data, frame: Data, records: Sequence[Data]) -> bool:
@@ -1085,14 +1083,26 @@ def _mine_node_during_defense(intent: Data, receipt: Data, frame: Data, *, pendi
             or incoming.get("node_present") is not True or _number(incoming.get("hits")) != 0
             or not _source(before, "nodes", args) or not _mine_tile_vacated(frame, args)):
         raise SeasonPaused(_DEFENSE_UNVERIFIED)
+    return _confirmed_node_hits(intent, receipt, frame, pending_serving=pending_serving)
+
+
+def _confirmed_node_hits(intent: Data, receipt: Data, frame: Data, *, pending_serving: bool = False) -> int:
+    before = intent["evidence"]["before"]
     gains = _bag_gains(before, frame, pending_serving=pending_serving)
     if gains is None:
         raise SeasonPaused(_DEFENSE_UNVERIFIED)
-    reported = _rows(result.get("picked_up")) or ()
-    items = frozenset(row["item_id"] for row in reported if isinstance(row.get("item_id"), str))
-    confirmed, hits = _reconcile(intent, receipt, frame, items=items, defense_epoch=frame["control_epoch"])
-    if gains != confirmed:
+    result = _mapping(receipt.get("after"))
+    rows = _rows(result.get("picked_up"))
+    reported = _rows(result.get("inventory_gains"))
+    batches = _rows(result.get("pickup_batches"))
+    if rows is None or reported is None or batches is None:
         raise SeasonPaused(_DEFENSE_UNVERIFIED)
+    items = frozenset(row["item_id"] for row in (*rows, *reported, *batches) if isinstance(row.get("item_id"), str))
+    native = _totals(rows, items=items)
+    if native is None or native - gains:
+        raise SeasonPaused(_DEFENSE_UNVERIFIED)
+    _, hits = _reconcile(intent, receipt, frame, items=items, defense_epoch=frame["control_epoch"],
+                         incidental_gains=Counter({k: n for k, n in (gains - native).items() if k[0] in items}))
     return hits
 
 
@@ -1119,7 +1129,7 @@ def mine_defense_recovered(intent: Data, active: Data, current: Data, *, pending
         return gains is not None
 
     # The node's own gains have already been reconciled at the active frame.
-    # Later increases must match ground batches independently, with no food debit.
+    # Keep surplus separate, rejecting contradictory ground evidence and debits.
     history = _mapping(active["mine_survival"].get("food")).get("consumption")
     if pending_serving or _rows(pickup_samples) is None:
         return False
@@ -1133,7 +1143,7 @@ def mine_defense_recovered(intent: Data, active: Data, current: Data, *, pending
         if food.get("pending") is not None or food.get("consumption") != history:
             return False
         previous = frame
-    return _observed_other_pickups(active, current, pickup_samples, args["operation_id"], Counter())
+    return _observed_other_pickups(active, current, pickup_samples, args["operation_id"], Counter(), allow_unattributed=True)
 
 
 def mine_node_after_defense(intent: Data, receipt: Data, current: Data, active: Data | None, *,
@@ -1727,7 +1737,7 @@ def _native_combat_kill(previous: Data, frame: Data) -> bool:
 
 def _observed_other_pickups(
     before: Data, current: Data, samples: Sequence[Data], operation: str, native_gains: Counter, *,
-    external_pickups: tuple[Counter, Counter] | None = None,
+    external_pickups: tuple[Counter, Counter] | None = None, allow_unattributed: bool = False,
 ) -> bool:
     context = _context(current)
     site = _site(current)
@@ -1773,11 +1783,12 @@ def _observed_other_pickups(
                 missing = other - reduced
                 # A verified kill can explain the gap in ground observations,
                 # without assigning the newly observed stacks to the kill or node.
-                if (external_pickups is None or reduced - other or not missing.keys().isdisjoint(reduced)
+                if (reduced - other or not missing.keys().isdisjoint(reduced)
                         or any(attributed and stack in missing for stack, _, attributed in (*old.values(), *new.values()))
-                        or not _native_combat_kill(previous, frame)):
+                        or not allow_unattributed and (external_pickups is None or not _native_combat_kill(previous, frame))):
                     return False
-                external_pickups[1].update(missing)
+                if external_pickups is not None:
+                    external_pickups[1].update(missing)
             if external_pickups is not None:
                 external_pickups[0].update(reduced)
         previous = frame
