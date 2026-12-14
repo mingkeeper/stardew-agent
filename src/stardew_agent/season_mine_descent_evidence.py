@@ -804,6 +804,40 @@ def engagement_revocation_proved(intent: Data, receipt: Data, frame: Data, recor
     return _unstruck_inventory(intent, receipt, frame, durability) is not None
 
 
+def engagement_revocation_same_epoch(intent: Data, receipt: Data, sample: Data, first: Data, frame: Data,
+                                     records: Sequence[Data]) -> bool:
+    """Prove a stable, freshly issued engagement route without a control handoff."""
+    watch = sample["mine_survival"]
+    lease = _number(watch.get("remaining_ms"))
+    health = _number(sample["player"].get("health"))
+    minimum = _number(watch.get("min_health"))
+    food = _mapping(watch.get("food"))
+    if (not _newer(sample, first) or not _newer(first, frame) or not lease or not minimum
+            or health is None or health <= minimum or food.get("pending") is not None
+            or "recovered_epoch" not in watch):
+        return False
+    routes = None
+    for observed in (first, frame):
+        protection = _mapping(observed.get("mine_survival"))
+        remaining = _number(protection.get("remaining_ms"))
+        event = _mapping(_mapping(observed.get("social")).get("event_state"))
+        if (not remaining or remaining > lease or protection.get("min_health") != minimum
+                or "recovered_epoch" not in protection or protection["recovered_epoch"] != watch["recovered_epoch"]
+                or observed["player"].get("health") != health
+                or _mapping(protection.get("food")).get("pending") is not None
+                or _mapping(protection.get("food")).get("consumption") != food.get("consumption")
+                or observed.get("menu") is not None or observed.get("menu_state")
+                or event.get("active") is not False or event.get("controllable") is not True
+                or not engagement_revocation_proved(intent, receipt, observed, records)
+                or _bag_gains(sample, observed) != Counter()):
+            return False
+        current = engagement_node_routes(observed)
+        if not current or routes is not None and routes != current:
+            return False
+        routes, lease = current, remaining
+    return True
+
+
 COMPACT_NODE_REJECTIONS = {
     "mine_ladder_route_unverified": "ladder_route",
     "mine_target_route_unverified": "target_route",

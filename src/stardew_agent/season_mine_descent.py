@@ -27,7 +27,8 @@ from .season_mine_descent_evidence import (
     mine_interrupted_node, mine_interrupted_work_phase, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
     COMPACT_NODE_REJECTIONS, compact_clearance_strike_proved, compact_ladder_routes, compact_node_rejection,
     compact_target_routes,
-    engagement_blockers, engagement_node_routes, engagement_revocation_proved, engagement_strike_proved,
+    engagement_blockers, engagement_node_routes, engagement_revocation_proved, engagement_revocation_same_epoch,
+    engagement_strike_proved,
     initial_isolation_watch, isolated_node_routes,
     scythe_not_invoked, scythe_proved, settled_engagement_interruption, stamina_food_threshold, stamina_serving_proved,
     stationary_shell_routes,
@@ -1029,12 +1030,22 @@ def _ledger(state: Data, records: list[Data], terms: Data):
         if proof.get("reason") == _ENGAGEMENT_REVOKED and "engagement_route" in args:
             sample = resolution.get("revocation_observed")
             recovered = resolution.get("after")
+            stable = resolution.get("same_epoch_route_sample")
             if (resolution.get("reason") != _NO_HIT or not isinstance(sample, dict) or not isinstance(recovered, dict)
-                    or not engagement_revocation_proved(intent, proof, sample, records)
-                    or _completed_local_phase(sample, recovered) != "calm"):
+                    or not engagement_revocation_proved(intent, proof, sample, records)):
                 raise SeasonPaused("mine_descent_engagement_strike_unverified")
-            note_failure(before, recovered, tool, args)
-            if origin == site:
+            if stable is not None:
+                if (not isinstance(stable, dict)
+                        or not engagement_revocation_same_epoch(intent, proof, sample, stable, recovered, records)):
+                    raise SeasonPaused("mine_descent_engagement_strike_unverified")
+                if origin == site:
+                    note_progress(recovered, prior_plane=route_plane(before) or {})
+                    failed_routes[route_target(tool, args)] += 1
+            elif _completed_local_phase(sample, recovered) != "calm":
+                raise SeasonPaused("mine_descent_engagement_strike_unverified")
+            else:
+                note_failure(before, recovered, tool, args)
+            if stable is None and origin == site:
                 stopped = _point(sample["player"], state["map_id"])
                 actor = args["engagement_route"]["monster_id"]
                 if any(row.get("id") == actor and _number(row.get("health"))
@@ -1522,7 +1533,8 @@ class MineDescentLoop(SeasonLoop):
         return {**result, "reason": reason}
 
     async def _wait_for_local_clearance(self, before, *, after_threat_pause, stamina_wait=False,
-                                        record_wave=None, records=(), first_read=None, preview_route=None):
+                                        record_wave=None, records=(), first_read=None, preview_route=None,
+                                        confirm_revocation=None):
         initial = before["mine_survival"]
         site = _site(before)
         minimum = _number(initial.get("min_health"))
@@ -1603,6 +1615,10 @@ class MineDescentLoop(SeasonLoop):
             deadline = min(deadline, hard_stop)
             prior, previous = previous, current
             if generation == epoch and not active_at_start and state == "watching":
+                if confirm_revocation is not None and confirm_revocation(prior, current):
+                    if monotonic() < deadline:
+                        return current
+                    break
                 # Require two matching reads. An empty floor can settle a
                 # same-epoch wait only after witnessed native recovery.
                 recovered = post_combat and _number(watch.get("recovered_epoch")) == epoch
@@ -1989,17 +2005,28 @@ class MineDescentLoop(SeasonLoop):
                     raise SeasonPaused("mine_descent_engagement_strike_unverified")
                 if prior is None:
                     self._append(records, before, "paused", intent=intent, reason=_ENGAGEMENT_REVOCATION_SAMPLE, observed=sample)
+                stable = None
+
+                def confirm_revocation(first, current):
+                    nonlocal stable
+                    if not engagement_revocation_same_epoch(intent, receipt, sample, first, current, records):
+                        return False
+                    stable = first
+                    return True
+
                 try:
                     recovered = await self._wait_for_local_clearance(sample, after_threat_pause=False,
-                                                                     first_read=state if prior is not None else None)
+                                                                     first_read=state if prior is not None else None,
+                                                                     confirm_revocation=confirm_revocation)
                 except TimeoutError:
                     raise SeasonPaused(_CLEARANCE_TIMEOUT) from None
                 if recovered is None:
                     raise SeasonPaused(_CLEARANCE_TIMEOUT)
-                if _completed_local_phase(sample, recovered) != "calm":
+                if stable is None and _completed_local_phase(sample, recovered) != "calm":
                     raise SeasonPaused(_CLEARANCE_UNVERIFIED)
+                evidence = {"same_epoch_route_sample": stable} if stable is not None else {}
                 self._append(records, recovered, "deferred", intent=intent, after=recovered, tool=tool,
-                             reason=_NO_HIT, revocation_observed=sample)
+                             reason=_NO_HIT, revocation_observed=sample, **evidence)
                 return recovered
             engagement_strike_proved(intent, receipt, state, records)
             self._append(records, state, "observed", intent=intent, after=state, tool=tool, verified_by=_ENGAGEMENT_STRIKE)
