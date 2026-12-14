@@ -744,6 +744,23 @@ def _choose(
                 raise SeasonPaused(reason)
             for ladder, proof in compact:
                 if proof["status"] == "threat_blocked":
+                    # Registration is once per visit. After the first group,
+                    # work toward the next one via an independently safe node.
+                    previous = _mapping(state["mine_survival"].get("ladder_defense"))
+                    if (previous.get("state") in {"blocked", "cleared"}
+                            and previous.get("reason") in {None, "ladder_engagement_unreachable"}
+                            and all(previous.get(key) == proof[key] for key in ("visit_id", "target_id", "target"))):
+                        prefix = set()
+                        for cell in proof["path"]:
+                            point = _point(cell, location)
+                            if point not in passable:
+                                break
+                            prefix.add(point)
+                        candidates = [action for point, (action, _) in blockers.items()
+                                      if action.tool == "mine_node" and _distance(start, point) > 1
+                                      and any(near in prefix for near in neighbors(point))]
+                        if approach := select(candidates):
+                            return approach
                     return defend(ladder)
             for ladder in ladders:
                 if route_target(ladder.tool, ladder.arguments) in avoided:
@@ -942,6 +959,18 @@ def _ladder_defense_phase(before: Data, frame: Data, args: Data) -> str | None:
     if not (calm if generation != 1 else watch.get("state") in _DEFENSE_STATES):
         return None
     if defense.get("state") in {"blocked", "ended"}:
+        if (defense.get("state") == "blocked" and defense.get("reason") == "ladder_engagement_unreachable"
+                and generation in (1, 2)):
+            route = compact_ladder_routes(before).get(args["target_id"])
+            position = _point(frame["player"], frame["map_id"])
+            if (route and route["status"] == "threat_blocked" and position is not None
+                    and position in [_point(tile, frame["map_id"]) for tile in route["path"]]):
+                if not calm:
+                    return "waiting"
+                event = _mapping(_mapping(frame.get("social")).get("event_state"))
+                if (frame.get("menu") is None and not frame.get("menu_state")
+                        and event.get("active") is False and event.get("controllable") is True):
+                    return "staged"
         return "blocked"
     if calm and defense.get("state") == "cleared":
         event = _mapping(_mapping(frame.get("social")).get("event_state"))
@@ -1066,8 +1095,9 @@ def _ledger(state: Data, records: list[Data], terms: Data):
         if origin == site:
             note_progress(before)
         if tool == "mine_survival" and args.get("mode") == "defend_ladder":
+            phase = "staged" if outcome.get("verified_by") == "ladder_staged" else "cleared"
             if (after is None or not _ladder_defense_receipt(args, proof)
-                    or _ladder_defense_phase(before, after, args) != "cleared" or _bag_gains(before, after) is None):
+                    or _ladder_defense_phase(before, after, args) != phase or _bag_gains(before, after) is None):
                 raise SeasonPaused(_LADDER_DEFENSE)
             note_progress(after)
             defended_ladder |= origin == site
@@ -1644,7 +1674,11 @@ class MineDescentLoop(SeasonLoop):
                         if str(error) in _ROUTE_WAIT_REASONS | _ROUTE_PROOF_MISSING:
                             return None
                         raise
-                    return action if action is not None and action.tool != "mine_survival" else None
+                    if action is not None and action.tool == "mine_survival":
+                        route = compact_ladder_routes(frame).get(action.arguments.get("target_id"))
+                        if not route or route["status"] != "threat_blocked":
+                            return None
+                    return action
 
                 retained_marker = (decision.retained_clearance_marker(before, records)
                                    if modern_route and protection.get("interrupted_operation_id") else None)
@@ -2151,9 +2185,9 @@ class MineDescentLoop(SeasonLoop):
                     for _ in range(polls):
                         self._guard(before, state, resume=True)
                         phase = _ladder_defense_phase(before, state, args)
-                        if phase == "cleared" and _bag_gains(before, state) is not None:
+                        if phase in {"cleared", "staged"} and _bag_gains(before, state) is not None:
                             self._append(records, state, "observed", intent=intent, after=state, tool=tool,
-                                         verified_by="ladder_defense")
+                                         verified_by="ladder_staged" if phase == "staged" else "ladder_defense")
                             return state
                         if phase != "waiting":
                             reason = _mapping(_mapping(state.get("mine_survival")).get("ladder_defense")).get("reason")
@@ -2224,20 +2258,27 @@ class MineDescentLoop(SeasonLoop):
                 clearance = _mapping(state.get("mine_survival")).get("clearance_supported") is True
                 if phase in {"active", "recovered"} and clearance:
                     try:
-                        async with asyncio.timeout(12):
-                            for _ in range(24):
+                        progress = _ClearanceProgress()
+                        progress.observe(state, state, controlled=False)
+                        idle = 0
+                        async with asyncio.timeout(_COMBAT_CLEARANCE_SECONDS):
+                            for _ in range(48):
                                 calm_epoch = state["control_epoch"] if phase == "recovered" else None
                                 self._append(records, before, "paused", intent=intent, reason=_TRANSITION_SAMPLE, observed=state)
                                 samples.append(state)
                                 await asyncio.sleep(self.observe_interval)
                                 observed = await self._observe()
                                 self._guard(state, observed, resume=True)
+                                idle = 0 if progress.observe(state, observed, controlled=True) else idle + 1
                                 state = observed
                                 phase = mine_ladder_recovery(intent, receipt, state, samples)
                                 if _mapping(state.get("mine_survival")).get("clearance_supported") is not True:
                                     phase = None
                                 if phase is None or (phase == "recovered" and state["control_epoch"] == calm_epoch):
                                     break
+                                if idle >= 24 and phase == "active":
+                                    self._append(records, before, "paused", intent=intent, reason=_TRANSITION_SAMPLE, observed=state)
+                                    raise SeasonPaused(_INTERRUPTED)
                             else:
                                 self._append(records, before, "paused", intent=intent, reason=_TRANSITION_SAMPLE, observed=state)
                                 raise SeasonPaused(_INTERRUPTED)

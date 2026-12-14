@@ -169,8 +169,13 @@ def compact_ladder_routes(frame: Data) -> dict[str, Data]:
             walk = path[:len(prefix) + 1]
         elif status not in ("clear", "threat_blocked") or clearance is not None:
             continue
+        # A threat-only route is never a movement permit. The same creature
+        # can obscure its tile and the neighboring tile with its collision box.
+        occupied = set(actors.values()) if status == "threat_blocked" else set()
         if any(step in cells and cells[step] is not True
-               and not (status == "threat_blocked" and step in clearable) for step in walk[1:]):
+               and not (status == "threat_blocked" and (step in clearable or cells[step] is False
+                        and (step in occupied or any(point in occupied for point in neighbors(step)))))
+               for step in walk[1:]):
             continue
         if status == "clearance" and any(step in cells and cells[step] is not True and step not in clearable
                                          for step in path[len(walk):]):

@@ -220,7 +220,7 @@ async def test_replans_a_changed_route_before_first_write(tmp_path):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("case", ["cleared", "takeover"])
+@pytest.mark.parametrize("case", ["cleared", "takeover", "arriving", "partial_approach"])
 async def test_far_ladder_defense_approach_then_clearance(tmp_path, case):
     world = FarLadder("stone")
     state = world.state
@@ -230,12 +230,16 @@ async def test_far_ladder_defense_approach_then_clearance(tmp_path, case):
     proof = mine["ladder_routes"][0]
     del proof["clearance"]
     proof.update(status="threat_blocked", blocker_ids=["actor"])
+    if case == "arriving":
+        mine["ladder_routes"] = []
     native, polls = world.call, 0
 
     async def call(tool, args):
         nonlocal polls
         defense = watch.get("ladder_defense")
-        if tool == "observe" and defense and defense["state"] != "cleared":
+        if case == "arriving" and tool == "observe" and not defense and state["seq"] > 0:
+            mine["ladder_routes"] = [proof]
+        if tool == "observe" and defense and defense["state"] != "cleared" and polls < 51:
             polls += 1
             watch["remaining_ms"] -= 200
             if polls == 1:
@@ -245,10 +249,14 @@ async def test_far_ladder_defense_approach_then_clearance(tmp_path, case):
             if polls == 50:
                 state["control_epoch"] = 1
                 watch.update(state="defending", reason="approaching_threat")
+                if case == "partial_approach":
+                    state["player"]["x"] = 14
+                    defense.update(state="blocked", reason="ladder_engagement_unreachable")
             if polls == 51:
                 state["control_epoch"] = 2
                 watch.update(state="watching", reason=None, recovered_epoch=2)
-                defense["state"] = "cleared"
+                if case != "partial_approach":
+                    defense["state"] = "cleared"
                 mine["monsters"] = []
                 world.refresh()
         if tool != "mine_survival":
@@ -273,3 +281,28 @@ async def test_far_ladder_defense_approach_then_clearance(tmp_path, case):
         assert [tool for _, tool, _ in world.writes] == ["mine_survival", "mine_node", "mine_node", "mine_transition"]
         assert [record["control_epoch"] for _, _, record in world.writes] == [0, 2, 2, 2]
         assert len({record["operation_id"] for _, _, record in world.writes}) == 4
+
+
+def test_remote_ladder_blocked_by_several_groups_uses_local_stone_after_first_group():
+    world = FarLadder()
+    state = world.state
+    mine = state["mining"]
+    proof = mine["ladder_routes"][0]
+    proof.update(status="threat_blocked", blocker_ids=["actor"])
+    mine["monsters"] = [{"id": "actor", "health": 50, "target": tile(82, 11, 0)}]
+    state["tiles"] = [terrain(82, x, 0, "n" if x in {11, 12} else ".") for x in range(16)]
+    world.node("next-stone", "(O)760", 7, 3)
+    mine["nodes"][-1]["target"] = tile(82, 7, 1)
+    state["tiles"].append(terrain(82, 7, 1, "n"))
+    assert choose(world).tool == "mine_survival"
+    state["mine_survival"]["ladder_defense"] = {
+        "visit_id": mine["visit_id"], "target_id": proof["target_id"], "target": proof["target"],
+        "state": "blocked", "reason": "ladder_engagement_unreachable",
+    }
+    action = choose(world)
+    assert action.tool == "mine_node" and action.arguments["target_id"] == "next-stone"
+    with pytest.raises(SeasonPaused):
+        choose(world, hits=0)
+    state["tiles"][4]["route_passable"] = False
+    with pytest.raises(SeasonPaused):
+        choose(world)

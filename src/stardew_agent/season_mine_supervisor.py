@@ -28,7 +28,8 @@ from .season_mine_descent import (
     make_mine_descent_policy,
 )
 from .season_mine_descent_evidence import (
-    _bag_gains, mine_defense_phase, mine_food_same_serving, mine_ladder_arrived_during_defense,
+    _bag_gains, mine_defense_phase, mine_food_same_serving, mine_interrupt_observations,
+    mine_ladder_arrived_during_defense, mine_ladder_recovery,
 )
 from .season_mine_materials import _site
 
@@ -137,7 +138,7 @@ def _check_protection(current: Data, limits: MineDescentLimits, anchor: Data | N
 
 
 def _check_observation(current: Data, checkpoint: Data | None, intent: Data | None, receipt: Data | None,
-                       limits: MineDescentLimits, *, mode: str) -> bool:
+                       limits: MineDescentLimits, *, mode: str, records=()) -> bool:
     site = _site(current)
     if checkpoint is None:
         _check_protection(current, limits, None)
@@ -157,6 +158,11 @@ def _check_observation(current: Data, checkpoint: Data | None, intent: Data | No
                 return False
         raise SeasonPaused("mine_supervisor_visit_changed")
     if current["control_epoch"] != anchor["control_epoch"] and mine_defense_phase(anchor, current) is None:
+        if (intent and receipt and intent["evidence"]["tool"] == "mine_transition"
+                and (mode != "live" or (receipt.get("backend"), _number(receipt.get("schema"))) == ("live", 1))
+                and mine_ladder_recovery(intent, receipt, current, mine_interrupt_observations(
+                    records, intent["operation_id"])) == "recovered"):
+            return True
         raise SeasonPaused("control_changed")
     return False
 
@@ -360,17 +366,17 @@ async def _attempt(server, journal, run_id, mode, limits, goals, records, checkp
             try:
                 async with ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=35)) as client:
                     previous = opening_response = None
-                    keep_arrival = False
+                    keep_opening = False
                     try:
                         await _mcp_request(client.initialize())
                         intent, receipt = _pending(records, checkpoint)
 
                         async def call(tool, arguments):
-                            nonlocal previous, opening_response, keep_arrival
-                            if keep_arrival and tool == "observe" and not arguments:
-                                # The existing finisher must see the exact +1 arrival frame
-                                # that the read-only gate verified before combat can end.
-                                keep_arrival = False
+                            nonlocal previous, opening_response, keep_opening
+                            if keep_opening and tool == "observe" and not arguments:
+                                # Retain the exact arrival or recovered ladder frame
+                                # verified before the next combat can start.
+                                keep_opening = False
                                 return opening_response
                             if intent and tool != "observe" and arguments.get("operation_id") == intent["operation_id"]:
                                 raise SeasonPaused("mine_supervisor_pending_write")
@@ -394,7 +400,7 @@ async def _attempt(server, journal, run_id, mode, limits, goals, records, checkp
                         current = await loop._observe()
                         last_reason = _pause_reason(records[-1]) if records else None
                         if last_reason not in {_RENEW_INTENT, _RENEW_RECEIPT}:
-                            keep_arrival = _check_observation(current, checkpoint, intent, receipt, limits, mode=mode)
+                            keep_opening = _check_observation(current, checkpoint, intent, receipt, limits, mode=mode, records=records)
                         if last_reason in {_RENEW_INTENT, _RENEW_RECEIPT} or renew_lease_seconds is not None:
                             current = await _renew_lease(
                                 client, loop, records, checkpoint, current, limits, renew_lease_seconds, sample_started,
