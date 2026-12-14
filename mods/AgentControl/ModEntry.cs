@@ -204,6 +204,7 @@ public sealed class ModEntry : Mod
                 }
 
                 var engagementRoutes = this.control.ObserveEngagementNodeRoutes(Game1.currentLocation, Game1.player, this.sessionId);
+                int radius = request.Request.Value<int?>("radius") ?? 2;
                 object payload = Sampler.Sample(
                     Game1.currentLocation,
                     Game1.player,
@@ -218,7 +219,8 @@ public sealed class ModEntry : Mod
                     this.control.MineSurvivalActivity,
                     this.control.ObserveIsolatedNodeRoutes(Game1.currentLocation, Game1.player, this.sessionId),
                     engagementRoutes,
-                    this.control.ObserveLadderRoutes(Game1.currentLocation, Game1.player, this.sessionId, request.Request.Value<int?>("radius") ?? 2)
+                    this.control.ObserveLadderRoutes(Game1.currentLocation, Game1.player, this.sessionId, radius),
+                    this.control.ObserveMineTargetRoutes(Game1.currentLocation, Game1.player, this.sessionId, radius)
                 );
                 request.Completion.TrySetResult(payload);
             }

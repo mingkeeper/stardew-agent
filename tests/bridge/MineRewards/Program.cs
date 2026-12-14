@@ -140,7 +140,7 @@ void CheckPrompt(string scenario)
     farmer.CanMove = false;
     farmer.mostRecentlyGrabbedItem = item;
     activeMenu.SetValue(null, null);
-    void Tick() => tick.Invoke(control, new[] { job, mining, shaft, farmer });
+    void Tick() => tick.Invoke(control, new[] { job, mining, shaft, farmer, new Newtonsoft.Json.Linq.JObject() });
     Tick();
     Assert(ReferenceEquals(active.GetValue(control), job), "Reward receipt was released before the delayed item prompt");
     var prompt = (FixtureDialogue)FormatterServices.GetUninitializedObject(typeof(FixtureDialogue));
