@@ -321,6 +321,8 @@ internal sealed partial class Control
             else
                 survivalPursuit.ForgetBoundary();
         }
+        bool Retain(Monster monster)
+            => ReferenceEquals(monster, returnedThreat) || ReferenceEquals(monster, survivalPursuit.Target);
         var candidates = survivalActors.Select(row =>
             (Target: row.Key, Body: row.Value.Body, Threat: row.Value,
                 Blocking: MineRouteThreat(player, row.Value), Ladder: OnLadderRoute(row.Key),
@@ -330,14 +332,12 @@ internal sealed partial class Control
             .Select(row => (row.Target, row.Body, row.Threat, row.Blocking, row.Ladder, row.Ranged, row.Guarded, row.Gap,
                 Ordinary: row.Blocking || ReferenceEquals(row.Target, returnedThreat) || WithinEngagementRange(playerTile, row.Target.TilePoint)
                     || MineSurvivalSpacing.Nearby(body, row.Threat, clearing: false),
-                Urgency: row.Gap <= 64 * 64 && (row.Threat.Flying || MineSurvivalSpacing.LineOpen(body, row.Body, Passable))
-                    ? row.Gap <= 24 * 24 ? 0 : 1
-                    : 2))
+                Urgency: MineSurvivalSpacing.ContactUrgency(body, row.Threat,
+                    row.Threat.Flying || row.Gap <= 64 * 64 && MineSurvivalSpacing.LineOpen(body, row.Body, Passable),
+                    row.Target is GreenSlime slime ? slime.readyToJump : -1)))
             .Where(row => row.Ordinary || row.Ladder)
-            .OrderBy(row => MineSurvivalPursuit.TargetPriority(row.Urgency,
-                ReferenceEquals(row.Target, returnedThreat)
-                    || ReferenceEquals(row.Target, survivalPursuit.Target) && row.Target.Health < row.Target.MaxHealth,
-                row.Blocking || row.Ladder, row.Threat.Flying || row.Ranged))
+            .OrderBy(row => MineSurvivalPursuit.TargetPriority(row.Urgency, Retain(row.Target),
+                row.Blocking || row.Ladder, row.Threat.Flying || row.Ranged, steps: 0))
             .ThenBy(row => row.Gap).ToArray();
         foreach (var row in candidates)
             if (row.Guarded)
@@ -356,8 +356,8 @@ internal sealed partial class Control
                 ordinarySword && FollowingUp(target));
         bool guardedContact = candidates.Any(row => row.Guarded && body.Intersects(row.Threat.Sweep));
         var currentStrike = bladeInBag is not null && playerFree && now >= survivalRetrySwingAt
-            ? ready.Where(row => !guardedContact || row.Urgency == 0)
-                .Select(row => (row.Target, row.Body, Facing: FacingFrom(body, row.Target, row.Body)))
+            ? ready.Where(row => !guardedContact || row.Gap <= 24 * 24 && row.Urgency == 0)
+                .Select(row => (row.Target, row.Body, row.Urgency, Facing: FacingFrom(body, row.Target, row.Body)))
                 .FirstOrDefault(row => row.Facing is not null)
             : default;
         var followUp = candidates.FirstOrDefault(row => FollowingUp(row.Target));
@@ -385,9 +385,15 @@ internal sealed partial class Control
             || candidates.Any(row => row.Blocking);
         bool plan = player.health > mineSurvival.MinHealth && !mineSurvival.EngagementExhausted && slot >= 0
             && !Game1.eventUp && Game1.activeClickableMenu is null && player.controller is null && !player.isRidingHorse();
-        bool needsApproach = plan && currentStrike.Facing is null && !waitForInvulnerability;
+        var pursuitReady = ready.Where(row => !MineSurvivalSpacing.MovingAway(body, row.Threat)
+            && (currentStrike.Facing is null || currentStrike.Urgency != 0 && row.Urgency == 0)).ToArray();
+        bool urgentPursuit = currentStrike.Facing is not null && pursuitReady.Length > 0;
+        bool needsApproach = plan && (currentStrike.Facing is null || urgentPursuit) && !waitForInvulnerability;
+        bool newImminent = pursuitReady.Any(row => row.Urgency == 0)
+            && !pursuitReady.Any(row => row.Urgency == 0 && ReferenceEquals(row.Target, survivalApproach?.Target));
         bool replan = needsApproach && (now >= survivalPlanAt || survivalPlanFrom != player.TilePoint
-            || survivalApproach is { } cached && !ready.Any(row => ReferenceEquals(row.Target, cached.Target)));
+            || newImminent
+            || survivalApproach is { } cached && !pursuitReady.Any(row => ReferenceEquals(row.Target, cached.Target)));
         if (replan)
         {
             survivalPlanFrom = player.TilePoint;
@@ -397,19 +403,26 @@ internal sealed partial class Control
             int availableSteps = survivalPursuit.Remaining;
             if (survivalJob is { IsSurvivalApproach: true } moving && player.TilePoint != moving.Request.Target)
                 availableSteps++;
-            foreach (var row in ready)
+            (int, int, int, int, int, int)? best = null;
+            foreach (var row in pursuitReady)
             {
                 int lookahead = EngagementLookahead(player.TilePoint, row.Target, availableSteps, row.Ladder);
                 var route = MineSurvivalSpacing.EngagementRoute(player.TilePoint, body, Directions, AttackPassable,
                     row.Body, survivalThreats, lookahead, survivalPursuit.Visited, EngagementGround(row.Target));
                 if (route is null)
                     continue;
+                var rank = MineSurvivalPursuit.TargetPriority(row.Urgency, Retain(row.Target),
+                    row.Blocking || row.Ladder, row.Threat.Flying || row.Ranged, route.Count);
+                if (best is { } previous && rank.CompareTo(previous) >= 0)
+                    continue;
+                best = rank;
                 survivalApproach = (row.Target, route.Count > 0 ? route.Peek() : null, route.Count);
-                break;
             }
         }
         bool progressed = survivalPursuit.Target is Monster tracked && survivalPursuit.ObserveHealth(tracked.Health);
-        if (plan && survivalPlanFrom == player.TilePoint)
+        if (plan && currentStrike.Facing is not null && Retain(currentStrike.Target))
+            progressed |= survivalPursuit.ObserveStep(currentStrike.Target, player.TilePoint, 0);
+        else if (plan && survivalPlanFrom == player.TilePoint)
             progressed |= survivalPursuit.ObserveStep(survivalApproach?.Target, player.TilePoint,
                 survivalApproach?.Distance ?? int.MaxValue);
         bool reposition = mineSurvival.Intervening
@@ -417,7 +430,7 @@ internal sealed partial class Control
             && mineSurvival.TrackEngagement(combatNow, progressed);
         bool approach = needsApproach && survivalApproach is { Next: Point nextTile } nextApproach
             && survivalPlanFrom == player.TilePoint
-            && ready.Any(row => ReferenceEquals(row.Target, nextApproach.Target))
+            && pursuitReady.Any(row => ReferenceEquals(row.Target, nextApproach.Target))
             && AttackPassable(nextTile) is { } nextBody && survivalActors.TryGetValue(nextApproach.Target, out var approachThreat)
             && MineSurvivalSpacing.SafeEngagementStep(body, nextBody, approachThreat.Body, survivalThreats, AttackPassable,
                 EngagementGround(nextApproach.Target));
@@ -439,7 +452,7 @@ internal sealed partial class Control
                 return true; // Let vanilla finish its subsequent damage frames before moving again.
         }
 
-        var strike = response == MineSurvival.Response.Fight ? currentStrike : default;
+        var strike = response == MineSurvival.Response.Fight && !(urgentPursuit && approach) ? currentStrike : default;
         if (response == MineSurvival.Response.Fight && strike.Facing is null)
         {
             var observed = followUp.Target is null ? candidates.FirstOrDefault() : followUp;
@@ -468,7 +481,12 @@ internal sealed partial class Control
                     || current.IsSurvivalApproach && (response != MineSurvival.Response.Fight || !nearby || waitForInvulnerability
                         || survivalLadderStep && survivalPursuit.Target is Monster pursuing && !OnLadderRoute(pursuing)
                         || !(survivalPursuit.IsSideStep ? attackable : ready)
-                            .Any(row => ReferenceEquals(row.Target, survivalPursuit.Target)))
+                            .Any(row => ReferenceEquals(row.Target, survivalPursuit.Target)
+                                && !MineSurvivalSpacing.MovingAway(body, row.Threat))
+                        || approach && survivalApproach is { } selected
+                            && !ReferenceEquals(selected.Target, survivalPursuit.Target)
+                            && candidates.Any(row => ReferenceEquals(row.Target, selected.Target) && row.Urgency == 0)
+                            && !candidates.Any(row => ReferenceEquals(row.Target, survivalPursuit.Target) && row.Urgency == 0))
                     || current.IsSurvivalClearance && (response != MineSurvival.Response.Fight || approach || current.Elapsed.ElapsedMilliseconds >= 4000));
             bool blocked = false;
             if (!unavailable && current.Route?.pathToEndPoint is { Count: > 0 } path)
@@ -610,14 +628,16 @@ internal sealed partial class Control
         }
 
         var close = survivalThreats.Any(threat => MineSurvivalSpacing.GapSquared(body, threat.Sweep) <= 24 * 24);
-        var stalled = response == MineSurvival.Response.Fight && strike.Target is null
+        var stalled = response == MineSurvival.Response.Fight && strike.Target is null && !approach
             ? attackable.FirstOrDefault(row => survivalCombat.StalledAt(row.Target, player.TilePoint)
+                && !MineSurvivalSpacing.MovingAway(body, row.Threat)
                 && FacingFrom(body, row.Target, row.Body) is not null)
             : default;
         Monster? sidestepTarget = stalled.Target;
         Rectangle sidestepBody = stalled.Body;
         if (sidestepTarget is null && response == MineSurvival.Response.Fight && strike.Target is null && !approach
             && followUp.Target is { } missedTarget && !followUp.Guarded && !missedTarget.isInvincible()
+            && !MineSurvivalSpacing.MovingAway(body, followUp.Threat)
             && !candidates.Any(row => !ReferenceEquals(row.Target, missedTarget) && row.Urgency <= 1))
         {
             sidestepTarget = missedTarget;

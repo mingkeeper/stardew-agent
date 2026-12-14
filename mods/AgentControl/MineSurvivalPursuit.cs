@@ -18,8 +18,12 @@ internal sealed class MineSurvivalPursuit
     internal bool IsSideStep { get; private set; }
     internal object? BoundaryTarget => boundary?.Target;
 
-    internal static (int Urgency, int Continuity, int Threat) TargetPriority(int urgency, bool retained, bool blocking, bool special)
-        => (urgency, retained ? 0 : 1, blocking ? 0 : special ? 1 : 2);
+    internal static (int Contact, int Action, int Effort, int Continuity, int Threat, int Urgency) TargetPriority(
+        int urgency, bool retained, bool blocking, bool special, int steps)
+        // A one-step difference can change as actors cross. Keep the selected
+        // target within that margin, unless contact or a current strike wins.
+        => (urgency == 0 ? 0 : 1, steps == 0 ? 0 : 1, Math.Max(0, steps - (retained ? 1 : 0)),
+            retained ? 0 : 1, blocking ? 0 : special ? 1 : 2, urgency);
 
     internal static bool WithinRange(Point origin, Point target)
     {

@@ -86,6 +86,7 @@ CheckFloor81Engagement();
 CheckFloor82Pursuit();
 CheckFloor82InterruptedApproach();
 CheckPursuitBudget();
+CheckCrossingCombatTargets();
 CheckFloor84Ladder();
 CheckFloor82Brute();
 CheckFloor82EngagementStone();
@@ -311,9 +312,9 @@ void CheckPursuitBudget()
     var pursuit = Activator.CreateInstance(type, nonPublic: true)!;
     object? Act(string name, params object?[] input) => type.GetMethod(name, instance)!.Invoke(pursuit, input);
     T Read<T>(string name) => (T)type.GetProperty(name, instance)!.GetValue(pursuit)!;
-    (int, int, int) Priority(int urgency, bool retained, bool blocking, bool special)
-        => ((int, int, int))type.GetMethod("TargetPriority", BindingFlags.Static | BindingFlags.NonPublic)!
-            .Invoke(null, new object[] { urgency, retained, blocking, special })!;
+    (int, int, int, int, int, int) Priority(int urgency, bool retained, bool blocking, bool special)
+        => ((int, int, int, int, int, int))type.GetMethod("TargetPriority", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, new object[] { urgency, retained, blocking, special, 0 })!;
     Require(Priority(0, false, false, true).CompareTo(Priority(1, true, true, true)) < 0,
         "An immediate flying threat takes precedence over the wounded shaman.");
     Require(Priority(2, true, false, false).CompareTo(Priority(2, false, true, true)) < 0,
@@ -369,6 +370,147 @@ void CheckPursuitBudget()
             beyond, Pack(Threat(beyond)), Read<int>("Remaining"), Read<IReadOnlySet<Point>>("Visited"), false) is null,
         "Changing targets cannot restore the episode's movement budget.");
     Console.WriteLine("Pursuit replay: twelve-step episode cap, no extension for an empty swing, unrelated target or backtrack.");
+}
+
+void CheckCrossingCombatTargets()
+{
+    var rank = bridge.GetType("AgentControl.MineSurvivalPursuit", throwOnError: true)!
+        .GetMethod("TargetPriority", BindingFlags.Static | BindingFlags.NonPublic)!;
+    (int, int, int, int, int, int) Priority(int urgency, bool retained, int steps)
+        => ((int, int, int, int, int, int))rank.Invoke(null, new object[] { urgency, retained, false, false, steps })!;
+    Require(Priority(0, false, 1).CompareTo(Priority(1, true, 0)) < 0,
+        "A safe one-step response to imminent contact may interrupt an ordinary hit.");
+    Require(Priority(1, false, 0).CompareTo(Priority(1, true, 1)) < 0,
+        "A current hit must take priority over approaching a non-imminent target.");
+    Require(Priority(2, true, 2).CompareTo(Priority(2, false, 1)) < 0
+        && Priority(2, false, 1).CompareTo(Priority(2, true, 3)) < 0,
+        "One step of changing geometry preserves focus, while a materially better stand can switch it.");
+
+    // Recorded floor-84 frames 56–63. Swing targets are sampled from
+    // last_swing, so the request still in progress at frame 62 is not a miss.
+    (int Seq, Point Player, Point? A, Point B, char Target, int Requests, int Confirmed)[] observed = {
+        (56, new(8, 7),  new Point(11, 8), new(12, 9),  'A', 9, 9),
+        (58, new(10, 8), new Point(12, 7), new(11, 9),  'A', 10, 10),
+        (59, new(10, 8), new Point(12, 7), new(12, 10), 'B', 11, 12),
+        (60, new(11, 8), null,              new(11, 10), 'A', 12, 13),
+        (62, new(11, 8), null,              new(11, 8),  'B', 13, 13),
+        (63, new(11, 8), null,              new(11, 10), 'B', 13, 15),
+    };
+    int observedSwitches = observed.Zip(observed.Skip(1)).Count(pair => pair.First.Target != pair.Second.Target);
+    Require(observedSwitches == 3 && observed[^1].Requests - observed[0].Requests == 4
+        && observed[^1].Confirmed - observed[0].Confirmed == 6,
+        "The historical sampled A/B/A/B selection and original confirmed-hit counters must be preserved.");
+
+    string[][] changing = {
+        new[] { ".....#...#.", "..#...###..", "...#...#...", "..#.#...#.#" },
+        new[] { ".....#.#.#.", "..#.....#..", "...#..#....", "..#.#...#.#" },
+        new[] { ".....#.###.", "..#.....#..", "...#.......", "..#.#..##.#" },
+        new[] { ".....#...#.", "..#.....#..", "...#.......", "..#.#.#.#.#" },
+        new[] { ".....#...#.", "..#.....#..", "...#.......", "..#.#...#.#" },
+        new[] { ".....#...#.", "..#.....#..", "...#.......", "..#.#...#.#" },
+    };
+    Point[] directions = { new(0, -1), new(1, 0), new(0, 1), new(-1, 0) };
+    (int Switches, int Strikes, int SafeApproaches) Reconstruct(bool legacy)
+    {
+        int switches = 0, strikes = 0, approaches = 0;
+        char? focus = null;
+        for (int i = 0; i < observed.Length; i++)
+        {
+            var frame = observed[i];
+            string[] rows = new[] { ".....#....#", ".......##.." }.Concat(changing[i])
+                .Concat(new[] { "..#.#....#.", ".#....####.", "..##..#.##." }).ToArray();
+            Rectangle? Passable(Point tile) => tile.X is >= 5 and <= 15 && tile.Y is >= 5 and <= 13
+                && rows[tile.Y - 5][tile.X - 5] == '.' ? Body(tile.X, tile.Y) : null;
+            var origin = Body(frame.Player.X, frame.Player.Y);
+            var targets = new[] { (Id: 'A', Tile: frame.A), (Id: 'B', Tile: (Point?)frame.B) }
+                .Where(row => row.Tile.HasValue).Select(row => (row.Id, Bounds: Body(row.Tile!.Value.X, row.Tile.Value.Y))).ToArray();
+            var threats = Pack(targets.Select(row => Threat(row.Bounds)).ToArray());
+            var reachable = targets.Select(row =>
+            {
+                var path = (Stack<Point>?)Call("EngagementRoute", frame.Player, origin, directions,
+                    (Func<Point, Rectangle?>)Passable, row.Bounds, threats, 6, null, false);
+                int urgency = (int)Call("ContactUrgency", origin, Threat(row.Bounds),
+                    Call("LineOpen", origin, row.Bounds, (Func<Point, Rectangle?>)Passable) is true, -1)!;
+                int gap = (int)Call("GapSquared", origin, row.Bounds)!;
+                return (row.Id, Steps: path?.Count, Urgency: urgency, Gap: gap);
+            }).Where(row => row.Steps.HasValue).ToArray();
+            if (reachable.Length == 0)
+                continue;
+            var selected = legacy ? reachable.OrderBy(row => row.Steps == 0 ? 0 : 1).ThenBy(row => row.Urgency)
+                .ThenBy(row => focus == row.Id ? 0 : 1).ThenBy(row => row.Gap).First()
+                : reachable.OrderBy(row => Priority(row.Urgency, focus == row.Id, row.Steps!.Value)).ThenBy(row => row.Gap).First();
+            if (focus.HasValue && focus != selected.Id)
+                switches++;
+            focus = selected.Id;
+            if (selected.Steps == 0)
+                strikes++;
+            else
+                approaches++;
+        }
+        return (switches, strikes, approaches);
+    }
+    var gridOld = Reconstruct(legacy: true);
+    var gridNew = Reconstruct(legacy: false);
+    Require(gridNew.Strikes > 0 && gridNew.SafeApproaches > 0,
+        "The recorded tile geometry must exercise both current and reachable strike positions.");
+
+    var player = Body(observed[1].Player.X, observed[1].Player.Y);
+    var offGridBatStart = Body(13, 10); // Floor 81 frame 21, after the hit down to 1 HP.
+    var offGridBatEnd = Body(14, 14);   // Frame 22.
+    var bat = Threat(offGridBatEnd, offGridBatStart, tick: 80, flying: true);
+    Require(Call("MovingAway", Body(12, 8), bat) is true
+        && Call("MovingAway", Body(12, 8), Threat(offGridBatStart, offGridBatEnd, tick: 80, flying: true)) is false,
+        "Native movement projection excludes a knocked-back bat, without excluding the same approaching bat.");
+    var nearB = player;
+    nearB.Offset(0, 69);
+    int Urgency(Rectangle box, int jump = -1, bool clearLine = true)
+        => (int)Call("ContactUrgency", player, Threat(box), clearLine, jump)!;
+    Require(Urgency(nearB, 600) == 1 && Urgency(nearB, 160) == 0 && Urgency(nearB, 160, clearLine: false) == 2,
+        "Only the final native windup and an open line confer imminent-contact priority.");
+
+    // Counterfactual pixel-spacing and impact outcomes. Fresh monsters cross
+    // at equal priority, B then winds up, and later native i-frames fence B.
+    // These impact outcomes are scripted opportunities, not measured replay HP.
+    (int GapA, int GapB, int JumpB, bool BImmune, bool ImpactA, bool ImpactB)[] crossing = {
+        (32, 37, -1,  false, true, true),
+        (39, 33, -1,  false, true, false),
+        (32, 37, -1,  false, true, true),
+        (38, 34, 160, false, true, true),
+        (37, 32, -1,  true,  true, false),
+    };
+    (int Switches, int Empty, int Progress) Measure(bool legacy)
+    {
+        char? selected = null;
+        int switches = 0, empty = 0, progress = 0;
+        var open = (Func<Point, Rectangle?>)(tile => Body(tile.X, tile.Y));
+        foreach (var sample in crossing)
+        {
+            var a = new Rectangle(player.X, player.Top - 32 - sample.GapA, 48, 32);
+            var b = new Rectangle(player.X, player.Bottom + sample.GapB, 48, 32);
+            var ready = new[] { (Id: 'A', Box: a, Jump: -1, Immune: false, Impact: sample.ImpactA),
+                (Id: 'B', Box: b, Jump: sample.JumpB, Immune: sample.BImmune, Impact: sample.ImpactB) }
+                .Where(row => !row.Immune && Call("CurrentStrikeFacing", player, row.Box, open, false) is not null);
+            var choice = legacy
+                ? ready.OrderBy(row => (int)Call("GapSquared", player, row.Box)!).First()
+                : ready.OrderBy(row => Priority(Urgency(row.Box, row.Jump), selected == row.Id, 0))
+                    .ThenBy(row => (int)Call("GapSquared", player, row.Box)!).First();
+            if (selected.HasValue && selected != choice.Id)
+                switches++;
+            selected = choice.Id;
+            if (choice.Impact)
+                progress++;
+            else
+                empty++;
+        }
+        return (switches, empty, progress);
+    }
+    var old = Measure(legacy: true);
+    var current = Measure(legacy: false);
+    Require(old == (4, 1, 4) && current == (2, 0, 5),
+        $"Expected less synthetic retargeting and no missed opportunity. Legacy: {old}; new: {current}.");
+    Console.WriteLine($"Floor 84 sampled: {observedSwitches} target switches; four requests and six confirmed hits since frame 56.");
+    Console.WriteLine($"Recorded terrain with reconstructed bounds, switches/strikes/approaches: legacy {gridOld}, current {gridNew}.");
+    Console.WriteLine($"Synthetic crossing switches/empty/progress: legacy {old}, current {current}; windup, immunity and flight covered.");
 }
 
 void CheckFloor84Ladder()
