@@ -120,6 +120,25 @@ def test_sprinkler_coverage_alone_is_not_wet_rain_is_outdoors_only_and_seasons_g
     assert [a.task for a in schedule(data, **opts).field_actions()] == ["farm_till"]
 
 
+def test_planting_prefers_prepared_alternatives_only_within_the_same_order():
+    data = world(position=at(4, 19), inventory=[stack("(O)472", 3), stack("(O)368", 3, 1)],
+                 fields=[bed(), bed(5, tilled=True), bed(6, tilled=True, fertilizer="368"),
+                         bed(7, tilled=True, blocked=True), bed(8, obstacle="tree"),
+                         bed(10, plot="10,19", crop=True, needs_water=True),
+                         bed(11, plot="10,19", crop=True, mature=True), bed(12, plot="10,19", tilled=True)])
+    plan = {"*": {"seed_id": "(O)472", "fertilizer_id": "(O)368", "clear": True},
+            "10,19": {"seed_id": "(O)472", "limit": 1}}
+    jobs = schedule(data, ["crops"], plots=plan)
+    assert [(a.task, a.target["x"]) for a in jobs.field_actions()] == [
+        ("farm_harvest", 11), ("farm_plant", 6), ("farm_fertilize", 5), ("farm_till", 4),
+        ("farm_water", 10), ("farm_plant", 12)]
+    data["fields"][2]["blocked"] = True
+    choices = schedule(data, ["crops"], plots=plan).field_actions()
+    assert next(a for a in choices if a.task != "farm_harvest").target == at(5, 19)
+    data["inventory"][0]["reserved"] = True
+    assert [a.task for a in schedule(data, ["crops"], plots=plan).field_actions()] == ["farm_harvest", "farm_water"]
+
+
 def test_no_unrequested_machine_inputs_or_over_budget_mill_or_ship():
     mill = building("mill", 25, 57, mill_input=at(26, 58))
     data = world(buildings=[mill, building("shipping", type="Shipping Bin")],
@@ -189,15 +208,86 @@ def run(bridge, plan, progress=None, **kwargs):
     return asyncio.run(FarmShift(plan, bridge, progress).run(**kwargs))
 
 
+@pytest.mark.parametrize("start_y,limit,stock", [(24, 1, 6), (23, 1, 6), (23, 3, 6), (23, 3, 1)])
+def test_planting_finishes_each_tile_after_moving_and_losing_till_reply(start_y, limit, stock):
+    seeds = stack("(O)472", stock, 0, "supplies")
+    rows = [bed(12, y, plot="10,19") for y in range(19, 24)]
+    data = world(fields=rows, position=at(12, start_y), inventory=[seeds], energy=270, water=30)
+
+    def handle(bridge, work, target):
+        row = next(r for r in rows if r["target"] == target)
+        if work["task"] == "farm_till":
+            if data["position"] == target:
+                data["position"] = at(12, target["y"] - 1)
+            data["energy"] -= 2
+            row["tilled"] = True
+        elif work["task"] == "farm_plant":
+            row.update(crop=True, needs_water=True, seed_id="472")
+            seeds["quantity"] -= 1
+            if not seeds["quantity"]:
+                data["inventory"].remove(seeds)
+            return {"before": {"seeds": seeds["quantity"] + 1}, "after": {"seeds": seeds["quantity"]}}
+        else:
+            assert work["task"] == "farm_water"
+            row["wet"] = True
+            data["water"] -= 1
+            data["energy"] -= 2
+        return {}
+
+    bridge = Bridge(data, handle)
+
+    async def lose_reply(tool, args):
+        result = await bridge(tool, args)
+        if tool == "farm_work":
+            raise TimeoutError
+        return result
+
+    plan = FarmPlan(modules=["crops"], plots={"10,19": {"seed_id": "(O)472", "limit": limit}})
+    progress = new_shift(plan)
+    assert run(lose_reply, plan, progress)["reason"] == "transport_error"
+    result = run(bridge, plan, progress)
+    assert bridge.requests[1] == {**bridge.requests[0], "receipt_only": True}
+    n = min(limit, stock)
+    assert result["completed"] == {"farm_till": n, "farm_plant": n, "farm_water": n}
+    assert result["remaining"] == (["seed_missing/(O)472"] if stock < limit else [])
+    assert (data["energy"], data["water"], seeds["quantity"]) == (270 - 4 * n, 30 - n, stock - n)
+    assert all(r["tilled"] == r["crop"] == r["wet"] for r in rows)
+    assert rows[-1]["wet"]
+
+
+def test_unreachable_prepared_tile_falls_back_without_spending_the_seed_twice():
+    seeds = stack("(O)472", 2)
+    fallback = bed(4)
+    data = world(fields=[fallback, bed(5, tilled=True)], position=at(4, 19), inventory=[seeds])
+
+    def handle(bridge, work, target):
+        if target == at(5, 19):
+            return {"status": "failed", "reason": "unreachable"}
+        if work["task"] == "farm_till":
+            fallback["tilled"] = True
+            return {}
+        fallback.update(crop=True, seed_id="472")
+        seeds["quantity"] -= 1
+        return {"before": {"seeds": 2}, "after": {"seeds": 1}}
+
+    bridge = Bridge(data, handle)
+    result = run(bridge, FarmPlan(modules=["crops"], plots={"*": {"seed_id": "(O)472", "limit": 1}}))
+    assert [(a["work"]["task"], a["target"]["x"]) for a in bridge.requests] == [
+        ("farm_plant", 5), ("farm_till", 4), ("farm_plant", 4)]
+    assert result["spent"] == {"plant/*": 1} and seeds["quantity"] == 1
+
+
 def test_clear_fertilize_plant_refill_and_water_with_action_limit_and_restart():
     seeds, fertilizer = stack("(O)472", 2, 0, "supplies"), stack("(O)368", 1, 1, "supplies")
     row = bed(obstacle="weed")
-    data = world(inventory=[seeds, fertilizer], fields=[row], water=0)
+    data = world(inventory=[seeds, fertilizer], fields=[row, bed(5, obstacle="weed")], water=0, position=at(4, 19))
 
     def handle(bridge, work, target):
         match work["task"]:
             case "farm_clear":
+                assert target == row["target"]
                 row["obstacle"] = None
+                data["position"] = at(5, 19)
             case "farm_till":
                 row["tilled"] = True
             case "farm_fertilize":
@@ -217,7 +307,7 @@ def test_clear_fertilize_plant_refill_and_water_with_action_limit_and_restart():
 
     bridge = Bridge(data, handle)
     plan = FarmPlan(modules=["crops"], max_actions=3, plots={"4,19": {
-        "seed_id": "(O)472", "fertilizer_id": "(O)368", "clear": True}})
+        "seed_id": "(O)472", "fertilizer_id": "(O)368", "clear": True, "limit": 1}})
     progress = new_shift(plan)
     assert run(bridge, plan, progress, preview=True)["next"]["work"]["task"] == "farm_clear" and not bridge.requests
     assert run(bridge, plan, progress)["reason"] == "action_limit"

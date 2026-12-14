@@ -241,16 +241,39 @@ class Schedule:
                                  **source(item), "quantity": item["quantity"], "reserve_empty": self.plan.reserve_slots},
                                  "organize")
 
+    def planting_plot(self, row):
+        if self.map == "Greenhouse":
+            return "greenhouse"
+        return row["plot"] if row["plot"] in self.plan.plots else "*"
+
+    def field_rows(self):
+        rows = sorted((r for r in self.world["fields"] if not r["blocked"] and not r["dead"]),
+                      key=lambda r: (not r["mature"], self.distance(r["target"]), r["sprinkler"]))
+        # Only reorder empty tiles belonging to the same budget. Keep harvest and watering in place.
+        slots = {}
+        for i, row in enumerate(rows):
+            if not row["crop"] and not row["mature"]:
+                slots.setdefault(self.planting_plot(row), []).append(i)
+
+        # Cleared ground has no marker in the snapshot. The settled receipt survives a restart.
+        last = self.progress.get("last") or {}
+        preparing = last.get("task") in {"farm_clear", "farm_till", "farm_fertilize"}
+        active = last["target"] if preparing and last["status"] in {"succeeded", "partial"} else None
+
+        def priority(row):
+            return (row["target"] != active, not row["tilled"], row["fertilizer"] in (None, "", "0"))
+
+        for indices in slots.values():
+            ordered = sorted((rows[i] for i in indices), key=priority)
+            for i, row in zip(indices, ordered):
+                rows[i] = row
+        return rows
+
     def field_actions(self):
         if "crops" not in self.modules:
             return
-        # Harvest first. An actual dry crop still needs water if a sprinkler missed its morning run.
-        rows = sorted(self.world["fields"], key=lambda row: (not row["mature"], self.distance(row["target"]),
-                      row["sprinkler"]))
-        for row in rows:
+        for row in self.field_rows():
             target = row["target"]
-            if row["blocked"] or row["dead"]:
-                continue
             if row["mature"]:
                 if not self.full:
                     yield Action(target, {"task": "farm_harvest"})
@@ -264,7 +287,7 @@ class Schedule:
                     else:
                         yield from self.refill()
                 continue
-            plot = "greenhouse" if self.map == "Greenhouse" else row["plot"] if row["plot"] in self.plan.plots else "*"
+            plot = self.planting_plot(row)
             order = self.plan.plots.get(plot)
             budget = f"plant/{plot}"
             if not order or self.spent[budget] >= order.limit:
