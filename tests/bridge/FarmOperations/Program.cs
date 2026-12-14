@@ -34,6 +34,10 @@ Require(!FarmLayout.Calibrated(farm, 0), "Changed shoreline accepted.");
 back.Tiles[70, 28] = original;
 var zones = FarmLayout.Zones;
 Require(zones.SelectMany(z => z.Tiles()).GroupBy(p => p).All(g => g.Count() == 1), "Overlapping zones.");
+Require(FarmLayout.Roads.Contains(new Point(71, 48)) && !FarmLayout.Roads.Contains(new Point(72, 48))
+    && FarmLayout.Roads.Contains(new Point(68, 60)) && !FarmLayout.Roads.Contains(new Point(68, 61))
+    && FarmLayout.Roads.Contains(new Point(40, 62)) && !FarmLayout.Roads.Contains(new Point(77, 36)),
+    "A road edge drifted into another zone or the drawing's row labels.");
 var beds = FarmLayout.Fields.SelectMany(z => z.Tiles()).ToHashSet();
 Require(FarmLayout.Fields.Length == 23 && beds.Count == 594, "Plot count or orientation changed.");
 foreach (Point p in beds)
@@ -48,7 +52,7 @@ for (int x = 0; x < 80; x++)
     var p = new Point(x, y);
     Require(FarmLayout.Slots.Contains(p) == (x >= 69 && x <= 76 && (y == 20 || y == 22)), $"Slot {p}");
     if (FarmLayout.Water(farm, p))
-        Require(FarmLayout.Region(farm, p) == "natural_pond" && !beds.Contains(p), $"Water {p}");
+        Require(FarmLayout.Region(farm, p) == "natural_pond" && !beds.Contains(p) && !FarmLayout.Roads.Contains(p), $"Water {p}");
     if (FarmLayout.Slots.Contains(p))
         Require(farm.Map.GetLayer("Buildings").Tiles[x, y] == null && !FarmLayout.Water(farm, p), $"Chest {p}");
 }

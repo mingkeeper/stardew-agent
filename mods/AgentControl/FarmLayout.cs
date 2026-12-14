@@ -59,7 +59,7 @@ internal static class FarmLayout
         yield return new("picnic", 69, 12, 8, 3);
         yield return new("west_processing", 61, 20, 6, 6);
         yield return Depot;
-        yield return new("honey", 61, 26, 17, 10);
+        yield return new("honey", 61, 26, 16, 10);
         yield return new("cabin", 3, 38, 5, 3);
         yield return new("slime", 8, 38, 7, 4);
         yield return new("barn", 25, 38, 7, 4);
@@ -80,7 +80,7 @@ internal static class FarmLayout
         yield return new("road", 21, 19, 2, 17);
         yield return new("road", 40, 19, 2, 17);
         yield return new("road", 59, 19, 2, 17);
-        yield return new("road", 10, 36, 68, 2);
+        yield return new("road", 10, 36, 67, 2);
         yield return new("road", 22, 38, 2, 22);
         yield return new("road", 52, 38, 2, 22);
         yield return new("road", 61, 38, 1, 3);
@@ -90,8 +90,11 @@ internal static class FarmLayout
             foreach (int y in new[] { 43, 46 })
                 yield return new("road", x, y, 3, 1);
         yield return new("road", 54, 47, 18, 1);
+        yield return new("road", 69, 48, 3, 1);
         yield return new("road", 67, 48, 2, 12);
-        yield return new("road", 22, 60, 46, 2);
+        yield return new("road", 22, 60, 47, 1);
+        yield return new("road", 22, 61, 46, 1);
+        yield return new("road", 40, 62, 2, 1);
     }
 
     internal static bool Water(GameLocation farm, Point tile)
