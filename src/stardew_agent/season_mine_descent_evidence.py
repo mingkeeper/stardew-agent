@@ -807,15 +807,37 @@ def mine_node_before_defense(intent: Data, receipt: Data, active: Data) -> int:
     return _mine_node_during_defense(intent, receipt, active, pending_serving=pending_serving)
 
 
-def mine_defense_recovered(intent: Data, active: Data, current: Data, *, pending_serving: bool = False) -> bool:
+def mine_defense_recovered(intent: Data, active: Data, current: Data, *, pending_serving: bool = False,
+                           pickup_samples: Sequence[Data] = ()) -> bool:
     before, args = (intent["evidence"][key] for key in ("before", "arguments"))
-    return (mine_defense_phase(before, current) == "calm" and current["seq"] > active["seq"]
-            and current["mine_survival"]["remaining_ms"] <= active["mine_survival"]["remaining_ms"]
-            and _mine_tile_vacated(current, args)
-            and _bag_gains(active, current, pending_serving=pending_serving) == Counter())
+    if (mine_defense_phase(before, current) != "calm" or current["seq"] <= active["seq"]
+            or current["mine_survival"]["remaining_ms"] > active["mine_survival"]["remaining_ms"]
+            or not _mine_tile_vacated(current, args)):
+        return False
+    gains = _bag_gains(active, current, pending_serving=pending_serving)
+    if gains is None or not gains:
+        return gains is not None
+
+    # The node's own gains have already been reconciled at the active frame.
+    # Later increases must match ground batches independently, with no food debit.
+    history = _mapping(active["mine_survival"].get("food")).get("consumption")
+    if pending_serving or _rows(pickup_samples) is None:
+        return False
+    previous = active
+    for frame in (*pickup_samples, current):
+        if (frame is not current and (mine_defense_phase(before, frame) != "active" or frame["seq"] >= current["seq"])
+                or frame["seq"] <= previous["seq"]
+                or frame["mine_survival"]["remaining_ms"] > previous["mine_survival"]["remaining_ms"]):
+            return False
+        food = _mapping(frame["mine_survival"].get("food"))
+        if food.get("pending") is not None or food.get("consumption") != history:
+            return False
+        previous = frame
+    return _observed_other_pickups(active, current, pickup_samples, args["operation_id"], Counter())
 
 
-def mine_node_after_defense(intent: Data, receipt: Data, current: Data, active: Data | None) -> int:
+def mine_node_after_defense(intent: Data, receipt: Data, current: Data, active: Data | None, *,
+                            pickup_samples: Sequence[Data] = ()) -> int:
     before = intent["evidence"]["before"]
     if mine_defense_phase(before, current) != "calm":
         raise SeasonPaused(_DEFENSE_UNVERIFIED)
@@ -826,7 +848,7 @@ def mine_node_after_defense(intent: Data, receipt: Data, current: Data, active: 
     if active is not None:
         hits = mine_node_before_defense(intent, receipt, active)
         pending = _mapping(_mapping(active["mine_survival"].get("food")).get("pending"))
-        if not mine_defense_recovered(intent, active, current, pending_serving=bool(pending)):
+        if not mine_defense_recovered(intent, active, current, pending_serving=bool(pending), pickup_samples=pickup_samples):
             raise SeasonPaused(_DEFENSE_UNVERIFIED)
         if not new_stamina and not pending:
             return hits
