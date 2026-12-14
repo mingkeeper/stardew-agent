@@ -83,9 +83,8 @@ internal sealed partial class Control
         }
         if (request.Command == "farm_plant")
         {
-            var seed = player.Items.FirstOrDefault(item => item is SObject && item.Stack > 0
-                && item.QualifiedItemId == request.Seed);
-            if (seed is null)
+            args["item_id"] = request.Seed;
+            if (!MatchFarmStack(player.Items, args, out var seed) || seed is not SObject)
                 return "seed_missing";
             if (FarmDepot.Protected(seed, Storage.Keep(player)))
                 return "protected_item";
@@ -105,7 +104,8 @@ internal sealed partial class Control
     }
 
     private static bool MatchFarmStack(IList<Item> inventory, JObject args, out Item item)
-        => MatchSlot(inventory, args, out _, out item) && ReadInt(args["stack"], out int stack) && item.Stack == stack;
+        => MatchSlot(inventory, args, out _, out item) && ReadInt(args["stack"], out int stack) && item.Stack == stack
+            && FarmDepot.StackId(item) == ReadId(args["stack_id"]);
 
     // True when handled here. Existing P3/P6 actions retain their native postconditions and receipts.
     private bool InvokeFarmWork(Job job, GameLocation location, Farmer player, JObject args)

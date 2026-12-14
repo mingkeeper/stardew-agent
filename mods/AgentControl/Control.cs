@@ -861,6 +861,8 @@ internal sealed partial class Control
     {
         if (!CheckFarming(job, location, player, out int slot))
             return;
+        if (job.Request.FarmWork && job.Request.Command == "farm_plant")
+            slot = (int)JObject.Parse(job.Request.ActionArgs!)["source_slot"]!;
         var target = job.Request.Target;
         player.faceDirection(Array.IndexOf(Directions, target - player.TilePoint));
         player.CurrentToolIndex = slot;

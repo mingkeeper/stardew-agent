@@ -199,7 +199,10 @@ internal static class NativeDepot
         payload["target"]!["x"] = tile.X;
         payload["action_args"] = new JObject { ["task"] = "depot_deposit", ["day"] = Game1.Date.TotalDays,
             ["source_slot"] = 0, ["item_id"] = "(O)24", ["quality"] = 2, ["quantity"] = 1,
-            ["stack"] = original, ["merge_only"] = false, ["chest_id"] = managed };
+            ["stack"] = original, ["stack_id"] = (string)Call("StackId", fruit)!, ["merge_only"] = false, ["chest_id"] = managed };
+        farmer.Items[0] = new SObject { ItemId = "24", Stack = original, Quality = 2 };
+        Require((string?)Submit()["reason"] == "slot_changed", "Another stack with the same count and quality was accepted.");
+        farmer.Items[0] = fruit;
         var mutex = chest.GetMutex();
         var owner = (NetLong)typeof(NetMutex).GetField("owner", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(mutex)!;
         owner.Value = 500;

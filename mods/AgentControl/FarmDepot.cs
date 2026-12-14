@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Microsoft.Xna.Framework;
 using StardewValley;
 using StardewValley.Objects;
@@ -9,6 +10,10 @@ namespace AgentControl;
 internal static class FarmDepot
 {
     private const string Key = "stardewagent.AgentControl/FarmDepot";
+    private static readonly ConditionalWeakTable<Item, string> StackIds = new();
+
+    // Two wines with identical ID, quality and count can have different parents. Never persist tokens to the save.
+    internal static string StackId(Item item) => StackIds.GetValue(item, _ => Guid.NewGuid().ToString("N"));
 
     internal sealed record Box(Point Tile, Chest Chest, string Category, string Id);
 
@@ -36,7 +41,7 @@ internal static class FarmDepot
     internal static object[] Stacks(IList<Item> inventory, string[] keep)
         => inventory.Select((item, slot) => (object?) (item is null ? null : new
         {
-            slot, item_id = item.QualifiedItemId, quality = item.Quality, quantity = item.Stack,
+            slot, stack_id = StackId(item), item_id = item.QualifiedItemId, quality = item.Quality, quantity = item.Stack,
             category = FarmCatalog.Category(item.QualifiedItemId), reserved = Protected(item, keep),
             shippable = item is SObject obj && obj.canBeShipped(),
         })).OfType<object>().ToArray();

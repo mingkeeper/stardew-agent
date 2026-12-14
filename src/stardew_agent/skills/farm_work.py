@@ -6,7 +6,8 @@ _ID = {"type": "string", "minLength": 1, "maxLength": 128}
 _COUNT = {"type": "integer", "minimum": 1, "maximum": 999}
 _SLOT = {"type": "integer", "minimum": 0, "maximum": 255}
 _QUALITY = {"type": "integer", "minimum": 0, "maximum": 4}
-_STACK = {"item_id": _ID, "quality": _QUALITY, "source_slot": _SLOT, "stack": _COUNT}
+_SOURCE = {"quality": _QUALITY, "source_slot": _SLOT, "stack": _COUNT, "stack_id": _ID}
+_STACK = {"item_id": _ID, **_SOURCE}
 _AMOUNT = {**_STACK, "quantity": _COUNT}
 _BUILDING = {"building_id": _ID}
 _OUTPUT = {"item_id": _ID, "quality": _QUALITY}
@@ -20,7 +21,7 @@ FARM_TASKS = {
     "farm_clear": {"obstacle": {"enum": ["forage", "weed", "twig", "tree", "stone"]}},
     "farm_till": {},
     "farm_fertilize": _STACK,
-    "farm_plant": {"seed_id": _ID},
+    "farm_plant": {"seed_id": _ID, **_SOURCE},
     "farm_water": {},
     "farm_harvest": {},
     "farm_fill": {},
@@ -43,7 +44,7 @@ FARM_TASKS = {
     "horse_mount": {"horse_id": _ID},
     "horse_dismount": {"horse_id": _ID},
 }
-_HELD_CHEST = {**_STACK, "chest_slot": _SLOT, "chest_item_id": {
+_HELD_CHEST = {**_STACK, "chest_slot": _SLOT, "chest_stack_id": _ID, "chest_item_id": {
     "enum": ["(BC)130", "(BC)232", "(BC)BigChest", "(BC)BigStoneChest"],
 }}
 

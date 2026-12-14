@@ -708,7 +708,7 @@ async def test_farm_work_stdio_binds_layout_and_only_polls_after_lost_submission
     tile = {"map_id": "Farm", "x": 69, "y": 20}
     identity = {"operation_id": "deposit-one", "session_id": "farm", "control_epoch": 5}
     work = {"task": "depot_deposit", "chest_id": "managed", "item_id": "(O)388", "source_slot": 4.0,
-            "quality": 0, "stack": 30, "quantity": 7.0, "merge_only": True}
+            "quality": 0, "stack": 30, "stack_id": "stack-4", "quantity": 7.0, "merge_only": True}
     args = {**identity, "target": tile, "day": 10, "work": work}
 
     async def bridge(reader, writer):

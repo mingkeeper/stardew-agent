@@ -104,6 +104,7 @@ internal sealed partial class Control
         if (ReadInt(args["chest_slot"], out int slot))
         {
             if (At(player.Items, slot) is not SObject held || held.QualifiedItemId != ReadId(args["chest_item_id"])
+                || FarmDepot.StackId(held) != ReadId(args["chest_stack_id"])
                 || held.QualifiedItemId is not ("(BC)130" or "(BC)232" or "(BC)BigChest" or "(BC)BigStoneChest")
                 || FarmDepot.Protected(held, keep) || held == pending && held.Stack == 1)
                 Finish(job, "failed", "chest_changed");
