@@ -588,3 +588,63 @@ def test_approach_credits_only_verified_new_best_distance(tool, positions, confi
         frame = after
     assert trip.failures[_work_key(tool, args)] == failures
     assert trip.actions == len(positions) and trip.hits == 0
+
+
+@pytest.mark.parametrize("case", [
+    "backtrack", "reward", "stone", "spent", "changed", "old_visit", "epoch", "missing_cell",
+    "different_rock", "wrong_start", "another_goal", "not_adjacent", "unproven",
+])
+def test_verified_first_step_can_leave_a_pocket_without_replaying_a_route(case):
+    from stardew_agent.season_loop import SeasonPaused
+    from stardew_agent.season_mine_session import _Journey
+    from test_season_mine_descent import terrain
+
+    state = SessionWorld().state
+    mine = state["mining"]
+    state["player"].update(tile(80, 7, 9))
+    target = tile(80, 7, 42)
+    goal = mine["transitions"][0]
+    goal["target"] = target
+    if case == "reward":
+        goal = {"id": "coal", "target": target, "approach": None, "state": "available", "kind": "coal_bag"}
+        mine.update(rewards=[goal], transitions=[])
+    step = tile(80, 7, 8)
+    rock = case in {"stone", "different_rock"}
+    state["tiles"] = [terrain(80, 7, 9, "."), terrain(80, 7, 8, "n" if rock else ".")]
+    if rock:
+        mine["nodes"] = [{"id": "rock", "target": step, "remaining_durability": 4, "item_id": "(O)760"}]
+    hint = {"start": tile(80, 7, 9), "goal": target, "goal_id": goal["id"], "next": step,
+            "obstacle_id": "rock" if rock else None, "cost": 144}
+    window = state["mine_survival"]["execution"]
+    window["goal_steps"] = [hint]
+    trip = _Journey(replace(LIMITS, objective="depth"), state, 1)
+    trip.steps[7, 8, 7, 9] += 1
+    if case == "spent":
+        trip.steps[7, 9, 7, 8] += 2
+    if case == "changed":
+        state["tiles"][1]["route_passable"] = False
+    if case == "old_visit":
+        window["visit_id"] = "old"
+    if case == "epoch":
+        window["control_epoch"] += 1
+    if case == "missing_cell":
+        state["tiles"][1]["same_frame"] = False
+    if case == "different_rock":
+        hint["obstacle_id"] = "old"
+    if case == "wrong_start":
+        hint["start"] = tile(80, 7, 7)
+    if case == "another_goal":
+        hint["goal_id"] = "other"
+    if case == "not_adjacent":
+        hint["next"] = tile(80, 7, 7)
+    if case == "unproven":
+        window["goal_steps"] = []
+    if case not in {"backtrack", "reward", "stone"}:
+        with pytest.raises(SeasonPaused):
+            trip.decision(state)
+        return
+    action = trip.decision(state)
+    if rock:
+        assert action.tool == "mine_node" and action.arguments["max_hits"] == 1
+    else:
+        assert action.tool == "move_to" and action.arguments == {"target": step}

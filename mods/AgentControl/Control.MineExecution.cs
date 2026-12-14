@@ -34,12 +34,15 @@ internal sealed partial class Control
         var snapshot = (JObject)MineSurvivalActivity;
         snapshot["execution_supported"] = true;
         if (mineSurvival.Active && mineSurvival.Farmer == player.UniqueMultiplayerID && MineWorld.Floor(location) is > 0)
+        {
+            bool ready = MineReady(player, focused);
             snapshot["execution"] = JObject.FromObject(new
             {
                 authorization_id = mineSurvival.AuthorizationId, serial = mineCommandSerial,
-                ready = MineReady(player, focused), visit_id = MineWorld.Visit(location), control_epoch = Epoch,
-                last = lastMineCommand,
+                ready, visit_id = MineWorld.Visit(location), control_epoch = Epoch,
+                last = lastMineCommand, goal_steps = ready ? MineGoalSteps(location, player) : [],
             });
+        }
         return snapshot;
     }
 }

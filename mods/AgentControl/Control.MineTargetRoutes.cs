@@ -93,6 +93,44 @@ internal sealed partial class Control
         return routes.Select(MineTargetEvidence).ToArray();
     }
 
+    private static int MineRouteCost(GameLocation location, Farmer player, Point tile,
+        Dictionary<Point, (int Cost, LadderClearance? Obstacle)> terrain)
+    {
+        if (!terrain.TryGetValue(tile, out var entry))
+        {
+            if (EngagementTerrainKnown(location, tile) && location.overlayObjects?.ContainsKey(tile.ToVector2()) != true)
+            {
+                if (RoutePassable(location, player, tile))
+                    entry = (1, null);
+                else if (LadderObstacle(location, player, tile) is { } first)
+                    entry = (first.Cost, first);
+            }
+            terrain[tile] = entry;
+        }
+        return entry.Cost;
+    }
+
+    // This read-only hint is never accepted as a route by a tool. It can
+    // only nominate an adjacent tile for the normal movement or tool checks.
+    private object[] MineGoalSteps(GameLocation location, Farmer player)
+    {
+        if (location is not MineShaft mine || MineWorld.Visit(location) is not { } visit || HasUnplacedMineActor(location))
+            return [];
+        var goals = MineWorld.Transitions(location).Where(t => t.Kind == "ladder_down")
+            .Select(t => (t.Tile, t.Id)).Concat(MineRewards.Targets(mine, visit)
+                .Where(t => t.State(mine, player) == "available").Select(t => (t.Tile, t.Id))).ToLookup(t => t.Tile);
+        var terrain = new Dictionary<Point, (int Cost, LadderClearance? Obstacle)>();
+        int Cost(Point tile) => goals.Contains(tile) ? 0 : MineRouteCost(location, player, tile, terrain);
+        object Tile(Point cell) => Navigation.Reference(location.NameOrUniqueName, cell);
+        return MineLadderRoutes.FirstSteps(player.TilePoint, goals.Select(group => group.Key), Cost)
+            .SelectMany(route => goals[route.Target].Select(goal => new
+            {
+                start = Tile(player.TilePoint), goal_id = goal.Id, goal = Tile(route.Target),
+                next = Tile(route.Next), cost = route.Cost,
+                obstacle_id = terrain[route.Next].Obstacle is { } block ? MineWorld.Id(block.Obstacle) : null,
+            })).Take(8).ToArray();
+    }
+
     // One bounded search proves paths for the whole candidate set, in native
     // cost order. The single-target write preflight uses the same search.
     private IEnumerable<MineTargetRoute> PlanMineTargets(GameLocation location, Farmer player, string visit,
@@ -112,21 +150,7 @@ internal sealed partial class Control
             return pose;
         }
         bool Safe(Point from, Point to) => !actors.Any(row => BlocksLadderStep(row.Actor, row.Threat, to, Pose(from), Pose(to)));
-        int Cost(Point tile)
-        {
-            if (!terrain.TryGetValue(tile, out var entry))
-            {
-                if (EngagementTerrainKnown(location, tile) && location.overlayObjects?.ContainsKey(tile.ToVector2()) != true)
-                {
-                    if (RoutePassable(location, player, tile))
-                        entry = (1, null);
-                    else if (LadderObstacle(location, player, tile) is { } first)
-                        entry = (first.Cost, first);
-                }
-                terrain[tile] = entry;
-            }
-            return entry.Cost;
-        }
+        int Cost(Point tile) => MineRouteCost(location, player, tile, terrain);
 
         if (!Safe(start, start))
             yield break;

@@ -728,6 +728,24 @@ def _choose(
             return None
         barriers = {point for point, (action, _) in blockers.items()
                     if not action_limit(action.tool, actions=2, hits=action.arguments.get("max_hits", 0))}
+        # A full-floor direction can legitimately reverse an earlier step.
+        # Never execute the tail. Recheck the next cell against the live plane
+        # and let the session's per-direction limit stop oscillation.
+        window = _mapping(_mapping(state.get("mine_survival")).get("execution"))
+        if (window.get("ready") is True and window.get("visit_id") == visit
+                and _number(window.get("control_epoch")) == state["control_epoch"]):
+            for hint in _rows(window.get("goal_steps")) or ():
+                step = _point(_mapping(hint.get("next")), location)
+                if (step not in neighbors(start) or step in goals or not _number(hint.get("cost"))
+                        or _point(_mapping(hint.get("start")), location) != start
+                        or _point(_mapping(hint.get("goal")), location) not in goals
+                        or not any(row.get("id") == hint.get("goal_id") and row.get("target") == hint.get("goal")
+                                   for row in targets)):
+                    continue
+                if step in passable and hint.get("obstacle_id") is None:
+                    return PlannedAction(None, "move_to", {"target": hint["next"]})
+                if step in barriers and blockers[step][0].arguments["target_id"] == hint.get("obstacle_id"):
+                    return opening_action(blockers[step][0])
         unavailable = goals | {point for name, _, point in avoided if name == "move_to"}
         # Prefer a walk. Only open a shortcut if the walkable component
         # offers no closer vantage point. A lateral first step is allowed.

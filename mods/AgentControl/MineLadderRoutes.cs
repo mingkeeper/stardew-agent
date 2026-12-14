@@ -42,11 +42,24 @@ internal static class MineLadderRoutes
 
     internal static IEnumerable<(Point Target, Point[] Path, int Cost)> FindTargets(Point start,
         IEnumerable<Point> targets, Func<Point, int> cellCost, Func<Point, Point, bool> safeStep)
+        => RoutesToTargets(start, targets, cellCost, safeStep, guide: false);
+
+    // Direction only. Keep the cell bound, but do not apply a command's
+    // walking limit to the speculative part of a long detour.
+    internal static IEnumerable<(Point Target, Point Next, int Cost)> FirstSteps(Point start,
+        IEnumerable<Point> targets, Func<Point, int> cellCost)
+        => RoutesToTargets(start, targets, cellCost, (_, _) => true, guide: true)
+            .Where(route => route.Path.Length > 0)
+            .Select(route => (route.Target, route.Path[0], route.Cost));
+
+    private static IEnumerable<(Point Target, Point[] Path, int Cost)> RoutesToTargets(Point start,
+        IEnumerable<Point> targets, Func<Point, int> cellCost, Func<Point, Point, bool> safeStep, bool guide)
     {
         var pending = targets.ToHashSet();
         if (pending.Count == 0)
             yield break;
-        foreach (var step in Search(start, cellCost, safeStep, actionable: true, budget: null))
+        foreach (var step in Search(start, cellCost, safeStep, actionable: !guide, budget: null,
+                     maxSteps: guide ? MaxCells : MaxSteps))
         {
             foreach (var offset in Navigation.Directions)
             {
@@ -60,7 +73,7 @@ internal static class MineLadderRoutes
     }
 
     private static IEnumerable<Step> Search(Point start, Func<Point, int> cellCost,
-        Func<Point, Point, bool> safeStep, bool actionable, ExpansionBudget? budget)
+        Func<Point, Point, bool> safeStep, bool actionable, ExpansionBudget? budget, int maxSteps = MaxSteps)
     {
         var first = new Step(start, null, 0, 0, false);
         var frontier = new PriorityQueue<Step, (int Cost, int Order)>();
@@ -75,7 +88,7 @@ internal static class MineLadderRoutes
             if (expanded++ >= MaxCells || budget?.TryExpand() == false)
                 yield break;
             yield return current;
-            if (current.Distance >= MaxSteps)
+            if (current.Distance >= maxSteps)
                 continue;
             foreach (var offset in Navigation.Directions)
             {

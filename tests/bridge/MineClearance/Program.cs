@@ -317,6 +317,28 @@ void CheckExecutableCompactCandidates()
         && trace.Select(tile => ((int)tile["x"]!, (int)tile["y"]!)).Distinct().Count() == trace.Count,
         "Compact node planning must use the same actionable prefix and never cycle through an irrelevant early obstacle.");
 
+    // A distant obstruction is beyond the executable prefix. It still
+    // provides a direction without authorizing its future removal.
+    var guide = type.GetMethod("MineGoalSteps", flags);
+    Require(guide is not null, "Long paths need a bounded advisory step independent of tool requests.");
+    JArray Hints() => JArray.FromObject(guide!.Invoke(bridge, new object[] { mine, farmer })!);
+    Require((int?)Hints().Single()["next"]?["x"] == 5,
+        "A late obstruction must leave a single walk edge and must not become an executable full route.");
+    Reset();
+    for (int x = 4; x <= 63; x++)
+        walls.Tiles[x, 5] = null;
+    walls.Tiles[63, 4] = null;
+    Wall(4, 5, 173);
+    Stone(54, 3);
+    var longWalk = Hints().Single();
+    Require((int?)longWalk["next"]?["x"] == 5 && (int?)longWalk["next"]?["y"] == 3
+        && (int?)longWalk["goal"]?["x"] == 4 && (int?)longWalk["cost"] > 96 && longWalk["path"] is null,
+        "Follow the long bend away from the target. Never grant the entire speculative route.");
+    Stone(5, 3);
+    Require((string?)Hints().Single()["obstacle_id"] is { Length: > 0 },
+        "An immediate obstacle must retain its identity.");
+    walls.Tiles[63, 4] = new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1);
+    Require(Hints().Count == 0, "Do not guide into a pocket sealed from the goal.");
     const BindingFlags methods = BindingFlags.Static | BindingFlags.NonPublic;
     var planner = world.Assembly.GetType("AgentControl.MineLadderRoutes", true)!;
     var budgetType = planner.GetNestedType("ExpansionBudget", BindingFlags.NonPublic)!;
