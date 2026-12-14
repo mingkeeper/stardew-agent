@@ -347,6 +347,31 @@ void CheckReturnToStand()
     Require(Call("ShellApproach", origin, body, directions, (Func<Point, Rectangle?>)Cells, new Point(5, 7),
         Pack(Threat(diagonal)), 2, old) is Stack<Point> { Count: 1 } same && same.Peek() == new Point(4, 7),
         "Prefer a fresh first step when costs tie.");
+
+    // Reachability and shortest distance depend on today's geometry and
+    // remaining budget, never on the trail left by a previous approach.
+    var random = new Random(91);
+    for (int sample = 0; sample < 128; sample++)
+    {
+        var cells = new HashSet<Point>();
+        old.Clear();
+        for (int x = 1; x <= 7; x++)
+        for (int y = 3; y <= 9; y++)
+        {
+            var tile = new Point(x, y);
+            if (tile != shell && random.Next(3) != 0)
+                cells.Add(tile);
+            if (random.Next(2) == 0)
+                old.Add(tile);
+        }
+        Func<Point, Rectangle?> terrain = p => cells.Contains(p) ? Body(p.X, p.Y) : null;
+        int budget = sample % 13;
+        var clean = (Stack<Point>?)Call("EngagementRoute", origin, body, directions, terrain,
+            actor, Pack(Threat(actor)), budget, null, true, true);
+        var retraced = Approach(budget, terrain, Threat(actor));
+        Require(clean?.Count == retraced?.Count && (retraced is null || retraced.Distinct().Count() == retraced.Count),
+            $"Pursuit trail changed reachability or produced a cycle in layout {sample}.");
+    }
 }
 
 void CheckFloor82InterruptedApproach()
