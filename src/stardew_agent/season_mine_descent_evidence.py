@@ -42,6 +42,45 @@ def initial_isolation_watch(protection: Mapping, epoch: int | None) -> bool:
     return epoch == 0 and "recovered_epoch" in protection and protection["recovered_epoch"] is None
 
 
+def _compact_path(start, steps, location, forbidden):
+    if steps is None or len(steps) > 96:
+        return None
+    path = [start, *(_point(tile, location) for tile in steps)]
+    if (None in path or forbidden.intersection(path[1:]) or len(set(path)) != len(path)
+            or any(step not in neighbors(previous) for previous, step in zip(path, path[1:]))):
+        return None
+    return path
+
+
+def _compact_cells(frame, location):
+    tiles = [(point, tile) for tile in _rows(frame.get("tiles")) or ()
+             if tile.get("same_frame") is True and (point := _point(tile, location)) is not None]
+    return ({point: tile.get("route_passable") for point, tile in tiles if tile.get("in_bounds") is True},
+            {point for point, tile in tiles if tile.get("in_bounds") is False})
+
+
+def _compact_monsters(mine, location):
+    monsters = _rows(mine.get("monsters"))
+    if monsters is None:
+        return None
+    actors = {}
+    for monster in monsters:
+        health = _number(monster.get("health"))
+        if health == 0:
+            continue
+        identity = monster.get("id")
+        point = _monster_point(_mapping(monster.get("target")), location)
+        if health is None or not isinstance(identity, str) or not identity or identity in actors or point is None:
+            return None
+        actors[identity] = point
+    return actors
+
+
+def _compact_threats(actors, path):
+    return {identity for identity, point in actors.items()
+            if any(abs(x - point[0]) + abs(y - point[1]) <= 2 for x, y in path)}
+
+
 def compact_ladder_routes(frame: Data) -> dict[str, Data]:
     """Check compact native proofs against the same observation and known cells."""
     mine = _mapping(frame.get("mining"))
@@ -59,27 +98,12 @@ def compact_ladder_routes(frame: Data) -> dict[str, Data]:
     transitions = _rows(mine.get("transitions")) or ()
     ladder_tiles = {_point(_mapping(row.get("target")), location) for row in transitions
                     if row.get("kind") == "ladder_down"}
-    tiles = _rows(frame.get("tiles")) or ()
-    cells = {point: tile.get("route_passable") for tile in tiles
-             if tile.get("same_frame") is True and tile.get("in_bounds") is True
-             and (point := _point(tile, location)) is not None}
-    outside = {_point(tile, location) for tile in tiles
-               if tile.get("same_frame") is True and tile.get("in_bounds") is False}
+    cells, outside = _compact_cells(frame, location)
     clearable = {_point(_mapping(row.get("target")), location) for field in ("nodes", "weeds")
                  for row in _rows(mine.get(field)) or () if _number(row.get("remaining_durability"))}
-    actors = {}
-    monsters = _rows(mine.get("monsters"))
-    if monsters is None:
+    actors = _compact_monsters(mine, location)
+    if actors is None:
         return {}
-    for monster in monsters:
-        health = _number(monster.get("health"))
-        if health == 0:
-            continue
-        identity = monster.get("id")
-        point = _monster_point(_mapping(monster.get("target")), location)
-        if health is None or not isinstance(identity, str) or not identity or identity in actors or point is None:
-            return {}
-        actors[identity] = point
 
     verified, seen = {}, set()
     for proof in proofs:
@@ -97,10 +121,8 @@ def compact_ladder_routes(frame: Data) -> dict[str, Data]:
                 or matches[0].get("destination_level") != floor + 1 or matches[0].get("target") != proof.get("target")
                 or steps is None or len(steps) > 96 or not isinstance(ids, list)):
             continue
-        path = [start, *(_point(tile, location) for tile in steps)]
-        if (None in path or target in path or ladder_tiles.intersection(path[1:]) or outside.intersection([*path, target])
-                or len(set(path)) != len(path) or path[-1] not in neighbors(target)
-                or any(step not in neighbors(previous) for previous, step in zip(path, path[1:]))):
+        path = _compact_path(start, steps, location, ladder_tiles | outside | {target})
+        if path is None or start in (outside | {target}) or target in outside or path[-1] not in neighbors(target):
             continue
         clearance = proof.get("clearance")
         walk = path
@@ -129,8 +151,7 @@ def compact_ladder_routes(frame: Data) -> dict[str, Data]:
                                          for step in path[len(walk):]):
             continue
         hazard_cells = [*walk, path[len(walk)]] if status == "clearance" else [*walk, target]
-        threatened = {identity for identity, point in actors.items()
-                      if any(abs(x - point[0]) + abs(y - point[1]) <= 2 for x, y in hazard_cells)}
+        threatened = _compact_threats(actors, hazard_cells)
         if status == "threat_blocked":
             if (not threatened or not ids or any(not isinstance(name, str) or name not in actors for name in ids)
                     or len(set(ids)) != len(ids) or not threatened <= set(ids)):
@@ -138,6 +159,109 @@ def compact_ladder_routes(frame: Data) -> dict[str, Data]:
         elif ids or threatened:
             continue
         verified[identity] = proof
+    return verified
+
+
+def compact_target_routes(frame: Data) -> dict[tuple[str, str], tuple[Data, int, int]]:
+    """Validate a target route and return its transit pickaxe and scythe hits."""
+    mine = _mapping(frame.get("mining"))
+    proofs = _rows(mine.get("target_routes"))
+    watch = _mapping(frame.get("mine_survival"))
+    epoch = _number(frame.get("control_epoch"))
+    if (not proofs or epoch is None or watch.get("enabled") is not True
+            or watch.get("clearance_supported") is not True or watch.get("state") != "watching"):
+        return {}
+    _, visit = _site(frame)
+    location = frame["map_id"]
+    start = _point(_mapping(frame.get("player")), location)
+    actors = _compact_monsters(mine, location)
+    if start is None or actors is None:
+        return {}
+    cells, outside = _compact_cells(frame, location)
+    ladder_tiles = {_point(_mapping(row.get("target")), location) for row in _rows(mine.get("transitions")) or ()
+                    if row.get("kind") == "ladder_down"}
+    nodes = _rows(mine.get("nodes")) or ()
+    obstacles = {}
+    for kind, rows in (("stone", nodes), ("weed", _rows(mine.get("weeds")) or ())):
+        for row in rows:
+            point = _point(_mapping(row.get("target")), location)
+            if point is not None:
+                obstacles.setdefault(point, []).append((kind, row))
+    tool_damage = {}
+    if pickaxe := _pickaxe_identity(frame):
+        tool_damage["stone"] = pickaxe[2]
+    scythe = _mapping(mine.get("scythe"))
+    bag, slot = _backpack(frame), _number(scythe.get("slot"))
+    if (bag and slot is not None and isinstance(item := scythe.get("item_id"), str)
+            and bag[1].get(slot, ())[:2] == (item, 1) and (damage := _number(scythe.get("hit_damage")))):
+        tool_damage["weed"] = damage
+
+    verified, seen = {}, set()
+    for proof in proofs:
+        identity, kind, status = (proof.get(key) for key in ("target_id", "target_kind", "status"))
+        if (not isinstance(identity, str) or not identity or kind not in ("node", "chest", "coal_bag")
+                or status not in ("clear", "clearance")):
+            continue
+        if (kind, identity) in seen:
+            return {}
+        seen.add((kind, identity))
+        sources = nodes if kind == "node" else [row for row in _rows(mine.get("rewards")) or ()
+                                                if row.get("kind") == kind and row.get("state") == "available"]
+        matches = [row for row in sources if row.get("id") == identity]
+        target = _point(_mapping(proof.get("target")), location)
+        stand = _point(_mapping(proof.get("stand")), location)
+        steps = _rows(proof.get("path"))
+        if (proof.get("visit_id") != visit or _number(proof.get("control_epoch")) != epoch
+                or _point(_mapping(proof.get("start")), location) != start or len(matches) != 1
+                or matches[0].get("target") != proof.get("target") or target is None or stand is None
+                or start == target or target in outside or start in outside):
+            continue
+        if kind == "node":
+            if (stand not in neighbors(target) or not _number(proof.get("remaining_durability"))
+                    or any(proof.get(key) != matches[0].get(key) for key in ("item_id", "remaining_durability"))):
+                continue
+        elif proof.get("stand") != matches[0].get("approach"):
+            continue
+        path = _compact_path(start, steps, location, ladder_tiles | outside | {target})
+        if path is None or path[-1] != stand:
+            continue
+
+        hits = Counter()
+        blocks = []
+        for index, step in enumerate(path[1:]):
+            objects = obstacles.get(step, [])
+            if not objects and (step not in cells or cells[step] is True):
+                continue
+            if len(objects) != 1 or cells.get(step) is True:
+                break
+            obstacle_kind, obstacle = objects[0]
+            damage = tool_damage.get(obstacle_kind)
+            durability = _number(obstacle.get("remaining_durability"))
+            if (not damage or not durability or any(not isinstance(obstacle.get(key), str) or not obstacle[key]
+                                                    for key in ("id", "item_id"))):
+                break
+            hits[obstacle_kind] += (durability + damage - 1) // damage
+            blocks.append((index, obstacle_kind, obstacle))
+        else:
+            if _number(proof.get("cost")) != len(steps) + 5 * hits.total():
+                continue
+            clearance = proof.get("clearance")
+            if status == "clear":
+                if blocks or clearance is not None or _compact_threats(actors, [*path, target]):
+                    continue
+            else:
+                if not blocks:
+                    continue
+                index, obstacle_kind, obstacle = blocks[0]
+                source = _mapping(clearance)
+                if (index > 40 or source.get("path") != list(steps[:index])
+                        or _point(_mapping(source.get("stand")), location) != path[index]
+                        or source.get("kind") != obstacle_kind or source.get("target_id") != obstacle.get("id")
+                        or _number(source.get("remaining_durability")) != obstacle["remaining_durability"]
+                        or source.get("target") != obstacle.get("target") or source.get("item_id") != obstacle.get("item_id")
+                        or _compact_threats(actors, path[:index + 2])):
+                    continue
+            verified[kind, identity] = (proof, hits["stone"], hits["weed"])
     return verified
 
 
@@ -592,12 +716,18 @@ def engagement_strike_proved(intent: Data, receipt: Data, frame: Data, records: 
     return _single_strike_proved(intent, receipt, frame, route["hit_stamina"], reason)
 
 
-def compact_ladder_strike_proved(intent: Data, receipt: Data, frame: Data) -> int:
+def compact_clearance_strike_proved(intent: Data, receipt: Data, frame: Data) -> int:
     before, args = (intent["evidence"][key] for key in ("before", "arguments"))
-    route = _mapping(args.get("ladder_route"))
+    if "ladder_route" in args:
+        route = _mapping(args.get("ladder_route"))
+        approved = route in compact_ladder_routes(before).values()
+        reason = "mine_descent_ladder_clearance_unverified"
+    else:
+        route = _mapping(args.get("target_route"))
+        approved = any(route == proof for proof, _, _ in compact_target_routes(before).values())
+        reason = "mine_descent_target_clearance_unverified"
     source = _mapping(route.get("clearance"))
-    reason = "mine_descent_ladder_clearance_unverified"
-    if (route not in compact_ladder_routes(before).values() or route.get("status") != "clearance"
+    if (not approved or route.get("status") != "clearance"
             or source.get("kind") != "stone" or route.get("visit_id") != args.get("visit_id")
             or any(source.get(key) != args.get(key) for key in ("target", "target_id"))):
         raise SeasonPaused(reason)
