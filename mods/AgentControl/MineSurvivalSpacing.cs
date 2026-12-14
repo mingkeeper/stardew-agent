@@ -5,7 +5,10 @@ namespace AgentControl;
 /// <summary>Conservative, read-only geometry for local mine defense.</summary>
 internal static class MineSurvivalSpacing
 {
-    internal readonly record struct Threat(Rectangle Body, Rectangle Projected, Rectangle Sweep, bool Flying);
+    internal readonly record struct Threat(Rectangle Body, Rectangle Projected, Rectangle Sweep, bool Flying)
+    {
+        internal long StillSince { get; init; }
+    }
 
     internal static Threat Predict(Rectangle body, Rectangle previous, long elapsedMs, bool flying)
     {

@@ -131,7 +131,14 @@ internal sealed class MineSurvival
     internal long AdvanceCombatTime(TimeSpan elapsed, bool frozen)
     {
         if (!frozen && elapsed > TimeSpan.Zero)
+        {
+            long previous = (long)combatTime.TotalMilliseconds;
             combatTime += elapsed;
+            // A deliberate hold is not a failed attack or movement. Keep
+            // charging it to the overall encounter bound, but not the stall.
+            if (State == "rechecking" && engagementStarted is not null)
+                lastProgressAt += (long)combatTime.TotalMilliseconds - previous;
+        }
         return (long)combatTime.TotalMilliseconds;
     }
 

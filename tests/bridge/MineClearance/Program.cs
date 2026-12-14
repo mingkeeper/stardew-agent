@@ -1151,6 +1151,42 @@ void CheckEngagementNodeOffer()
         "A sheltered step which improves the gap must not require clearing the whole buffer at once.");
     shaman.Position -= new Vector2(2, 0);
     Require(Probe()["opening"]?.Type is null or JTokenType.Null, "Motion toward the opening invalidates the stationary margin.");
+
+    // Floor 98, sample 1098. The one-HP flyer is out of reach across
+    // rocks and walls. Only the first step toward it can be authorized.
+    string[] room = { "######**..", "#####...*.", "###..*....", "....*...*.", ".....##..*", "**..####..", "...#....##", "...#....##" };
+    mine.characters.Clear();
+    objects.Clear();
+    for (int x = 0; x < size.Width; x++)
+    for (int y = 0; y < size.Height; y++)
+    {
+        char symbol = x is >= 1 and <= 10 && y is >= 3 and <= 10 ? room[y - 3][x - 1] : '#';
+        walls.Tiles[x, y] = symbol == '#' ? new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1) : null;
+        if (symbol == '*')
+            AddStone(x, y, 4);
+    }
+    var flyer = new SquidKid { Health = 1, Name = "Squid Kid", currentLocation = mine,
+        Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 16 } };
+    flyer.isGlider.Value = true;
+    farmer.Position += new Vector2(541 - farmer.GetBoundingBox().X, 322 - farmer.GetBoundingBox().Y);
+    flyer.Position += new Vector2(200 - flyer.GetBoundingBox().X, 528 - flyer.GetBoundingBox().Y);
+    mine.characters.Add(flyer);
+    long end = Environment.TickCount64;
+    void FlightSample(long when) => sampling.Invoke(bridge, new object[] { mine, when });
+    FlightSample(end - 300);
+    Require(Probe()["opening"]?.Type is null or JTokenType.Null, "One observation cannot establish a stationary flyer.");
+    FlightSample(end - 200);
+    FlightSample(end - 100);
+    FlightSample(end);
+    var staged = Probe();
+    Require(staged["opening"] is JObject step98 && (string?)step98["kind"] == "walk"
+        && (string?)step98["monster_id"] == (string?)staged["target"]?["id"] && Plan() is null,
+        $"A screened stationary flyer needs one local opening, never an isolation route: {staged}");
+    flyer.isCharging = true;
+    Require(Probe()["opening"]?.Type is null or JTokenType.Null, "A charging flyer must retain combat priority.");
+    flyer.isCharging = false;
+    flyer.Position += new Vector2(3, 0);
+    Require(Probe()["opening"]?.Type is null or JTokenType.Null, "The first motion revokes the stationary opening.");
 }
 
 void CheckCompactLadderRoutes()

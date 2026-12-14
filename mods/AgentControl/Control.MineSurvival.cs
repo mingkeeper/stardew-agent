@@ -223,8 +223,14 @@ internal sealed partial class Control
             if (monster.Health <= 0)
                 continue;
             var body = monster.GetBoundingBox();
-            var previous = survivalActors.TryGetValue(monster, out var last) ? last.Body : body;
-            current.Add(monster, MineSurvivalSpacing.Predict(body, previous, now - survivalSampleAt, monster.isGlider.Value));
+            bool known = survivalActors.TryGetValue(monster, out var last);
+            long elapsed = now - survivalSampleAt;
+            var threat = MineSurvivalSpacing.Predict(body, known ? last.Body : body, elapsed, monster.isGlider.Value);
+            current.Add(monster, threat with
+            {
+                StillSince = known && last.Flying == threat.Flying && last.Body == body && elapsed is >= 0 and <= 120
+                    ? last.StillSince : now,
+            });
         }
         survivalActors = current;
         SampleIsolationMonsters(current.Keys, now);
@@ -393,7 +399,9 @@ internal sealed partial class Control
         bool immediate = ordinary.Any(row => row.Gap <= (row.Guarded ? 24 * 24 : 96 * 96)
             && MineSurvivalSpacing.LineOpen(body, row.Body, Passable) && (!row.Guarded || !MovesAwayFromShell(row.Threat)));
         bool rangedExposure = ordinary.Any(row => row.Ranged && MineSurvivalSpacing.LineOpen(body, row.Body, Passable));
-        bool flyingExposure = ordinary.Any(row => row.Threat.Flying);
+        bool FlightDanger(Monster target, MineSurvivalSpacing.Threat threat) => threat.Flying
+            && !ScreenedFlight(location, target, threat, body, AttackPassable, now);
+        bool flyingExposure = ordinary.Any(row => FlightDanger(row.Target, row.Threat));
         bool closing = ordinary.Any(row => Math.Sqrt(row.Gap) + 16 < Math.Sqrt(MineSurvivalSpacing.GapSquared(body, row.Body))
             && MineSurvivalSpacing.LineOpen(body, row.Body, Passable));
         bool unarmedExposure = slot < 0 && ordinary.Any(row => !row.Guarded && MineSurvivalSpacing.Nearby(body, row.Threat, clearing: false)
@@ -477,8 +485,8 @@ internal sealed partial class Control
                 && survivalApproach is null && guarded.Approach is null && guarded.Blockers.All(actor => !actor.isInvincible())))
             guarded.Set("blocked", slot < 0 ? "ladder_weapon_missing" : "ladder_engagement_unreachable");
         bool nearby = exposed || approach || shellAction || currentStrike.Facing is not null || waitForInvulnerability;
-        bool clear = !nearby && !survivalThreats.Any(threat => threat.Flying
-            && MineSurvivalSpacing.Nearby(body, threat, clearing: true));
+        bool clear = !nearby && !survivalActors.Any(row => MineSurvivalSpacing.Nearby(body, row.Value, clearing: true)
+            && FlightDanger(row.Key, row.Value));
         var response = mineSurvival.Select(player.health,
             nearby, clear, slot >= 0 || shellAction, now);
         if (response == MineSurvival.Response.Retreat && ladderDefense is { Pending: true } withdrawing)

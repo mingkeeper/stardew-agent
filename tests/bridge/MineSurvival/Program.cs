@@ -59,6 +59,20 @@ Check(Select(30, true, now: 19000) == "Retreat", "The original hard health floor
 Check(Track(Advance(2500)) && !Track(Advance(5500)) && Select(100, true, now: 27100) == "Retreat",
     "Active updates still advance the no-progress retreat deadline.");
 Call("ResetEngagement");
+Track(Advance(1));
+Track(Advance(2400));
+Call("Set", "rechecking", "waiting_for_clearance");
+Advance(6200);
+Call("Set", "defending", null);
+Track(Advance(200));
+Check(Select(83, true, now: 8801) == "Fight",
+    "Time spent holding after knockback cannot consume the next contact's active stall window.");
+Call("Set", "rechecking", "waiting_for_clearance");
+Track(Advance(13200));
+Check(Select(83, true, now: 22001) == "Retreat",
+    "Holding must never extend the total pursuit limit.");
+Call("Set", "watching", null);
+Call("ResetEngagement");
 bool Food(int health, int max = 100) => Call("ObserveFoodNeed", health, max, 0f) is true;
 Check(!Food(50), "Exactly half health must not cause a serving.");
 Check(!Food(55) && !Food(52), "The previously observed above-half values must not cause food consumption.");
