@@ -34,7 +34,7 @@ from .season_mine_descent_evidence import (
     scythe_interrupted_native_clearance, scythe_not_invoked, scythe_proved, settled_engagement_interruption,
     stamina_food_threshold, stamina_serving_proved,
     stationary_shell_routes,
-    threat_distance_squared, _bag_gains, _monster_point,
+    threat_distance_squared, _backpack, _bag_gains, _monster_point,
 )
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
 from .season_mine_recovery import ROUTE_REJECTED, ROUTE_TOOLS, RouteTarget, progress_signature, route_plane, route_target, unreachable_proved
@@ -86,11 +86,19 @@ _MAX_DESCENT_ACTIONS = 512
 _PREFLIGHT_CHANGED = "mine_descent_preflight_changed"
 _READ_RETRIES = (0.2, 0.5, 1)
 _TRANSIENT_READS = {
-    _PREFLIGHT_CHANGED, "sample_timeout", "observation_incomplete", "observation_unavailable",
-    "mine_descent_targets_unverified",
+    "sample_timeout", "observation_incomplete", "observation_unavailable",
 }
 _NO_ALTERNATIVE = "mine_descent_no_alternative_route"
 _OBJECTIVE_CHANGED = "mine_descent_objective_changed"
+
+
+class _LocalMineReplan(SeasonPaused):
+    """A local planning veto raised before a tool intent can be written."""
+
+    def __init__(self, reason: str, *, before: Data | None = None, observed: Data | None = None):
+        super().__init__(reason)
+        self.before = before
+        self.observed = observed
 
 
 class _ClearanceProgress:
@@ -418,8 +426,10 @@ def _choose(
                      else "mine_descent_time_limit")
     inventory = _inventory(state.get("inventory"))
     nodes, drops, transitions = (_rows(mining.get("nodes")), _rows(state.get("pickups")), _rows(mining.get("transitions")))
-    if inventory is None or any(rows is None for rows in (nodes, drops, transitions)):
+    if inventory is None:
         raise SeasonPaused("mine_descent_targets_unverified")
+    if any(rows is None for rows in (nodes, drops, transitions)):
+        raise _LocalMineReplan("mine_descent_targets_unverified")
     if budget > 0 and hits_left > 0 and (nodes or floor < limits.finish_floor) and _stamina_food_ready(state, inventory):
         raise SeasonPaused(_STAMINA_FOOD_WAIT)
     if isolation_required and engagement_supported:
@@ -1299,9 +1309,12 @@ def make_mine_descent_policy(
 
     async def decide(state, _plan, records, _read):
         nonlocal planned
+        planned = None
         action = propose(state, records)
-        planned = (state, list(records), action, None) if action is not None else None
-        return replace(action, metadata={**action.metadata, _MARKER: terms}) if action is not None else None
+        if action is None:
+            return None
+        planned = (state, list(records), action, None)
+        return replace(action, metadata={**action.metadata, _MARKER: terms})
 
     async def call(tool, args):
         nonlocal planned, latest, live, capabilities, shell_frame
@@ -1335,9 +1348,15 @@ def make_mine_descent_policy(
                     before, records, action, _ = planned
                     planned = None
                     if _newer(before, latest):
-                        if propose(latest, records) != action:
+                        try:
+                            candidate = propose(latest, records)
+                        except _LocalMineReplan as error:
+                            raise _LocalMineReplan(str(error), before=before, observed=latest) from error
+                        if candidate != action:
                             route_bound = "isolated_route" in action.arguments or "engagement_route" in action.arguments
-                            raise SeasonPaused(_THREAT_ROUTE if route_bound else _PREFLIGHT_CHANGED)
+                            if route_bound:
+                                raise SeasonPaused(_THREAT_ROUTE)
+                            raise _LocalMineReplan(_PREFLIGHT_CHANGED, before=before, observed=latest)
                         planned = (before, records, action, latest)
         return response
 
@@ -1358,10 +1377,76 @@ class MineDescentLoop(SeasonLoop):
         return super()._append(records, state, status, **fields)
 
     async def _observe(self, targets=None):
-        frame = await super()._observe(targets)
+        checkpoint = getattr(self, "_descent_replan_frame", None)
+        try:
+            if checkpoint is None:
+                frame = await super()._observe(targets)
+            else:
+                remaining = self._descent_replan_deadline - monotonic()
+                if remaining <= 0:
+                    raise SeasonPaused("mine_descent_no_progress")
+                async with asyncio.timeout(remaining):
+                    frame = await super()._observe(targets)
+        except TimeoutError:
+            if checkpoint is None:
+                raise
+            raise SeasonPaused("mine_descent_no_progress") from None
+        except _LocalMineReplan as error:
+            if error.before is not None and error.observed is not None:
+                if checkpoint is not None:
+                    self._advance_replan_frame(checkpoint, error.observed)
+                self._descent_local_veto = (str(error), error.before, error.observed)
+            raise
+        if checkpoint is not None:
+            self._advance_replan_frame(checkpoint, frame)
         if getattr(self, "_descent_run_active", False):
             self._descent_latest_frame = frame
         return frame
+
+    async def _call(self, tool, args):
+        if tool in _VISIT_TOOLS:
+            # The common loop has just recorded an intent. Later frames
+            # belong to its native receipt/recovery path, not a read-only retry.
+            self._descent_replan_frame = None
+        return await super()._call(tool, args)
+
+    def _advance_replan_frame(self, before, current):
+        self._check_replan_frame(before, current)
+        now = monotonic()
+        if now >= self._descent_replan_deadline:
+            raise SeasonPaused("mine_descent_no_progress")
+        self._descent_replan_frame = current
+        self._descent_replan_deadline = min(
+            self._descent_replan_deadline, now + current["mine_survival"]["remaining_ms"] / 1000,
+        )
+
+    def _check_replan_frame(self, before, current):
+        if before is not current:
+            self._guard(before, current)
+        old, new = (_mapping(frame.get("mine_survival")) for frame in (before, current))
+        food_before, food_after = (_mapping(watch.get("food")) for watch in (old, new))
+        lease = _number(new.get("remaining_ms"))
+        if (_site(before) != _site(current) or before.get("map_id") != current.get("map_id")
+                or not lease or lease > (_number(old.get("remaining_ms")) or 0)
+                or any(watch.get("enabled") is not True or watch.get("state") != "watching" for watch in (old, new))
+                or any(old.get(key) != new.get(key) for key in ("min_health", "clearance_supported", "reason",
+                    "interrupted_operation_id", "recovered_epoch", "shell_pickaxe", "ladder_defense"))
+                or any(food.get("pending") is not None for food in (food_before, food_after))
+                or any(food_before.get(key) != food_after.get(key) for key in
+                       ("food_allowlist", "food_stamina_threshold", "consumption"))):
+            raise SeasonPaused("mine_descent_local_replan_changed")
+        for frame in (before, current):
+            event = _mapping(_mapping(frame.get("social")).get("event_state"))
+            if (frame.get("menu") is not None or frame.get("menu_state")
+                    or event.get("active") is not False or event.get("controllable") is not True):
+                raise SeasonPaused("mine_descent_control_unverified")
+        stock = _backpack(before)
+        resources = tuple(before["player"].get(key) for key in ("health", "energy"))
+        if (stock is None or stock != _backpack(current)
+                or before.get("wallet") != current.get("wallet")
+                or any(type(value) not in (int, float) or not isfinite(value) for value in resources)
+                or resources != tuple(current["player"].get(key) for key in ("health", "energy"))):
+            raise SeasonPaused("mine_descent_local_replan_changed")
 
     @staticmethod
     def _paused_food_frame(records):
@@ -1392,10 +1477,22 @@ class MineDescentLoop(SeasonLoop):
             if rounds_left == 0:
                 raise SeasonPaused("action_limit")
             rounds_left -= 1
-            return await decision(state, plan, entries, read)
+            try:
+                action = await decision(state, plan, entries, read)
+                if action is None and self._descent_replan_frame is not None and isinstance(decision, _DescentDecision):
+                    confirmation = await self._observe()
+                    state = confirmation
+                    if decision.preview(confirmation, entries) is not None:
+                        raise _LocalMineReplan(_PREFLIGHT_CHANGED)
+                return action
+            except _LocalMineReplan as error:
+                self._descent_local_veto = (str(error), state, state)
+                raise
 
         self._descent_run_active = True
         self._descent_latest_frame = None
+        self._descent_replan_frame = None
+        self._descent_local_veto = None
         self.decide = replace(decision, callback=bounded) if isinstance(decision, _DescentDecision) else bounded
         try:
             return await self._run_local_events(goals, records, resume_control=resume_control)
@@ -1403,6 +1500,8 @@ class MineDescentLoop(SeasonLoop):
             self.decide = decision
             self._descent_run_active = False
             self._descent_latest_frame = None
+            self._descent_replan_frame = None
+            self._descent_local_veto = None
 
     async def _run_local_events(self, goals, records, *, resume_control):
         observed_visit = None
@@ -1422,6 +1521,8 @@ class MineDescentLoop(SeasonLoop):
                         _special_reward_claimed(mining.get("special_reward"), special) is not True):
                     return {**result, "status": "paused", "reason": _REWARD_UNVERIFIED}
                 return result
+            if self._descent_replan_frame is not None:
+                return result  # A read-only retry cannot authorize a control/defense recovery.
             reason = result.get("reason")
             if reason not in _ROUTE_WAIT_REASONS | _ROUTE_PROOF_MISSING | {
                 _INTERRUPTED, _FOOD_PENDING, _STAMINA_FOOD_WAIT, "control_changed",
@@ -1593,13 +1694,30 @@ class MineDescentLoop(SeasonLoop):
     async def _run_with_read_retries(self, goals, *, resume_control):
         signs = []
         for attempt in range(len(_READ_RETRIES) + 1):
+            self._descent_local_veto = None
             result = await super().run(goals, resume_control=resume_control and attempt == 0)
-            if result.get("operation_id") is not None or result.get("reason") not in _TRANSIENT_READS:
+            veto = self._descent_local_veto
+            local = veto is not None and veto[0] == result.get("reason")
+            if result.get("operation_id") is not None or not (local or result.get("reason") in _TRANSIENT_READS):
                 return result
             records = self.records()
             checkpoint = next((row for row in reversed(records) if row["status"] != "paused"), {})
             if checkpoint.get("status") in {"intent", "receipt"}:
                 return result
+            if local:
+                _, before, observed = veto
+                if (not isinstance(self.decide, _DescentDecision) or not records or records[-1]["status"] != "paused"
+                        or records[-1]["evidence"].get("reason") != veto[0] or not self._read_only_checkpoint(records)):
+                    return result
+                first_local_retry = self._descent_replan_frame is None
+                self._descent_replan_frame = observed
+                try:
+                    self._check_replan_frame(before, observed)
+                except SeasonPaused as error:
+                    return {**result, "reason": str(error)}
+                if first_local_retry:
+                    lease_ms = observed["mine_survival"]["remaining_ms"]
+                    self._descent_replan_deadline = monotonic() + min(_CLEARANCE_INITIAL_SECONDS, lease_ms / 1000)
             if records and records[-1]["status"] == "paused":
                 observed = records[-1]["evidence"].get("observed")
                 if isinstance(observed, dict):
@@ -1608,6 +1726,9 @@ class MineDescentLoop(SeasonLoop):
                     except SeasonPaused:
                         pass
             if attempt < len(_READ_RETRIES):
+                if (self._descent_replan_frame is not None
+                        and monotonic() + _READ_RETRIES[attempt] >= self._descent_replan_deadline):
+                    return {**result, "reason": "mine_descent_no_progress"}
                 await asyncio.sleep(_READ_RETRIES[attempt])
         progressed = any(
             old is not None and new is not None and old != new
@@ -1615,6 +1736,28 @@ class MineDescentLoop(SeasonLoop):
         )
         reason = "mine_descent_read_retry_exhausted" if progressed else "mine_descent_no_progress"
         return {**result, "reason": reason}
+
+    @staticmethod
+    def _read_only_checkpoint(records):
+        seen = set()
+        pending = None
+        received = False
+        for row in records:
+            status, operation = row["status"], row["operation_id"]
+            if status == "intent":
+                if pending is not None or not operation or operation in seen:
+                    return False
+                seen.add(operation)
+                pending, received = operation, False
+            elif status == "receipt":
+                if not pending or pending != operation or received:
+                    return False
+                received = True
+            elif status in COMPLETED_ACTION_STATUSES | {"deferred"} and operation is not None:
+                if pending != operation or not received or not isinstance(row["evidence"].get("after"), dict):
+                    return False
+                pending = None
+        return pending is None
 
     async def _wait_for_local_clearance(self, before, *, after_threat_pause, stamina_wait=False,
                                         record_wave=None, records=(), first_read=None, preview_route=None,
