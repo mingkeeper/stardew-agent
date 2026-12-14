@@ -75,7 +75,7 @@ internal static class Sampler
         return tiles;
     }
 
-    public static object Sample(GameLocation location, Farmer player, JObject request, string bridgeBuild, string sessionId, int seq, int controlEpoch, MenuState menus, object? fishing, SpecialWorld special, object mineSurvival, object[] isolatedNodeRoutes, object[] engagementNodeRoutes, object[] ladderRoutes, object[] targetRoutes)
+    public static object Sample(GameLocation location, Farmer player, JObject request, string bridgeBuild, string sessionId, int seq, int controlEpoch, MenuState menus, object? fishing, SpecialWorld special, object? mineSurvival, object[] isolatedNodeRoutes, object[] engagementNodeRoutes, object[] ladderRoutes, object[] targetRoutes, string[]? allowedActions)
     {
         Point origin = player.TilePoint;
         var tiles = SampleTiles(location, player, origin, request);
@@ -110,9 +110,9 @@ internal static class Sampler
             session_id = sessionId,
             control_epoch = controlEpoch,
             action_protocol = 1,
-            allowed_actions = Context.IsMultiplayer ? Control.MultiplayerActions : null,
+            allowed_actions = allowedActions,
             extra_actions = Context.IsMultiplayer ? Array.Empty<string>() : Navigation.Commands.Concat(Economy.Commands).Concat(Homestead.Commands).Concat(FishingController.Commands).Concat(Control.StorageActions).Concat(MineWorld.Commands).Concat(SocialWorld.Commands).Concat(SpecialWorld.Commands).Append(MineSurvival.Command).ToArray(),
-            mine_survival = Context.IsMultiplayer ? null : mineSurvival,
+            mine_survival = mineSurvival,
             special = Context.IsMultiplayer ? null : special.Snapshot(location, player, menus),
             seq,
             save_key = Game1.uniqueIDForThisGame.ToString(),

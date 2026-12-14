@@ -2246,6 +2246,23 @@ void CheckInterruptedMining()
         Game1.options.pauseWhenOutOfFocus = true;
         Require((bool?)ReadExecution(focused: false)["ready"] == false && (bool?)ReadExecution()["ready"] == true,
             "Do not issue a command while inactive vanilla updates are frozen.");
+        var originalFarmers = Game1.otherFarmers;
+        var oldPause = Game1.netWorldState.Value.IsTimePaused;
+        try
+        {
+            Game1.otherFarmers = new NetRootDictionary<long, Farmer>();
+            Game1.otherFarmers.Roots[111] = new NetRoot<Farmer>();
+            Game1.netWorldState.Value.IsTimePaused = false;
+            Require((bool?)ReadExecution(focused: false)["ready"] == true,
+                "A running network world must not use the local focus preference.");
+            Game1.netWorldState.Value.IsTimePaused = true;
+            Require((bool?)ReadExecution()["ready"] == false, "A host pause must fence new commands even in focus.");
+        }
+        finally
+        {
+            Game1.netWorldState.Value.IsTimePaused = oldPause;
+            Game1.otherFarmers = originalFarmers;
+        }
         Game1.options.pauseWhenOutOfFocus = false;
         Require((bool?)ReadExecution(focused: false)["ready"] == true, "An unfrozen background world can proceed.");
     }
@@ -2303,6 +2320,49 @@ void CheckInterruptedMining()
     CheckLocalProtectionConfiguration();
     CheckShellProtectionConfiguration();
     CheckLadderDefenseAuthorization();
+    CheckCoopMining();
+
+    void CheckCoopMining()
+    {
+        var type = world.Assembly.GetType("AgentControl.CoopMineAccess");
+        Require(type is not null, "The multiplayer mine gate is missing.");
+        object Inspect(int? floor, bool split, params string?[] locations)
+            => type!.GetMethod("Inspect", BindingFlags.Static | BindingFlags.NonPublic)!
+                .Invoke(null, new object?[] { floor, split, locations })!;
+        string? Block(object scope) => (string?)type!.GetProperty("Block")!.GetValue(scope);
+        var alone = Inspect(81, false, "Farm", "Town", "UndergroundMine80", "UndergroundMine82");
+        Require(Block(alone) is null && Block(Inspect(0, false, "FarmHouse", "Mine")) is null,
+            "Any number of helpers elsewhere, including other floors, must permit solo mining.");
+        var occupied = (int[])type!.GetProperty("Occupied")!.GetValue(alone)!;
+        Require(occupied.SequenceEqual(new[] { 80, 82 }), "Expose only actual occupied mine floors.");
+        var joined = Inspect(81, false, "Town", "UndergroundMine81", "Farm");
+        Require(Block(joined) == "mine_coop_floor_occupied"
+            && Block(Inspect(81, false, "Town", null)) == "mine_coop_peer_unknown"
+            && Block(Inspect(81, true, "Town")) is not null && Block(Inspect(null, false, "Farm")) is not null,
+            "Same floor, missing peer locations, split-screen and non-mine contexts must be fenced.");
+        var control = Activator.CreateInstance(controlType, nonPublic: true)!;
+        var apply = controlType.GetMethod("ApplyMineAccess", members)!;
+        void Update(object access) => apply.Invoke(control, new[] { access });
+        var survival = controlType.GetField("mineSurvival", members)!.GetValue(control)!;
+        bool Enabled() => (bool)survival.GetType().GetProperty("Active", members)!.GetValue(survival)!;
+        int Epoch() => (int)controlType.GetProperty("Epoch")!.GetValue(control)!;
+        string[] Allowed() => (string[])controlType.GetProperty("AllowedActions", members)!.GetValue(control)!;
+        Update(alone);
+        Require(Allowed().Contains("mine_survival") && Allowed().Contains("mine_transition")
+            && Allowed().Contains("mine_node") && !Allowed().Contains("farm_till"),
+            "Co-op grants only the additional mine tools, never arbitrary writes.");
+        survival.GetType().GetMethod("Enable", members)!.Invoke(survival, new object?[]
+            { "owner", "session", farmer.UniqueMultiplayerID, 30, 120, Environment.TickCount64, null });
+        int epoch = Epoch();
+        Update(Inspect(81, false, "FarmHouse", "UndergroundMine83"));
+        Require(Enabled() && Epoch() == epoch, "A change elsewhere cannot abort the local task.");
+        Update(joined);
+        Require(!Enabled() && Epoch() == epoch + 1 && !Allowed().Any(op => op.StartsWith("mine_"))
+            && Allowed().Contains("fish_once"), "Same-floor arrival must revoke only mining immediately.");
+        Update(joined);
+        Update(alone);
+        Require(!Enabled() && Epoch() == epoch + 1, "A quiet floor cannot restart a revoked task.");
+    }
 
     void CheckLadderArrival()
     {
@@ -2352,11 +2412,25 @@ void CheckInterruptedMining()
             int level = scenario == "wrong-floor" ? 83 : 82;
             typeof(MineShaft).GetField("netMineLevel", members)!.SetValue(destination, new NetInt(level));
             typeof(GameLocation).GetField("name")!.SetValue(destination, new NetString($"UndergroundMine{level}"));
-            var warp = new LocationRequest(destination.NameOrUniqueName, false, destination);
+            bool remote = scenario.StartsWith("client-");
+            byte mode = Game1.multiplayerMode;
+            if (remote)
+                Game1.multiplayerMode = Game1.multiplayerClient;
+            var warp = new LocationRequest(scenario == "client-wrong-request" ? "UndergroundMine83" : destination.NameOrUniqueName,
+                false, remote ? null : destination);
             Game1.locationRequest = warp;
             setWarping.SetValue(null, true);
             bind?.Invoke(null, new[] { action, farmer });
             var bound = miningJobType.GetProperty("LadderWarp")?.GetValue(action);
+            if (scenario == "client-delayed-map")
+            {
+                var waiting = controlType.GetMethod("AwaitingMineMap", members)!;
+                Game1.game1.instanceGameLocation = null;
+                Require(waiting.Invoke(guard, null) is true, "Keep a pending job during the farmhand map gap.");
+                Game1.locationRequest = new LocationRequest(warp.Name, false, null);
+                Require(waiting.Invoke(guard, null) is false, "A different request to the same level cannot borrow the wait.");
+                Game1.locationRequest = warp;
+            }
             if (bind is not null && scenario == "arrived-before-threat")
                 Require(bound is not null, "The source ladder must bind its exact native destination request.");
 
@@ -2370,8 +2444,11 @@ void CheckInterruptedMining()
                 setWarping.SetValue(null, false);
                 if (scenario == "other-warp")
                     Game1.locationRequest = new LocationRequest(destination.NameOrUniqueName, false, destination);
-                if (scenario is not ("no-callback" or "no-danger-no-callback"))
+                if (remote && scenario != "client-no-map")
+                    warp.Location = destination;
+                if (scenario is not ("no-callback" or "no-danger-no-callback" or "client-no-callback"))
                     Game1.locationRequest.Warped(destination);
+                Game1.multiplayerMode = mode;
                 if (bind is not null && scenario == "arrived-before-threat")
                     Require(bound?.GetType().GetProperty("ArrivalVisit")?.GetValue(bound) is string,
                         "The exact native warp callback must capture the new visit.");
@@ -2414,7 +2491,10 @@ void CheckInterruptedMining()
             && (int?)arrived["before"]?["position"]?["y"] == 4 && (int?)arrived["after"]?["position"]?["y"] == 5
             && (string?)arrived["before"]?["visit_id"] != (string?)arrived["after"]?["visit_id"],
             $"The first danger frame must preserve the verified native ladder arrival at epoch 2. Received {arrived}.");
-        foreach (string scenario in new[] { "not-arrived", "wrong-floor", "other-warp", "no-callback", "changed-visit", "wrong-session", "takeover" })
+        Require((string?)Run("client-delayed-map")["reason"] == "mine_arrived",
+            "A client request receives its exact map from the server after binding, before the arrival callback.");
+        foreach (string scenario in new[] { "not-arrived", "wrong-floor", "other-warp", "no-callback", "changed-visit", "wrong-session", "takeover",
+            "client-no-map", "client-wrong-request", "client-no-callback" })
             Require((string?)Run(scenario)["status"] == "unknown", $"Unverified ladder arrival was accepted for {scenario}.");
         Require((string?)Run("no-danger-no-callback")["reason"] == "mine_arrival_unverified",
             "Without a threat, observing the expected floor alone must still be unverified.");

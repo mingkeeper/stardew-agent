@@ -111,6 +111,40 @@ async def drive(tmp_path, world, *, target=120, renewals=5):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("case", ["different_floor", "wait_then_free", "occupied", "arrived_peer", "missing_peer_data"])
+async def test_coop_uses_floor_occupancy_even_when_other_players_move(tmp_path, case):
+    class CoopWorld(SessionWorld):
+        async def call(self, name, args):
+            if name == "observe":
+                watch = self.state["mine_survival"]
+                coop = watch["coop"]
+                if case == "arrived_peer" and self.calls:
+                    coop.update(block="mine_coop_floor_occupied", occupied_floors=[81])
+                    watch.update(enabled=False, state="disabled")
+                elif case == "wait_then_free" and self.reads >= 4:
+                    coop["occupied_floors"] = [2, 5, 60, 115]
+                elif case == "missing_peer_data":
+                    coop.pop("occupied_floors", None)
+                elif case == "different_floor":
+                    coop["occupied_floors"] = [1, 3 + self.reads % 4, 55, 110]
+            elif name == "mine_transition":
+                assert args["destination_level"] not in self.state["mine_survival"]["coop"]["occupied_floors"]
+            return await super().call(name, args)
+
+    world = CoopWorld()
+    world.state["mine_survival"]["coop"] = dict(block=None, occupied_floors=[81] if case in {"occupied", "wait_then_free"} else [])
+    result = await drive(tmp_path, world, target=85)
+    if case in {"wait_then_free", "different_floor"}:
+        assert result["status"] == "completed"
+        assert [args["destination_level"] for name, args in world.calls if name == "mine_transition"] == list(range(81, 86))
+    else:
+        assert result["status"] == "paused"
+        assert result["reason"] == {"occupied": "mine_coop_destination_occupied", "arrived_peer": "mine_coop_floor_occupied",
+                                    "missing_peer_data": "mine_coop_peer_unknown"}[case]
+        assert len(world.calls) == (1 if case == "arrived_peer" else 0)
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("case", ["mixed", "transient", "disconnect", "missed_reads", "incomplete", "empty_reply"])
 async def test_single_command_runs_forty_floors_across_fades_rejections_and_unsampled_waves(tmp_path, case):
     world = SessionWorld(case)

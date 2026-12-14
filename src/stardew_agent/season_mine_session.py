@@ -32,9 +32,30 @@ def _execution(state):
     return _mapping(_mapping(state.get("mine_survival")).get("execution"))
 
 
+def check_mine_occupancy(state, destination=None):
+    """The bridge remains authoritative, including after the last planning read."""
+    watch = _mapping(state.get("mine_survival"))
+    if "coop" not in watch:
+        return
+    coop = _mapping(watch["coop"])
+    if coop.get("block") in ("mine_coop_floor_occupied", "mine_coop_host_unavailable", "multiplayer_unsupported"):
+        raise SeasonPaused(coop["block"])
+    floors = coop.get("occupied_floors")
+    if (coop.get("block", False) is not None or not isinstance(floors, list)
+            or any(type(level) is not int or not 1 <= level <= 120 for level in floors)):
+        raise SeasonPaused("mine_coop_peer_unknown")
+    if _mapping(state.get("mining")).get("floor") in floors:
+        raise SeasonPaused("mine_coop_floor_occupied")
+    if destination in floors:
+        raise SeasonPaused("mine_coop_destination_occupied")
+
+
 def _scope(reference, state, limits):
     """The authorization persists across local fights, never across takeover or a new day."""
     watch = _mapping(state.get("mine_survival"))
+    check_mine_occupancy(state)
+    if ("coop" in watch) != ("coop" in reference["mine_survival"]):
+        raise SeasonPaused("mine_coop_mode_changed")
     execution = _execution(state)
     if (watch.get("enabled") is not True or watch.get("state") in {"retreating", "disabled"}
             or watch.get("min_health") != limits.min_health or not _number(watch.get("remaining_ms"))
@@ -339,6 +360,8 @@ class _Journey:
                          avoided=avoided, defended_ladder=self.defended, stage_targets=True,
                          settled_interruption=watch.get("interrupted_operation_id"), coal_drops=frozenset(self.coal))
         if action:
+            if action.tool == "mine_transition":
+                check_mine_occupancy(state, action.arguments["destination_level"])
             if self.actions >= limits.max_actions:
                 raise SeasonPaused("mine_session_budget")
             if watch["remaining_ms"] < 26_000:

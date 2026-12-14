@@ -40,6 +40,7 @@ internal sealed partial class Control
         public long? SettlingUntil { get; set; }
         public MineWorld.Transition? ApproachedDownLadder { get; set; }
         public NativeLadderWarp? LadderWarp { get; set; }
+        public LocationRequest? PendingWarp { get; set; }
         public IsolationRoute? IsolatedRoute { get; set; }
         public EngagementNodeRoute? EngagementRoute { get; set; }
         public LadderRoute? LadderRoute { get; set; }
@@ -115,9 +116,9 @@ internal sealed partial class Control
         }
     }
 
-    private sealed class NativeLadderWarp(LocationRequest request, GameLocation destination, Farmer farmer)
+    private sealed class NativeLadderWarp(LocationRequest request, GameLocation? destination, int level, Farmer farmer)
     {
-        public GameLocation Destination { get; } = destination;
+        public GameLocation? Destination { get; private set; } = destination;
         public Farmer Farmer { get; } = farmer;
         public string? ArrivalVisit { get; private set; }
 
@@ -125,10 +126,16 @@ internal sealed partial class Control
         {
             Release();
             // Vanilla calls OnWarp after assigning both locations, before clearing its request.
-            if (ReferenceEquals(Game1.locationRequest, request) && ReferenceEquals(request.Location, Destination)
-                && ReferenceEquals(Game1.currentLocation, Destination) && ReferenceEquals(Game1.player, Farmer)
-                && ReferenceEquals(Farmer.currentLocation, Destination) && !Game1.isWarping)
-                ArrivalVisit = MineWorld.Visit(Destination);
+            if (ReferenceEquals(Game1.locationRequest, request) && request.Location is MineShaft arrived
+                && (Destination is null ? Game1.IsClient && request.Name == MineShaft.GetLevelName(level)
+                    : ReferenceEquals(arrived, Destination))
+                && request.IsRequestFor(arrived) && MineWorld.Floor(arrived) == level
+                && ReferenceEquals(Game1.currentLocation, arrived) && ReferenceEquals(Game1.player, Farmer)
+                && ReferenceEquals(Farmer.currentLocation, arrived) && !Game1.isWarping)
+            {
+                Destination = arrived;
+                ArrivalVisit = MineWorld.Visit(arrived);
+            }
         }
 
         public void Release() => request.OnWarp -= Capture;
@@ -136,13 +143,19 @@ internal sealed partial class Control
 
     private static void BindNativeLadder(MiningJob action, Farmer player)
     {
-        if (!Game1.isWarping || Game1.locationRequest is not { Location: MineShaft destination } request
-            || !ReferenceEquals(Game1.currentLocation, action.Location) || MineWorld.Visit(action.Location) != action.Visit
-            || ReferenceEquals(action.Location, destination) || MineWorld.Floor(destination) != action.DestinationLevel
-            || !request.IsRequestFor(destination))
+        if (!Game1.isWarping || Game1.locationRequest is not { } request || action.DestinationLevel is not int level
+            || !ReferenceEquals(Game1.currentLocation, action.Location) || MineWorld.Visit(action.Location) != action.Visit)
+            return;
+        // A farmhand's local placeholder may be absent or replaced by the
+        // server. Bind the exact native request now and its map in OnWarp.
+        if (Game1.IsClient
+                ? request.IsStructure || request.Name != MineShaft.GetLevelName(level)
+                : request.Location is not MineShaft destination || ReferenceEquals(action.Location, destination)
+                    || MineWorld.Floor(destination) != level || !request.IsRequestFor(destination))
             return;
 
-        action.LadderWarp = new NativeLadderWarp(request, destination, player);
+        action.PendingWarp = request;
+        action.LadderWarp = new NativeLadderWarp(request, Game1.IsClient ? null : request.Location, level, player);
         request.OnWarp += action.LadderWarp.Capture;
     }
 
@@ -799,6 +812,11 @@ internal sealed partial class Control
             Finish(job, "failed", "invalid_destination_level");
             return;
         }
+        if (coopMine?.Occupied.Contains(destination) == true)
+        {
+            Finish(job, "failed", "mine_coop_destination_occupied");
+            return;
+        }
         if (entry.Kind == "elevator" && (destination % 5 != 0 || destination > MineShaft.lowestLevelReached))
         {
             Finish(job, "failed", "elevator_locked");
@@ -825,6 +843,8 @@ internal sealed partial class Control
             Finish(job, "failed", "mine_transition_rejected");
         else if (entry == action.ApproachedDownLadder)
             BindNativeLadder(action, player);
+        else
+            action.PendingWarp = Game1.locationRequest;
     }
 
     private void CompleteMineTransition(Job job, MiningJob action, GameLocation location)
@@ -832,6 +852,11 @@ internal sealed partial class Control
         var menu = action.TransitionMenu;
         if (menu is MineElevatorMenu elevator && ReferenceEquals(Game1.activeClickableMenu, menu))
         {
+            if (coopMine?.Occupied.Contains(action.DestinationLevel!.Value) == true)
+            {
+                Finish(job, "failed", "mine_coop_destination_occupied");
+                return;
+            }
             string level = action.DestinationLevel!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
             var button = elevator.elevators.FirstOrDefault(entry => entry.name == level);
             if (button is null)
@@ -842,6 +867,7 @@ internal sealed partial class Control
             var point = button.bounds.Center;
             action.TransitionMenu = null;
             elevator.receiveLeftClick(point.X, point.Y);
+            action.PendingWarp = Game1.locationRequest;
             return;
         }
         if (menu is DialogueBox && ReferenceEquals(Game1.activeClickableMenu, menu)
@@ -849,7 +875,10 @@ internal sealed partial class Control
         {
             var choice = Menus.Read()?.options.FirstOrDefault(option => option.key == "Leave" && option.available);
             if (choice is not null && Menus.Choose(choice.id))
+            {
                 action.TransitionMenu = null;
+                action.PendingWarp = Game1.locationRequest;
+            }
             return;
         }
         if (Game1.activeClickableMenu is not null)

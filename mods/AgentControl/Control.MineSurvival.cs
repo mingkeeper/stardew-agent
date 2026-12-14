@@ -262,7 +262,7 @@ internal sealed partial class Control
             return true;
         }
         if (!Context.IsWorldReady || Game1.currentLocation is not { } location || Game1.player is not { } player
-            || player.UniqueMultiplayerID != mineSurvival.Farmer || Context.IsMultiplayer)
+            || player.UniqueMultiplayerID != mineSurvival.Farmer || coopMine?.Block is not null)
         {
             Cancel("mine_survival_context_changed", invalidateIdle: true);
             return true;

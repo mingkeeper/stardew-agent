@@ -153,6 +153,10 @@ public sealed class ModEntry : Mod
         PickupCoordination.Expire();
         ExpansionCoordination.Tick();
         this.control.ExpireLease();
+        if (this.control.AwaitingMineMap())
+            return;
+        if (Context.IsWorldReady && Game1.currentLocation is { } current)
+            this.control.ApplyMineAccess(Context.IsMultiplayer ? CoopMineAccess.Read(current) : null);
         for (int i = 0; i < 64 && this.pending.TryDequeue(out var request); i++)
         {
             if (Environment.TickCount64 >= request.ExpiresAt)
@@ -220,7 +224,8 @@ public sealed class ModEntry : Mod
                     this.control.ObserveIsolatedNodeRoutes(Game1.currentLocation, Game1.player, this.sessionId),
                     engagementRoutes,
                     this.control.ObserveLadderRoutes(Game1.currentLocation, Game1.player, this.sessionId, radius),
-                    this.control.ObserveMineTargetRoutes(Game1.currentLocation, Game1.player, this.sessionId, radius)
+                    this.control.ObserveMineTargetRoutes(Game1.currentLocation, Game1.player, this.sessionId, radius),
+                    this.control.AllowedActions
                 );
                 request.Completion.TrySetResult(payload);
             }
