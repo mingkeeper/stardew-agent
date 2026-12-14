@@ -23,7 +23,7 @@ from .season_mine_descent_evidence import (
     _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _INTERRUPTED_UNVERIFIED, _MARKER, _NO_DESCENT, _NO_HIT, _NO_SWING,
     _SCYTHE_CLEARED, _SCYTHE_UNVERIFIED, _STALE_REJECTED, _TRANSITION_READY, _TRANSITION_SAMPLE, _TRANSITION_UNVERIFIED,
     mine_defense_phase, mine_food_same_serving, mine_interrupt_observations, mine_ladder_arrived_during_defense,
-    mine_ladder_recovery, mine_node_after_defense, mine_obstacle_hits,
+    mine_ladder_recovery, mine_node_after_defense, mine_obstacle_hits, mine_pickup_accounting,
     mine_interrupted_node, mine_interrupted_scythe, mine_interrupted_work_phase,
     mine_node_before_defense, mine_node_stale_rejected,
     COMPACT_NODE_REJECTIONS, compact_clearance_strike_proved, compact_ladder_routes, compact_node_rejection,
@@ -36,7 +36,7 @@ from .season_mine_descent_evidence import (
     stationary_shell_routes,
     threat_distance_squared, _bag_gains, _monster_point,
 )
-from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
+from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _site, _stock, _totals
 from .season_mine_recovery import ROUTE_REJECTED, ROUTE_TOOLS, RouteTarget, progress_signature, route_plane, route_target, unreachable_proved
 from .season_mine_route import _point
 
@@ -1175,8 +1175,12 @@ def _ledger(state: Data, records: list[Data], terms: Data):
         elif origin != destination:
             raise SeasonPaused("mine_descent_visit_changed")
         elif tool in {"mine_node", "mine_pickup"}:
-            _, count = _reconcile(intent, proof, after, items=_VALUABLE_DROPS)
-            hits += count
+            verified = mine_pickup_accounting(intent, proof, after)
+            if (outcome.get("verified_by") == "mine_pickup_accounting"
+                    and any(outcome.get(key) != value for key, value in verified.items())):
+                raise SeasonPaused("mine_materials_gain_unverified")
+            if tool == "mine_node":
+                hits += proof["after"]["hits"]
             if tool == "mine_node" and proof.get("status") == "succeeded":
                 tried.add((origin[1], args["target_id"]))
         elif tool == "mine_scythe":
@@ -2124,6 +2128,13 @@ class MineDescentLoop(SeasonLoop):
         if (tool == "mine_node" and receipt and (receipt.get("status"), receipt.get("reason")) == ("succeeded", "node_broken")
                 and before["control_epoch"] != state["control_epoch"]):
             return await self._finish_node_after_defense(records, intent, state, receipt)
+        if tool in {"mine_node", "mine_pickup"} and receipt and receipt.get("status") in {"succeeded", "partial"}:
+            self._guard(before, state)
+            verified = mine_pickup_accounting(intent, receipt, state)
+            status = "verified" if intent["goal_id"] is not None else "observed"
+            self._append(records, state, status, intent=intent, after=state, tool=tool,
+                         verified_by="mine_pickup_accounting", **verified)
+            return state
         if tool == "mine_scythe":
             self._guard(before, state, resume=resume)
             state = await self._targeted(state, [args["target"]])

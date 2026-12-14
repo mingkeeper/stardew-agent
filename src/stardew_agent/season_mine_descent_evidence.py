@@ -1626,6 +1626,86 @@ def _ground_drops(state: Data, operation: str) -> dict | None:
     return drops
 
 
+def mine_pickup_accounting(intent: Data, receipt: Data, after: Data) -> Data:
+    """Reconcile a lower-mine action without attributing incidental inventory gains to it."""
+    details = intent["evidence"]
+    before, args, tool = (details[key] for key in ("before", "arguments", "tool"))
+    if tool not in {"mine_node", "mine_pickup"}:
+        raise SeasonPaused("mine_materials_receipt_mismatch")
+    if not _newer(before, after) or _site(before) != _site(after):
+        raise SeasonPaused("mine_materials_receipt_mismatch")
+    operation = args["operation_id"]
+    result = _mapping(receipt.get("after"))
+    batches = _rows(result.get("pickup_batches"))
+    reported = _rows(result.get("inventory_gains"))
+    claimed = _rows(result.get("picked_up"))
+    delta = _bag_gains(before, after)
+    reason = "mine_materials_gain_unverified"
+    if batches is None or reported is None or claimed is None or delta is None:
+        raise SeasonPaused(reason)
+    items = frozenset(item for item, _ in delta) | frozenset(
+        row["item_id"] for row in (*batches, *reported, *claimed) if isinstance(row.get("item_id"), str)
+    )
+    native = _totals(batches, batches=True, items=items)
+    if native is None or native - delta:
+        raise SeasonPaused(reason)
+    extra = delta - native
+    _reconcile(intent, receipt, after, items=items, incidental_gains=extra)
+    if tool == "mine_node" and receipt.get("status") == "partial":
+        start = _number(_source(before, "nodes", args).get("remaining_durability"))
+        remaining = _number(_source(after, "nodes", args).get("remaining_durability"))
+        native_before = _mapping(receipt.get("before"))
+        if (start is None or remaining is None or not 0 < remaining < start
+                or _number(native_before.get("remaining_durability")) != start
+                or _number(result.get("remaining_durability")) != remaining):
+            raise SeasonPaused("mine_materials_node_unverified")
+
+    old, new = (_ground_drops(sample, operation) for sample in (before, after))
+    if any(drops is None and sample.get("pickups") is not None for drops, sample in ((old, before), (new, after))):
+        raise SeasonPaused(reason)
+    old, new = old or {}, new or {}
+    by_id = {row["drop_id"]: row for row in batches}
+    for drop_id, batch in by_id.items():
+        key = batch["item_id"], batch["quality"]
+        remaining = new.get(drop_id)
+        if remaining is not None and remaining[0] != key:
+            raise SeasonPaused(reason)
+        if tool == "mine_node":
+            if drop_id in old:
+                raise SeasonPaused(reason)
+        elif (drop_id not in old or old[drop_id][0] != key
+              or old[drop_id][1] - (remaining[1] if remaining else 0) != batch["quantity"]):
+            raise SeasonPaused(reason)
+
+    reductions = Counter()
+    independent = []
+    if before.get("pickups") is not None and after.get("pickups") is not None:
+        for drop_id, (key, count, attributed) in old.items():
+            if drop_id in by_id:
+                continue
+            remaining_key, remaining, now_attributed = new.get(drop_id, (key, 0, attributed))
+            if remaining_key != key or remaining > count or now_attributed != attributed:
+                raise SeasonPaused(reason)
+            if key not in extra or remaining == count:
+                continue
+            if attributed:
+                raise SeasonPaused(reason)
+            item, quality = key
+            quantity = count - remaining
+            reductions[key] += quantity
+            independent.append({"drop_id": drop_id, "item_id": item, "quality": quality, "quantity": quantity})
+    if reductions - extra:
+        raise SeasonPaused(reason)
+    return {
+        "pickup_batches": [{key: row[key] for key in ("drop_id", "item_id", "quality", "quantity")} for row in batches],
+        "independent_pickup_batches": independent,
+        "unattributed_inventory_gains": [
+            {"item_id": item, "quality": quality, "quantity": quantity}
+            for (item, quality), quantity in sorted((extra - reductions).items())
+        ],
+    }
+
+
 def _native_combat_kill(previous: Data, frame: Data) -> bool:
     old, new = (_mapping(_mapping(sample.get("mine_survival")).get("combat")) for sample in (previous, frame))
     for key in ("confirmed_hits", "native_damage_frames"):
