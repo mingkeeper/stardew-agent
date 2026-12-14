@@ -163,7 +163,7 @@ def _check_observation(current: Data, checkpoint: Data | None, intent: Data | No
             tool = intent["evidence"]["tool"]
             if tool == "mine_transition":
                 phase = mine_ladder_recovery(intent, receipt, current, samples)
-            elif tool in {"mine_node", "mine_scythe", "mine_reward"} and receipt.get("reason") == "mine_survival_interrupted":
+            elif tool in {"move_to", "mine_node", "mine_scythe", "mine_reward"} and receipt.get("reason") == "mine_survival_interrupted":
                 phase = mine_interrupted_work_phase(intent, receipt, current, samples)
             else:
                 phase = None
