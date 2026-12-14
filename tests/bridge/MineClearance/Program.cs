@@ -1019,6 +1019,42 @@ void CheckEngagementNodeOffer()
     objects.Remove(second230.TileLocation);
     Require(Floor82().Route is null, "A broken protective stone cannot authorize another strike.");
     Console.WriteLine("ENGAGEMENT_NODE_MISSING []");
+
+    // A shorter path revealed beyond the first stone must not cancel the
+    // walk already authorized to its stand. The stone itself is still bound.
+    mine.characters.Clear();
+    objects.Clear();
+    for (int x = 0; x < size.Width; x++)
+    for (int y = 0; y < size.Height; y++)
+    {
+        bool open = x == 4 && y is >= 6 and <= 11 and not 9 || x == 3 && y is >= 8 and <= 10
+            || y == 11 && x is 5 or 6;
+        walls.Tiles[x, y] = open ? null : new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1);
+    }
+    farmer.Position = new Vector2(4 * 64, 6 * 64 + 32);
+    brute.Position = new Vector2(6, 11) * 64;
+    mine.characters.Add(brute);
+    var first = AddStone(4, 8, 2);
+    Sample();
+    Sample();
+    var detours = (object[])control.GetMethod("ObserveEngagementNodeRoutes", fields)!
+        .Invoke(bridge, new object[] { mine, farmer, "fixture-session" })!;
+    Require(detours.Length == 1, $"Publish the detour to the first stone: {Floor82().Probe}");
+    var detour = JObject.FromObject(detours[0]);
+    job = Activator.CreateInstance(jobType, Activator.CreateInstance(requestType, "fixture-owner", "approach", "fixture-session", 0,
+        "mine_node", mine.NameOrUniqueName, new Point(4, 8), null, null, null, null, null))!;
+    miningJob = Activator.CreateInstance(miningJobType, mine, farmer,
+        (string)detour["visit_id"]!, (string)detour["target_id"]!)!;
+    miningJobType.GetProperty("Node")!.SetValue(miningJob, first);
+    Require(Verify(detour), "Accept the one-step approach before discovering the shorter path.");
+    farmer.Position += new Vector2(0, 64);
+    walls.Tiles[4, 9] = null;
+    Sample();
+    var direct = Evidence(Plan()!);
+    Require(direct["engagement_path"]!.Count() < detour["engagement_path"]!.Count() - 1
+        && Verify(detour), "Repricing the future path beyond the first stone must not revoke the same safe strike.");
+    first.MinutesUntilReady = 1;
+    Require(!Verify(detour), "Repricing beyond the stone must not relax the bound first stone's durability.");
 }
 
 void CheckCompactLadderRoutes()

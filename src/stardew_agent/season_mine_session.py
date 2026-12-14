@@ -16,6 +16,7 @@ from .season_mine_descent import (
 from .season_mine_descent_evidence import _bag_gains, _source
 from .season_mine_materials import _guid, _site
 from .season_mine_recovery import route_target
+from .season_mine_route import _point
 
 SESSION = "mine_session_v1"
 _UNCERTAIN = "mine_command_unverified"
@@ -231,11 +232,30 @@ class _Journey:
     hits: int = 0
     renewals: int = 0
     failures: Counter = field(default_factory=Counter)
+    closest: dict = field(default_factory=dict)
     steps: Counter = field(default_factory=Counter)
     coal: set[str] = field(default_factory=set)
     defended: bool = False
     pending: Data | None = None
     receipt: Data | None = None
+
+    def _approached(self, key, before, receipt, after):
+        # A stopped walk may have reached its stand. Credit only a new best
+        # distance in this visit, never motion back and forth or an unverified tile.
+        target = key[2]
+        location = before["map_id"]
+        start = _point(before["player"], location)
+        end = _point(after["player"], location)
+        if target is None or start is None or end is None or end != _point(_mapping(receipt.get("position")), location):
+            return False
+
+        def distance(p):
+            return abs(target[0] - p[0]) + abs(target[1] - p[1])
+
+        current, reached = distance(start), distance(end)
+        best = min(self.closest.get(key, current), current)
+        self.closest[key] = min(best, reached)
+        return reached < best
 
     def note(self, intent, receipt, after, outcome, hits):
         tool, args, before = (intent["evidence"][key] for key in ("tool", "arguments", "before"))
@@ -252,6 +272,7 @@ class _Journey:
         elif outcome == "arrived":
             self.defended = False
             self.coal.clear()
+            self.closest.clear()
             self.failures.clear()
             self.steps.clear()
         elif outcome == "defended":
@@ -265,7 +286,11 @@ class _Journey:
             if tool == "move_to":
                 self.steps[self.step_key(before, args)] += 1
             else:
-                self.failures[_work_key(tool, args)] += 1
+                key = _work_key(tool, args)
+                if outcome == "not_invoked" and self._approached(key, before, receipt, after):
+                    self.failures.pop(key, None)
+                else:
+                    self.failures[key] += 1
         if self.actions > self.limits.max_actions or self.hits > self.limits.max_hits or self.renewals > self.allowance:
             raise SeasonPaused("mine_session_budget")
         self.anchor, self.pending, self.receipt = after, None, None

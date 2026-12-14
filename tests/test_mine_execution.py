@@ -530,3 +530,26 @@ def test_an_expired_command_is_distinct_from_losing_the_mine_lease(fault):
     else:
         with pytest.raises(SeasonPaused):
             _resolve(intent, wire, after, LIMITS)
+
+
+@pytest.mark.parametrize("tool", ["mine_node", "mine_reward", "mine_transition", "mine_scythe"])
+@pytest.mark.parametrize("positions,confirmed,failures", [
+    ([7, 6], True, 0), ([7, 8, 7], True, 2), ([7, 7, 6], True, 0), ([7, 6], False, 2),
+])
+def test_approach_credits_only_verified_new_best_distance(tool, positions, confirmed, failures):
+    from stardew_agent.season_mine_session import _Journey, _work_key
+
+    frame = SessionWorld().state
+    frame["player"].update(tile(80, 7, 8))
+    args = {"target_id": "blocked", "target": tile(80, 8, 6)}
+    trip = _Journey(LIMITS, frame, 1)
+    for y in positions:
+        intent = {"evidence": {"before": frame, "arguments": args, "tool": tool}}
+        after = deepcopy(frame)
+        after["seq"] += 1
+        after["player"]["y"] = y
+        receipt = {"position": tile(80 if confirmed else 79, 7, y)}
+        trip.note(intent, receipt, after, "not_invoked", 0)
+        frame = after
+    assert trip.failures[_work_key(tool, args)] == failures
+    assert trip.actions == len(positions) and trip.hits == 0

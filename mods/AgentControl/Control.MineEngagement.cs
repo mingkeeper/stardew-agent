@@ -387,7 +387,9 @@ internal sealed partial class Control
             || !fresh.Plan.Path.SequenceEqual(remaining)
             || !fresh.GuardedApproach.SequenceEqual(remaining.Prepend(player.TilePoint).Where(route.GuardedApproach.Contains))
             || route.GuardedApproach.Length != 0 && fresh.MonsterBounds != route.MonsterBounds
-            || !fresh.Plan.EngagementPath.SequenceEqual(route.Plan.EngagementPath.Skip(arrived + 1)))
+            // We authorize one strike, not the walk after breaking the stone.
+            // The verified approach is fixed. A fresh suffix may cost less.
+            || fresh.Plan.EngagementPath.Length > route.Plan.EngagementPath.Length - (arrived + 1))
             return false;
         action.EngagementRoute = route;
         return true;
