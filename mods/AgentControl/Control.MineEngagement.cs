@@ -38,15 +38,16 @@ internal sealed partial class Control
     private static bool EngagementGround(Monster target)
         => BarrierActor(target) || MineShellPickaxe.IsExposedLavaCrab(target) && OrdinaryGroundCollision(target);
 
-    // A stationary flying actor can still move through terrain. Give the host
-    // only a single opening toward it while the live controller keeps watch.
-    private bool ScreenedFlight(GameLocation location, Monster target, MineSurvivalSpacing.Threat threat,
+    // A direct move or strike still wins. If neither is available, the
+    // controller and planner must agree on when a single step can replace
+    // waiting for a stationary actor. Never treat it as isolated.
+    private bool CanStageAgainst(GameLocation location, Monster target, MineSurvivalSpacing.Threat threat,
         Rectangle body, Func<Point, Rectangle?> passable, long now)
-        => threat.Flying && !target.isCharging && !target.IsInvisible && location.projectiles is { Count: 0 }
-            && survivalActors.TryGetValue(target, out var sampled) && sampled.Flying && sampled.Body == threat.Body
-            && now - survivalSampleAt <= 120 && survivalSampleAt - sampled.StillSince >= 250
+        => !target.isCharging && !target.IsInvisible && location.projectiles is { Count: 0 }
+            && survivalActors.TryGetValue(target, out var sampled) && sampled.Flying == threat.Flying && sampled.Body == threat.Body
+            && now - survivalSampleAt is >= 0 and <= 120 && survivalSampleAt - sampled.StillSince >= 250
             && threat.Projected == threat.Body && MineSurvivalSpacing.GapSquared(body, threat.Sweep) > 128 * 128
-            && !MineSurvivalSpacing.LineOpen(body, threat.Body, passable);
+            && (!threat.Flying || !MineSurvivalSpacing.LineOpen(body, threat.Body, passable));
 
     private static int EngagementLookahead(Point start, Monster target, int remaining, bool ladder = false)
         => ladder || WithinEngagementRange(start, target.TilePoint) && EngagementGround(target)
@@ -160,24 +161,26 @@ internal sealed partial class Control
             Record(steps <= 0 ? "step_budget" : "no_nearby_monster", nearby.FirstOrDefault().Monster);
             return null;
         }
-        var flyers = nearby.Where(row => row.Threat.Flying).ToArray();
+        var staged = nearby.Where(row => row.Threat.Flying || row.Monster is ShadowShaman or SquidKid or Skeleton
+            && MineSurvivalSpacing.LineOpen(body, row.Threat.Body, Passable)).ToArray();
         long now = Environment.TickCount64;
         var priority = actors.FirstOrDefault(row => row.Threat.Flying
             && (WithinEngagementRange(start, ThreatTile(row.Monster)) || MineSurvivalSpacing.Nearby(body, row.Threat, clearing: false))
-            && !ScreenedFlight(location, row.Monster, row.Threat, body, Passable, now));
+            && !CanStageAgainst(location, row.Monster, row.Threat, body, Passable, now));
         if (priority.Monster is null)
             priority = nearby.FirstOrDefault(row => MineSurvivalSpacing.LineOpen(body, row.Threat.Body, Passable)
                 && (MineSurvivalSpacing.GapSquared(body, row.Threat.Sweep) <= 96 * 96
-                    || row.Monster is ShadowShaman or SquidKid or Skeleton));
+                    || row.Monster is ShadowShaman or SquidKid or Skeleton
+                        && !CanStageAgainst(location, row.Monster, row.Threat, body, Passable, now)));
         if (priority.Monster is not null)
         {
             Record("threat_has_priority", priority.Monster);
             return null;
         }
-        if (flyers.Length > 0)
+        if (staged.Length > 0)
         {
-            var opening = observe ? MineOpening(location, player, flyers.Select(row => row.Monster), threats, Passable, steps) : null;
-            Record("no_clearance_route", flyers[0].Monster, opening: opening);
+            var opening = observe ? MineOpening(location, player, staged.Select(row => row.Monster), threats, Passable, steps) : null;
+            Record("no_clearance_route", staged[0].Monster, opening: opening);
             return null;
         }
         bool ordinarySword = OrdinaryMineSword(player.Items.OfType<MeleeWeapon>().FirstOrDefault(item => !item.isScythe()));

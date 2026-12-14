@@ -398,9 +398,10 @@ internal sealed partial class Control
                 && MineSurvivalSpacing.GapSquared(next, threat.Sweep) > MineSurvivalSpacing.GapSquared(body, threat.Sweep);
         bool immediate = ordinary.Any(row => row.Gap <= (row.Guarded ? 24 * 24 : 96 * 96)
             && MineSurvivalSpacing.LineOpen(body, row.Body, Passable) && (!row.Guarded || !MovesAwayFromShell(row.Threat)));
-        bool rangedExposure = ordinary.Any(row => row.Ranged && MineSurvivalSpacing.LineOpen(body, row.Body, Passable));
+        var ranged = ordinary.Where(row => row.Ranged && MineSurvivalSpacing.LineOpen(body, row.Body, AttackPassable));
+        bool rangedExposure = ranged.Any(row => !CanStageAgainst(location, row.Target, row.Threat, body, AttackPassable, now));
         bool FlightDanger(Monster target, MineSurvivalSpacing.Threat threat) => threat.Flying
-            && !ScreenedFlight(location, target, threat, body, AttackPassable, now);
+            && !CanStageAgainst(location, target, threat, body, AttackPassable, now);
         bool flyingExposure = ordinary.Any(row => FlightDanger(row.Target, row.Threat));
         bool closing = ordinary.Any(row => Math.Sqrt(row.Gap) + 16 < Math.Sqrt(MineSurvivalSpacing.GapSquared(body, row.Body))
             && MineSurvivalSpacing.LineOpen(body, row.Body, Passable));
@@ -515,6 +516,9 @@ internal sealed partial class Control
                     facing = FacingFrom(body, observed.Body), invincible_ms = blockedTarget.invincibleCountdown,
                     miss_fenced = survivalCombat.StalledAt(blockedTarget, playerTile), guarded = observed.Guarded,
                     guarded_contact = guardedContact, player_free = playerFree,
+                    steps_left = survivalPursuit.Remaining, visited = survivalPursuit.Visited.Count,
+                    can_approach = needsApproach && pursuitReady.Any(row => ReferenceEquals(row.Target, blockedTarget)),
+                    planned_steps = survivalApproach?.Distance,
                 };
             }
         }
@@ -584,7 +588,7 @@ internal sealed partial class Control
             }
         }
         bool foodHandling = false;
-        bool canStartFood = wantsFood && !exposed
+        bool canStartFood = wantsFood && !exposed && !ranged.Any()
             && response != MineSurvival.Response.Retreat && playerFree && active is null;
         TickMineSurvivalFood(location, player, elapsed, canStartFood && !mineSurvival.Intervening ? Epoch + 1 : Epoch,
             mineSurvival.FoodTarget, canStartFood, ref foodHandling);

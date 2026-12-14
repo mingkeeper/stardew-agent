@@ -1187,6 +1187,48 @@ void CheckEngagementNodeOffer()
     flyer.isCharging = false;
     flyer.Position += new Vector2(3, 0);
     Require(Probe()["opening"]?.Type is null or JTokenType.Null, "The first motion revokes the stationary opening.");
+
+    // Floor 98 sample 1452, translated by (-10,-10). Line of sight
+    // survived knockback, but for eight seconds there was no local step.
+    mine.characters.Clear();
+    objects.Clear();
+    string[] approach = { "....*#", ".....#", "...**#", ".....#", "...###", "...*.*" };
+    for (int x = 0; x < size.Width; x++)
+    for (int y = 0; y < size.Height; y++)
+    {
+        char symbol = x is >= 2 and <= 7 && y is >= 3 and <= 8 ? approach[y - 3][x - 2] : '#';
+        walls.Tiles[x, y] = symbol == '#' ? new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1) : null;
+        if (symbol == '*')
+            AddStone(x, y, 4);
+    }
+    farmer.Position += new Vector2(263 - farmer.GetBoundingBox().X, 292 - farmer.GetBoundingBox().Y);
+    shaman.Position += new Vector2(335 - shaman.GetBoundingBox().X, 479 - shaman.GetBoundingBox().Y);
+    shaman.Health = 11;
+    mine.characters.Add(shaman);
+    end = Environment.TickCount64;
+    FlightSample(end - 300);
+    Require((string?)Probe()["reason"] == "threat_has_priority", "One ranged sample cannot establish room for a step.");
+    FlightSample(end - 200);
+    FlightSample(end - 100);
+    FlightSample(end);
+    var ranged = Probe();
+    Require(ranged["opening"] is JObject forward && (string?)forward["kind"] == "walk"
+        && (int?)forward["target"]?["x"] == 4 && (int?)forward["target"]?["y"] == 5
+        && (string?)forward["monster_id"] == (string?)ranged["target"]?["id"] && Plan() is null,
+        $"No direct local action should permit a single approach toward the distant stationary actor: {ranged}");
+    mine.projectiles.Add(new StardewValley.Projectiles.BasicProjectile());
+    Require((string?)Probe()["reason"] == "threat_has_priority", "An active projectile must preempt the opening.");
+    mine.projectiles.Clear();
+    shaman.isCharging = true;
+    Require((string?)Probe()["reason"] == "threat_has_priority", "The start of a charge must preempt the step.");
+    shaman.isCharging = false;
+    shaman.Position -= new Vector2(0, 1);
+    Require((string?)Probe()["reason"] == "threat_has_priority", "The first new motion must preempt the step.");
+    farmer.Position += new Vector2(0, 64);
+    end = Environment.TickCount64;
+    for (int offset = -300; offset <= 0; offset += 100)
+        FlightSample(end + offset);
+    Require((string?)Probe()["reason"] == "threat_has_priority", "The next step must restore close-range combat.");
 }
 
 void CheckCompactLadderRoutes()
