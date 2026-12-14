@@ -1,0 +1,33 @@
+{
+  "modules": ["storage", "crops", "animals", "production"],
+  "plots": {
+    "4,19": {"seed_id": "(O)472", "fertilizer_id": "(O)368", "clear": true, "limit": 4},
+    "10,19": {"seed_id": "(O)472", "clear": true, "limit": 3},
+    "69,49": {"seed_id": "(O)472", "limit": 2},
+    "greenhouse": {"seed_id": "(O)472", "limit": 1}
+  },
+  "carry": [
+    {"item_id": "(O)472", "quantity": 10},
+    {"item_id": "(O)368", "quantity": 4},
+    {"item_id": "(O)400", "quantity": 2}
+  ],
+  "keep": ["(O)74"],
+  "store": ["(O)771"],
+  "organize": true,
+  "place_chests": 1,
+  "craft_chests": 2,
+  "graze": true,
+  "hay": 4,
+  "silo_hay": 4,
+  "inputs": {
+    "(BC)12": {"item_id": "(O)400", "quantity": 2},
+    "(BC)24": {"item_id": "(O)176", "quantity": 1},
+    "(BC)15": {"item_id": "(O)24", "quantity": 1}
+  },
+  "mill": [{"item_id": "(O)262", "quantity": 5}],
+  "ship": [{"item_id": "(O)348", "quantity": 1}],
+  "reserve_slots": 1,
+  "min_energy": 15,
+  "stop_at": 2200,
+  "max_actions": 120
+}

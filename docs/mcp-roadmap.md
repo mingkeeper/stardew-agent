@@ -26,6 +26,14 @@
 
 **仓储与背包扩展**　AgentControl 0.8.0 复用 P5 箱子存取、P6 制作和 P8 钓鱼待领菜单，实现箱子分类、按目的配包、带分类图标的大箱扩仓和受控任务内的自动换物。[设计与分批验收条件](superpowers/specs/2026-12-04-storage-backpack-design.md) · [实机记录](validation/storage-backpack.md)
 
+**P6 标准农场扩展**　AgentControl 0.12.0 通过 [`stardew-farm` 参考宿主](farm-operations.md)在单人或帮手客户端调度图纸作业。以下补充项独立记录，不改变原 56 项任务的验收范围。
+
+- [x] **P6-F1　受管仓储。** 识别右黄区边界、按 ID 分八类、锁内复查容量和堆身份、按额度扩仓与备货。[地图与原生箱夹具](validation/farm-operations.md#离线复跑)
+- [x] **P6-F2　分区耕作。** 露天 23 块、温室 120 格，按计划处理开荒、施肥、播种、补水和收获补种。[离线作业场景](validation/farm-operations.md#离线复跑)
+- [x] **P6-F3　畜牧。** 按畜舍和个体安排放牧、喂养和采收，区分养殖鱼塘与自然水面。[原生鸡舍及模拟并发](validation/farm-operations.md#离线复跑)
+- [x] **P6-F4　加工与交接。** 设备取货和续产、满包回仓、原号复查及出货。[宿主与 MCP 集成](validation/farm-operations.md#离线复跑)
+- [ ] **P6-F5　隔离实机。** 在专用副本验证单人和普通房主 LAN 帮手。按[复跑步骤](validation/farm-operations.md#隔离实机复跑)记录双端差额、接管和网络竞争。
+
 ## 服务边界
 
 ```mermaid
