@@ -197,6 +197,29 @@ async def test_does_not_write_when_proof_disappears_at_preflight(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_replans_a_changed_route_before_first_write(tmp_path):
+    world = FarLadder()
+    underlying_call = world.call
+    path = world.state["mining"]["ladder_routes"][0]["path"]
+    read_count = 0
+
+    async def call(tool, args):
+        nonlocal read_count
+        if tool == "observe":
+            read_count += 1
+            if read_count == 2:
+                path[23:24] = [tile(82, 23, 1), tile(82, 24, 1), tile(82, 24, 0)]
+        return await underlying_call(tool, args)
+
+    world.call = call
+    result = await host(world, tmp_path / "changed.sqlite", limits("depth")).run(GOALS)
+    assert result["status"] == "completed", result
+    _, tool, args = world.writes[0]
+    assert tool == "mine_transition" and args["ladder_route"]["path"] == path
+    assert len(world.writes) == 1 and read_count < 12
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("case", ["cleared", "takeover"])
 async def test_far_ladder_defense_approach_then_clearance(tmp_path, case):
     world = FarLadder("stone")
