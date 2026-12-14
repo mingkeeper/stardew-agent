@@ -401,6 +401,8 @@ def _choose(
         raise SeasonPaused(_THREAT_ROUTE)
     threat_persists = bool(interruption_threats)
     budget = min(actions_left, actions_until_deadline)
+    budget_reason = ("mine_descent_action_budget" if actions_left <= 0 or actions_left <= actions_until_deadline
+                     else "mine_descent_time_limit")
     inventory = _inventory(state.get("inventory"))
     nodes, drops, transitions = (_rows(mining.get("nodes")), _rows(state.get("pickups")), _rows(mining.get("transitions")))
     if inventory is None or any(rows is None for rows in (nodes, drops, transitions)):
@@ -453,7 +455,8 @@ def _choose(
         weeds.add(point)
         durability = _number(weed.get("remaining_durability"))
         if (can_clear_weed and durability is not None
-                and all(isinstance(weed.get(key), str) and weed[key] for key in ("id", "item_id"))):
+                and all(isinstance(weed.get(key), str) and weed[key] for key in ("id", "item_id"))
+                and ("mine_scythe", weed["id"], point) not in avoided):
             action = _target_action("mine_scythe", weed, visit, tool_slot=slot, tool_item_id=tool_id)
             swings = max(1, (durability + scythe_damage - 1) // scythe_damage)
             blockers[point] = (replace(action, metadata={"expected_swings": swings}), Clearance(1.2 * swings, 0))
@@ -486,34 +489,48 @@ def _choose(
             clearances.update({point: Clearance(1.2, 0) for point in weeds - {start, target}})
         comparison = compare_route(start, stands & (walkable | {start} | clearances.keys()), walkable,
                                    clearances, energy_budget=max(0, energy), allow_blocked_route=True)
-        route = comparison.around or comparison.shortcut
-        if route is None:
-            return None
-        if route.clears:
-            total_hits = sum(blockers[point][0].arguments.get("max_hits", 0) for point in route.clears if point in blockers)
-            total_actions = sum(blockers[point][0].metadata.get("expected_swings", 1) if point in blockers else 1
-                                for point in route.clears)
-            if total_hits > hits_left or total_actions >= budget:
-                return None
-        return route
+        return comparison.around or comparison.shortcut
 
-    def node_limit(action: PlannedAction, route: Route) -> str | None:
+    failures = {}
+
+    def action_limit(tool, *, actions=1, hits=0, stamina=0):
+        if actions > budget:
+            return budget_reason
+        if tool not in tools:
+            return ("mine_descent_reward_capability_unavailable" if tool == "mine_reward"
+                    else "mine_descent_tool_unavailable")
+        if hits > hits_left:
+            return "mine_descent_hit_budget"
+        if stamina > (energy if tool == "mine_node" else max(0, energy)):
+            return "mine_descent_stamina_limit"
+
+    def route_limit(action: PlannedAction, route: Route) -> str | None:
+        clear_hits = sum(blockers[point][0].arguments.get("max_hits", 0) for point in route.clears)
+        clear_actions = sum(blockers[point][0].metadata.get("expected_swings", 1) for point in route.clears)
+        clear_stamina = sum(blockers[point][1].energy for point in route.clears)
+        reason = action_limit(action.tool, actions=1 + clear_actions, hits=clear_hits, stamina=clear_stamina)
+        if reason or action.tool != "mine_node":
+            return reason
         cost = strikes.get(action.arguments["target_id"])
         if cost is None:
             return "mine_descent_pickaxe_unverified"
-        hits, needed = cost
-        clear_hits = sum(blockers[point][0].arguments.get("max_hits", 0) for point in route.clears)
-        if hits > 12 or hits + clear_hits > hits_left:
+        hits, stamina = cost
+        if hits > 12:
             return "mine_descent_hit_budget"
-        if needed + sum(blockers[point][1].energy for point in route.clears) > energy:
-            return "mine_descent_stamina_limit"
-        return None
+        return action_limit(action.tool, hits=hits + clear_hits, stamina=stamina + clear_stamina)
 
     ore_ids = {row["id"] for row in nodes if row.get("id") and row.get("item_id") in _VALUABLE_NODES}
 
     def select(candidates: Sequence[PlannedAction], *, search_ladder: bool = False) -> PlannedAction | None:
-        accessible = [(action, route) for action in candidates if (route := route_for(action)) is not None]
-        if not accessible:
+        feasible = []
+        for action in candidates:
+            if (route := route_for(action)) is None:
+                continue
+            if reason := route_limit(action, route):
+                failures.setdefault(action.tool, reason)
+            else:
+                feasible.append((action, route))
+        if not feasible:
             return None
         if search_ladder:
             def search_cost(pair):
@@ -523,18 +540,10 @@ def _choose(
                 seconds = route.seconds + (_strike_seconds(hits) if hits else 0)
                 return round(seconds * 1000), identity not in ore_ids, str(action.arguments)
 
-            feasible = [pair for pair in accessible if node_limit(*pair) is None]
-            action, route = min(feasible or accessible, key=search_cost)
+            action, route = min(feasible, key=search_cost)
         else:
-            action, route = min(accessible, key=lambda pair: (pair[1].seconds, str(pair[0].arguments)))
-        if budget <= 0:
-            raise SeasonPaused("mine_descent_action_budget" if actions_left <= 0 else "mine_descent_time_limit")
-        if action.tool not in tools:
-            raise SeasonPaused("mine_descent_reward_capability_unavailable" if action.tool == "mine_reward"
-                               else "mine_descent_tool_unavailable")
+            action, route = min(feasible, key=lambda pair: (pair[1].seconds, str(pair[0].arguments)))
         if action.tool == "mine_node":
-            if reason := node_limit(action, route):
-                raise SeasonPaused(reason)
             hits, _ = strikes[action.arguments["target_id"]]
             action = replace(action, arguments={**action.arguments, "max_hits": hits})
         return blockers[route.clears[0]][0] if route.clears else action
@@ -544,6 +553,15 @@ def _choose(
         return _target_action("mine_node", row, visit, **({"isolated_route": proof} if proof is not None else {}))
 
     target_routes = compact_target_routes(state) if not threat_persists and not isolation_required else {}
+    excluded_blocks = {
+        point for tool, rows in (("mine_node", nodes), ("mine_scythe", _rows(mining.get("weeds")) or ()))
+        for row in rows if isinstance(row.get("id"), str)
+        and (point := _point(_mapping(row.get("target")), location)) is not None
+        and (tool, row["id"], point) in avoided
+    }
+
+    def excluded_clearance(proof):
+        return bool(excluded_blocks) and any(_point(step, location) in excluded_blocks for step in proof["path"])
 
     def select_compact(candidates, *, search_ladder=False):
         viable = []
@@ -551,28 +569,34 @@ def _choose(
             identity = action.arguments["target_id"]
             kind = "node" if action.tool == "mine_node" else action.metadata["reward_kind"]
             route = target_routes.get((kind, identity))
-            if (route is None or action.tool not in tools
-                    or route_target(action.tool, action.arguments) in avoided):
+            if route is None or route_target(action.tool, action.arguments) in avoided:
                 continue
             proof, stone_hits, weed_swings = route
-            goal_hits, goal_energy = 0, 0
-            if kind == "node":
-                goal_hits, goal_energy = strikes.get(identity, (0, 0))
-                if not 0 < goal_hits <= 12:
-                    continue
-            if (stone_hits and ("mine_node" not in tools or pickaxe is None)
-                    or weed_swings and not can_clear_weed
-                    or stone_hits + goal_hits > hits_left
-                    or stone_hits * (pickaxe[1] if pickaxe else 0) + goal_energy > max(0, energy)
-                    or stone_hits + weed_swings + 1 > budget):
-                continue
             if proof["status"] == "clearance":
                 source = proof["clearance"]
                 tool = "mine_node" if source["kind"] == "stone" else "mine_scythe"
                 arguments = {"target": source["target"], "target_id": source["target_id"], "visit_id": visit,
                              "target_route": proof}
-                if route_target(tool, arguments) in avoided or (visit, source["target_id"]) in tried:
+                if excluded_clearance(proof) or (visit, source["target_id"]) in tried:
                     continue
+            goal_hits, goal_energy = 0, 0
+            reason = action_limit(action.tool, actions=stone_hits + weed_swings + 1)
+            if kind == "node":
+                goal_hits, goal_energy = strikes.get(identity, (0, 0))
+                if not goal_hits:
+                    reason = reason or "mine_descent_pickaxe_unverified"
+                elif goal_hits > 12:
+                    reason = reason or "mine_descent_hit_budget"
+            if stone_hits and ("mine_node" not in tools or pickaxe is None):
+                reason = reason or "mine_descent_pickaxe_unverified"
+            if weed_swings and not can_clear_weed:
+                reason = reason or "mine_descent_weed_clearance_unavailable"
+            reason = reason or action_limit(action.tool, hits=stone_hits + goal_hits,
+                                            stamina=stone_hits * (pickaxe[1] if pickaxe else 0) + goal_energy)
+            if reason:
+                failures.setdefault(action.tool, reason)
+                continue
+            if proof["status"] == "clearance":
                 if tool == "mine_node":
                     arguments["max_hits"] = 1
                 else:
@@ -605,29 +629,38 @@ def _choose(
     if action := (select(rewards) or select_compact(rewards)):
         return action
     if special and not claimed:
-        raise SeasonPaused(_THREAT_ROUTE if threat_persists or isolation_required else _REWARD_UNVERIFIED)
+        raise SeasonPaused(_THREAT_ROUTE if threat_persists or isolation_required
+                           else failures.get("mine_reward", _REWARD_UNVERIFIED))
     worthwhile_drops, valuable = [], []
     if not depth:
         for row in drops:
             item, quality, quantity = row.get("item_id"), _number(row.get("quality")), _number(row.get("quantity"))
             if item not in _VALUABLE_DROPS or not _guid(row.get("id")) or quality is None or not quantity:
                 continue
+            pickup = _target_action("mine_pickup", row, visit)
             space = _purchase_space(inventory, item, quality, 999)
             if space is None or space < quantity:
-                if route_for(_target_action("mine_pickup", row, visit)) is not None:
-                    raise SeasonPaused("mine_descent_inventory_unavailable")
+                if (route := route_for(pickup)) is not None:
+                    failures.setdefault("mine_pickup", route_limit(pickup, route) or "mine_descent_inventory_unavailable")
                 continue
-            worthwhile_drops.append(_target_action("mine_pickup", row, visit))
+            worthwhile_drops.append(pickup)
         if action := select(worthwhile_drops):
             return action
         valuable = [node_action(row) for row in nodes if row.get("id") in ore_ids and (visit, row["id"]) not in tried]
         if action := (select(valuable) or select_compact(valuable)):
             return action
+        reason = failures.get("mine_node")
+        if ((reason == "mine_descent_hit_budget" and hits_left <= 0)
+                or (reason == "mine_descent_stamina_limit" and energy <= 0)
+                or (reason is not None and budget <= 0)):
+            raise SeasonPaused(reason)
     if floor == limits.finish_floor:
         if isolation_required or (threat_persists and (valuable or rewards or worthwhile_drops)):
             raise SeasonPaused(_THREAT_ROUTE)
         if available_rewards:
-            raise SeasonPaused(_REWARD_UNVERIFIED)
+            raise SeasonPaused(failures.get("mine_reward", _REWARD_UNVERIFIED))
+        if reason := failures.get("mine_pickup") or failures.get("mine_node"):
+            raise SeasonPaused(reason)
         if avoided and any(route_target(action.tool, action.arguments) in avoided for action in (*valuable, *worthwhile_drops)):
             raise SeasonPaused(no_alternative)
         return None
@@ -640,7 +673,7 @@ def _choose(
         if not threat_persists and not isolation_required:
             def defend(ladder):
                 if budget <= 0:
-                    raise SeasonPaused("mine_descent_action_budget" if actions_left <= 0 else "mine_descent_time_limit")
+                    raise SeasonPaused(budget_reason)
                 protection = _mapping(state.get("mine_survival"))
                 previous_defense = protection.get("ladder_defense")
                 previous_visit = _mapping(previous_defense).get("visit_id")
@@ -655,36 +688,40 @@ def _choose(
             compact = [(ladder, proof) for ladder in ladders
                        if route_target(ladder.tool, ladder.arguments) not in avoided
                        and (proof := proofs.get(ladder.arguments["target_id"])) is not None]
-            for ladder, proof in sorted(compact, key=lambda pair: (len(pair[1]["path"]), pair[1]["target_id"])):
-                if proof["status"] == "clear":
-                    if budget <= 0:
-                        raise SeasonPaused("mine_descent_action_budget" if actions_left <= 0 else "mine_descent_time_limit")
-                    if "mine_transition" not in tools:
-                        raise SeasonPaused("mine_descent_tool_unavailable")
+            if compact and budget <= 0:
+                raise SeasonPaused(budget_reason)
+            clear = [(ladder, proof) for ladder, proof in compact if proof["status"] == "clear"]
+            if clear:
+                if reason := action_limit("mine_transition"):
+                    failures.setdefault("mine_transition", reason)
+                else:
+                    ladder, proof = min(clear, key=lambda pair: (len(pair[1]["path"]), pair[1]["target_id"]))
                     return replace(ladder, arguments={**ladder.arguments, "ladder_route": proof})
-            for ladder, proof in compact:
-                if proof["status"] == "threat_blocked":
-                    return defend(ladder)
             for _, proof in compact:
-                if proof["status"] != "clearance" or budget <= 1:
+                if proof["status"] != "clearance" or budget <= 1 or excluded_clearance(proof):
+                    continue
+                if reason := action_limit("mine_transition"):
+                    failures.setdefault("mine_transition", reason)
                     continue
                 source = proof["clearance"]
-                point = _point(source["target"], location)
                 if source["kind"] == "stone":
                     count, cost = strikes.get(source["target_id"], (0, 0))
-                    if ("mine_node", source["target_id"], point) in avoided:
-                        continue
                     if "mine_node" in tools and 0 < count <= hits_left and cost <= energy and count < budget:
                         return PlannedAction(None, "mine_node", {
                             "visit_id": visit, "target_id": source["target_id"], "target": source["target"],
                             "max_hits": 1, "ladder_route": proof,
                         })
-                elif can_clear_weed and ("mine_scythe", source["target_id"], point) not in avoided:
+                elif can_clear_weed:
                     weed = next(row for row in _rows(mining["weeds"]) if row.get("id") == source["target_id"])
                     durability = weed["remaining_durability"]
                     if (durability + scythe_damage - 1) // scythe_damage < budget:
                         return _target_action("mine_scythe", weed, visit, tool_slot=slot, tool_item_id=tool_id,
                                               ladder_route=proof)
+            if reason := failures.get("mine_transition"):
+                raise SeasonPaused(reason)
+            for ladder, proof in compact:
+                if proof["status"] == "threat_blocked":
+                    return defend(ladder)
             for ladder in ladders:
                 if route_target(ladder.tool, ladder.arguments) in avoided:
                     continue
@@ -701,12 +738,14 @@ def _choose(
                 raise SeasonPaused("mine_descent_weed_clearance_unavailable")
             if avoided:
                 raise SeasonPaused(no_alternative)
-            raise SeasonPaused("mine_descent_ladder_route_unverified")
+            raise SeasonPaused(failures.get("mine_reward") or failures.get("mine_pickup") or "mine_descent_ladder_route_unverified")
     search_items = _SEARCH_STONES | _VALUABLE_NODES if depth else _SEARCH_STONES
     ordinary = [node_action(row) for row in nodes if row.get("item_id") in search_items
                 and row.get("id") and (visit, row["id"]) not in tried]
     if action := (select(ordinary, search_ladder=depth) or select_compact(ordinary, search_ladder=depth)):
         return action
+    if reason := failures.get("mine_reward") or failures.get("mine_pickup") or failures.get("mine_node"):
+        raise SeasonPaused(reason)
     raise SeasonPaused(_THREAT_ROUTE if threat_persists or isolation_required
                        else no_alternative if avoided else "mine_descent_no_verified_route")
 
