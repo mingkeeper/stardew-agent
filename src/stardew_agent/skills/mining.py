@@ -63,7 +63,9 @@ MINING_OPTIONAL_FIELDS = {
         "properties": _ISOLATED_ROUTE_FIELDS, "required": list(_ISOLATED_ROUTE_FIELDS), "additionalProperties": False,
     }, "engagement_route": {
         "type": "object", "description": "原样传入同一矿点的原生接敌清障证明，每次只敲击一次",
-        "properties": {**_ENGAGEMENT_ROUTE_FIELDS, "blockers": {
+        "properties": {**_ENGAGEMENT_ROUTE_FIELDS,
+                       "guarded_approach": {"type": "array", "maxItems": 13, "uniqueItems": True, "items": _TILE},
+                       "blockers": {
             "type": "array", "minItems": 1, "maxItems": 2, "items": {
                 "type": "object", "properties": _ENGAGEMENT_BLOCKER_FIELDS,
                 "required": list(_ENGAGEMENT_BLOCKER_FIELDS), "additionalProperties": False,
