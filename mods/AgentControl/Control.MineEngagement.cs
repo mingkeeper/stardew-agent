@@ -32,10 +32,22 @@ internal sealed partial class Control
     // A grounded shaman can be approached through a barrier, but its
     // ranged attack must never qualify it for unattended isolation.
     private static bool BarrierActor(Monster target)
-        => IsolationEligible(target) || target.GetType() == typeof(ShadowShaman) && OrdinaryGroundCollision(target);
+        => IsolationEligible(target) || (target.GetType() == typeof(ShadowShaman) || target.GetType() == typeof(MetalHead))
+            && OrdinaryGroundCollision(target);
 
     private static bool EngagementGround(Monster target)
         => BarrierActor(target) || MineShellPickaxe.IsExposedLavaCrab(target) && OrdinaryGroundCollision(target);
+
+    // A direct move or strike still wins. If neither is available, the
+    // controller and planner must agree on when a single step can replace
+    // waiting for a stationary actor. Never treat it as isolated.
+    private bool CanStageAgainst(GameLocation location, Monster target, MineSurvivalSpacing.Threat threat,
+        Rectangle body, Func<Point, Rectangle?> passable, long now)
+        => !target.isCharging && !target.IsInvisible && location.projectiles is { Count: 0 }
+            && survivalActors.TryGetValue(target, out var sampled) && sampled.Flying == threat.Flying && sampled.Body == threat.Body
+            && now - survivalSampleAt is >= 0 and <= 120 && survivalSampleAt - sampled.StillSince >= 250
+            && threat.Projected == threat.Body && MineSurvivalSpacing.GapSquared(body, threat.Sweep) > 128 * 128
+            && (!threat.Flying || !MineSurvivalSpacing.LineOpen(body, threat.Body, passable));
 
     private static int EngagementLookahead(Point start, Monster target, int remaining, bool ladder = false)
         => ladder || WithinEngagementRange(start, target.TilePoint) && EngagementGround(target)
@@ -85,7 +97,7 @@ internal sealed partial class Control
 
     private EngagementNodeRoute? PlanEngagementNodeCore(GameLocation location, Farmer player, bool observe, Monster? retained = null)
     {
-        void Record(string reason, Monster? monster = null, int? freeSteps = null, int? stones = null)
+        void Record(string reason, Monster? monster = null, int? freeSteps = null, int? stones = null, object[]? opening = null)
         {
             if (!observe)
                 return;
@@ -93,6 +105,7 @@ internal sealed partial class Control
             engagementProbe = new
             {
                 reason, control_epoch = Epoch, visit_id = MineWorld.Visit(location),
+                opening = opening?.FirstOrDefault(), alternatives = opening?.Skip(1).ToArray(),
                 farmer_bounds = Box(player.GetBoundingBox()), free_steps = freeSteps, clearable_stones = stones,
                 target = monster is null ? null : new
                 {
@@ -148,21 +161,34 @@ internal sealed partial class Control
             Record(steps <= 0 ? "step_budget" : "no_nearby_monster", nearby.FirstOrDefault().Monster);
             return null;
         }
-        var priority = actors.FirstOrDefault(row => MineSurvivalSpacing.Nearby(body, row.Threat, clearing: false) && row.Threat.Flying);
+        var staged = nearby.Where(row => row.Threat.Flying || row.Monster is ShadowShaman or SquidKid or Skeleton
+            && MineSurvivalSpacing.LineOpen(body, row.Threat.Body, Passable)).ToArray();
+        long now = Environment.TickCount64;
+        var priority = actors.FirstOrDefault(row => row.Threat.Flying
+            && (WithinEngagementRange(start, ThreatTile(row.Monster)) || MineSurvivalSpacing.Nearby(body, row.Threat, clearing: false))
+            && !CanStageAgainst(location, row.Monster, row.Threat, body, Passable, now));
         if (priority.Monster is null)
             priority = nearby.FirstOrDefault(row => MineSurvivalSpacing.LineOpen(body, row.Threat.Body, Passable)
                 && (MineSurvivalSpacing.GapSquared(body, row.Threat.Sweep) <= 96 * 96
-                    || row.Monster is ShadowShaman or SquidKid or Skeleton));
+                    || row.Monster is ShadowShaman or SquidKid or Skeleton
+                        && !CanStageAgainst(location, row.Monster, row.Threat, body, Passable, now)));
         if (priority.Monster is not null)
         {
             Record("threat_has_priority", priority.Monster);
             return null;
         }
+        if (staged.Length > 0)
+        {
+            var opening = observe ? MineOpening(location, player, staged.Select(row => row.Monster), threats, Passable, steps) : null;
+            Record("no_clearance_route", staged[0].Monster, opening: opening);
+            return null;
+        }
+        bool ordinarySword = OrdinaryMineSword(player.Items.OfType<MeleeWeapon>().FirstOrDefault(item => !item.isScythe()));
         foreach (var row in nearby)
         {
             if (survivalCombat.CanStrikeAt(row.Monster, start)
                 && MineSurvivalSpacing.EngagementRoute(start, body, Directions, Passable, row.Threat.Body, threats,
-                    EngagementLookahead(start, row.Monster, steps), survivalPursuit.Visited, EngagementGround(row.Monster)) is { } direct)
+                    EngagementLookahead(start, row.Monster, steps), survivalPursuit.Visited, EngagementGround(row.Monster), ordinarySword) is { } direct)
             {
                 Record("free_route", row.Monster, freeSteps: direct.Count);
                 return null;
@@ -181,8 +207,15 @@ internal sealed partial class Control
         var eligible = nearby.Where(row => EngagementGround(row.Monster) || CanShell(row.Monster)).ToArray();
         if (eligible.Length == 0)
         {
-            Record(nearby.Length == 1 && VerifiedShelledCrab(nearby[0].Monster, Environment.TickCount64)
-                ? "stationary_shell" : "ground_state_unverified", nearby[0].Monster);
+            var first = nearby[0].Monster;
+            // A slime can repeatedly start jumps on the other side of a
+            // wall. We don't claim it stays there or grant a long route.
+            var opening = observe && first is GreenSlime && !first.isCharging && !first.IsInvisible
+                && !nearby.Any(row => row.Threat.Flying)
+                && !MineSurvivalSpacing.LineOpen(body, nearby[0].Threat.Body, Passable)
+                ? MineOpening(location, player, [first], threats, Passable, steps) : null;
+            Record(nearby.Length == 1 && VerifiedShelledCrab(first, Environment.TickCount64)
+                ? "stationary_shell" : "ground_state_unverified", first, opening: opening);
             return null;
         }
 
@@ -237,8 +270,85 @@ internal sealed partial class Control
             && VerifiedShelledCrab(nearby[0].Monster, Environment.TickCount64);
         Record(best is not null ? "clearance_route" : stationaryShell ? "stationary_shell"
             : stones.Count == 0 ? "no_verified_stone" : "no_clearance_route",
-            best?.Monster ?? eligible[0].Monster, stones: stones.Count);
+            best?.Monster ?? eligible[0].Monster, stones: stones.Count,
+            opening: observe && best is null && !stationaryShell && !nearby.Any(row => row.Threat.Flying)
+                ? MineOpening(location, player, eligible.Select(row => row.Monster), threats, Passable, steps)
+                : null);
         return best;
+    }
+
+    // A full single-actor strike route cannot cover a crowd or a mixed
+    // weed/rock corridor. Search to a stand but expose only the next cell.
+    private static object[]? MineOpening(GameLocation location, Farmer player, IEnumerable<Monster> actors,
+        MineSurvivalSpacing.Threat[] threats, Func<Point, Rectangle?> passable, int steps)
+    {
+        var start = player.TilePoint;
+        var body = player.GetBoundingBox();
+        var targets = actors.GroupBy(ThreatTile).ToDictionary(group => group.Key, group => group.First());
+        var obstructions = new Dictionary<Point, LadderClearance?>();
+        int Cost(Point tile)
+        {
+            if (MineLadderRoutes.Distance(start, tile) > steps || !InBounds(location, tile) || targets.ContainsKey(tile))
+                return 0;
+            if (passable(tile) is not null)
+                return 1;
+            if (!obstructions.TryGetValue(tile, out var obstacle))
+                obstructions[tile] = obstacle = LadderObstacle(location, player, tile);
+            return obstacle?.Cost ?? 0;
+        }
+        bool Safe(Point from, Point to)
+        {
+            if (!InBounds(location, to))
+                return false;
+            var next = RouteBounds(player, to);
+            if (from == start && Cost(to) == 1)
+            {
+                foreach (var threat in threats)
+                {
+                    int nextGap = MineSurvivalSpacing.GapSquared(next, threat.Sweep);
+                    if (nextGap >= 64 * 64)
+                        continue;
+                    // A sheltered pocket may need several steps to restore
+                    // spacing. Each one must improve the gap behind cover.
+                    if (threat.Flying || threat.Projected != threat.Body
+                        || nextGap <= MineSurvivalSpacing.GapSquared(body, threat.Sweep)
+                        || MineSurvivalSpacing.LineOpen(body, threat.Body, passable)
+                        || MineSurvivalSpacing.LineOpen(next, threat.Body, passable))
+                        return false;
+                }
+            }
+            return MineSurvivalSpacing.SafeStep(from == start ? body : RouteBounds(player, from), next, threats);
+        }
+        if (!MineSurvivalSpacing.SafeStep(body, body, threats))
+            return null;
+        // A tool swing holds the current position. Walking uses the
+        // swept body and destination checks above.
+        bool canSwing = threats.All(t => MineSurvivalSpacing.GapSquared(body, t.Sweep) >= 48 * 48);
+        // Keep the cheapest route per first edge. A downstream obstacle
+        // may rule out the cheapest edge when it comes into immediate range.
+        var options = new List<(int Cost, object Step)>();
+        foreach (var direction in Directions)
+        {
+            var next = start + direction;
+            int cost = Cost(next);
+            var obstacle = obstructions.GetValueOrDefault(next);
+            if (cost == 0 || (obstacle is not null && !canSwing) || !Safe(start, next))
+                continue;
+            var candidate = MineLadderRoutes.FindTargets(next, targets.Keys, Cost,
+                (from, to) => to != start && Safe(from, to)).FirstOrDefault();
+            if (candidate.Path is null || candidate.Path.Length >= steps)
+                continue;
+            options.Add((cost + candidate.Cost, new
+            {
+                start = Navigation.Reference(location.NameOrUniqueName, start),
+                monster_id = MineWorld.Id(targets[candidate.Target]),
+                monster_tile = Navigation.Reference(location.NameOrUniqueName, candidate.Target),
+                kind = obstacle?.Kind ?? "walk",
+                target = Navigation.Reference(location.NameOrUniqueName, next),
+                target_id = obstacle is null ? null : MineWorld.Id(obstacle.Obstacle),
+            }));
+        }
+        return options.OrderBy(option => option.Cost).Select(option => option.Step).ToArray();
     }
 
     private bool GuardedEngagementStand(GameLocation location, Farmer player, Monster monster,
@@ -316,7 +426,9 @@ internal sealed partial class Control
             || !fresh.Plan.Path.SequenceEqual(remaining)
             || !fresh.GuardedApproach.SequenceEqual(remaining.Prepend(player.TilePoint).Where(route.GuardedApproach.Contains))
             || route.GuardedApproach.Length != 0 && fresh.MonsterBounds != route.MonsterBounds
-            || !fresh.Plan.EngagementPath.SequenceEqual(route.Plan.EngagementPath.Skip(arrived + 1)))
+            // We authorize one strike, not the walk after breaking the stone.
+            // The verified approach is fixed. A fresh suffix may cost less.
+            || fresh.Plan.EngagementPath.Length > route.Plan.EngagementPath.Length - (arrived + 1))
             return false;
         action.EngagementRoute = route;
         return true;

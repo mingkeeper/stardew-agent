@@ -317,6 +317,43 @@ void CheckExecutableCompactCandidates()
         && trace.Select(tile => ((int)tile["x"]!, (int)tile["y"]!)).Distinct().Count() == trace.Count,
         "Compact node planning must use the same actionable prefix and never cycle through an irrelevant early obstacle.");
 
+    // A distant obstruction is beyond the executable prefix. It still
+    // provides a direction without authorizing its future removal.
+    var guide = type.GetMethod("MineGoalSteps", flags);
+    Require(guide is not null, "Long paths need a bounded advisory step independent of tool requests.");
+    JArray Hints() => JArray.FromObject(guide!.Invoke(bridge, new object[] { mine, farmer })!);
+    Require((int?)Hints().Single()["next"]?["x"] == 5,
+        "A late obstruction must leave a single walk edge and must not become an executable full route.");
+    Reset();
+    for (int x = 4; x <= 63; x++)
+        walls.Tiles[x, 5] = null;
+    walls.Tiles[63, 4] = null;
+    Wall(4, 5, 173);
+    Stone(54, 3);
+    var longWalk = Hints().Single();
+    Require((int?)longWalk["next"]?["x"] == 5 && (int?)longWalk["next"]?["y"] == 3
+        && (int?)longWalk["goal"]?["x"] == 4 && (int?)longWalk["cost"] > 96 && longWalk["path"] is null,
+        "Follow the long bend away from the target. Never grant the entire speculative route.");
+    Stone(5, 3);
+    Require((string?)Hints().Single()["obstacle_id"] is { Length: > 0 },
+        "An immediate obstacle must retain its identity.");
+    walls.Tiles[63, 4] = new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1);
+    Require(Hints().Count == 0, "Do not guide into a pocket sealed from the goal.");
+    // Before the ladder appears, the same bend must lead to unexplored
+    // rocks or a remaining monster, even with no visible work by the start.
+    objects.Clear();
+    walls.Tiles[63, 4] = null;
+    walls.Tiles[4, 5] = null;
+    Stone(4, 5, "762");
+    var rockStep = Hints().Single();
+    Require((int?)rockStep["next"]?["x"] == 5 && (int?)rockStep["goal"]?["y"] == 5
+        && (int?)rockStep["cost"] > 96, "A distant rock beyond the detour must use the same one-step hint.");
+    objects.Clear();
+    var farActor = new ShadowBrute { Position = new Vector2(4, 5) * 64, Health = 160,
+        currentLocation = mine, Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 32 } };
+    mine.characters.Add(farActor);
+    Require((int?)Hints().Single()["next"]?["x"] == 5, "A sealed bend on a monster floor needs the same search.");
+    mine.characters.Clear();
     const BindingFlags methods = BindingFlags.Static | BindingFlags.NonPublic;
     var planner = world.Assembly.GetType("AgentControl.MineLadderRoutes", true)!;
     var budgetType = planner.GetNestedType("ExpansionBudget", BindingFlags.NonPublic)!;
@@ -810,6 +847,11 @@ void CheckEngagementNodeOffer()
     Require((string?)unverified["reason"] == "ground_state_unverified"
         && (int?)unverified["target"]?["ready_to_jump"] == 500,
         "The no-offer diagnostic must distinguish jump windup from unknown stone geometry.");
+    Require((string?)(unverified["opening"] as JObject)?["kind"] == "walk" && Plan() is null,
+        "A slime winding up behind a wall permits a single safe approach, never an isolated mining route.");
+    sludge.isCharging = true;
+    Require(Probe()["opening"]?.Type is null or JTokenType.Null, "Charging excludes the provisional approach.");
+    sludge.isCharging = false;
     sludge.readyToJump = -1;
     sludge.isCharging = true;
     Require(Lookahead(new Point(4, 6)) == 6, "Charging still disables the quiet-ground detour.");
@@ -826,6 +868,35 @@ void CheckEngagementNodeOffer()
     Console.WriteLine($"ENGAGEMENT_NODE_ROUTE {evidence.ToString(Newtonsoft.Json.Formatting.None)}");
     Console.WriteLine($"ENGAGEMENT_NODE_DOUBLE {twoStones.ToString(Newtonsoft.Json.Formatting.None)}");
     Console.WriteLine($"ENGAGEMENT_NODE_ALTERNATE {alternate.ToString(Newtonsoft.Json.Formatting.None)}");
+
+    // Two live actors within six tiles and mixed barriers. A complete
+    // single-actor route is unavailable, but the first cut is locally safe.
+    objects.Clear();
+    for (int y = 6; y <= 11; ++y)
+        walls.Tiles[5, y] = new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1);
+    walls.Tiles[5, 11] = null;
+    var metal = new MetalHead { Health = 120, Position = new Vector2(5, 11) * 64, currentLocation = mine,
+        Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 16 }, willDestroyObjectsUnderfoot = false };
+    mine.characters.Add(metal);
+    var cutters = new MeleeWeapon("47");
+    farmer.Items.Add(cutters);
+    var frontWeed = RestoreWeed(4, 7, "316");
+    AddStone(4, 9, 2);
+    Require((string?)Probe()["opening"]?["kind"] == "weed", "A pair of actors cannot suppress an adjacent weed cut.");
+    objects.Remove(frontWeed.TileLocation);
+    Require((string?)Probe()["opening"]?["kind"] == "walk", "After the weed clears, the next action is only one walk step.");
+    farmer.Position = new Vector2(4 * 64, 8 * 64 + 32);
+    Require((string?)Probe()["opening"]?["kind"] == "stone", "At the next blocker the actor must be resampled before a strike.");
+    // A second safe first edge must survive a cheaper path that returns to
+    // the previous cell, so the host can reject a cycle without guessing.
+    for (int y = 8; y <= 10; y++)
+        walls.Tiles[5, y] = null;
+    AddStone(5, 8, 2);
+    Require(Probe()["alternatives"] is JArray { Count: > 0 },
+        "A blocked group needs a second executable first step when available.");
+    metal.isGlider.Value = true;
+    Require(Probe()["opening"]?.Type is null or JTokenType.Null, "An approaching flier must preempt opening a barrier.");
+    farmer.Items.Remove(cutters);
 
     // Recorded frame 45 geometry near the second stone. The already-mined
     // first stone is restored for the synthetic preceding and partial frames.
@@ -985,6 +1056,179 @@ void CheckEngagementNodeOffer()
     objects.Remove(second230.TileLocation);
     Require(Floor82().Route is null, "A broken protective stone cannot authorize another strike.");
     Console.WriteLine("ENGAGEMENT_NODE_MISSING []");
+
+    // A shorter path revealed beyond the first stone must not cancel the
+    // walk already authorized to its stand. The stone itself is still bound.
+    mine.characters.Clear();
+    objects.Clear();
+    for (int x = 0; x < size.Width; x++)
+    for (int y = 0; y < size.Height; y++)
+    {
+        bool open = x == 4 && y is >= 6 and <= 11 and not 9 || x == 3 && y is >= 8 and <= 10
+            || y == 11 && x is 5 or 6;
+        walls.Tiles[x, y] = open ? null : new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1);
+    }
+    farmer.Position = new Vector2(4 * 64, 6 * 64 + 32);
+    brute.Position = new Vector2(6, 11) * 64;
+    mine.characters.Add(brute);
+    var first = AddStone(4, 8, 2);
+    Sample();
+    Sample();
+    var detours = (object[])control.GetMethod("ObserveEngagementNodeRoutes", fields)!
+        .Invoke(bridge, new object[] { mine, farmer, "fixture-session" })!;
+    Require(detours.Length == 1, $"Publish the detour to the first stone: {Floor82().Probe}");
+    var detour = JObject.FromObject(detours[0]);
+    job = Activator.CreateInstance(jobType, Activator.CreateInstance(requestType, "fixture-owner", "approach", "fixture-session", 0,
+        "mine_node", mine.NameOrUniqueName, new Point(4, 8), null, null, null, null, null))!;
+    miningJob = Activator.CreateInstance(miningJobType, mine, farmer,
+        (string)detour["visit_id"]!, (string)detour["target_id"]!)!;
+    miningJobType.GetProperty("Node")!.SetValue(miningJob, first);
+    Require(Verify(detour), "Accept the one-step approach before discovering the shorter path.");
+    farmer.Position += new Vector2(0, 64);
+    walls.Tiles[4, 9] = null;
+    Sample();
+    var direct = Evidence(Plan()!);
+    Require(direct["engagement_path"]!.Count() < detour["engagement_path"]!.Count() - 1
+        && Verify(detour), "Repricing the future path beyond the first stone must not revoke the same safe strike.");
+    first.MinutesUntilReady = 1;
+    Require(!Verify(detour), "Repricing beyond the stone must not relax the bound first stone's durability.");
+
+    // Translate the floor 113 corner nine cells west. The monster closes
+    // during the walk, leaving no safe strike from the original stand.
+    objects.Clear();
+    for (int x = 0; x < size.Width; x++)
+    for (int y = 0; y < size.Height; y++)
+    {
+        bool open = x is 4 or 5 && y is >= 5 and <= 8;
+        walls.Tiles[x, y] = open ? null : new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1);
+    }
+    AddStone(4, 8, 4);
+    AddStone(5, 7, 4);
+    AddStone(5, 6, 4);
+    AddStone(5, 5, 4);
+    farmer.Position += new Vector2(264 - farmer.GetBoundingBox().X, 435 - farmer.GetBoundingBox().Y);
+    brute.Position += new Vector2(321 - brute.GetBoundingBox().X, 512 - brute.GetBoundingBox().Y);
+    Sample();
+    Sample();
+    var corner = Probe();
+    Require(farmer.TilePoint == new Point(4, 7) && brute.TilePoint == new Point(5, 8)
+        && (string?)corner["reason"] == "no_clearance_route", $"The corner must block direct strikes: {corner}");
+    Require(corner["opening"] is JObject side && (string?)side["kind"] == "walk" && (int?)side["target"]?["x"] == 4
+        && (int?)side["target"]?["y"] == 6 && corner["alternatives"] is not JArray { Count: > 0 },
+        "Reposition outside tool range without swinging at either adjacent obstacle.");
+    walls.Tiles[4, 6] = new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1);
+    Require(Probe()["opening"]?.Type is null or JTokenType.Null,
+        "When boxed in, a blocked step cannot authorize a closer strike.");
+    walls.Tiles[4, 6] = null;
+    farmer.Position = new Vector2(4 * 64, 6 * 64 + 32);
+    Sample();
+    Require(Plan() is not null || (string?)(Probe()["opening"] as JObject)?["kind"] == "stone",
+        "After the step, re-observation must reveal an executable strike toward this threat.");
+
+    // Floor 94 translated by (-27,-24). The only exit from behind a wall
+    // improves clearance without reaching a full tile of separation yet.
+    mine.characters.Clear();
+    objects.Clear();
+    for (int x = 0; x < size.Width; x++)
+    for (int y = 0; y < size.Height; y++)
+    {
+        bool open = (x, y) is (4, 7) or (3, 7) or (3, 8) or (3, 9) or (4, 9) or (5, 9) or (5, 8);
+        walls.Tiles[x, y] = open ? null : new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1);
+    }
+    farmer.TemporaryPassableTiles = new();
+    AddStone(3, 9, 4);
+    AddStone(4, 9, 4);
+    farmer.Position += new Vector2(240 - farmer.GetBoundingBox().X, 455 - farmer.GetBoundingBox().Y);
+    shaman.Position += new Vector2(302 - shaman.GetBoundingBox().X, 545 - shaman.GetBoundingBox().Y);
+    mine.characters.Add(shaman);
+    Sample();
+    Sample();
+    var narrow = Probe();
+    Require((string?)narrow["reason"] == "no_clearance_route" && farmer.TilePoint == new Point(4, 7),
+        $"Reproduce the pocket behind the wall: {narrow}");
+    Require(narrow["opening"] is JObject safer && (string?)safer["kind"] == "walk"
+        && (int?)safer["target"]?["x"] == 3 && (int?)safer["target"]?["y"] == 7,
+        "A sheltered step which improves the gap must not require clearing the whole buffer at once.");
+    shaman.Position -= new Vector2(2, 0);
+    Require(Probe()["opening"]?.Type is null or JTokenType.Null, "Motion toward the opening invalidates the stationary margin.");
+
+    // Floor 98, sample 1098. The one-HP flyer is out of reach across
+    // rocks and walls. Only the first step toward it can be authorized.
+    string[] room = { "######**..", "#####...*.", "###..*....", "....*...*.", ".....##..*", "**..####..", "...#....##", "...#....##" };
+    mine.characters.Clear();
+    objects.Clear();
+    for (int x = 0; x < size.Width; x++)
+    for (int y = 0; y < size.Height; y++)
+    {
+        char symbol = x is >= 1 and <= 10 && y is >= 3 and <= 10 ? room[y - 3][x - 1] : '#';
+        walls.Tiles[x, y] = symbol == '#' ? new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1) : null;
+        if (symbol == '*')
+            AddStone(x, y, 4);
+    }
+    var flyer = new SquidKid { Health = 1, Name = "Squid Kid", currentLocation = mine,
+        Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 16 } };
+    flyer.isGlider.Value = true;
+    farmer.Position += new Vector2(541 - farmer.GetBoundingBox().X, 322 - farmer.GetBoundingBox().Y);
+    flyer.Position += new Vector2(200 - flyer.GetBoundingBox().X, 528 - flyer.GetBoundingBox().Y);
+    mine.characters.Add(flyer);
+    long end = Environment.TickCount64;
+    void FlightSample(long when) => sampling.Invoke(bridge, new object[] { mine, when });
+    FlightSample(end - 300);
+    Require(Probe()["opening"]?.Type is null or JTokenType.Null, "One observation cannot establish a stationary flyer.");
+    FlightSample(end - 200);
+    FlightSample(end - 100);
+    FlightSample(end);
+    var staged = Probe();
+    Require(staged["opening"] is JObject step98 && (string?)step98["kind"] == "walk"
+        && (string?)step98["monster_id"] == (string?)staged["target"]?["id"] && Plan() is null,
+        $"A screened stationary flyer needs one local opening, never an isolation route: {staged}");
+    flyer.isCharging = true;
+    Require(Probe()["opening"]?.Type is null or JTokenType.Null, "A charging flyer must retain combat priority.");
+    flyer.isCharging = false;
+    flyer.Position += new Vector2(3, 0);
+    Require(Probe()["opening"]?.Type is null or JTokenType.Null, "The first motion revokes the stationary opening.");
+
+    // Floor 98 sample 1452, translated by (-10,-10). Line of sight
+    // survived knockback, but for eight seconds there was no local step.
+    mine.characters.Clear();
+    objects.Clear();
+    string[] approach = { "....*#", ".....#", "...**#", ".....#", "...###", "...*.*" };
+    for (int x = 0; x < size.Width; x++)
+    for (int y = 0; y < size.Height; y++)
+    {
+        char symbol = x is >= 2 and <= 7 && y is >= 3 and <= 8 ? approach[y - 3][x - 2] : '#';
+        walls.Tiles[x, y] = symbol == '#' ? new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1) : null;
+        if (symbol == '*')
+            AddStone(x, y, 4);
+    }
+    farmer.Position += new Vector2(263 - farmer.GetBoundingBox().X, 292 - farmer.GetBoundingBox().Y);
+    shaman.Position += new Vector2(335 - shaman.GetBoundingBox().X, 479 - shaman.GetBoundingBox().Y);
+    shaman.Health = 11;
+    mine.characters.Add(shaman);
+    end = Environment.TickCount64;
+    FlightSample(end - 300);
+    Require((string?)Probe()["reason"] == "threat_has_priority", "One ranged sample cannot establish room for a step.");
+    FlightSample(end - 200);
+    FlightSample(end - 100);
+    FlightSample(end);
+    var ranged = Probe();
+    Require(ranged["opening"] is JObject forward && (string?)forward["kind"] == "walk"
+        && (int?)forward["target"]?["x"] == 4 && (int?)forward["target"]?["y"] == 5
+        && (string?)forward["monster_id"] == (string?)ranged["target"]?["id"] && Plan() is null,
+        $"No direct local action should permit a single approach toward the distant stationary actor: {ranged}");
+    mine.projectiles.Add(new StardewValley.Projectiles.BasicProjectile());
+    Require((string?)Probe()["reason"] == "threat_has_priority", "An active projectile must preempt the opening.");
+    mine.projectiles.Clear();
+    shaman.isCharging = true;
+    Require((string?)Probe()["reason"] == "threat_has_priority", "The start of a charge must preempt the step.");
+    shaman.isCharging = false;
+    shaman.Position -= new Vector2(0, 1);
+    Require((string?)Probe()["reason"] == "threat_has_priority", "The first new motion must preempt the step.");
+    farmer.Position += new Vector2(0, 64);
+    end = Environment.TickCount64;
+    for (int offset = -300; offset <= 0; offset += 100)
+        FlightSample(end + offset);
+    Require((string?)Probe()["reason"] == "threat_has_priority", "The next step must restore close-range combat.");
 }
 
 void CheckCompactLadderRoutes()
@@ -1652,19 +1896,19 @@ void CheckShamanFollowUp()
             && space.GetMethod("StrikeFacing", members)!.Invoke(null, new object[] { player, target }) is null
             && actor.TakesDamageFromHitbox(NativeFrame(2, 3)),
             "The old 48 px check can reject an adjacent target that the normal sword's actual downstroke reaches.");
-        int? Facing(Rectangle bounds, bool previousHit)
+        int? Facing(Rectangle bounds, bool ordinarySword)
             => (int?)space.GetMethod("CurrentStrikeFacing", members)!.Invoke(null,
-                new object[] { player, bounds, (Func<Point, Rectangle?>)(_ => null), previousHit });
-        Require(Facing(target, previousHit: true) == 2 && Facing(target, previousHit: false) is null,
+                new object[] { player, bounds, (Func<Point, Rectangle?>)(_ => null), ordinarySword });
+        Require(Facing(target, ordinarySword: true) == 2 && Facing(target, ordinarySword: false) is null,
             "A verified current downstroke should work with no traversable adjacent route.");
         actor.setInvincibleCountdown(Monster.defaultInvincibleCountdown);
-        Require(Facing(target, previousHit: true) == 2 && !NativeReady(actor),
+        Require(Facing(target, ordinarySword: true) == 2 && !NativeReady(actor),
             "A geometrically valid pose still waits through native invulnerability.");
         actor.invincibleCountdown = 0; // Model the original update decrementing the native countdown.
-        Require(NativeReady(actor) && Facing(target, previousHit: true) == 2,
+        Require(NativeReady(actor) && Facing(target, ordinarySword: true) == 2,
             "The same pose should become actionable once the native countdown ends.");
         target.Offset(0, 40);
-        Require(Facing(target, previousHit: true) is null, "A second cell does not gain follow-up reach.");
+        Require(Facing(target, ordinarySword: true) is null, "A second cell does not gain follow-up reach.");
         int[] sampledFrames = { 2, 2, 3, 2 };
         Point[] adjacent = { new(8, 9), new(9, 10), new(8, 11), new(7, 10) };
         for (int direction = 0; direction < adjacent.Length; direction++)
@@ -1675,12 +1919,21 @@ void CheckShamanFollowUp()
             {
                 var cell = adjacent[direction];
                 var sample = new Rectangle(cell.X * 64 + x - 8, cell.Y * 64 + y - 8, 16, 16);
-                if (Facing(sample, previousHit: false) is null)
-                    Require((Facing(sample, previousHit: true) == direction) == native.Intersects(sample),
+                if (Facing(sample, ordinarySword: false) is null)
+                    Require((Facing(sample, ordinarySword: true) == direction) == native.Intersects(sample),
                         $"Follow-up reach diverged from native frame {sampledFrames[direction]} in direction {direction}.");
             }
         }
-        Console.WriteLine("Floor 82 shaman follow-up: old 48 px refusal, native downstroke and short invulnerability reproduced.");
+        // Verify the actual rectangles rather than inferring reach from
+        // floor number, health or the previous swing's result.
+        player = new Rectangle(708, 1345, 48, 32);
+        var recorded = new Rectangle(720, 1437, 48, 32);
+        Act("Start", mine, farmer, weapon, actor, Environment.TickCount64);
+        Act("End", "finished");
+        Require(Act("LastHitOn", actor, visit) is false && NativeFrame(2, 3).Intersects(recorded)
+            && Facing(recorded, ordinarySword: true) == 2 && Facing(recorded, ordinarySword: false) is null,
+            "Floor 83: a miss cannot remove the next native strike from a reachable stance.");
+        Console.WriteLine("Floor 82/83 shaman: native reach, missed swing and short invulnerability reproduced.");
     }
     finally
     {
@@ -1824,6 +2077,10 @@ void CheckInterruptedMining()
 
         JObject Reject(string scenario)
         {
+            bool atStart = scenario.StartsWith("offered-");
+            controlType.GetField("offeredEngagement", members)!.SetValue(control, atStart ? route : null);
+            arguments["engagement_route"] = atStart && scenario != "offered-mismatch"
+                ? (JObject)controlType.GetMethod("EngagementEvidence", members)!.Invoke(control, new object[] { route })! : new JObject();
             var request = Activator.CreateInstance(requestType, "fixture-owner", scenario, "fixture-session",
                 scenario == "old-epoch" ? 1 : 0, "mine_node", mine.NameOrUniqueName, point,
                 null, null, null, null, arguments.ToString(Newtonsoft.Json.Formatting.None))!;
@@ -1831,15 +2088,18 @@ void CheckInterruptedMining()
             var data = Activator.CreateInstance(miningJobType, mine, farmer, visit, id)!;
             miningJobType.GetProperty("EffectTile")!.SetValue(data, point);
             miningJobType.GetProperty("Node")!.SetValue(data, testRock);
-            if (scenario != "unaccepted")
+            if (scenario != "unaccepted" && !atStart)
                 miningJobType.GetProperty("EngagementRoute")!.SetValue(data, route);
             jobType.GetProperty("Mining")!.SetValue(job, data);
             activeField.SetValue(control, job);
-            farmer.Position = new Vector2((stand.X - 1) * 64, stand.Y * 64);
+            farmer.Position = new Vector2((stand.X - 1) * 64, stand.Y * 64 + (atStart ? 32 : 0));
             jobType.GetProperty("NavigationBefore")!.SetValue(job, miningJobType.GetMethod("Evidence")!
                 .Invoke(data, new object[] { mine, farmer }));
-            farmer.Position = stand.ToVector2() * 64;
-            ((List<object>)jobType.GetProperty("Traversed")!.GetValue(job)!).Add(new { x = stand.X, y = stand.Y });
+            if (!atStart || scenario == "offered-moved")
+            {
+                farmer.Position = stand.ToVector2() * 64;
+                ((List<object>)jobType.GetProperty("Traversed")!.GetValue(job)!).Add(new { x = stand.X, y = stand.Y });
+            }
             var gained = new SObject { ItemId = "751", Stack = 1 };
             farmer.Items.Add(gained);
             farmer.UsingTool = scenario == "pending";
@@ -1877,7 +2137,10 @@ void CheckInterruptedMining()
             && receipt["after"]?["inventory_gains"] is JArray { Count: 1 } && receipt["route"] is JArray { Count: 1 }
             && receipt["after"]?["picked_up"] is JArray { Count: 0 } && receipt["after"]?["pickup_batches"] is JArray { Count: 0 },
             "The cached failure must retain movement and incidental pickup evidence while attesting only the tool call.");
-        foreach (var scenario in new[] { "unknown", "invoked", "pending", "unaccepted", "old-epoch",
+        var early = Reject("offered-revoked");
+        Require((string?)early["after"]?["node_strike"] == "not_invoked" && early["route"] is JArray { Count: 0 },
+            "A native offer revoked before walking needs a no-strike receipt for replanning.");
+        foreach (var scenario in new[] { "offered-moved", "offered-mismatch", "unknown", "invoked", "pending", "unaccepted", "old-epoch",
             "other-pickaxe", "changed-stone", "replaced-stone" })
             Require(Reject(scenario)["after"]?["node_strike"] is null, $"Unproved engagement rejection {scenario} must not be signed.");
         farmer.Items.Remove(firstTool);
@@ -1955,7 +2218,49 @@ void CheckInterruptedMining()
         return receipt;
     }
 
+    var guard = controlType.GetField("mineSurvival", members)!.GetValue(control)!;
+    guard.GetType().GetMethod("Enable", members)!.Invoke(guard,
+        new object?[] { "fixture-owner", "fixture-session", 12L, 30, 120, Environment.TickCount64, null });
     var moved = Interrupted("walked-no-hit");
+    var execution = controlType.GetMethod("ObserveMineSurvival", members)
+        ?? throw new InvalidOperationException("The mine execution boundary must report a terminal operation.");
+    JObject ReadExecution(bool focused = true)
+        => (JObject)JObject.FromObject(execution.Invoke(control, new object[] { mine, farmer, focused })!)["execution"]!;
+    farmer.CanMove = true;
+    var screen = typeof(Game1).GetField("screenFade", BindingFlags.Static | BindingFlags.NonPublic)!;
+    screen.SetValue(null, FormatterServices.GetUninitializedObject(screen.FieldType));
+    Game1.nextClickableMenu = new();
+    Game1.fadeToBlackAlpha = 0.5f;
+    var fading = ReadExecution();
+    Require((bool?)fading["ready"] == false && (int?)fading["serial"] == 1
+        && (bool?)fading["last"]?["invoked"] == false && (string?)fading["last"]?["tool"] == "mine_node"
+        && JToken.DeepEquals(fading["last"]?["receipt"], moved), "Never lose a receipt or give control during a transition.");
+    Game1.fadeToBlackAlpha = 0;
+    var idle = ReadExecution();
+    Require((bool?)idle["ready"] == true && JToken.DeepEquals(fading["last"], idle["last"])
+        && !idle.ToString().Contains("fixture-owner"), "Observing twice must neither resubmit nor expose the owner.");
+    var savedOptions = Game1.options;
+    try
+    {
+        Game1.options = (Options)FormatterServices.GetUninitializedObject(typeof(Options));
+        Game1.options.pauseWhenOutOfFocus = true;
+        Require((bool?)ReadExecution(focused: false)["ready"] == false && (bool?)ReadExecution()["ready"] == true,
+            "Do not issue a command while inactive vanilla updates are frozen.");
+        Game1.options.pauseWhenOutOfFocus = false;
+        Require((bool?)ReadExecution(focused: false)["ready"] == true, "An unfrozen background world can proceed.");
+    }
+    finally
+    {
+        Game1.options = savedOptions;
+    }
+    var acted = Interrupted("confirmed-call", invoked: true);
+    var changed = ReadExecution();
+    Require((int?)changed["serial"] == 2 && (bool?)changed["last"]?["invoked"] == true
+        && JToken.DeepEquals(changed["last"]?["receipt"], acted), "Exactly one terminal outcome per external job.");
+    guard.GetType().GetMethod("Disable", members)!.Invoke(guard, new object[] { "player_takeover" });
+    var released = JObject.FromObject(execution.Invoke(control, new object[] { mine, farmer, true })!);
+    Require(released["execution"] is null && (bool?)released["execution_supported"] == true,
+        "Advertise the capability before enable without exposing a previous action window.");
     Require((int?)moved["before"]?["position"]?["x"] == 4 && (int?)moved["after"]?["position"]?["x"] == 5,
         "The interruption must preserve the movement evidence.");
     Require((string?)moved["after"]?["node_strike"] == "not_invoked",
@@ -2161,10 +2466,20 @@ void CheckInterruptedMining()
             "Arming records the exact ladder intent without changing control or invoking the ladder.");
         Require((string?)Submit("same-visit-new-id", arguments)["reason"] == "mine_ladder_defense_already_requested",
             "A second operation ID may not restart defense for this visit.");
-        controlType.GetProperty("Epoch")!.SetValue(guard, 1);
+        var advance = controlType.GetMethod("AdvanceSurvivalEpoch", members)
+            ?? throw new InvalidOperationException("Missing coupled control/ladder handoff.");
+        var binding = controlType.GetField("ladderDefense", members)!.GetValue(guard)!;
+        for (int boundary = 1; boundary <= 6; ++boundary)
+        {
+            advance.Invoke(guard, null);
+            Require((int)binding.GetType().GetProperty("Epoch", members)!.GetValue(binding)! == boundary
+                && (int)controlType.GetProperty("Epoch")!.GetValue(guard)! == boundary,
+                "Local interruptions, calm and serving boundaries must retain the original ladder binding.");
+        }
+        controlType.GetProperty("Epoch")!.SetValue(guard, 7);
         Require(JToken.DeepEquals(accepted, Submit("ladder-intent", arguments, poll: true)),
             "Receipt recovery must preserve the original authorization even after the control epoch changes.");
-        Require((string?)Submit("different-owner", arguments, epoch: 1, owner: "another-owner")["reason"] == "control_busy",
+        Require((string?)Submit("different-owner", arguments, epoch: 7, owner: "another-owner")["reason"] == "control_busy",
             "Ladder defense may only be owned by the survival lease holder.");
         var refresh = controlType.GetMethod("RefreshLadderDefense", members)!;
         refresh.Invoke(guard, new object[] { mine, farmer.TilePoint,

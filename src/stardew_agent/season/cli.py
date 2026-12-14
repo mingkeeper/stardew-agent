@@ -543,6 +543,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--run-id", required=True, help="本次运行的标识，恢复时使用同一值")
     run.add_argument("--backend", choices=("live", "fake"), default="live", help="默认连接真实桥；fake 为离线演示")
     run.add_argument("--resume-control", action="store_true", help="人工已交还控制权后，允许恢复执行")
+    depth = commands.add_parser("mine-depth", help="实机从矿井大厅或起点层自动冲层，限当日，最多使用十份普通奶酪")
+    depth.add_argument("--journal", required=True, type=Path, help="当日独立 SQLite 日志")
+    depth.add_argument("--start-floor", type=int, required=True, help="已解锁的起点电梯层")
+    depth.add_argument("--finish-floor", type=int, default=120, help="本次结束的电梯层")
+    depth.add_argument("--finish-by", type=int, default=2330, help="最迟停止动作的游戏时刻，默认 2330")
+    depth.add_argument("--renewals", type=int, default=6, help="本日志允许自动续租 120 秒的总次数，默认 6")
     progress = commands.add_parser("progress", help="读取季目标和可选的 JSONL 执行记录")
     progress.add_argument("plan", type=Path)
     progress.add_argument("--records", type=Path)
@@ -568,6 +574,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not isinstance(document, dict):
                 raise ValueError("采购预览文件须为 JSON 对象")
             result = preview_shopping(document)
+        elif args.command == "mine-depth":
+            from .mine_depth import depth_limits, run_depth
+
+            limits = depth_limits(args.start_floor, args.finish_floor, args.finish_by, args.renewals)
+            run_id = f"depth-{args.start_floor}-{args.finish_floor}-{args.finish_by}"
+            journal = args.journal.resolve()
+            fresh = not journal.exists() and not journal.with_name(journal.name + ".owner").exists()
+            owner = _control_owner(journal, run_id, fresh=fresh)
+            if not owner:
+                raise ValueError("无法取得该日志的原有控制凭据，请检查日志路径与权限")
+            result = asyncio.run(run_depth(_mcp_parameters("live", owner), journal, run_id, limits, args.renewals))
+            if result["status"] == "paused":
+                exit_code = 3
         elif args.command == "run":
             if not args.run_id.strip():
                 raise ValueError("运行标识不能为空")

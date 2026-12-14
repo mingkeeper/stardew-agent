@@ -94,6 +94,16 @@ internal sealed partial class Control
             };
         }
 
+        public bool WaitingForNodeDrops(long now, bool guarded)
+        {
+            SettlingUntil ??= now + 1200;
+            if (!guarded || now < NextAction)
+                return now < SettlingUntil;
+            return now < SettlingUntil && Location.debris.Any(drop =>
+                NodeDrops.TryGetValue(drop, out var id) && drop.Chunks.Count > 0 && Location.debris.GuidOf(drop) == id
+                && drop.debrisType.Value is Debris.DebrisType.OBJECT or Debris.DebrisType.RESOURCE);
+        }
+
         public MineWorld.Pickup? Collected(Debris drop, Guid id)
         {
             var pickup = MineWorld.Collected(drop, id, Visit, FarmerId);
@@ -186,14 +196,29 @@ internal sealed partial class Control
     }
 
     private bool SameUnstruckEngagement(Job job, MiningJob mine, GameLocation location, Farmer farmer, StardewValley.Object node)
-        => ReferenceEquals(active, job) && job.Request.Epoch == Epoch && job.Request.Map == location.NameOrUniqueName
+    {
+        var route = mine.EngagementRoute;
+        if (route is null)
+        {
+            // A moving actor can invalidate a genuine offer before the first step.
+            // Bind it for the rejection receipt only, never for walking or striking.
+            if (offeredEngagement is not { } offer || farmer.TilePoint != offer.Start
+                || job.Route is not null || job.RouteAttempts != 0 || job.Traversed.Count != 0
+                || job.Request.ActionArgs is not { } json || JObject.Parse(json) is not { } args
+                || !ReadInt(args["max_hits"], out int hits) || hits != 1 || args["isolated_route"] is not null
+                || !JToken.DeepEquals(args["engagement_route"], EngagementEvidence(offer)))
+                return false;
+            route = offer;
+        }
+        return ReferenceEquals(active, job) && job.Request.Epoch == Epoch && job.Request.Map == location.NameOrUniqueName
             && job.Scythe is null && Game1.locationRequest is null && farmer.controller is null
-            && mine is { EngagementRoute: { } route, ActiveWeapon: null, NodeBroken: false, NextAction: 0, SettlingUntil: null }
+            && mine is { ActiveWeapon: null, NodeBroken: false, NextAction: 0, SettlingUntil: null }
             && ReferenceEquals(route.Location, location) && route.Visit == mine.Visit && route.Epoch == Epoch
             && route.Plan.Target == job.Request.Target && mine.EffectTile == job.Request.Target
             && route.Stones is [{ } first, ..] && ReferenceEquals(first.Node, node) && first.Durability == node.MinutesUntilReady
             && mine.TargetId == MineWorld.Id(node)
             && MineWorld.FirstPickaxe(farmer) is { } current && ReferenceEquals(current.Tool, route.Tool);
+    }
 
     private bool SameUnstruckCertifiedApproach(Job job, MiningJob mine, GameLocation location, Farmer farmer,
         StardewValley.Object node, string reason)
@@ -405,8 +430,7 @@ internal sealed partial class Control
         var node = MineWorld.Node(location, tile);
         if (node is null && action.NodeBroken)
         {
-            action.SettlingUntil ??= Environment.TickCount64 + 1200;
-            if (Environment.TickCount64 >= action.SettlingUntil)
+            if (!action.WaitingForNodeDrops(Environment.TickCount64, mineSurvival.Active))
                 Finish(job, "succeeded", "node_broken");
             return;
         }
@@ -655,7 +679,8 @@ internal sealed partial class Control
             var key = (item.QualifiedItemId, item.Quality);
             int gained = MiningInventory(player).GetValueOrDefault(key) - action.Before.GetValueOrDefault(key);
             int collected = pickup?.Quantity ?? 0;
-            if (!MinePickupBalanced(collected, gained, action.DropQuantity))
+            if (!MinePickupBalanced(collected, gained, action.DropQuantity)
+                || collected > 0 && collected < action.DropQuantity && !location.debris.ContainsGuid(id))
             {
                 Finish(job, "unknown", "pickup_unverified");
                 return;

@@ -7,6 +7,7 @@ internal sealed class MineSurvival
     internal enum Response { Watch, Hold, Fight, Retreat, Dodge }
 
     internal string? Owner { get; private set; }
+    internal string? AuthorizationId { get; private set; }
     internal string? Session { get; private set; }
     internal long Farmer { get; private set; }
     internal int MinHealth { get; private set; }
@@ -34,6 +35,7 @@ internal sealed class MineSurvival
     internal void Enable(string owner, string session, long farmer, int minHealth, int seconds, long now, int? foodStaminaThreshold)
     {
         Owner = owner;
+        AuthorizationId = Guid.NewGuid().ToString("N");
         Session = session;
         Farmer = farmer;
         MinHealth = minHealth;
@@ -52,7 +54,7 @@ internal sealed class MineSurvival
 
     internal void Disable(string reason)
     {
-        Owner = Session = null;
+        Owner = Session = AuthorizationId = null;
         ExpiresAt = 0;
         Intervening = false;
         recoveredEpoch = null;
@@ -71,7 +73,7 @@ internal sealed class MineSurvival
     {
         if (!Active || health <= 0)
             return Response.Watch;
-        if (health <= MinHealth || EngagementExhausted)
+        if (health <= MinHealth || EngagementExhausted && nearby)
         {
             clearSince = null;
             return Response.Retreat;
@@ -84,7 +86,11 @@ internal sealed class MineSurvival
             return now - clearSince >= 450 ? Response.Watch : Response.Hold;
         }
         clearSince = null;
-        return weapon && nearby ? Response.Fight : Response.Dodge;
+        // The outer buffer fences work, but is not a request to move. Repeated
+        // dodges here can keep a returning flyer just outside engagement range.
+        if (!nearby)
+            return Response.Hold;
+        return weapon ? Response.Fight : Response.Dodge;
     }
 
     internal bool Interrupt(string? operation)
@@ -125,7 +131,14 @@ internal sealed class MineSurvival
     internal long AdvanceCombatTime(TimeSpan elapsed, bool frozen)
     {
         if (!frozen && elapsed > TimeSpan.Zero)
+        {
+            long previous = (long)combatTime.TotalMilliseconds;
             combatTime += elapsed;
+            // A deliberate hold is not a failed attack or movement. Keep
+            // charging it to the overall encounter bound, but not the stall.
+            if (State == "rechecking" && engagementStarted is not null)
+                lastProgressAt += (long)combatTime.TotalMilliseconds - previous;
+        }
         return (long)combatTime.TotalMilliseconds;
     }
 

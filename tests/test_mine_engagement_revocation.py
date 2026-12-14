@@ -10,7 +10,8 @@ from test_season_mine_descent import GOALS, LIMITS, DescentWorld, host, terrain,
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("case", ["natural", "pickup", "reopen", "old", "unknown", "wrong_visit",
-                                 "changed_tool", "hits", "takeover", "bounded", "still_near", "no_same_epoch"])
+                                 "changed_tool", "hits", "takeover", "bounded", "still_near", "no_same_epoch",
+                                 "early", "early-moved", "early-spent", "early-takeover"])
 async def test_revoked_route_waits_for_native_engagement(tmp_path, case):
     world = DescentWorld()
     world.reenter(82)
@@ -39,10 +40,10 @@ async def test_revoked_route_waits_for_native_engagement(tmp_path, case):
             watch["remaining_ms"] -= 100
             if case == "reopen" and reads == 2:
                 raise ConnectionError("offline pause after journaling native no-strike sample")
-            if reads == 1 and case == "no_same_epoch" or reads == 2 and case not in {"bounded", "reopen"}:
+            if reads == 1 and (case == "no_same_epoch" or case.startswith("early")) or reads == 2 and case not in {"bounded", "reopen"}:
                 frame["control_epoch"] = 1
                 watch.update(state="defending", reason="approaching_threat")
-            if reads == 2 and case == "takeover":
+            if reads == 2 and case in {"takeover", "early-takeover"}:
                 watch.update(enabled=False, state="disabled", reason="player_takeover", remaining_ms=0)
             if reads == 3 and case not in {"bounded", "takeover"}:
                 frame["control_epoch"] = 2
@@ -75,6 +76,9 @@ async def test_revoked_route_waits_for_native_engagement(tmp_path, case):
         after = {**bound, "position": tile(82, 4, 7)}
         if case != "old":
             after["node_strike"] = "not_invoked"
+        if case.startswith("early"):
+            bound["stamina"] = frame["player"]["energy"]
+            after.update(position=tile(82, 4, 6), stamina=bound["stamina"] - int(case == "early-spent"))
         if case == "hits":
             after["hits"] = 1
         if case == "pickup":
@@ -82,7 +86,8 @@ async def test_revoked_route_waits_for_native_engagement(tmp_path, case):
             after["inventory_gains"] = [{"item_id": "(O)390", "quality": 0, "quantity": 1}]
         return {**{key: args[key] for key in ("operation_id", "session_id", "control_epoch", "target")},
                 "status": "unknown" if case == "unknown" else "failed", "reason": "mine_engagement_route_unverified",
-                "before": {**bound, "position": tile(82, 4, 6)}, "after": after}
+                "before": {**bound, "position": tile(82, 4, 6)}, "after": after,
+                "route": [tile(82, 4, 7)] if case == "early-moved" else []}
 
     world.call = call
     limits = replace(LIMITS, start_floor=82, finish_floor=83, max_actions=2)
@@ -95,7 +100,7 @@ async def test_revoked_route_waits_for_native_engagement(tmp_path, case):
         result = await loop.run(GOALS)
     settled = [row for row in loop.records() if row["operation_id"] == original and row["status"] == "deferred"]
     assert sum(args["operation_id"] == original for _, _, args in world.writes) == 1
-    if case in {"natural", "pickup", "reopen", "still_near"}:
+    if case in {"natural", "pickup", "reopen", "still_near", "early"}:
         settlement, = settled
         assert settlement["evidence"]["reason"] == "mine_descent_cancelled_no_hit"
         assert settlement["evidence"]["revocation_observed"]["player"]["y"] == 7

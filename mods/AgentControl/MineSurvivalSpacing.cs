@@ -5,7 +5,10 @@ namespace AgentControl;
 /// <summary>Conservative, read-only geometry for local mine defense.</summary>
 internal static class MineSurvivalSpacing
 {
-    internal readonly record struct Threat(Rectangle Body, Rectangle Projected, Rectangle Sweep, bool Flying);
+    internal readonly record struct Threat(Rectangle Body, Rectangle Projected, Rectangle Sweep, bool Flying)
+    {
+        internal long StillSince { get; init; }
+    }
 
     internal static Threat Predict(Rectangle body, Rectangle previous, long elapsedMs, bool flying)
     {
@@ -149,10 +152,10 @@ internal static class MineSurvivalSpacing
     }
 
     internal static int? CurrentStrikeFacing(Rectangle player, Rectangle target, Func<Point, Rectangle?> passable,
-        bool swordFollowUp)
+        bool ordinarySword)
     {
         var facing = StrikeFacing(player, target);
-        if (facing is null && swordFollowUp)
+        if (facing is null && ordinarySword)
         {
             var delta = new Point(target.Center.X / 64 - player.Center.X / 64, target.Center.Y / 64 - player.Center.Y / 64);
             // One deterministic damage frame of the ordinary sword for each facing.
@@ -235,8 +238,8 @@ internal static class MineSurvivalSpacing
         return Enumerable.Range(0, monsters.Count).Where(i => terrain.Any(tile => Near(tile, monsters[i]))).ToArray();
     }
 
-    internal static bool CanStrike(Rectangle from, Rectangle target, Func<Point, Rectangle?> passable)
-        => StrikeFacing(from, target) is not null && LineOpen(from, target, passable);
+    internal static bool CanStrike(Rectangle from, Rectangle target, Func<Point, Rectangle?> passable, bool ordinarySword = false)
+        => CurrentStrikeFacing(from, target, passable, ordinarySword) is not null;
 
     internal static Point? LateralStand(Point origin, Rectangle body, IReadOnlyList<Point> directions,
         Func<Point, Rectangle?> passable, Rectangle target, IReadOnlyList<Threat> threats, IReadOnlySet<Point> visited,
@@ -256,7 +259,7 @@ internal static class MineSurvivalSpacing
     }
 
     internal static bool SafeEngagementStep(Rectangle from, Rectangle to, Rectangle target,
-        IReadOnlyList<Threat> threats, Func<Point, Rectangle?> passable, bool allowCloseStep)
+        IReadOnlyList<Threat> threats, Func<Point, Rectangle?> passable, bool allowCloseStep, bool ordinarySword = false)
     {
         if (!SafeStep(from, to, threats))
             return false;
@@ -274,14 +277,14 @@ internal static class MineSurvivalSpacing
         }
         // Close range permits the final safe lateral step only, never travel
         // into contact or towards an approaching or flying threat.
-        return !closeTarget || CanStrike(to, target, passable);
+        return !closeTarget || CanStrike(to, target, passable, ordinarySword);
     }
 
     internal static Stack<Point>? EngagementRoute(Point origin, Rectangle body, IReadOnlyList<Point> directions,
         Func<Point, Rectangle?> passable, Rectangle target, IReadOnlyList<Threat> threats, int maxSteps, IReadOnlySet<Point>? visited,
-        bool allowCloseStep)
-        => FindStand(origin, body, directions, passable, maxSteps, visited, (_, bounds) => CanStrike(bounds, target, passable),
-            (from, to) => SafeEngagementStep(from, to, target, threats, passable, allowCloseStep));
+        bool allowCloseStep, bool ordinarySword)
+        => FindStand(origin, body, directions, passable, maxSteps, visited, (_, bounds) => CanStrike(bounds, target, passable, ordinarySword),
+            (from, to) => SafeEngagementStep(from, to, target, threats, passable, allowCloseStep, ordinarySword));
 
     internal static Stack<Point>? ShellApproach(Point origin, Rectangle body, IReadOnlyList<Point> directions,
         Func<Point, Rectangle?> passable, Point shell, IReadOnlyList<Threat> threats, int maxSteps, IReadOnlySet<Point>? visited)
@@ -307,10 +310,15 @@ internal static class MineSurvivalSpacing
             }
             if (current.Steps >= maxSteps)
                 continue;
-            foreach (var direction in directions)
+            // Replan after each step. A moving actor can cross our trail,
+            // so prefer a fresh first step on ties without fencing old cells.
+            // The search's own parents still exclude cycles.
+            IEnumerable<Point> choices = current.Steps == 0 && visited is { Count: > 0 }
+                ? directions.OrderBy(step => visited.Contains(origin + step)) : directions;
+            foreach (var direction in choices)
             {
                 var next = current.Tile + direction;
-                if (parents.ContainsKey(next) || visited?.Contains(next) == true || passable(next) is not { } bounds
+                if (parents.ContainsKey(next) || passable(next) is not { } bounds
                     || !safeStep(current.Bounds, bounds))
                     continue;
                 parents.Add(next, current.Tile);

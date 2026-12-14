@@ -911,6 +911,7 @@ internal sealed partial class Control
         if (receiptEpoch is not null || job.Request.Command == "mine_scythe")
             result = result with { control_epoch = receiptEpoch ?? job.Request.Epoch };
         receipts.Add(job.Request.Key, (job.Request, result));
+        RecordMineCommand(job.Request, result, MayHaveEffect(job), job.Mining?.Hits ?? 0);
         active = null;
     }
 

@@ -76,6 +76,8 @@ $serverPath = (Resolve-Path '.venv/Scripts/stardew-mcp.exe').Path
 
 `stardew-season` 通过已登录的 Codex CLI 把一份中文攻略保存为可校验的季目标。`run` 经 MCP stdio 执行 M1 目标，使用本地运行日志恢复，并根据执行证据显示进度。先运行 `uv sync --locked`，再按[季度宿主启动说明](docs/season-host.md)解析和执行攻略。解析和查询进度可在游戏关闭时运行。
 
+在单人矿井大厅，可以用[自主冲层命令](docs/mine-supervisor.md)指定已解锁的起点和目标电梯层。每次进矿启动一次，命令控制角色处理战斗、补给、清障、领奖和下梯。[80 至 120 层实机记录](docs/validation/mine-unattended.md)覆盖五个游戏日，回家和过夜由玩家负责。
+
 ## CLI 诊断与测试
 
 已有的 `stardew-agent` 命令可以单独检查游戏适配器。

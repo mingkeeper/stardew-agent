@@ -1,0 +1,13 @@
+floor,seq,phase,inventory_coal,matching_drops_remaining,receipt_gain
+92,636,before,6,0,6
+92,637,observed,12,0,
+98,986,before,12,0,6
+98,987,observed,18,0,
+108,1671,before,22,0,0
+108,1672,observed,22,6,
+108,1673,observed,24,4,
+108,1674,observed,27,1,
+108,1686,observed,28,0,
+118,2541,before,31,0,4
+118,2542,observed,35,2,
+118,2544,observed,37,0,

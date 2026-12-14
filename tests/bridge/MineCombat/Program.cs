@@ -16,6 +16,18 @@ Array Pack(params object[] threats)
         list.SetValue(threats[i], i);
     return list;
 }
+// Floor 83, frames 204–228. A completed miss does not change the physical
+// reach of the next swing. Both movement and combat must accept this stance.
+{
+    var player = new Rectangle(708, 1345, 48, 32);
+    var actor = new Rectangle(720, 1437, 48, 32);
+    Func<Point, Rectangle?> corridor = _ => null;
+    var route = (Stack<Point>?)Call("EngagementRoute", new Point(11, 21), player, new[] { Point.Zero },
+        corridor, actor, Pack(Threat(actor)), 12, null, true, true);
+    Require(Call("StrikeFacing", player, actor) is null
+        && (int?)Call("CurrentStrikeFacing", player, actor, corridor, true) == 2
+        && route is { Count: 0 }, "Movement discarded a valid current stance after a miss.");
+}
 bool Near(Rectangle player, object threat, bool clearing = false) => (bool)Call("Nearby", player, threat, clearing)!;
 bool Safe(Rectangle from, Rectangle to, params object[] threats) => (bool)Call("SafeStep", from, to, Pack(threats))!;
 Point? Dodge(Rectangle from, (Point, Rectangle)[] candidates, params object[] threats)
@@ -82,8 +94,10 @@ Require(Dodge(start, new[] { left, up }, threatLeft, threatUp) is null,
 Require(Safe(start, right.Item2, threatLeft) && !Safe(start, right.Item2, threatLeft, Threat(right.Item2)),
     "Rechecking a selected step after a new actor occupies it must stop movement.");
 CheckFloor82Standoff();
+CheckFlightBuffer();
 CheckFloor81Engagement();
 CheckFloor82Pursuit();
+CheckReturnToStand();
 CheckFloor82InterruptedApproach();
 CheckPursuitBudget();
 CheckCrossingCombatTargets();
@@ -138,6 +152,35 @@ void CheckFloor83ShellApproach()
     Require(!Safe(player, Passable(route![0])!.Value, flying)
         && Approach(tile => route.Contains(tile) ? Passable(tile) : null, 12, threatened) is null,
         "An incoming flyer must veto the otherwise valid next step, even when the target crab is the same.");
+}
+
+void CheckFlightBuffer()
+{
+    // Floor 99, frames 1066–1110. A knocked-back bat and the farmer
+    // travelled together seven tiles apart. Inter-frame pixels are synthetic.
+    const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+    var type = bridge.GetType("AgentControl.MineSurvival", throwOnError: true)!;
+    var guard = Activator.CreateInstance(type, nonPublic: true)!;
+    type.GetMethod("Enable", instance)!.Invoke(guard, new object?[] { "fixture", "session", 1L, 30, 120, 0L, null });
+    type.GetMethod("Interrupt", instance)!.Invoke(guard, new object[] { "mine-node" });
+    var player = Body(47, 19);
+    string Select(Rectangle bat, long time)
+    {
+        var previous = bat;
+        previous.Offset(0, 8);
+        var flight = Threat(bat, previous, flying: true);
+        return type.GetMethod("Select", instance)!.Invoke(guard, new object[]
+            { 100, Near(player, flight), !Near(player, flight, clearing: true), true, time })!.ToString()!;
+    }
+    var incoming = Body(46, 26);
+    Require(Select(incoming, 16) == "Hold",
+        "A distant returning flyer must not start another dodge or release the unfinished action.");
+    incoming.Offset(0, -64);
+    Require(Select(incoming, 144) == "Fight", "As the flyer closes, return to local combat.");
+    var clear = Body(46, 28);
+    Require(Select(clear, 200) == "Hold" && Select(Body(46, 26), 600) == "Hold"
+        && Select(clear, 700) == "Hold" && Select(clear, 1149) == "Hold" && Select(clear, 1150) == "Watch",
+        "A return through the buffer resets the clearance dwell without moving the farmer.");
 }
 
 void CheckFloor82Standoff()
@@ -195,7 +238,7 @@ void CheckFloor81Engagement()
     Point[] directions = { new(0, -1), new(1, 0), new(0, 1), new(-1, 0) };
     Rectangle? Corridor(Point tile) => tile.Y == 6 && tile.X is >= 9 and <= 14 ? Body(tile.X, tile.Y) : null;
     Stack<Point>? Approach(Func<Point, Rectangle?> cells, params object[] threats)
-        => (Stack<Point>?)Call("EngagementRoute", origin, Body(9, 6), directions, cells, Body(14, 6), Pack(threats), 6, null, false);
+        => (Stack<Point>?)Call("EngagementRoute", origin, Body(9, 6), directions, cells, Body(14, 6), Pack(threats), 6, null, false, false);
     string[] recordedRows =
     {
         "#######...#######.", "##.........#.#####", "..#.....#...#..###",
@@ -247,7 +290,7 @@ void CheckFloor82Pursuit()
     }
     Stack<Point>? Approach(Func<Point, Rectangle?> cells, int budget = 6, HashSet<Point>? visited = null)
         => (Stack<Point>?)Call("EngagementRoute", player, Body(player.X, player.Y), directions, cells,
-            shaman, Pack(Threat(shaman)), budget, visited, false);
+            shaman, Pack(Threat(shaman)), budget, visited, false, false);
     Point firstPlayer = new(9, 11);
     var firstShaman = Body(10, 13);
     string[] earlyRows = { "......##", "...#....", "........", "#......#", "......#.",
@@ -255,7 +298,7 @@ void CheckFloor82Pursuit()
     Rectangle? Early(Point tile) => tile.X is >= 8 and <= 15 && tile.Y is >= 7 and <= 15
         && earlyRows[tile.Y - 7][tile.X - 8] == '.' ? Body(tile.X, tile.Y) : null;
     Require(Call("EngagementRoute", firstPlayer, Body(firstPlayer.X, firstPlayer.Y), directions,
-        (Func<Point, Rectangle?>)Early, firstShaman, Pack(Threat(firstShaman)), 6, null, false) is Stack<Point> { Count: 1 },
+        (Func<Point, Rectangle?>)Early, firstShaman, Pack(Threat(firstShaman)), 6, null, false, false) is Stack<Point> { Count: 1 },
         "Frame 102 also has a nearby strike stand in the recorded collision cells.");
     Require(Approach(Clipped) is null, "The original anchor rejects the final stand in frame 116.");
     var route = Approach(Recorded);
@@ -264,13 +307,71 @@ void CheckFloor82Pursuit()
     Require(Approach(Recorded, budget: 1) is null, "A reachable stand still needs the full step budget.");
     var north = new Point(12, 8);
     Require(Call("EngagementRoute", north, Body(north.X, north.Y), directions,
-        (Func<Point, Rectangle?>)Recorded, shaman, Pack(Threat(shaman)), 6, null, false) is Stack<Point> { Count: 5 },
+        (Func<Point, Rectangle?>)Recorded, shaman, Pack(Threat(shaman)), 6, null, false, false) is Stack<Point> { Count: 5 },
         "Moving north to the later hold tile increases the distance to a strike stand from two to five.");
     Require(Approach(tile => tile == new Point(12, 13) ? null : Recorded(tile)) is { Count: 3 } detour
         && detour.Last() == new Point(11, 13), "A new blockage requires the western detour.");
     Require(Approach(tile => tile.Y <= 12 ? Recorded(tile) : null) is null,
         "Missing or blocked strike cells cannot be inferred from the monster tile.");
     Console.WriteLine("Floor 82 frame 116: fixed anchor finds no stand; current frame reaches the stand in two steps.");
+}
+
+void CheckReturnToStand()
+{
+    // Floor 91, samples 524–554. The actor crossed the pursuit trail.
+    // Bounds and tiles are from the game. Reconstruct the four footprints
+    // from the sampled motion and remaining budget.
+    var origin = new Point(4, 6);
+    var body = new Rectangle(264, 412, 48, 32);
+    var actor = new Rectangle(392, 384, 48, 32);
+    Point[] directions = { new(1, 0), new(0, 1), new(-1, 0), new(0, -1) };
+    var old = new HashSet<Point> { new(6, 8), new(6, 7), new(6, 6), new(5, 6) };
+    Rectangle? Cells(Point tile) => tile.X is >= 2 and <= 6 && tile.Y is >= 6 and <= 8
+        && tile != new Point(5, 7) && tile != new Point(4, 8) && tile != new Point(6, 6)
+        ? Body(tile.X, tile.Y) : null;
+    Stack<Point>? Approach(int budget, Func<Point, Rectangle?> passable, params object[] actors)
+        => (Stack<Point>?)Call("EngagementRoute", origin, body, directions, passable, actor,
+            Pack(actors), budget, old, true, true);
+    var step = new Point(5, 6);
+    Require(Approach(8, Cells, Threat(actor)) is { Count: 1 } route && route.Peek() == step,
+        "An old footprint must not forbid the sole current strike stand.");
+    Require(Approach(0, Cells, Threat(actor)) is null && Approach(8, p => p == step ? null : Cells(p), Threat(actor)) is null
+        && Approach(8, Cells, Threat(actor), Threat(Body(5, 6))) is null,
+        "A return still requires budget, current terrain and a safe swept body.");
+    var shell = new Point(6, 6);
+    Require(Call("ShellApproach", origin, body, directions, (Func<Point, Rectangle?>)Cells, shell,
+        Pack(Threat(actor)), 8, old) is Stack<Point> { Count: 1 }, "Shell pursuit also uses current reachability.");
+    // Two equally short approaches. The first direction leads back over
+    // the old trail, so take the equally cheap fresh step south.
+    var diagonal = Body(5, 7);
+    Require(Call("ShellApproach", origin, body, directions, (Func<Point, Rectangle?>)Cells, new Point(5, 7),
+        Pack(Threat(diagonal)), 2, old) is Stack<Point> { Count: 1 } same && same.Peek() == new Point(4, 7),
+        "Prefer a fresh first step when costs tie.");
+
+    // Reachability and shortest distance depend on today's geometry and
+    // remaining budget, never on the trail left by a previous approach.
+    var random = new Random(91);
+    for (int sample = 0; sample < 128; sample++)
+    {
+        var cells = new HashSet<Point>();
+        old.Clear();
+        for (int x = 1; x <= 7; x++)
+        for (int y = 3; y <= 9; y++)
+        {
+            var tile = new Point(x, y);
+            if (tile != shell && random.Next(3) != 0)
+                cells.Add(tile);
+            if (random.Next(2) == 0)
+                old.Add(tile);
+        }
+        Func<Point, Rectangle?> terrain = p => cells.Contains(p) ? Body(p.X, p.Y) : null;
+        int budget = sample % 13;
+        var clean = (Stack<Point>?)Call("EngagementRoute", origin, body, directions, terrain,
+            actor, Pack(Threat(actor)), budget, null, true, true);
+        var retraced = Approach(budget, terrain, Threat(actor));
+        Require(clean?.Count == retraced?.Count && (retraced is null || retraced.Distinct().Count() == retraced.Count),
+            $"Pursuit trail changed reachability or produced a cycle in layout {sample}.");
+    }
 }
 
 void CheckFloor82InterruptedApproach()
@@ -305,7 +406,7 @@ void CheckFloor82InterruptedApproach()
             ? Body(tile.X, tile.Y) : null;
     Stack<Point>? Route(Point at, Rectangle body, int limit, IReadOnlySet<Point>? visited = null)
         => (Stack<Point>?)Call("EngagementRoute", at, body, directions, (Func<Point, Rectangle?>)Passable,
-            targetBody, Pack(Threat(targetBody)), limit, visited, true);
+            targetBody, Pack(Threat(targetBody)), limit, visited, true, false);
 
     var stationary = Threat(targetBody);
     Require(!Retain(former, sludge, stationary), "An untriggered target outside six tiles remains outside the engagement.");
@@ -401,7 +502,7 @@ void CheckPursuitBudget()
         // attempt, when the target is only one step from a strike stand.
         var fleeing = Body(current.X + (remaining == 1 ? 2 : 3), current.Y);
         var route = (Stack<Point>?)Call("EngagementRoute", current, Body(current.X, current.Y), directions,
-            (Func<Point, Rectangle?>)Corridor, fleeing, Pack(Threat(fleeing)), remaining, Read<IReadOnlySet<Point>>("Visited"), false);
+            (Func<Point, Rectangle?>)Corridor, fleeing, Pack(Threat(fleeing)), remaining, Read<IReadOnlySet<Point>>("Visited"), false, false);
         Require(route is { Count: > 0 }, "An affordable route to the fleeing target should be considered from the current cell.");
         next = route!.Peek();
         Act("StartStep", current, next, route.Count);
@@ -413,9 +514,17 @@ void CheckPursuitBudget()
     var beyond = Body(current.X + 2, current.Y);
     Require(Read<int>("Remaining") == 0
         && Call("EngagementRoute", current, Body(current.X, current.Y), directions, (Func<Point, Rectangle?>)Corridor,
-            beyond, Pack(Threat(beyond)), Read<int>("Remaining"), Read<IReadOnlySet<Point>>("Visited"), false) is null,
+            beyond, Pack(Threat(beyond)), Read<int>("Remaining"), Read<IReadOnlySet<Point>>("Visited"), false, false) is null,
         "Changing targets cannot restore the episode's movement budget.");
-    Console.WriteLine("Pursuit replay: twelve-step episode cap, no extension for an empty swing, unrelated target or backtrack.");
+    Require(Act("ObserveHealth", 10) is false && Read<int>("Remaining") == 0,
+        "An unsuccessful swing cannot extend the movement allowance.");
+    Require(Act("ObserveHealth", 3) is true && Read<int>("Remaining") == 12
+        && Read<IReadOnlySet<Point>>("Visited").Count == 0,
+        "A confirmed hit opens a fresh approach to finish a wounded actor, within the same combat deadline.");
+    Act("StartStep", current, next, 1);
+    Require(Act("ObserveHealth", 3) is false && Read<int>("Remaining") == 11,
+        "Repeated samples must not replenish the approach.");
+    Console.WriteLine("Pursuit replay: twelve steps between hits, no extension for an empty swing, unrelated target or backtrack.");
 }
 
 void CheckCrossingCombatTargets()
@@ -474,7 +583,7 @@ void CheckCrossingCombatTargets()
             var reachable = targets.Select(row =>
             {
                 var path = (Stack<Point>?)Call("EngagementRoute", frame.Player, origin, directions,
-                    (Func<Point, Rectangle?>)Passable, row.Bounds, threats, 6, null, false);
+                    (Func<Point, Rectangle?>)Passable, row.Bounds, threats, 6, null, false, false);
                 int urgency = (int)Call("ContactUrgency", origin, Threat(row.Bounds),
                     Call("LineOpen", origin, row.Bounds, (Func<Point, Rectangle?>)Passable) is true, -1)!;
                 int gap = (int)Call("GapSquared", origin, row.Bounds)!;
@@ -593,7 +702,7 @@ void CheckFloor84Ladder()
     var threats = Pack(monsters.Select(tile => Threat(Body(tile.X, tile.Y))).ToArray());
     var metalHead = Body(monsters[0].X, monsters[0].Y);
     Stack<Point>? Approach(int lookahead) => (Stack<Point>?)Call("EngagementRoute", player, guard, directions,
-        (Func<Point, Rectangle?>)Bounds, metalHead, threats, lookahead, new HashSet<Point>(), false);
+        (Func<Point, Rectangle?>)Bounds, metalHead, threats, lookahead, new HashSet<Point>(), false, false);
     Require(Approach(6) is null, "The ordinary lookahead cannot reach the ladder's front blocker.");
     var route = Approach(12);
     Require(route is { Count: > 6 and <= 12 } && route.All(tile => tile != ladder && !monsters.Contains(tile)),
@@ -636,7 +745,7 @@ void CheckFloor82Brute()
         && rows[tile.Y][tile.X] == '.' ? Body(tile.X, tile.Y) : null;
     var threats = Pack(Threat(brute));
     Stack<Point>? Approach(int limit) => (Stack<Point>?)Call("EngagementRoute", start, Body(start.X, start.Y),
-        directions, (Func<Point, Rectangle?>)Bounds, brute, threats, limit, null, false);
+        directions, (Func<Point, Rectangle?>)Bounds, brute, threats, limit, null, false, false);
     Require(Approach(6) is null, "The original six-step lookahead sees no strike stand.");
     Require(Approach(12) is null && Approach(483) is null,
         "The recorded farmer collision cells show no bounded or longer bypass in the sampled area.");
@@ -644,7 +753,7 @@ void CheckFloor82Brute()
         || (tile.Y == 9 && tile.X is >= 4 and <= 9) || (tile.X == 9 && tile.Y is >= 6 and <= 9)
         ? Body(tile.X, tile.Y) : null;
     var around = (Stack<Point>?)Call("EngagementRoute", start, Body(start.X, start.Y), directions,
-        (Func<Point, Rectangle?>)OpenDetour, brute, threats, 12, null, false);
+        (Func<Point, Rectangle?>)OpenDetour, brute, threats, 12, null, false, false);
     Require(around is { Count: > 6 and <= 12 } && around.Peek() == new Point(4, 7),
         "A known southern route can reach a safe strike stand within the original pursuit budget.");
     Console.WriteLine("Floor 82 frame 74 has no observed strike stand; a synthetic opened detour fits the existing pursuit budget.");
@@ -686,7 +795,7 @@ void CheckFloor82EngagementStone()
         && rows[p.Y][p.X] == '.' ? Body(p.X, p.Y) : null;
     var threats = Pack(Threat(brute));
     Require(Call("EngagementRoute", start, Body(4, 6), directions,
-        (Func<Point, Rectangle?>)NativeGrid, brute, threats, 12, null, false) is null,
+        (Func<Point, Rectangle?>)NativeGrid, brute, threats, 12, null, false, false) is null,
         "The recorded terrain has no normal bounded approach to the brute.");
 
     var engagement = bridge.GetType("AgentControl.MineEngagementRoute", throwOnError: true)!;
@@ -765,7 +874,7 @@ void CheckFloor85Sludge()
         && rows[p.Y - top][p.X - left] == '.' ? Body(p.X, p.Y) : null;
     var threats = Pack(Threat(sludge));
     Stack<Point>? Route(int steps) => (Stack<Point>?)Call("EngagementRoute", start, Body(start.X, start.Y),
-        directions, (Func<Point, Rectangle?>)Recorded, sludge, threats, steps, null, false);
+        directions, (Func<Point, Rectangle?>)Recorded, sludge, threats, steps, null, false, false);
     var shortRoute = Route(6);
     var fullRoute = Route(12);
     Require(shortRoute is null && fullRoute is { Count: 7 }, "The 6- and 12-step budgets must disagree on the recorded floor.");
@@ -789,7 +898,7 @@ void CheckCloseApproach()
     var side = Body(5, 6);
     Rectangle? Open(Point tile) => Body(tile.X, tile.Y);
     bool Step(Rectangle to, bool knownGround, params object[] threats) => Call("SafeEngagementStep", from, to, target,
-        Pack(threats), (Func<Point, Rectangle?>)Open, knownGround) is true;
+        Pack(threats), (Func<Point, Rectangle?>)Open, knownGround, false) is true;
     var still = Threat(target);
     Require(Step(side, true, still), "A final lateral step can reach a strike pose with greater swept clearance.");
     Require(!Step(side, false, still) && !Step(Body(6, 5), true, still),

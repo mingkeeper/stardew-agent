@@ -42,6 +42,7 @@
 | `move_to`、`fish_once` 满包换物 | 农场及矿井掉落、钓鱼宝箱、原版返金、常驻保留、同号回执和 F8 | macOS 实机通过，见 [仓储验收](validation/storage-backpack.md) |
 | `observe` 矿层、`mine_node`、`mine_pickup` | 保存访问和节点标识、铜矿节点与体力变化、原版掉落 GUID、满包和同号重试 | macOS 单人普通矿井实机通过，见 [P9 验收](validation/p9-mining.md) |
 | `mine_engage`、`mine_transition` | 原版挥剑、生命值下限、超时、F8、入口与梯子、电梯解锁及旧层请求 | macOS 单人普通矿井实机通过，见 [P9 验收](validation/p9-mining.md) |
+| `mine_survival` 和矿井动作组合 | 宿主命令 `stardew-season mine-depth` 每趟从大厅独立执行，遇敌后核实原动作、重新选路并继续 | macOS 单人普通矿井 [80 至 120 层分日实测](validation/mine-unattended.md)，矿外行程另行处理 |
 | `observe.social`、`npc_info` | 同帧 NPC 位置和关系记录、1.6.15 资料、到达前切图拒绝 | macOS 单人实机通过，见 [P7 验收](validation/p7-social.md) |
 | `talk_to`、`give_gift` | 对话、限额、睡眠与骑马拒绝、同名品质堆叠、特殊订单精确拦截、回执重放 | macOS 单人实机通过，见 [P7 验收](validation/p7-social.md) |
 | `quest_accept`、`quest_deliver`、`quest_claim` | 公告和信件接受、交付两件、金币仅领取一次 | macOS 单人实机通过，见 [P7 验收](validation/p7-social.md) |
