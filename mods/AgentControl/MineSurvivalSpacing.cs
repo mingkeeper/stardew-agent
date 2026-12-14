@@ -280,13 +280,25 @@ internal static class MineSurvivalSpacing
     internal static Stack<Point>? EngagementRoute(Point origin, Rectangle body, IReadOnlyList<Point> directions,
         Func<Point, Rectangle?> passable, Rectangle target, IReadOnlyList<Threat> threats, int maxSteps, IReadOnlySet<Point>? visited,
         bool allowCloseStep)
+        => FindStand(origin, body, directions, passable, maxSteps, visited, (_, bounds) => CanStrike(bounds, target, passable),
+            (from, to) => SafeEngagementStep(from, to, target, threats, passable, allowCloseStep));
+
+    internal static Stack<Point>? ShellApproach(Point origin, Rectangle body, IReadOnlyList<Point> directions,
+        Func<Point, Rectangle?> passable, Point shell, IReadOnlyList<Threat> threats, int maxSteps, IReadOnlySet<Point>? visited)
+        => FindStand(origin, body, directions, tile => tile == shell ? null : passable(tile), maxSteps, visited,
+            (tile, bounds) => tile != origin && directions.Contains(shell - tile) && SafeStep(bounds, bounds, threats),
+            (from, to) => SafeStep(from, to, threats));
+
+    private static Stack<Point>? FindStand(Point origin, Rectangle body, IReadOnlyList<Point> directions,
+        Func<Point, Rectangle?> passable, int maxSteps, IReadOnlySet<Point>? visited,
+        Func<Point, Rectangle, bool> isStand, Func<Rectangle, Rectangle, bool> safeStep)
     {
         var parents = new Dictionary<Point, Point> { [origin] = origin };
         var frontier = new Queue<(Point Tile, Rectangle Bounds, int Steps)>();
         frontier.Enqueue((origin, body, 0));
         while (frontier.TryDequeue(out var current))
         {
-            if (CanStrike(current.Bounds, target, passable))
+            if (isStand(current.Tile, current.Bounds))
             {
                 var path = new Stack<Point>();
                 for (var tile = current.Tile; tile != origin; tile = parents[tile])
@@ -299,7 +311,7 @@ internal static class MineSurvivalSpacing
             {
                 var next = current.Tile + direction;
                 if (parents.ContainsKey(next) || visited?.Contains(next) == true || passable(next) is not { } bounds
-                    || !SafeEngagementStep(current.Bounds, bounds, target, threats, passable, allowCloseStep))
+                    || !safeStep(current.Bounds, bounds))
                     continue;
                 parents.Add(next, current.Tile);
                 frontier.Enqueue((next, bounds, current.Steps + 1));

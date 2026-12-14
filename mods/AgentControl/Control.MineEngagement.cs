@@ -86,6 +86,7 @@ internal sealed partial class Control
                     ready_to_jump = monster is GreenSlime slime ? (int?)slime.readyToJump : null,
                     lookahead = EngagementLookahead(player.TilePoint, monster, survivalPursuit.Remaining),
                     shell_health = MineShellPickaxe.NativeLavaCrab(monster)?.shellHealth.Value,
+                    shell_waiter = MineShellPickaxe.NativeLavaCrab(monster)?.waiter,
                     shell_state = MineShellPickaxe.NativeLavaCrab(monster) is null ? null
                         : VerifiedShelledCrab(monster, Environment.TickCount64) ? "stationary_guarded"
                         : MineShellPickaxe.IsShelledLavaCrab(monster) ? "guarded"
@@ -151,7 +152,17 @@ internal sealed partial class Control
                 return null;
             }
         }
-        var eligible = nearby.Where(row => EngagementGround(row.Monster)).ToArray();
+        bool CanShell(Monster monster) => survivalShellAuthorized && !survivalUnreachedShells.Contains(monster)
+            && survivalShellPickaxe.CanApproach(location, player, monster);
+        foreach (var row in nearby.Where(row => CanShell(row.Monster)))
+            if (MineShellPickaxe.Adjacent(player, row.Monster)
+                || MineSurvivalSpacing.ShellApproach(start, body, Directions, Passable, row.Monster.TilePoint, threats,
+                    steps, survivalPursuit.Visited) is not null)
+            {
+                Record("shell_approach_ready", row.Monster);
+                return null;
+            }
+        var eligible = nearby.Where(row => EngagementGround(row.Monster) || CanShell(row.Monster)).ToArray();
         if (eligible.Length == 0)
         {
             Record(nearby.Length == 1 && VerifiedShelledCrab(nearby[0].Monster, Environment.TickCount64)
@@ -182,7 +193,9 @@ internal sealed partial class Control
         EngagementNodeRoute? best = null;
         foreach (var row in eligible)
         {
-            var plan = MineEngagementRoute.Find(start, body, Directions, Passable, stones, row.Threat.Body, threats, steps, hitLimit);
+            var plan = CanShell(row.Monster)
+                ? MineEngagementRoute.FindShell(start, body, Directions, Passable, stones, row.Monster.TilePoint, threats, steps, hitLimit)
+                : MineEngagementRoute.Find(start, body, Directions, Passable, stones, row.Threat.Body, threats, steps, hitLimit);
             if (plan is null || best is not null && best.Plan.Cost <= plan.Cost)
                 continue;
             var ordered = plan.Blockers.Select(blocker => MineWorld.Node(location, blocker.Target)).OfType<SObject>()
@@ -191,7 +204,10 @@ internal sealed partial class Control
                 best = new(location, visit, Epoch, Environment.TickCount64 + 3000, start, row.Monster, ordered,
                     tool, (int)damage, stamina, plan);
         }
-        Record(best is not null ? "clearance_route" : stones.Count == 0 ? "no_verified_stone" : "no_clearance_route",
+        bool stationaryShell = best is null && nearby.Length == 1
+            && VerifiedShelledCrab(nearby[0].Monster, Environment.TickCount64);
+        Record(best is not null ? "clearance_route" : stationaryShell ? "stationary_shell"
+            : stones.Count == 0 ? "no_verified_stone" : "no_clearance_route",
             best?.Monster ?? eligible[0].Monster, stones: stones.Count);
         return best;
     }
