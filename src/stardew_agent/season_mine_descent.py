@@ -47,7 +47,7 @@ _VALUABLE_DROPS = frozenset(
     f"(O){item}" for item in (*range(60, 75, 2), 80, 82, 84, 86, 378, 380, 382, 384, 386, 535, 536, 537, 749)
 )
 _SEARCH_STONES = _MINE_STONES | {f"(O){item}" for item in (48, 50, 52, 54, 56, 58, 668, 670, 760, 762)}
-_VISIT_TOOLS = {"mine_node", "mine_pickup", "mine_reward", "mine_scythe", "mine_transition", "mine_survival"}
+_VISIT_TOOLS = {"move_to", "mine_node", "mine_pickup", "mine_reward", "mine_scythe", "mine_transition", "mine_survival"}
 _SPECIAL_REWARDS = {100: "stardrop", 120: "skull_key"}
 _REWARD_UNVERIFIED = "mine_descent_reward_unverified"
 _THREAT_ROUTE = "mine_descent_threat_route_unverified"
@@ -396,6 +396,56 @@ def _choose_engagement_node(state, tools, proofs, *, budget, energy, hits_left, 
         option[3] * STEP_SECONDS + option[1] * _strike_seconds(1),
         option[1], option[0].arguments["target_id"],
     ))[0]
+
+
+def _approach_wave(state: Data) -> PlannedAction | None:
+    """On an empty mine floor, offer one visible step toward native engagement range."""
+    mine, watch = state["mining"], _mapping(state.get("mine_survival"))
+    location = state["map_id"]
+    start = _point(state["player"], location)
+    actors = _rows(mine.get("monsters"))
+    exits = _rows(mine.get("transitions"))
+    if (not actors or start is None or exits is None or any(row.get("kind") == "ladder_down" for row in exits)
+            or mine.get("nodes") != [] or mine.get("rewards") != [] or watch.get("clearance_supported") is not True
+            or watch.get("enabled") is not True or watch.get("state") != "watching"):
+        return None
+    live = [row for row in actors if _number(row.get("health"))]
+    ids = [row.get("id") for row in live]
+    targets = [_monster_point(_mapping(row.get("target")), location) for row in live]
+    if (not ids or any(not isinstance(identity, str) or not identity for identity in ids)
+            or len(set(ids)) != len(ids) or None in targets or any(_near_threat(start, target) for target in targets)):
+        return None
+    walkable = {_point(tile, location) for tile in _rows(state.get("tiles")) or ()
+                if tile.get("same_frame") is True and tile.get("in_bounds") is True and tile.get("route_passable") is True}
+    queue, seen = deque([(start, None)]), {start}
+    while queue:
+        point, first = queue.popleft()
+        for step in neighbors(point):
+            if step in seen or step not in walkable:
+                continue
+            seen.add(step)
+            if any(_near_threat(step, target) for target in targets):
+                x, y = first or step
+                return PlannedAction(None, "move_to", {"target": {"map_id": location, "x": x, "y": y}},
+                                     metadata={"mine_wave": sorted(ids)})
+            queue.append((step, first or step))
+    return None
+
+
+def _wave_step_verified(intent: Data, proof: Data, after: Data, records: list[Data]) -> bool:
+    before, args = (intent["evidence"][key] for key in ("before", "arguments"))
+    step = _approach_wave(before)
+    if (not step or args.get("operation_id") != intent["operation_id"] or _site(before) != _site(after)
+            or any(args.get(key) != before[key] for key in ("session_id", "control_epoch"))
+            or any(proof.get(key) != args.get(key) for key in ("operation_id", "session_id", "control_epoch", "target"))
+            or args.get("target") != step.arguments["target"] or proof.get("position") != args["target"]
+            or intent["metadata"].get("mine_wave") != step.metadata["mine_wave"]):
+        return False
+    if proof.get("reason") == _INTERRUPTED:
+        samples = mine_interrupt_observations(records, intent["operation_id"])
+        return mine_interrupted_work_phase(intent, proof, after, samples) == "recovered"
+    return ((proof.get("status"), proof.get("reason")) == ("succeeded", "arrived") and _newer(before, after)
+            and _point(after["player"], after["map_id"]) == _point(args["target"], after["map_id"]))
 
 
 def _choose(
@@ -784,6 +834,11 @@ def _choose(
             if avoided:
                 raise SeasonPaused(no_alternative)
             raise SeasonPaused(failures.get("mine_reward") or failures.get("mine_pickup") or "mine_descent_ladder_route_unverified")
+    if not nodes and monsters and "move_to" in tools and not threat_persists:
+        if approach := _approach_wave(state):
+            if budget <= 0:
+                raise SeasonPaused(budget_reason)
+            return approach
     search_items = _SEARCH_STONES | _VALUABLE_NODES if depth else _SEARCH_STONES
     ordinary = [node_action(row) for row in nodes if row.get("item_id") in search_items
                 and row.get("id") and (visit, row["id"]) not in tried]
@@ -1159,6 +1214,13 @@ def _ledger(state: Data, records: list[Data], terms: Data):
             actions += 1
             expected = origin
             continue
+        if tool == "move_to":
+            if (after is None or not _wave_step_verified(intent, proof, after, records)
+                    or _settlement_extras(intent, proof, after) != outcome.get("non_action_inventory_gains", [])):
+                raise SeasonPaused(_CLEARANCE_UNVERIFIED)
+            actions += 1
+            expected = origin
+            continue
         if proof.get("reason") == _INTERRUPTED and tool != "mine_reward":
             resolution = interruptions.get(operation)
             if tool == "mine_transition":
@@ -1378,7 +1440,7 @@ def make_mine_descent_policy(
         usable = frozenset(tool for tool in tools if capabilities.get(tool, "available") == "available")
         actions, hits, tried, interruption_threats, avoided, defended_ladder = _ledger(state, records, terms)
         reserved = shell["max_hits"] - _mapping(state["mine_survival"]["shell_pickaxe"])["hits_used"] if shell else 0
-        return _choose(state, limits, usable, actions_left=limits.max_actions - actions,
+        chosen = _choose(state, limits, usable, actions_left=limits.max_actions - actions,
                        hits_left=limits.max_hits - hits - reserved, tried=tried, interruption_threats=interruption_threats,
                        avoided=avoided, defended_ladder=defended_ladder,
                        coal_drops=frozenset(guid for row in records if row["status"] == "observed"
@@ -1386,6 +1448,16 @@ def make_mine_descent_policy(
                                             and _site(row["evidence"]["after"]) == _site(state)
                                             for guid in row["evidence"]["remaining_coal_drops"]),
                        settled_interruption=settled_engagement_interruption(state, records))
+        if chosen and chosen.tool == "move_to":
+            # A moving group must not lead us back over the same cells.
+            target = _point(chosen.arguments["target"], state["map_id"])
+            for row in reversed(records):
+                if row["status"] != "intent" or row["metadata"].get("mine_wave") != chosen.metadata["mine_wave"]:
+                    continue
+                old = row["evidence"]["before"]
+                if _site(old) == _site(state) and _point(old["player"], old["map_id"]) == target:
+                    raise SeasonPaused("mine_descent_no_progress")
+        return chosen
 
     async def decide(state, _plan, records, _read):
         nonlocal planned
@@ -2166,6 +2238,17 @@ class MineDescentLoop(SeasonLoop):
         tool, args, before = (details[key] for key in ("tool", "arguments", "before"))
         if _MARKER not in intent["metadata"]:
             return await super()._finish_intent(records, intent, state, receipt, resume=resume)
+        if tool == "move_to":
+            self._guard(before, state, resume=True)
+            if not receipt:
+                raise SeasonPaused(_CLEARANCE_UNVERIFIED)
+            if receipt.get("reason") == _INTERRUPTED:
+                samples = mine_interrupt_observations(records, intent["operation_id"])
+                state = await self._wait_for_interrupted_work(records, intent, state, receipt, samples, _CLEARANCE_UNVERIFIED)
+            if not _wave_step_verified(intent, receipt, state, records):
+                raise SeasonPaused(_CLEARANCE_UNVERIFIED)
+            self._append(records, state, "observed", intent=intent, after=state, tool=tool, verified_by="mine_wave_step")
+            return state
         if tool in {"mine_node", "mine_pickup", "mine_reward"} and receipt and receipt.get("status") == "succeeded":
             state = await self._wait_for_pickup_posting(before, state, receipt)
         if (tool in {"mine_transition", "mine_scythe", "mine_reward"} and receipt and receipt.get("status") == "succeeded"

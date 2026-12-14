@@ -1391,6 +1391,14 @@ def mine_coal_recovery(intent: Data, receipt: Data, current: Data, samples: Sequ
 def mine_interrupted_work_phase(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> str | None:
     """Fence read-only waiting to the native receipt and its protection chain."""
     tool, before, args = (intent["evidence"][key] for key in ("tool", "before", "arguments"))
+    if tool == "move_to":
+        if (not _receipt_identity(args, receipt) or args.get("operation_id") != intent.get("operation_id")
+                or (receipt.get("status"), receipt.get("reason")) != ("unknown", _INTERRUPTED)
+                or receipt.get("position") != args.get("target")):
+            return None
+        # The single step already reached its destination. Only the local
+        # controller may move while the original operation is being settled.
+        return _interrupted_control_phase(before, current, samples, args, lambda frame, _: True)
     if tool == "mine_reward":
         def consumed(frame, arguments):
             source = _source(frame, "rewards", arguments)
