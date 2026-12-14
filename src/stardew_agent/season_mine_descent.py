@@ -62,6 +62,7 @@ _COMPLETED_BEFORE_DEFENSE = "mine_completed_before_defense"
 _ENGAGEMENT_STRIKE = "mine_engagement_strike"
 _LADDER_CLEARANCE_STRIKE = "mine_ladder_clearance_strike"
 _ENGAGEMENT_REVOKED = "mine_engagement_route_unverified"
+_DEFENSE_PICKUP_SAMPLE = "mine_descent_defense_pickup_sample"
 _ENGAGEMENT_REVOCATION_SAMPLE = "mine_engagement_revocation_sample"
 _COMBAT_WAVE_SAMPLE = "mine_descent_combat_wave_sample"
 _CLEARANCE_POLLS = 16
@@ -977,7 +978,9 @@ def _ledger(state: Data, records: list[Data], terms: Data):
         elif defense is not None or outcome.get("verified_by") == "native_stamina_food":
             if tool != "mine_node" or defense is not None and not isinstance(defense, dict):
                 raise SeasonPaused(_DEFENSE_UNVERIFIED)
-            hits += mine_node_after_defense(intent, proof, after, defense)
+            hits += mine_node_after_defense(
+                intent, proof, after, defense, pickup_samples=outcome.get("defense_pickup_samples", ()),
+            )
             tried.add((origin[1], args["target_id"]))
         elif outcome.get("verified_by") == _ARRIVAL_BEFORE_DEFENSE:
             if not _mine_completion_before_defense(intent, proof, after):
@@ -1497,6 +1500,10 @@ class MineDescentLoop(SeasonLoop):
             lease = _number(_mapping(state.get("mine_survival")).get("remaining_ms"))
             if lease is None or lease > witnessed["mine_survival"]["remaining_ms"]:
                 raise SeasonPaused(_DEFENSE_UNVERIFIED)
+        pickup_samples = [row["evidence"]["observed"] for row in records
+                          if row["operation_id"] == intent["operation_id"] and row["status"] == "paused"
+                          and row["evidence"].get("reason") == _DEFENSE_PICKUP_SAMPLE
+                          and witnessed is not None and row["evidence"]["observed"]["seq"] > witnessed["seq"]]
         serving_deadline = None
         for attempt in range(25):
             phase = mine_defense_phase(before, state)
@@ -1515,7 +1522,13 @@ class MineDescentLoop(SeasonLoop):
                 mine_node_before_defense(intent, receipt, state)
             if witnessed is None or pending and (not previous_pending or paid and not was_paid):
                 witnessed = state
+                pickup_samples.clear()
                 self._append(records, before, "paused", intent=intent, reason=_DEFENSE_PENDING, observed=witnessed)
+            if not pending:
+                ground_anchor = pickup_samples[-1] if pickup_samples else witnessed
+                if state["seq"] > ground_anchor["seq"] and any(state.get(key) != ground_anchor.get(key) for key in ("pickups", "inventory")):
+                    pickup_samples.append(state)
+                    self._append(records, before, "paused", intent=intent, reason=_DEFENSE_PICKUP_SAMPLE, observed=state)
             if attempt == 24:
                 raise SeasonPaused(_DEFENSE_PENDING)
             wait_seconds = None
@@ -1539,7 +1552,7 @@ class MineDescentLoop(SeasonLoop):
                 raise SeasonPaused(_DEFENSE_UNVERIFIED)
             state = observed
         try:
-            mine_node_after_defense(intent, receipt, state, witnessed)
+            mine_node_after_defense(intent, receipt, state, witnessed, pickup_samples=pickup_samples)
         except SeasonPaused as error:
             food = _mapping(_mapping(_mapping(witnessed).get("mine_survival")).get("food"))
             if food.get("pending") is not None:
@@ -1547,6 +1560,8 @@ class MineDescentLoop(SeasonLoop):
             raise
         evidence = ({"defense_observed": witnessed} if witnessed is not None
                     else {"verified_by": "native_stamina_food"})
+        if pickup_samples:
+            evidence["defense_pickup_samples"] = pickup_samples
         status = "verified" if intent["goal_id"] is not None else "observed"
         self._append(records, state, status, intent=intent, after=state, tool="mine_node", **evidence)
         return state
