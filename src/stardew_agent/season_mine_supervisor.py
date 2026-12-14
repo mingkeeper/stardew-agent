@@ -28,7 +28,7 @@ from .season_mine_descent import (
     make_mine_descent_policy,
 )
 from .season_mine_descent_evidence import (
-    _bag_gains, mine_defense_phase, mine_food_same_serving, mine_interrupt_observations,
+    _bag_gains, mine_interrupted_work_phase, mine_defense_phase, mine_food_same_serving, mine_interrupt_observations,
     mine_ladder_arrived_during_defense, mine_ladder_recovery,
 )
 from .season_mine_materials import _site
@@ -158,11 +158,17 @@ def _check_observation(current: Data, checkpoint: Data | None, intent: Data | No
                 return False
         raise SeasonPaused("mine_supervisor_visit_changed")
     if current["control_epoch"] != anchor["control_epoch"] and mine_defense_phase(anchor, current) is None:
-        if (intent and receipt and intent["evidence"]["tool"] == "mine_transition"
-                and (mode != "live" or (receipt.get("backend"), _number(receipt.get("schema"))) == ("live", 1))
-                and mine_ladder_recovery(intent, receipt, current, mine_interrupt_observations(
-                    records, intent["operation_id"])) == "recovered"):
-            return True
+        if intent and receipt and (mode != "live" or (receipt.get("backend"), _number(receipt.get("schema"))) == ("live", 1)):
+            samples = mine_interrupt_observations(records, intent["operation_id"])
+            tool = intent["evidence"]["tool"]
+            if tool == "mine_transition":
+                phase = mine_ladder_recovery(intent, receipt, current, samples)
+            elif tool in {"mine_node", "mine_scythe", "mine_reward"} and receipt.get("reason") == "mine_survival_interrupted":
+                phase = mine_interrupted_work_phase(intent, receipt, current, samples)
+            else:
+                phase = None
+            if phase in {"active", "recovered"}:
+                return True
         raise SeasonPaused("control_changed")
     return False
 
@@ -374,7 +380,7 @@ async def _attempt(server, journal, run_id, mode, limits, goals, records, checkp
                         async def call(tool, arguments):
                             nonlocal previous, opening_response, keep_opening
                             if keep_opening and tool == "observe" and not arguments:
-                                # Retain the exact arrival or recovered ladder frame
+                                # Retain the exact arrival or recovered action frame
                                 # verified before the next combat can start.
                                 keep_opening = False
                                 return opening_response

@@ -11,7 +11,7 @@ from test_season_mine_descent import GOALS, LIMITS, DescentWorld, host, terrain,
 @pytest.mark.anyio
 @pytest.mark.parametrize(("work", "fault"), [
     ("no_hit", None), ("partial", None), ("scythe", None), ("ladder", None),
-    ("no_hit", "second_wave"), ("no_hit", "bounded"), ("no_hit", "retreat"),
+    ("no_hit", "second_wave"), ("no_hit", "long_fight"), ("no_hit", "bounded"), ("no_hit", "retreat"),
     ("no_hit", "takeover"), ("no_hit", "wrong_operation"), ("no_hit", "wrong_visit"),
     ("no_hit", "missing_marker"), ("no_hit", "missing_receipt"), ("no_hit", "missing_attestation"),
     ("no_hit", "disconnect"),
@@ -54,7 +54,9 @@ async def test_interrupted_native_work_continues_without_resuming_or_replaying(t
                     if fault == "second_wave":
                         state["control_epoch"] = 5
                         watch.update(recovered_epoch=4, interrupted_operation_id=None)
-                if polls == 3 and fault not in {"bounded", "retreat", "takeover"}:
+                if fault == "long_fight" and polls < 55:
+                    mine["monsters"] = [{"id": "enemy", "health": 200 - polls, "target": tile(82, 3, 0)}]
+                if polls == (55 if fault == "long_fight" else 3) and fault not in {"bounded", "retreat", "takeover"}:
                     generation = 6 if fault == "second_wave" else 4
                     state["control_epoch"] = generation
                     watch.update(state="watching", reason=None,
@@ -100,7 +102,7 @@ async def test_interrupted_native_work_continues_without_resuming_or_replaying(t
     assert sum(args["operation_id"] == original for _, _, args in world.writes) == 1
     assert sum(row["status"] == "intent" for row in rows) == 1
     settled = [row["evidence"] for row in rows if row["status"] == "deferred"]
-    if fault in {None, "second_wave"}:
+    if fault in {None, "second_wave", "long_fight"}:
         assert result["status"] == "completed", result
         evidence, = settled
         assert evidence["reason"] == {

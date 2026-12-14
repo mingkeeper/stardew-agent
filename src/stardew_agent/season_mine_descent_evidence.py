@@ -1343,9 +1343,62 @@ def mine_ladder_recovery(intent: Data, receipt: Data, current: Data, samples: Se
     return phase if phase != "retreat" else None
 
 
+def mine_coal_recovery(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> list[str] | None:
+    """Prove the bag was opened and return its still-visible individual drops."""
+    before, args = (intent["evidence"][key] for key in ("before", "arguments"))
+    floor, visit = _site(before)
+    start, end = (_mapping(receipt.get(key)) for key in ("before", "after"))
+    if (intent["evidence"]["tool"] != "mine_reward" or receipt.get("status") != "unknown"
+            or not _receipt_identity(args, receipt) or args["operation_id"] != intent["operation_id"]
+            or any(args.get(key) != before.get(key) for key in ("session_id", "control_epoch"))
+            or args.get("visit_id") != visit or start.get("drop_ids") != [] or start.get("picked_up") != []
+            or _number(start.get("inventory_gain")) != 0):
+        return None
+    for native, frame, status in ((start, before, "available"), (end, current, "consumed")):
+        source = _source(frame, "rewards", args)
+        expected = _mapping(native.get("expected"))
+        if (source.get("kind") != "coal_bag" or source.get("state") != status
+                or native.get("reward_state") != status or native.get("reward_kind") != "coal_bag"
+                or native.get("target_id") != args["target_id"] or native.get("target") != args["target"]
+                or (native.get("floor"), native.get("visit_id")) != (floor, visit)
+                or expected.get("item_id") != "(O)382" or _number(expected.get("quality")) != 0
+                or _number(expected.get("quantity")) != 6):
+            return None
+    if receipt.get("reason") == _INTERRUPTED:
+        if mine_interrupted_work_phase(intent, receipt, current, samples) != "recovered":
+            return None
+    elif receipt.get("reason") != "mine_reward_pickup_unreachable" or not _newer(before, current) or _site(current) != (floor, visit):
+        return None
+    ids = end.get("drop_ids")
+    prior, ground = (_ground_drops(frame, args["operation_id"]) for frame in (before, current))
+    gains = _bag_gains(before, current)
+    if (not isinstance(ids, list) or len(ids) != 6 or not all(_guid(guid) for guid in ids) or len(set(ids)) != 6
+            or prior is None or ground is None or gains is None or set(ids).intersection(prior)):
+        return None
+    pending = sorted(set(ids).intersection(ground))
+    coal = ("(O)382", 0)
+    picked = _rows(end.get("picked_up"))
+    confirmed = _totals(picked, items={coal[0]})
+    net = _number(end.get("inventory_gain"))
+    if (confirmed is None or len(picked) != len(confirmed) or net is None or net > gains[coal]
+            or any(ground[guid][:2] != (coal, 1) for guid in pending)
+            or set(confirmed) - {coal} or confirmed[coal] > min(net, 6 - len(pending))
+            or gains[coal] < 6 - len(pending)):
+        return None
+    return pending
+
+
 def mine_interrupted_work_phase(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> str | None:
     """Fence read-only waiting to the native receipt and its protection chain."""
     tool, before, args = (intent["evidence"][key] for key in ("tool", "before", "arguments"))
+    if tool == "mine_reward":
+        def consumed(frame, arguments):
+            source = _source(frame, "rewards", arguments)
+            return source.get("kind") == "coal_bag" and source.get("state") == "consumed"
+
+        if (receipt.get("status"), receipt.get("reason")) != ("unknown", _INTERRUPTED) or not _receipt_identity(args, receipt):
+            return None
+        return _interrupted_control_phase(before, current, samples, args, consumed)
     if tool == "mine_scythe" and not scythe_not_invoked(receipt):
         cleared = scythe_interrupted_native_clearance(intent, receipt)
         if cleared is None:
