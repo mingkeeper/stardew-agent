@@ -117,18 +117,37 @@ internal sealed partial class Control
         if (location is not MineShaft mine || MineWorld.Visit(location) is not { } visit || HasUnplacedMineActor(location))
             return [];
         var goals = MineWorld.Transitions(location).Where(t => t.Kind == "ladder_down")
-            .Select(t => (t.Tile, t.Id)).Concat(MineRewards.Targets(mine, visit)
-                .Where(t => t.State(mine, player) == "available").Select(t => (t.Tile, t.Id))).ToLookup(t => t.Tile);
+            .Select(t => (t.Tile, t.Id, t.Kind)).ToList();
+        bool seekingLadder = goals.Count == 0;
+        goals.AddRange(MineRewards.Targets(mine, visit).Where(t => t.State(mine, player) == "available")
+            .Select(t => (t.Tile, t.Id, t.Kind)));
+        var reserved = goals.Select(t => t.Tile).ToHashSet();
+        if (seekingLadder)
+        {
+            // A visible rock can still lie on the far side of a long bend.
+            // It is also a potential obstacle on the way to a different goal.
+            goals.AddRange(mine.Objects.Pairs.Where(row => row.Value.MinutesUntilReady > 0
+                    && row.Value.IsBreakableStone() && NativeIsolationObject(row.Value)
+                    && (ExploratoryMineStones.Contains(row.Value.ItemId) || ValuableMineNodes.Contains(row.Value.ItemId)))
+                .Select(row => (row.Key.ToPoint(), MineWorld.Id(row.Value), "node")));
+            goals.AddRange(mine.characters.OfType<Monster>().Where(m => m.Health > 0 && InBounds(location, m.TilePoint))
+                .Select(m => (m.TilePoint, MineWorld.Id(m), "monster")));
+        }
+        var byTile = goals.ToLookup(goal => goal.Tile);
         var terrain = new Dictionary<Point, (int Cost, LadderClearance? Obstacle)>();
-        int Cost(Point tile) => goals.Contains(tile) ? 0 : MineRouteCost(location, player, tile, terrain);
+        int Cost(Point tile) => reserved.Contains(tile) ? 0 : MineRouteCost(location, player, tile, terrain);
         object Tile(Point cell) => Navigation.Reference(location.NameOrUniqueName, cell);
-        return MineLadderRoutes.FirstSteps(player.TilePoint, goals.Select(group => group.Key), Cost)
-            .SelectMany(route => goals[route.Target].Select(goal => new
+        // Preserve a separate choice per goal kind and direction so a dense
+        // cluster of rocks cannot hide a reward or the only way to an actor.
+        return MineLadderRoutes.FirstSteps(player.TilePoint, byTile.Select(group => group.Key), Cost)
+            .SelectMany(route => byTile[route.Target].Select(goal => (route, goal)))
+            .DistinctBy(pair => (pair.goal.Kind, pair.route.Next))
+            .Select(pair => new
             {
-                start = Tile(player.TilePoint), goal_id = goal.Id, goal = Tile(route.Target),
-                next = Tile(route.Next), cost = route.Cost,
-                obstacle_id = terrain[route.Next].Obstacle is { } block ? MineWorld.Id(block.Obstacle) : null,
-            })).Take(8).ToArray();
+                start = Tile(player.TilePoint), goal_id = pair.goal.Id, goal = Tile(pair.route.Target),
+                next = Tile(pair.route.Next), cost = pair.route.Cost,
+                obstacle_id = terrain[pair.route.Next].Obstacle is { } block ? MineWorld.Id(block.Obstacle) : null,
+            }).ToArray();
     }
 
     // One bounded search proves paths for the whole candidate set, in native

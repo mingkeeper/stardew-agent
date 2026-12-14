@@ -339,6 +339,21 @@ void CheckExecutableCompactCandidates()
         "An immediate obstacle must retain its identity.");
     walls.Tiles[63, 4] = new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1);
     Require(Hints().Count == 0, "Do not guide into a pocket sealed from the goal.");
+    // Before the ladder appears, the same bend must lead to unexplored
+    // rocks or a remaining monster, even with no visible work by the start.
+    objects.Clear();
+    walls.Tiles[63, 4] = null;
+    walls.Tiles[4, 5] = null;
+    Stone(4, 5, "762");
+    var rockStep = Hints().Single();
+    Require((int?)rockStep["next"]?["x"] == 5 && (int?)rockStep["goal"]?["y"] == 5
+        && (int?)rockStep["cost"] > 96, "A distant rock beyond the detour must use the same one-step hint.");
+    objects.Clear();
+    var farActor = new ShadowBrute { Position = new Vector2(4, 5) * 64, Health = 160,
+        currentLocation = mine, Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 32 } };
+    mine.characters.Add(farActor);
+    Require((int?)Hints().Single()["next"]?["x"] == 5, "A sealed bend on a monster floor needs the same search.");
+    mine.characters.Clear();
     const BindingFlags methods = BindingFlags.Static | BindingFlags.NonPublic;
     var planner = world.Assembly.GetType("AgentControl.MineLadderRoutes", true)!;
     var budgetType = planner.GetNestedType("ExpansionBudget", BindingFlags.NonPublic)!;

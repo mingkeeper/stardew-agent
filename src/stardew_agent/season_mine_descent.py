@@ -746,6 +746,8 @@ def _choose(
                     return PlannedAction(None, "move_to", {"target": hint["next"]})
                 if step in barriers and blockers[step][0].arguments["target_id"] == hint.get("obstacle_id"):
                     return opening_action(blockers[step][0])
+        if tool in {"mine_node", "move_to"}:
+            return None  # Search work only along a confirmed floor-wide direction.
         unavailable = goals | {point for name, _, point in avoided if name == "move_to"}
         # Prefer a walk. Only open a shortcut if the walkable component
         # offers no closer vantage point. A lateral first step is allowed.
@@ -939,12 +941,22 @@ def _choose(
                 raise SeasonPaused(budget_reason)
             return approach
     search_items = _SEARCH_STONES | _VALUABLE_NODES if depth else _SEARCH_STONES
-    ordinary = [node_action(row) for row in nodes if row.get("item_id") in search_items
-                and row.get("id") and (visit, row["id"]) not in tried]
+    searchable = [row for row in nodes if row.get("item_id") in search_items
+                  and row.get("id") and (visit, row["id"]) not in tried]
+    ordinary = [node_action(row) for row in searchable]
     if action := (select(ordinary, search_ladder=depth) or select_compact(ordinary, search_ladder=depth)):
         return action
     if reason := failures.get("mine_reward") or failures.get("mine_pickup") or failures.get("mine_node"):
         raise SeasonPaused(reason)
+    if stage_targets and not ladders:
+        affordable = [row for row in searchable if (cost := strikes.get(row["id"])) and cost[0] <= 12
+                      and not action_limit("mine_node", actions=2, hits=cost[0], stamina=cost[1])]
+        if approach := advance("mine_node", affordable):
+            return approach
+        if monsters:
+            live = [row for row in mining["monsters"] if _number(row.get("health"))]
+            if approach := advance("move_to", live):
+                return approach
     raise SeasonPaused(_THREAT_ROUTE if threat_persists or isolation_required
                        else no_alternative if avoided else "mine_descent_no_verified_route")
 

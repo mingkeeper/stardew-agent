@@ -690,3 +690,41 @@ async def test_replan_waits_for_a_live_local_threat_and_requires_two_fresh_reads
     else:
         assert result["status"] == "paused" and not world.calls
         assert world.reads == {"takeover": 40, "never": 192, "stale_probe": 32, "frozen": 5}[case]
+
+
+@pytest.mark.parametrize("goal", ["rock", "ore", "actor", "avoided", "no_tool", "unaffordable", "no_hint"])
+def test_no_ladder_can_stage_toward_the_next_reachable_work(goal):
+    from stardew_agent.season_loop import SeasonPaused
+    from stardew_agent.season_mine_session import _Journey
+    from test_season_mine_descent import terrain
+
+    frame = SessionWorld().state
+    mine = frame["mining"]
+    frame["player"].update(tile(80, 15, 7))
+    # A stone behind the wall is in range of the camera, not of a local path.
+    frame["tiles"] = [terrain(80, x, 7, ".") for x in range(15, 22)]
+    target = tile(80, 15, 18)
+    mine.update(nodes=[], weeds=[], transitions=[], monsters=[])
+    if goal == "actor":
+        mine["monsters"] = [{"id": "work", "target": target, "health": 160}]
+    else:
+        mine["nodes"] = [{"id": "work", "item_id": "(O)764" if goal == "ore" else "(O)762",
+                          "remaining_durability": 4, "target": target}]
+    if goal == "no_tool":
+        mine["pickaxe"] = None
+    if goal == "unaffordable":
+        frame["player"]["energy"] = LIMITS.stamina_reserve
+    if goal != "no_hint":
+        frame["mine_survival"]["execution"]["goal_steps"] = [{
+            "start": tile(80, 15, 7), "goal": target, "goal_id": "work",
+            "next": tile(80, 16, 7), "cost": 124, "obstacle_id": None,
+        }]
+    trip = _Journey(replace(LIMITS, objective="depth"), frame, 1)
+    if goal == "avoided":
+        trip.failures["mine_node", "work", (15, 18)] = 2
+    if goal in {"avoided", "no_tool", "unaffordable", "no_hint"}:
+        with pytest.raises(SeasonPaused):
+            trip.decision(frame)
+        return
+    action = trip.decision(frame)
+    assert action.tool == "move_to" and action.arguments == {"target": tile(80, 16, 7)}
