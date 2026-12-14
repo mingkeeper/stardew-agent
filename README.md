@@ -33,7 +33,9 @@ $serverPath = (Resolve-Path '.venv/Scripts/stardew-mcp.exe').Path
 
 **真实游戏默认使用 AgentControl。** 它在一次游戏更新中读取农夫、目标格和背包。使用上游 StarDojo 模组时，在 MCP 或调试 CLI 的参数中加 `--bridge stardojo`，也可在宿主中设置 `STARDEW_BRIDGE=stardojo`。命令行参数优先。两种模组各自监听回环端口，同时加载时要给它们分配不同端口，客户端连接所选模组的端口。
 
-**合作会话使用 AgentControl 0.7.0 或以上。** 升级游戏端 DLL 和 manifest 后重启 SMAPI，保持从「合作」载入存档。房主和远端农场帮手各自在本机安装模组，使用对应版本的 MCP 连接本机 AgentControl 端口。不同电脑可使用相同的默认端口 `10783`，同一台电脑上的多个独立游戏进程需要为各进程分配不同端口，并分别设置对应 MCP 的 `STARDEW_BRIDGE_PORT`。用 `doctor` 确认模组版本和 `travel_to`、`fish_once` 的可用状态。[合作会话范围与复跑](docs/validation/p8-fishing.md#合作会话)
+**合作会话按本地角色接入。** 需要自动控制的客户端安装 AgentControl 和配套 MCP，升级 DLL 和 manifest 后重启 SMAPI，从「合作」载入存档。不同电脑可使用相同的默认端口 `10783`，同一台电脑上的多个独立游戏进程需要为各个桥分配不同端口，分别设置 `STARDEW_BRIDGE_PORT`。用 `doctor` 核实版本和当前可用工具。合作出行和钓鱼从 0.7.0 起支持，见[复跑记录](docs/validation/p8-fishing.md#合作会话)。
+
+**多人联机、单人下矿需要 AgentControl 0.11.0 或以上。** 真人房主正常开房即可。AI 帮手在自己的客户端加入房间，到矿井大厅后启动[自主冲层](docs/mine-supervisor.md)。其他玩家可以在农场或不同矿层活动。同层出现队友时，帮手停止自动操作。见[联机实测和限制](docs/validation/mine-coop.md)。
 
 ## 当前工具
 
@@ -76,7 +78,7 @@ $serverPath = (Resolve-Path '.venv/Scripts/stardew-mcp.exe').Path
 
 `stardew-season` 通过已登录的 Codex CLI 把一份中文攻略保存为可校验的季目标。`run` 经 MCP stdio 执行 M1 目标，使用本地运行日志恢复，并根据执行证据显示进度。先运行 `uv sync --locked`，再按[季度宿主启动说明](docs/season-host.md)解析和执行攻略。解析和查询进度可在游戏关闭时运行。
 
-在单人矿井大厅，可以用[自主冲层命令](docs/mine-supervisor.md)指定已解锁的起点和目标电梯层。每次进矿启动一次，命令控制角色处理战斗、补给、清障、领奖和下梯。[80 至 120 层实机记录](docs/validation/mine-unattended.md)覆盖五个游戏日，回家和过夜由玩家负责。
+在普通矿井大厅，可以用[自主冲层命令](docs/mine-supervisor.md)指定已解锁的起点和目标电梯层。每次进矿启动一次，命令控制角色处理战斗、补给、清障、领奖和下梯。[单人 80 至 120 层实机记录](docs/validation/mine-unattended.md)覆盖五个游戏日，回家和过夜由玩家负责。
 
 ## CLI 诊断与测试
 
