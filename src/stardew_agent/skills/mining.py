@@ -38,8 +38,27 @@ _LADDER_ROUTE = {
         "required": list(_LADDER_CLEARANCE_FIELDS), "additionalProperties": False,
     }}, "required": list(_LADDER_ROUTE_FIELDS), "additionalProperties": False,
 }
+_TARGET_IDENTITY_FIELDS = {
+    "item_id": _ID, "remaining_durability": {"type": "integer", "minimum": 1},
+}
+_COMPACT_TARGET_FIELDS = {
+    **_TARGET, "control_epoch": _COORDINATE, "start": _TILE, "target": _TILE, "stand": _TILE,
+    "target_kind": {"enum": ["node", "chest", "coal_bag"]}, "status": {"enum": ["clear", "clearance"]},
+    "path": {"type": "array", "maxItems": 96, "items": _TILE}, "cost": _COORDINATE,
+}
+_TARGET_CLEARANCE_FIELDS = {**_LADDER_CLEARANCE_FIELDS, **_TARGET_IDENTITY_FIELDS}
+_TARGET_ROUTE = {
+    "type": "object", "description": "原样传入当前观测中的矿点、奖励或首块清障路线",
+    "properties": {**_COMPACT_TARGET_FIELDS, **{
+        key: {**value, "type": [value["type"], "null"]} for key, value in _TARGET_IDENTITY_FIELDS.items()
+    }, "clearance": {
+        "type": ["object", "null"], "properties": _TARGET_CLEARANCE_FIELDS,
+        "required": list(_TARGET_CLEARANCE_FIELDS), "additionalProperties": False,
+    }},
+    "required": list(_COMPACT_TARGET_FIELDS), "additionalProperties": False,
+}
 MINING_OPTIONAL_FIELDS = {
-    "mine_node": {"ladder_route": _LADDER_ROUTE, "isolated_route": {
+    "mine_node": {"ladder_route": _LADDER_ROUTE, "target_route": _TARGET_ROUTE, "isolated_route": {
         "type": "object", "description": "原样传入当前 observe 为同一矿点给出的 mining.isolated_node_routes 条目",
         "properties": _ISOLATED_ROUTE_FIELDS, "required": list(_ISOLATED_ROUTE_FIELDS), "additionalProperties": False,
     }, "engagement_route": {
@@ -52,7 +71,8 @@ MINING_OPTIONAL_FIELDS = {
         }}, "required": list(_ENGAGEMENT_ROUTE_FIELDS), "additionalProperties": False,
     }},
     "mine_transition": {"ladder_route": _LADDER_ROUTE},
-    "mine_scythe": {"ladder_route": _LADDER_ROUTE},
+    "mine_scythe": {"ladder_route": _LADDER_ROUTE, "target_route": _TARGET_ROUTE},
+    "mine_reward": {"target_route": _TARGET_ROUTE},
 }
 
 MINING_FIELDS = {
