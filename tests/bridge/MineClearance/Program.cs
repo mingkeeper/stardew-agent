@@ -1055,6 +1055,38 @@ void CheckEngagementNodeOffer()
         && Verify(detour), "Repricing the future path beyond the first stone must not revoke the same safe strike.");
     first.MinutesUntilReady = 1;
     Require(!Verify(detour), "Repricing beyond the stone must not relax the bound first stone's durability.");
+
+    // Translate the floor 113 corner nine cells west. The monster closes
+    // during the walk, leaving no safe strike from the original stand.
+    objects.Clear();
+    for (int x = 0; x < size.Width; x++)
+    for (int y = 0; y < size.Height; y++)
+    {
+        bool open = x is 4 or 5 && y is >= 5 and <= 8;
+        walls.Tiles[x, y] = open ? null : new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1);
+    }
+    AddStone(4, 8, 4);
+    AddStone(5, 7, 4);
+    AddStone(5, 6, 4);
+    AddStone(5, 5, 4);
+    farmer.Position += new Vector2(264 - farmer.GetBoundingBox().X, 435 - farmer.GetBoundingBox().Y);
+    brute.Position += new Vector2(321 - brute.GetBoundingBox().X, 512 - brute.GetBoundingBox().Y);
+    Sample();
+    Sample();
+    var corner = Probe();
+    Require(farmer.TilePoint == new Point(4, 7) && brute.TilePoint == new Point(5, 8)
+        && (string?)corner["reason"] == "no_clearance_route", $"The corner must block direct strikes: {corner}");
+    Require(corner["opening"] is JObject side && (string?)side["kind"] == "walk" && (int?)side["target"]?["x"] == 4
+        && (int?)side["target"]?["y"] == 6 && corner["alternatives"] is not JArray { Count: > 0 },
+        "Reposition outside tool range without swinging at either adjacent obstacle.");
+    walls.Tiles[4, 6] = new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1);
+    Require(Probe()["opening"]?.Type is null or JTokenType.Null,
+        "When boxed in, a blocked step cannot authorize a closer strike.");
+    walls.Tiles[4, 6] = null;
+    farmer.Position = new Vector2(4 * 64, 6 * 64 + 32);
+    Sample();
+    Require(Plan() is not null || (string?)(Probe()["opening"] as JObject)?["kind"] == "stone",
+        "After the step, re-observation must reveal an executable strike toward this threat.");
 }
 
 void CheckCompactLadderRoutes()

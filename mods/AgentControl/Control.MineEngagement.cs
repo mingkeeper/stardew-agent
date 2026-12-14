@@ -282,9 +282,11 @@ internal sealed partial class Control
                 return false;
             return MineSurvivalSpacing.SafeStep(from == start ? body : RouteBounds(player, from), next, threats);
         }
-        if (!MineSurvivalSpacing.SafeStep(body, body, threats)
-            || threats.Any(t => MineSurvivalSpacing.GapSquared(body, t.Sweep) < 48 * 48))
+        if (!MineSurvivalSpacing.SafeStep(body, body, threats))
             return null;
+        // A tool swing holds the current position. A walk instead checks
+        // the swept body and requires a 64px gap at the destination in Safe.
+        bool canSwing = threats.All(t => MineSurvivalSpacing.GapSquared(body, t.Sweep) >= 48 * 48);
         // Keep the cheapest route per first edge. A downstream obstacle
         // may rule out the cheapest edge when it comes into immediate range.
         var options = new List<(int Cost, object Step)>();
@@ -292,13 +294,13 @@ internal sealed partial class Control
         {
             var next = start + direction;
             int cost = Cost(next);
-            if (cost == 0 || !Safe(start, next))
+            var obstacle = obstructions.GetValueOrDefault(next);
+            if (cost == 0 || (obstacle is not null && !canSwing) || !Safe(start, next))
                 continue;
             var candidate = MineLadderRoutes.FindTargets(next, targets.Keys, Cost,
                 (from, to) => to != start && Safe(from, to)).FirstOrDefault();
             if (candidate.Path is null || candidate.Path.Length >= steps)
                 continue;
-            var obstacle = obstructions.GetValueOrDefault(next);
             options.Add((cost + candidate.Cost, new
             {
                 start = Navigation.Reference(location.NameOrUniqueName, start),
