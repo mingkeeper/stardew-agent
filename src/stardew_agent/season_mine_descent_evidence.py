@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 
 from .host_economy import _context, _mapping, _newer, _number, _rows
 from .route_cost import Point, neighbors
-from .season_loop import Data, SeasonPaused, tile_at
+from .season_loop import COMPLETED_ACTION_STATUSES, Data, SeasonPaused, tile_at
 from .season_mine_materials import _guid, _reconcile, _site, _totals, native_stamina
 from .season_mine_route import _point
 
@@ -373,8 +373,68 @@ def stationary_shell_routes(frame: Data) -> dict[str, Data]:
     return {node: proof for node, proof in isolated_node_routes(frame).items() if proof["monster_ids"] == [identity]}
 
 
+def retained_interruption_chain(frame: Data, records: Sequence[Data]) -> str | None:
+    """Check marker continuity. The caller's ledger verifies each original effect."""
+    watch = _mapping(frame.get("mine_survival"))
+    marker = watch.get("interrupted_operation_id")
+    epoch = _number(frame.get("control_epoch"))
+    if (not isinstance(marker, str) or not marker or epoch is None
+            or _number(watch.get("recovered_epoch")) != epoch):
+        return None
+    lifecycle = [(index, row) for index, row in enumerate(records) if row["operation_id"] == marker
+                 and row["status"] not in {"paused", "resumed"}]
+    if [row["status"] for _, row in lifecycle] != ["intent", "receipt", "deferred"]:
+        return None
+    (_, intent), (_, receipt), (index, settled) = lifecycle
+    proof = _mapping(receipt["evidence"].get("receipt"))
+    after = settled["evidence"].get("after")
+    if (_MARKER not in intent["metadata"] or intent["evidence"].get("tool") != "mine_node"
+            or proof.get("reason") != _INTERRUPTED or settled["evidence"].get("reason") != _NO_HIT
+            or not isinstance(after, dict) or _site(after) == _site(frame)):
+        return None
+
+    context = _context(frame)
+
+    def retained(observed):
+        protection = _mapping(observed.get("mine_survival"))
+        return (_context(observed) == context and protection.get("interrupted_operation_id") == marker
+                and _number(protection.get("recovered_epoch")) == epoch and protection.get("enabled") is True
+                and protection.get("state") == "watching" and protection.get("reason") is None)
+
+    if not retained(after) or not retained(frame):
+        return None
+    previous = after
+    pending = None
+    received = False
+    for row in records[index + 1:]:
+        if any(row.get(key) != settled.get(key) for key in ("run_id", "mode", "save_id", "farmer_id")):
+            return None
+        status, operation = row["status"], row["operation_id"]
+        if status == "intent":
+            if pending is not None or not operation or _MARKER not in row["metadata"]:
+                return None
+            pending, received = operation, False
+        elif status == "receipt":
+            if not pending or operation != pending or received:
+                return None
+            received = True
+        elif status in COMPLETED_ACTION_STATUSES | {"deferred"}:
+            if not pending or operation != pending or not received:
+                return None
+            pending = None
+        for key in ("before", "after"):
+            observed = row["evidence"].get(key)
+            if isinstance(observed, dict) and observed != previous:
+                if not _newer(previous, observed) or not retained(observed):
+                    return None
+                previous = observed
+    if pending or _site(previous) != _site(frame) or (frame != previous and not _newer(previous, frame)):
+        return None
+    return marker
+
+
 def settled_engagement_interruption(frame: Data, records: Sequence[Data]) -> str | None:
-    """Identify a retained native interruption marker already settled in this visit."""
+    """Use only a settled same-visit marker or the verified prefix leading here."""
     watch = _mapping(frame.get("mine_survival"))
     identity = watch.get("interrupted_operation_id")
     if not isinstance(identity, str) or not identity:
@@ -388,7 +448,13 @@ def settled_engagement_interruption(frame: Data, records: Sequence[Data]) -> str
                 and isinstance(after, dict) and after["seq"] <= frame["seq"]
                 and _context(after) == _context(frame) and _site(after) == _site(frame)):
             return identity
-    return None
+    # The full journal is supplied when replaying an older strike. Stop
+    # before that intent so a later visit cannot validate an earlier choice.
+    for index, row in enumerate(records):
+        if row["status"] == "intent" and row["evidence"].get("before") == frame:
+            records = records[:index]
+            break
+    return retained_interruption_chain(frame, records)
 
 
 def engagement_blockers(proof: Data) -> Sequence[Data]:

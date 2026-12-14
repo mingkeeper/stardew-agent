@@ -7,6 +7,7 @@ import pytest
 
 from stardew_agent.season.contracts import SeasonPlan
 from stardew_agent.season_mine_descent import _retained_clearance_marker
+from stardew_agent.season_mine_descent_evidence import settled_engagement_interruption
 from test_mcp_server import anyio_backend
 from test_season_mine_descent import DescentWorld, GOALS, LIMITS, host, tile
 
@@ -80,6 +81,11 @@ async def test_retained_marker_needs_a_verified_same_session_descent(tmp_path, f
     saved = deepcopy(frame)
     if fault is None:
         assert _retained_clearance_marker(saved, rows, terms) == marker
+        assert settled_engagement_interruption(saved, rows) == marker
+        later = [*rows, {**descent, "operation_id": "new-clearance", "evidence": {"before": saved}}]
+        assert settled_engagement_interruption(saved, later) == marker
+    if fault in {"pending", "marker_gap", "missing_transition"}:
+        assert settled_engagement_interruption(saved, rows) is None
     native = world.call
     reads = 0
     path = [tile(83, x, 0) for x in range(1, 48)]
