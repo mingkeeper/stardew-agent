@@ -5,11 +5,14 @@ from dataclasses import replace
 
 import pytest
 
+from stardew_agent.season_loop import SeasonPaused
+from stardew_agent.season_mine_supervisor import _check_observation
+
 from test_season_mine_descent import GOALS, LIMITS, DescentWorld, host, stack, tile
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("scenario", ["with_food", "without_food", "observed_calm", "no_intermediate", "no_attestation",
+@pytest.mark.parametrize("scenario", ["progressing", "with_food", "without_food", "observed_calm", "no_intermediate", "no_attestation",
                                       "takeover", "bad_terminal", "unknown_pickup", "lost_transport",
                                       "takeover_after_disconnect", "bounded"])
 async def test_uninvoked_ladder_uses_observed_incidents_then_replans_on_same_visit(tmp_path, scenario):
@@ -86,6 +89,11 @@ async def test_uninvoked_ladder_uses_observed_incidents_then_replans_on_same_vis
                  "id": "unrelated-serving" if scenario == "bad_terminal" else serving["id"]},
             ]
             frames.extend([pending, collected])
+        if scenario == "progressing":
+            for health in range(200, 80, -5):
+                fighting = deepcopy(second)
+                fighting["mining"]["monsters"][0]["health"] = health
+                frames.append(fighting)
         frames.append(recovered)
         for index, reading in enumerate(frames, 1):
             # Each sample is an independent snapshot with monotonically expiring protection.
@@ -134,10 +142,21 @@ async def test_uninvoked_ladder_uses_observed_incidents_then_replans_on_same_vis
         result = await loop.run(GOALS, resume_control=scenario == "takeover_after_disconnect")
     original_records = [row for row in loop.records() if row["operation_id"] == original]
     deferred = [row for row in original_records if row["status"] == "deferred"]
-    if scenario in {"with_food", "without_food", "observed_calm", "lost_transport"}:
+    if scenario in {"progressing", "with_food", "without_food", "observed_calm", "lost_transport"}:
         assert result["status"] == "completed"
         assert len(deferred) == 1 and deferred[0]["evidence"]["reason"] == "mine_descent_cancelled_no_transition"
         assert len(world.writes) == 2 and world.writes[-1][2]["operation_id"] != original
+        if scenario == "progressing":
+            intent, proof = original_records[:2]
+            current = deferred[0]["evidence"]["after"]
+            receipt = proof["evidence"]["receipt"]
+            assert _check_observation(current, proof, intent, receipt, limits, mode="synthetic", records=original_records)
+            with pytest.raises(SeasonPaused, match="control_changed"):
+                _check_observation(current, proof, intent, receipt, limits, mode="synthetic")
+            changed = deepcopy(current)
+            changed["mine_survival"]["recovered_epoch"] = None
+            with pytest.raises(SeasonPaused, match="control_changed"):
+                _check_observation(changed, proof, intent, receipt, limits, mode="synthetic", records=original_records)
         assert (await host(world, journal, limits).run(GOALS))["status"] == "completed"
         assert len(world.writes) == 2
     else:
