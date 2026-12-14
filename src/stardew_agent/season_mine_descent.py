@@ -23,7 +23,7 @@ from .season_mine_descent_evidence import (
     _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _INTERRUPTED_UNVERIFIED, _MARKER, _NO_DESCENT, _NO_HIT, _NO_SWING,
     _SCYTHE_CLEARED, _SCYTHE_UNVERIFIED, _STALE_REJECTED, _TRANSITION_READY, _TRANSITION_SAMPLE, _TRANSITION_UNVERIFIED,
     mine_defense_phase, mine_food_same_serving, mine_interrupt_observations, mine_ladder_arrived_during_defense,
-    mine_ladder_recovery, mine_node_after_defense, mine_obstacle_hits, mine_pickup_accounting,
+    mine_coal_recovery, mine_ladder_recovery, mine_node_after_defense, mine_obstacle_hits, mine_pickup_accounting,
     mine_interrupted_node, mine_interrupted_scythe, mine_interrupted_work_phase,
     mine_node_before_defense, mine_node_stale_rejected,
     COMPACT_NODE_REJECTIONS, compact_clearance_strike_proved, compact_ladder_routes, compact_node_rejection,
@@ -402,6 +402,7 @@ def _choose(
     state: Data, limits: MineDescentLimits, tools: frozenset[str],
     *, actions_left: int, hits_left: int, tried: set[tuple[str, str]], interruption_threats: set[Point],
     avoided: set[RouteTarget], defended_ladder: bool = False, settled_interruption: str | None = None,
+    coal_drops: frozenset[str] = frozenset(),
 ) -> PlannedAction | None:
     floor, visit = _site(state)
     if floor > limits.finish_floor:
@@ -655,8 +656,11 @@ def _choose(
         raise SeasonPaused(_THREAT_ROUTE if threat_persists or isolation_required
                            else failures.get("mine_reward", _REWARD_UNVERIFIED))
     worthwhile_drops, valuable = [], []
-    if not depth:
+    if not depth or coal_drops:
         for row in drops:
+            if depth and (row.get("id") not in coal_drops or row.get("item_id") != "(O)382"
+                          or _number(row.get("quality")) != 0 or row.get("mine_level") != floor):
+                continue
             item, quality, quantity = row.get("item_id"), _number(row.get("quality")), _number(row.get("quantity"))
             if item not in _VALUABLE_DROPS or not _guid(row.get("id")) or quality is None or not quantity:
                 continue
@@ -669,6 +673,7 @@ def _choose(
             worthwhile_drops.append(pickup)
         if action := select(worthwhile_drops):
             return action
+    if not depth:
         valuable = [node_action(row) for row in nodes if row.get("id") in ore_ids and (visit, row["id"]) not in tried]
         if action := (select(valuable) or select_compact(valuable)):
             return action
@@ -1004,7 +1009,7 @@ def _settlement_extras(intent: Data, receipt: Data, after: Data) -> list[Data]:
                 or _backpack(before) is None or before["inventory"] != after.get("inventory")):
             raise SeasonPaused("mine_materials_gain_unverified")
         gains = Counter()
-    if tool == "mine_reward" and not _prove_reward(before, after, details["arguments"], receipt):
+    if tool == "mine_reward" and receipt.get("status") != "unknown" and not _prove_reward(before, after, details["arguments"], receipt):
         raise SeasonPaused(_REWARD_UNVERIFIED)
     claimed = _claimed_pickups(receipt) if tool in {"mine_node", "mine_pickup", "mine_reward"} else Counter()
     if claimed is None or claimed - gains:
@@ -1154,7 +1159,7 @@ def _ledger(state: Data, records: list[Data], terms: Data):
             actions += 1
             expected = origin
             continue
-        if proof.get("reason") == _INTERRUPTED:
+        if proof.get("reason") == _INTERRUPTED and tool != "mine_reward":
             resolution = interruptions.get(operation)
             if tool == "mine_transition":
                 samples = mine_interrupt_observations(records, operation)
@@ -1231,6 +1236,10 @@ def _ledger(state: Data, records: list[Data], terms: Data):
                 intent, proof, after, defense, pickup_samples=outcome.get("defense_pickup_samples", ()),
             )
             tried.add((origin[1], args["target_id"]))
+        elif tool == "mine_reward" and proof.get("status") == "unknown":
+            remaining = mine_coal_recovery(intent, proof, after, mine_interrupt_observations(records, operation))
+            if remaining is None or remaining != outcome.get("remaining_coal_drops"):
+                raise SeasonPaused(_REWARD_UNVERIFIED)
         elif outcome.get("verified_by") == _ARRIVAL_BEFORE_DEFENSE:
             if not _mine_completion_before_defense(intent, proof, after):
                 raise SeasonPaused("mine_descent_landing_unverified")
@@ -1372,6 +1381,10 @@ def make_mine_descent_policy(
         return _choose(state, limits, usable, actions_left=limits.max_actions - actions,
                        hits_left=limits.max_hits - hits - reserved, tried=tried, interruption_threats=interruption_threats,
                        avoided=avoided, defended_ladder=defended_ladder,
+                       coal_drops=frozenset(guid for row in records if row["status"] == "observed"
+                                            and row["evidence"].get("verified_by") == "mine_coal_opened"
+                                            and _site(row["evidence"]["after"]) == _site(state)
+                                            for guid in row["evidence"]["remaining_coal_drops"]),
                        settled_interruption=settled_engagement_interruption(state, records))
 
     async def decide(state, _plan, records, _read):
@@ -2087,6 +2100,8 @@ class MineDescentLoop(SeasonLoop):
         before = intent["evidence"]["before"]
         started = monotonic()
         hard_stop = started + _COMBAT_CLEARANCE_SECONDS
+        # A faster observer must not shorten the native combat window.
+        poll_limit = max(48, int(_COMBAT_CLEARANCE_SECONDS / max(0.25, self.observe_interval)))
         deadline = started + _CLEARANCE_INITIAL_SECONDS
         progress = _ClearanceProgress()
         progress.observe(before, before, controlled=False)
@@ -2111,7 +2126,7 @@ class MineDescentLoop(SeasonLoop):
                 progressed = True
                 deadline = max(deadline, now + _COMBAT_IDLE_SECONDS)
             remaining = min(deadline, hard_stop) - now
-            if (remaining <= 0 or polls >= 2 * _COMBAT_CLEARANCE_SECONDS
+            if (remaining <= 0 or polls >= poll_limit
                     or (not progressed and polls >= _CLEARANCE_POLLS)):
                 raise SeasonPaused(_INTERRUPTED)
             prior = state
@@ -2249,6 +2264,17 @@ class MineDescentLoop(SeasonLoop):
             if not mine_node_stale_rejected(intent, receipt, state):
                 raise SeasonPaused("effect_unverified")
             self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=_STALE_REJECTED)
+            return state
+        if tool == "mine_reward" and receipt and receipt.get("status") == "unknown":
+            self._guard(before, state, resume=True)
+            samples = mine_interrupt_observations(records, intent["operation_id"])
+            if receipt.get("reason") == _INTERRUPTED:
+                state = await self._wait_for_interrupted_work(records, intent, state, receipt, samples, _REWARD_UNVERIFIED)
+            remaining = mine_coal_recovery(intent, receipt, state, samples)
+            if remaining is None:
+                raise SeasonPaused(_REWARD_UNVERIFIED)
+            self._append(records, state, "observed", intent=intent, after=state, tool=tool,
+                         verified_by="mine_coal_opened", remaining_coal_drops=remaining)
             return state
         if receipt and receipt.get("reason") == _INTERRUPTED:
             if tool == "mine_transition":
