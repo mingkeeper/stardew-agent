@@ -94,6 +94,7 @@ Require(Dodge(start, new[] { left, up }, threatLeft, threatUp) is null,
 Require(Safe(start, right.Item2, threatLeft) && !Safe(start, right.Item2, threatLeft, Threat(right.Item2)),
     "Rechecking a selected step after a new actor occupies it must stop movement.");
 CheckFloor82Standoff();
+CheckFlightBuffer();
 CheckFloor81Engagement();
 CheckFloor82Pursuit();
 CheckFloor82InterruptedApproach();
@@ -150,6 +151,35 @@ void CheckFloor83ShellApproach()
     Require(!Safe(player, Passable(route![0])!.Value, flying)
         && Approach(tile => route.Contains(tile) ? Passable(tile) : null, 12, threatened) is null,
         "An incoming flyer must veto the otherwise valid next step, even when the target crab is the same.");
+}
+
+void CheckFlightBuffer()
+{
+    // Floor 99, frames 1066–1110. A knocked-back bat and the farmer
+    // travelled together seven tiles apart. Inter-frame pixels are synthetic.
+    const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+    var type = bridge.GetType("AgentControl.MineSurvival", throwOnError: true)!;
+    var guard = Activator.CreateInstance(type, nonPublic: true)!;
+    type.GetMethod("Enable", instance)!.Invoke(guard, new object?[] { "fixture", "session", 1L, 30, 120, 0L, null });
+    type.GetMethod("Interrupt", instance)!.Invoke(guard, new object[] { "mine-node" });
+    var player = Body(47, 19);
+    string Select(Rectangle bat, long time)
+    {
+        var previous = bat;
+        previous.Offset(0, 8);
+        var flight = Threat(bat, previous, flying: true);
+        return type.GetMethod("Select", instance)!.Invoke(guard, new object[]
+            { 100, Near(player, flight), !Near(player, flight, clearing: true), true, time })!.ToString()!;
+    }
+    var incoming = Body(46, 26);
+    Require(Select(incoming, 16) == "Hold",
+        "A distant returning flyer must not start another dodge or release the unfinished action.");
+    incoming.Offset(0, -64);
+    Require(Select(incoming, 144) == "Fight", "As the flyer closes, return to local combat.");
+    var clear = Body(46, 28);
+    Require(Select(clear, 200) == "Hold" && Select(Body(46, 26), 600) == "Hold"
+        && Select(clear, 700) == "Hold" && Select(clear, 1149) == "Hold" && Select(clear, 1150) == "Watch",
+        "A return through the buffer resets the clearance dwell without moving the farmer.");
 }
 
 void CheckFloor82Standoff()

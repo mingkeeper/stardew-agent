@@ -73,7 +73,7 @@ internal sealed class MineSurvival
     {
         if (!Active || health <= 0)
             return Response.Watch;
-        if (health <= MinHealth || EngagementExhausted && !clear)
+        if (health <= MinHealth || EngagementExhausted && nearby)
         {
             clearSince = null;
             return Response.Retreat;
@@ -86,7 +86,11 @@ internal sealed class MineSurvival
             return now - clearSince >= 450 ? Response.Watch : Response.Hold;
         }
         clearSince = null;
-        return weapon && nearby ? Response.Fight : Response.Dodge;
+        // The outer buffer fences work, but is not a request to move. Repeated
+        // dodges here can keep a returning flyer just outside engagement range.
+        if (!nearby)
+            return Response.Hold;
+        return weapon ? Response.Fight : Response.Dodge;
     }
 
     internal bool Interrupt(string? operation)

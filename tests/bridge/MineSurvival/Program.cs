@@ -38,6 +38,8 @@ Check(!Track(6000, progressed: true) && !Track(8499) && Track(8500),
 Check(!Track(14000) && Select(100, true, now: 14000) == "Retreat",
     "A stalled encounter still withdraws from an active threat.");
 Call("Interrupt", null as string);
+Check(Select(77, false, now: 13999) == "Hold" && Select(30, false, now: 13999) == "Retreat",
+    "The buffer alone is not a stalled threat, and cannot veto a low-health retreat.");
 Check(Select(77, false, clear: true, now: 14000) == "Hold" && Select(77, false, clear: true, now: 14450) == "Watch",
     "An expired chase after clearing the immediate threats must allow a fresh plan, not a forced exit.");
 Check(Select(30, false, clear: true, now: 14500) == "Retreat", "The hard health floor always wins.");
@@ -80,7 +82,7 @@ Check(Equals(Call("Interrupt", "existing-operation"), true), "Initial danger mus
 Check(Equals(Call("Interrupt", "other-operation"), false), "Repeated danger must not replay interruption");
 Check(Equals(Read("Interrupted"), "existing-operation"), "Original operation evidence must survive");
 Check(RecoveredEpoch() is null, "Intervention must not claim recovery");
-Check(Select(100, false, now: 200) == "Dodge", "Crossing only the entry boundary must not resume mining");
+Check(Select(100, false, now: 200) == "Hold", "The outer band must neither resume mining nor initiate evasive motion.");
 Check(Select(100, false, clear: true, now: 300) == "Hold", "The first clear frame must not resume mining");
 Check(Select(100, true, now: 700) == "Fight", "An approaching monster must reset the clearance wait");
 Check(Select(100, false, clear: true, now: 750) == "Hold"
