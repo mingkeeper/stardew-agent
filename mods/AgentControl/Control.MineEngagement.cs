@@ -11,7 +11,11 @@ internal sealed partial class Control
 {
     private sealed record EngagementStone(SObject Node, int Durability);
     private sealed record EngagementNodeRoute(GameLocation Location, string Visit, int Epoch, long Expires,
-        Point Start, Monster Monster, EngagementStone[] Stones, Pickaxe Tool, int HitDamage, int HitStamina, MineEngagementRoute.Plan Plan);
+        Point Start, Monster Monster, EngagementStone[] Stones, Pickaxe Tool, int HitDamage, int HitStamina, MineEngagementRoute.Plan Plan)
+    {
+        internal Point[] GuardedApproach { get; init; } = [];
+        internal Rectangle GuardedMonsterBounds { get; init; }
+    }
 
     private EngagementNodeRoute? offeredEngagement;
     private object? engagementProbe;
@@ -45,11 +49,11 @@ internal sealed partial class Control
         return offeredEngagement is { } route ? [EngagementEvidence(route)] : [];
     }
 
-    private object EngagementEvidence(EngagementNodeRoute route)
+    private JObject EngagementEvidence(EngagementNodeRoute route)
     {
         var plan = route.Plan;
         object Tile(Point point) => Navigation.Reference(route.Location.NameOrUniqueName, point);
-        return new
+        var evidence = JObject.FromObject(new
         {
             visit_id = route.Visit, control_epoch = route.Epoch, start = Tile(route.Start),
             stand = Tile(plan.Path.Length == 0 ? route.Start : plan.Path[^1]),
@@ -62,7 +66,10 @@ internal sealed partial class Control
                 target_id = MineWorld.Id(route.Stones[i].Node), target = Tile(blocker.Target),
                 required_hits = blocker.Hits, hit_stamina = route.HitStamina,
             }).ToArray(),
-        };
+        });
+        if (route.GuardedApproach.Length != 0)
+            evidence["guarded_approach"] = JArray.FromObject(route.GuardedApproach.Select(Tile).ToArray());
+        return evidence;
     }
 
     private EngagementNodeRoute? PlanEngagementNode(GameLocation location, Farmer player)
@@ -193,16 +200,27 @@ internal sealed partial class Control
         EngagementNodeRoute? best = null;
         foreach (var row in eligible)
         {
-            var plan = CanShell(row.Monster)
-                ? MineEngagementRoute.FindShell(start, body, Directions, Passable, stones, row.Monster.TilePoint, threats, steps, hitLimit)
-                : MineEngagementRoute.Find(start, body, Directions, Passable, stones, row.Threat.Body, threats, steps, hitLimit);
+            var monster = row.Monster;
+            Point monsterTile = ThreatTile(monster);
+            var otherTiles = actors.Where(other => !ReferenceEquals(other.Monster, monster))
+                .Select(other => ThreatTile(other.Monster)).ToArray();
+            int Distance(Point tile) => MineLadderRoutes.Distance(tile, monsterTile);
+            bool AllowedStep(Point tile) => tile != monsterTile && otherTiles.All(other => !WithinEngagementRange(tile, other));
+            bool AllowedPrefix(Point tile, Point? stone) => Distance(tile) > 2 || Distance(tile) == 2
+                && stone is Point blocker && GuardedEngagementStand(location, player, monster, row.Threat, tile, blocker, body, threats);
+            var plan = MineEngagementRoute.Find(start, body, Directions, Passable, stones, row.Threat.Body, threats,
+                steps, hitLimit, CanShell(monster) ? monsterTile : null, AllowedStep, AllowedPrefix);
             if (plan is null || best is not null && best.Plan.Cost <= plan.Cost)
                 continue;
             var ordered = plan.Blockers.Select(blocker => MineWorld.Node(location, blocker.Target)).OfType<SObject>()
                 .Select(node => new EngagementStone(node, node.MinutesUntilReady)).ToArray();
             if (ordered.Length == plan.Blockers.Length)
                 best = new(location, visit, Epoch, Environment.TickCount64 + 3000, start, row.Monster, ordered,
-                    tool, (int)damage, stamina, plan);
+                    tool, (int)damage, stamina, plan)
+                {
+                    GuardedApproach = plan.Path.Prepend(start).Where(tile => Distance(tile) == 2).ToArray(),
+                    GuardedMonsterBounds = row.Threat.Body,
+                };
         }
         bool stationaryShell = best is null && nearby.Length == 1
             && VerifiedShelledCrab(nearby[0].Monster, Environment.TickCount64);
@@ -210,6 +228,46 @@ internal sealed partial class Control
             : stones.Count == 0 ? "no_verified_stone" : "no_clearance_route",
             best?.Monster ?? eligible[0].Monster, stones: stones.Count);
         return best;
+    }
+
+    private bool GuardedEngagementStand(GameLocation location, Farmer player, Monster monster,
+        MineSurvivalSpacing.Threat threat, Point stand, Point stone, Rectangle body, MineSurvivalSpacing.Threat[] threats)
+    {
+        var tile = ThreatTile(monster);
+        var standBounds = stand == player.TilePoint ? body : RouteBounds(player, stand);
+        if (stand + tile != stone + stone || MineLadderRoutes.Distance(stand, stone) != 1
+            || !IsolationEligible(monster) || monster.IsInvisible || threat.Flying || threat.Projected != threat.Body
+            || !survivalActors.TryGetValue(monster, out var sampled) || sampled.Body != threat.Body || sampled.Projected != sampled.Body
+            || Environment.TickCount64 - survivalSampleAt > 120
+            || !isolationSamples.TryGetValue(monster, out var stable) || stable.Position != monster.Position
+            || stable.Last <= stable.Since
+            || new Point(threat.Body.Center.X / 64, threat.Body.Center.Y / 64) != tile
+            || !new Rectangle(tile.X * 64, tile.Y * 64, 64, 64).Contains(threat.Body)
+            || !MineSurvivalSpacing.SafeStep(standBounds, standBounds, threats)
+            || !FullMineBarrier(location, monster, stone))
+            return false;
+
+        // Exclude contact around either end of the stone. Repeated live checks
+        // fence longer detours before the next original movement or strike.
+        var nearby = new HashSet<Point> { tile };
+        var frontier = new Queue<(Point Tile, int Steps)>();
+        frontier.Enqueue((tile, 0));
+        while (frontier.TryDequeue(out var current))
+        {
+            if (Math.Abs(current.Tile.X - stand.X) <= 1 && Math.Abs(current.Tile.Y - stand.Y) <= 1)
+                return false;
+            if (current.Steps == 2)
+                continue;
+            foreach (Point direction in Directions)
+            {
+                Point next = current.Tile + direction;
+                if (!InBounds(location, next))
+                    return false;
+                if (nearby.Add(next) && !FullMineBarrier(location, monster, next))
+                    frontier.Enqueue((next, current.Steps + 1));
+            }
+        }
+        return true;
     }
 
     private bool VerifyEngagementNodeRoute(Job job, MiningJob action, GameLocation location, Farmer player, JToken submitted)
@@ -220,7 +278,7 @@ internal sealed partial class Control
             || !ReferenceEquals(location, route.Location) || action.Visit != route.Visit
             || Environment.TickCount64 >= route.Expires || !ReferenceEquals(action.Node, route.Stones[0].Node)
             || job.Request.Target != route.Plan.Target
-            || action.EngagementRoute is null && !JToken.DeepEquals(submitted, JObject.FromObject(EngagementEvidence(route))))
+            || action.EngagementRoute is null && !JToken.DeepEquals(submitted, EngagementEvidence(route)))
             return false;
         int arrived = player.TilePoint == route.Start ? -1 : Array.IndexOf(route.Plan.Path, player.TilePoint);
         if (arrived < 0 && player.TilePoint != route.Start)
@@ -235,6 +293,8 @@ internal sealed partial class Control
             || !fresh.Stones.Zip(route.Stones).All(pair => ReferenceEquals(pair.First.Node, pair.Second.Node)
                 && pair.First.Durability == pair.Second.Durability)
             || !fresh.Plan.Path.SequenceEqual(remaining)
+            || !fresh.GuardedApproach.SequenceEqual(remaining.Prepend(player.TilePoint).Where(route.GuardedApproach.Contains))
+            || route.GuardedApproach.Length != 0 && fresh.GuardedMonsterBounds != route.GuardedMonsterBounds
             || !fresh.Plan.EngagementPath.SequenceEqual(route.Plan.EngagementPath.Skip(arrived + 1)))
             return false;
         action.EngagementRoute = route;

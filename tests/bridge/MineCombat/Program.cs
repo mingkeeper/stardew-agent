@@ -694,7 +694,7 @@ void CheckFloor82EngagementStone()
     var stones = (System.Collections.IDictionary)Activator.CreateInstance(typeof(Dictionary<,>).MakeGenericType(typeof(Point), stone))!;
     void Add(int x, int y, int hits) => stones.Add(new Point(x, y), Activator.CreateInstance(stone, Body(x, y), hits));
     object? Plan(Array actors, int limit) => engagement.GetMethod("Find", BindingFlags.Static | BindingFlags.NonPublic)!
-        .Invoke(null, new object[] { start, Body(4, 6), directions, (Func<Point, Rectangle?>)NativeGrid, stones, brute, actors, limit, 24 });
+        .Invoke(null, new object?[] { start, Body(4, 6), directions, (Func<Point, Rectangle?>)NativeGrid, stones, brute, actors, limit, 24, null, null, null });
     Require(Plan(threats, 12) is null, "No breakable stone is assumed without tool and geometry evidence.");
     Add(5, 6, 1);
     Add(3, 9, 2);
@@ -713,9 +713,9 @@ void CheckFloor82EngagementStone()
     // A synthetic sealed corridor uses the same first-stone contract for an armored target.
     Rectangle? Corridor(Point point) => point.X == 4 && point.Y is >= 6 and <= 11 && point.Y != 8
         ? Body(point.X, point.Y) : null;
-    object? ShellPlan(Array actors, int hits) => engagement.GetMethod("FindShell", BindingFlags.Static | BindingFlags.NonPublic)!
-        .Invoke(null, new object[] { start, Body(4, 6), directions, (Func<Point, Rectangle?>)Corridor,
-            stones, new Point(4, 12), actors, 12, hits });
+    object? ShellPlan(Array actors, int hits) => engagement.GetMethod("Find", BindingFlags.Static | BindingFlags.NonPublic)!
+        .Invoke(null, new object?[] { start, Body(4, 6), directions, (Func<Point, Rectangle?>)Corridor,
+            stones, Rectangle.Empty, actors, 12, hits, new Point(4, 12), null, null });
     route = ShellPlan(threats, 2);
     Require(route is not null && Read<Point>("Target") == new Point(4, 8)
         && Read<Point[]>("EngagementPath")[^1] == new Point(4, 11)
@@ -775,7 +775,7 @@ void CheckFloor85Sludge()
     var stones = (System.Collections.IDictionary)Activator.CreateInstance(typeof(Dictionary<,>).MakeGenericType(typeof(Point), stone))!;
     stones.Add(new Point(13, 11), Activator.CreateInstance(stone, Body(13, 11), 1));
     var cleared = routeType.GetMethod("Find", BindingFlags.Static | BindingFlags.NonPublic)!
-        .Invoke(null, new object[] { start, Body(start.X, start.Y), directions, (Func<Point, Rectangle?>)Recorded, stones, sludge, threats, 12, 24 });
+        .Invoke(null, new object?[] { start, Body(start.X, start.Y), directions, (Func<Point, Rectangle?>)Recorded, stones, sludge, threats, 12, 24, null, null, null });
     Require(cleared is not null && (Point)cleared.GetType().GetProperty("Target", BindingFlags.Instance | BindingFlags.NonPublic)!
         .GetValue(cleared)! == new Point(13, 11),
         "If the controller does not accept a free route, the weighted search must not abort on its shorter zero-blocker label.");
