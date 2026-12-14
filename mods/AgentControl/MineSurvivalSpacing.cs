@@ -310,10 +310,15 @@ internal static class MineSurvivalSpacing
             }
             if (current.Steps >= maxSteps)
                 continue;
-            foreach (var direction in directions)
+            // Replan after each step. A moving actor can cross our trail,
+            // so prefer a fresh first step on ties without fencing old cells.
+            // The search's own parents still exclude cycles.
+            IEnumerable<Point> choices = current.Steps == 0 && visited is { Count: > 0 }
+                ? directions.OrderBy(step => visited.Contains(origin + step)) : directions;
+            foreach (var direction in choices)
             {
                 var next = current.Tile + direction;
-                if (parents.ContainsKey(next) || visited?.Contains(next) == true || passable(next) is not { } bounds
+                if (parents.ContainsKey(next) || passable(next) is not { } bounds
                     || !safeStep(current.Bounds, bounds))
                     continue;
                 parents.Add(next, current.Tile);

@@ -97,6 +97,7 @@ CheckFloor82Standoff();
 CheckFlightBuffer();
 CheckFloor81Engagement();
 CheckFloor82Pursuit();
+CheckReturnToStand();
 CheckFloor82InterruptedApproach();
 CheckPursuitBudget();
 CheckCrossingCombatTargets();
@@ -313,6 +314,39 @@ void CheckFloor82Pursuit()
     Require(Approach(tile => tile.Y <= 12 ? Recorded(tile) : null) is null,
         "Missing or blocked strike cells cannot be inferred from the monster tile.");
     Console.WriteLine("Floor 82 frame 116: fixed anchor finds no stand; current frame reaches the stand in two steps.");
+}
+
+void CheckReturnToStand()
+{
+    // Floor 91, samples 524–554. The actor crossed the pursuit trail.
+    // Bounds and tiles are from the game. Reconstruct the four footprints
+    // from the sampled motion and remaining budget.
+    var origin = new Point(4, 6);
+    var body = new Rectangle(264, 412, 48, 32);
+    var actor = new Rectangle(392, 384, 48, 32);
+    Point[] directions = { new(1, 0), new(0, 1), new(-1, 0), new(0, -1) };
+    var old = new HashSet<Point> { new(6, 8), new(6, 7), new(6, 6), new(5, 6) };
+    Rectangle? Cells(Point tile) => tile.X is >= 2 and <= 6 && tile.Y is >= 6 and <= 8
+        && tile != new Point(5, 7) && tile != new Point(4, 8) && tile != new Point(6, 6)
+        ? Body(tile.X, tile.Y) : null;
+    Stack<Point>? Approach(int budget, Func<Point, Rectangle?> passable, params object[] actors)
+        => (Stack<Point>?)Call("EngagementRoute", origin, body, directions, passable, actor,
+            Pack(actors), budget, old, true, true);
+    var step = new Point(5, 6);
+    Require(Approach(8, Cells, Threat(actor)) is { Count: 1 } route && route.Peek() == step,
+        "An old footprint must not forbid the sole current strike stand.");
+    Require(Approach(0, Cells, Threat(actor)) is null && Approach(8, p => p == step ? null : Cells(p), Threat(actor)) is null
+        && Approach(8, Cells, Threat(actor), Threat(Body(5, 6))) is null,
+        "A return still requires budget, current terrain and a safe swept body.");
+    var shell = new Point(6, 6);
+    Require(Call("ShellApproach", origin, body, directions, (Func<Point, Rectangle?>)Cells, shell,
+        Pack(Threat(actor)), 8, old) is Stack<Point> { Count: 1 }, "Shell pursuit also uses current reachability.");
+    // Two equally short approaches. The first direction leads back over
+    // the old trail, so take the equally cheap fresh step south.
+    var diagonal = Body(5, 7);
+    Require(Call("ShellApproach", origin, body, directions, (Func<Point, Rectangle?>)Cells, new Point(5, 7),
+        Pack(Threat(diagonal)), 2, old) is Stack<Point> { Count: 1 } same && same.Peek() == new Point(4, 7),
+        "Prefer a fresh first step when costs tie.");
 }
 
 void CheckFloor82InterruptedApproach()
