@@ -477,8 +477,9 @@ internal sealed partial class Control
                 return;
             }
         }
-        if (action.EngagementRoute is { GuardedApproach.Length: > 0 } guarded
-            && (player.TilePoint != guarded.GuardedApproach[^1] || !ReferenceEquals(player.CurrentTool, pickaxe)
+        if (action.EngagementRoute is { } bound && (bound.GuardedApproach.Length > 0 || bound.UsesRangeDetour)
+            && (player.TilePoint != (bound.Plan.Path.Length == 0 ? bound.Start : bound.Plan.Path[^1])
+                || !ReferenceEquals(player.CurrentTool, pickaxe)
                 || !VerifyEngagementNodeRoute(job, action, location, player, engagement!)))
         {
             Finish(job, "failed", "mine_engagement_route_unverified");
