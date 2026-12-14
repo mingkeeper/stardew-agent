@@ -1,6 +1,7 @@
 """Foreground supervisor for a caller-authorized mine descent over MCP stdio."""
 
-from asyncio import sleep
+from asyncio import sleep, timeout
+from collections import Counter
 import json
 import re
 import sqlite3
@@ -18,14 +19,17 @@ from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED
 
-from .host_economy import _mapping, _number
+from .host_economy import _mapping, _number, _rows
 from .mine_shell_pickaxe import shell_pickaxe_hits
 from .season.contracts import SeasonPlan
 from .season_loop import TRANSPORT_ERRORS, Data, SeasonPaused
 from .season_mine_descent import (
-    MineDescentLimits, MineDescentLoop, _SPECIAL_REWARDS, _ledger, _special_reward_claimed, make_mine_descent_policy,
+    MineDescentLimits, MineDescentLoop, _COMBAT_CLEARANCE_SECONDS, _SPECIAL_REWARDS, _ledger, _special_reward_claimed,
+    make_mine_descent_policy,
 )
-from .season_mine_descent_evidence import mine_defense_phase, mine_ladder_arrived_during_defense
+from .season_mine_descent_evidence import (
+    _bag_gains, mine_defense_phase, mine_food_same_serving, mine_ladder_arrived_during_defense,
+)
 from .season_mine_materials import _site
 
 _BACKOFF = (1, 2, 4)
@@ -206,9 +210,68 @@ def _short_lease_frame(row: Data | None) -> Data:
         raise SeasonPaused("mine_supervisor_renewal_not_authorized")
     short = _mapping(row["evidence"].get("observed"))
     prior = _number(_mapping(short.get("mine_survival")).get("remaining_ms"))
-    if not prior or prior >= 26_000:
+    if prior is None or not 0 < prior < 26_000:
         raise SeasonPaused("mine_supervisor_renewal_not_authorized")
     return short
+
+
+def _renewal_defense_phase(short, previous, frame, limits):
+    _check_protection(frame, limits, previous)
+    phase = mine_defense_phase(short, frame)
+    watch, old, prior = (_mapping(sample.get("mine_survival")) for sample in (frame, short, previous))
+    health = _number(_mapping(frame.get("player")).get("health"))
+    if (phase is None or (_number(watch.get("remaining_ms")) or 0) <= 0
+            or frame["seq"] != previous["seq"] + 1 or frame["map_id"] != short["map_id"]
+            or old.get("reason") is not None or old.get("clearance_supported") is not True
+            or watch.get("clearance_supported") is not True or health is None or health <= watch["min_health"]
+            or _mapping(watch.get("ladder_defense")).get("state") in {"armed", "engaging"}
+            or (phase == "active" and watch.get("recovered_epoch") != old.get("recovered_epoch"))
+            or (phase == "calm" and previous["control_epoch"] != short["control_epoch"] + 1)):
+        raise SeasonPaused(_RENEW_UNVERIFIED)
+    starting, past, current = (_mapping(sample.get("food")) for sample in (old, prior, watch))
+    pending = _mapping(current.get("pending"))
+    if (starting.get("pending") is not None or (phase == "calm" and current.get("pending") is not None)
+            or _bag_gains(short, frame, pending_serving=phase == "active") != Counter()):
+        raise SeasonPaused(_RENEW_UNVERIFIED)
+    original, prior_events, events = [(_rows(food.get("consumption")) or []) for food in (starting, past, current)]
+    if (events[:len(prior_events)] != prior_events
+            or any((event.get("status"), event.get("reason"), event.get("control_epoch"))
+                   != ("succeeded", "food_consumed", short["control_epoch"] + 1) for event in events[len(original):])
+            or pending and pending.get("control_epoch") != short["control_epoch"] + 1):
+        raise SeasonPaused(_RENEW_UNVERIFIED)
+    old_pending = _mapping(past.get("pending"))
+    if old_pending:
+        if pending:
+            if (not mine_food_same_serving(old_pending, pending)
+                    or old_pending.get("debit_verified") is True and pending.get("debit_verified") is not True):
+                raise SeasonPaused(_RENEW_UNVERIFIED)
+        elif not events[len(prior_events):] or _bag_gains(previous, frame, pending_serving=True) != Counter():
+            raise SeasonPaused(_RENEW_UNVERIFIED)
+    return phase
+
+
+async def _wait_to_renew(loop, short, current, limits, sample_started):
+    expires = sample_started + current["mine_survival"]["remaining_ms"] / 1000
+    deadline = sample_started + _COMBAT_CLEARANCE_SECONDS
+    previous, samples = short, []
+    try:
+        for _ in range(2 * _COMBAT_CLEARANCE_SECONDS):
+            phase = _renewal_defense_phase(short, previous, current, limits)
+            expires = min(expires, sample_started + current["mine_survival"]["remaining_ms"] / 1000)
+            remaining = min(expires, deadline) - monotonic()
+            if remaining <= 0:
+                break
+            if phase == "calm":
+                return current, samples, expires
+            samples.append(current)
+            previous = current
+            async with timeout(remaining):
+                await sleep(loop.observe_interval)
+                sample_started = monotonic()
+                current = await loop._observe()
+    except TimeoutError:
+        pass
+    raise SeasonPaused(_RENEW_UNVERIFIED)
 
 
 async def _renew_lease(client, loop, records, checkpoint, current, limits, seconds, sample_started):
@@ -226,19 +289,39 @@ async def _renew_lease(client, loop, records, checkpoint, current, limits, secon
         if (last["operation_id"] != intent["operation_id"] or args.get("operation_id") != intent["operation_id"]
                 or evidence.get("mcp_error") is not False):
             raise SeasonPaused(_RENEW_UNVERIFIED)
-        _check_renewal_idle(before, _short_lease_frame(records[-3]), limits)
+        short = _short_lease_frame(records[-3])
+        if "defense_observations" in intent["evidence"]:
+            samples = _rows(intent["evidence"]["defense_observations"])
+            if samples is None or not 0 < len(samples) < 2 * _COMBAT_CLEARANCE_SECONDS:
+                raise SeasonPaused(_RENEW_UNVERIFIED)
+            previous = short
+            for frame in samples:
+                if _renewal_defense_phase(short, previous, frame, limits) != "active":
+                    raise SeasonPaused(_RENEW_UNVERIFIED)
+                previous = frame
+            if _renewal_defense_phase(short, previous, before, limits) != "calm":
+                raise SeasonPaused(_RENEW_UNVERIFIED)
+        else:
+            _check_renewal_idle(before, short, limits)
         receipt = evidence["receipt"]
     else:
-        _check_renewal_idle(current, _short_lease_frame(last), limits)
+        short = _short_lease_frame(last)
+        observations = {}
+        if mine_defense_phase(short, current) == "active":
+            current, samples, expires = await _wait_to_renew(loop, short, current, limits, sample_started)
+            observations["defense_observations"] = samples
+        else:
+            _check_renewal_idle(current, short, limits)
+            expires = sample_started + current["mine_survival"]["remaining_ms"] / 1000
         _ledger(current, records, {"limits": limits.document()})
-        expires = sample_started + current["mine_survival"]["remaining_ms"] / 1000
         if monotonic() >= expires:
             raise SeasonPaused("mine_supervisor_lease_unverified")
         before = current
         args = {"mode": "renew", "lease_seconds": seconds, "operation_id": uuid4().hex,
                 "session_id": before["session_id"], "control_epoch": before["control_epoch"]}
         intent = {"goal_id": None, "operation_id": args["operation_id"]}
-        loop._append(records, before, "paused", intent=intent, reason=_RENEW_INTENT, before=before, arguments=args)
+        loop._append(records, before, "paused", intent=intent, reason=_RENEW_INTENT, before=before, arguments=args,
+                     **observations)
         if monotonic() >= expires:
             loop._append(records, before, "paused", intent=intent, reason="mine_supervisor_renewal_not_sent")
             raise SeasonPaused("mine_supervisor_lease_unverified")
