@@ -1109,6 +1109,33 @@ void CheckEngagementNodeOffer()
     Sample();
     Require(Plan() is not null || (string?)(Probe()["opening"] as JObject)?["kind"] == "stone",
         "After the step, re-observation must reveal an executable strike toward this threat.");
+
+    // Floor 94 translated by (-27,-24). The only exit from behind a wall
+    // improves clearance without reaching a full tile of separation yet.
+    mine.characters.Clear();
+    objects.Clear();
+    for (int x = 0; x < size.Width; x++)
+    for (int y = 0; y < size.Height; y++)
+    {
+        bool open = (x, y) is (4, 7) or (3, 7) or (3, 8) or (3, 9) or (4, 9) or (5, 9) or (5, 8);
+        walls.Tiles[x, y] = open ? null : new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1);
+    }
+    farmer.TemporaryPassableTiles = new();
+    AddStone(3, 9, 4);
+    AddStone(4, 9, 4);
+    farmer.Position += new Vector2(240 - farmer.GetBoundingBox().X, 455 - farmer.GetBoundingBox().Y);
+    shaman.Position += new Vector2(302 - shaman.GetBoundingBox().X, 545 - shaman.GetBoundingBox().Y);
+    mine.characters.Add(shaman);
+    Sample();
+    Sample();
+    var narrow = Probe();
+    Require((string?)narrow["reason"] == "no_clearance_route" && farmer.TilePoint == new Point(4, 7),
+        $"Reproduce the pocket behind the wall: {narrow}");
+    Require(narrow["opening"] is JObject safer && (string?)safer["kind"] == "walk"
+        && (int?)safer["target"]?["x"] == 3 && (int?)safer["target"]?["y"] == 7,
+        "A sheltered step which improves the gap must not require clearing the whole buffer at once.");
+    shaman.Position -= new Vector2(2, 0);
+    Require(Probe()["opening"]?.Type is null or JTokenType.Null, "Motion toward the opening invalidates the stationary margin.");
 }
 
 void CheckCompactLadderRoutes()

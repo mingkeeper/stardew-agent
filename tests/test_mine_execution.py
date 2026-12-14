@@ -648,3 +648,45 @@ def test_verified_first_step_can_leave_a_pocket_without_replaying_a_route(case):
         assert action.tool == "mine_node" and action.arguments["max_hits"] == 1
     else:
         assert action.tool == "move_to" and action.arguments == {"target": step}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["returns", "never", "takeover", "stale_probe", "duplicate", "frozen"])
+async def test_replan_waits_for_a_live_local_threat_and_requires_two_fresh_reads(tmp_path, case):
+    world = SessionWorld()
+    real = world.call
+    first = None
+
+    async def call(tool, args):
+        nonlocal first
+        if tool != "observe":
+            assert world.reads >= (3 if case == "duplicate" else 49), "premature command"
+            return await real(tool, args)
+        response = await real(tool, args)
+        if world.calls:
+            return response
+        if case in {"duplicate", "frozen"}:
+            first = first or response
+            if world.reads == 2 or case == "frozen":
+                return first
+            return response
+        state = response["observation"]
+        if case == "takeover" and world.reads == 40:
+            state["mine_survival"].update(enabled=False, reason="player_takeover")
+        if case != "returns" or world.reads <= 47:
+            state["mining"].update(monsters=[{"id": "local", "target": tile(80, 1, 1), "health": 20}],
+                                   engagement_node_routes=[])
+            state["mine_survival"]["engagement_probe"] = {
+                "target": {"id": "local"}, "control_epoch": state["control_epoch"],
+                "visit_id": "other" if case == "stale_probe" else state["mining"]["visit_id"],
+            }
+        return response
+
+    world.call = call
+    result = await drive(tmp_path, world, target=81)
+    if case in {"returns", "duplicate"}:
+        assert result["status"] == "completed"
+        assert len(world.calls) == 1
+    else:
+        assert result["status"] == "paused" and not world.calls
+        assert world.reads == {"takeover": 40, "never": 192, "stale_probe": 32, "frozen": 5}[case]

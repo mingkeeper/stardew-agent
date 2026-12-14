@@ -278,14 +278,28 @@ internal sealed partial class Control
             if (!InBounds(location, to))
                 return false;
             var next = RouteBounds(player, to);
-            if (from == start && Cost(to) == 1 && threats.Any(t => MineSurvivalSpacing.GapSquared(next, t.Sweep) < 64 * 64))
-                return false;
+            if (from == start && Cost(to) == 1)
+            {
+                foreach (var threat in threats)
+                {
+                    int nextGap = MineSurvivalSpacing.GapSquared(next, threat.Sweep);
+                    if (nextGap >= 64 * 64)
+                        continue;
+                    // A sheltered pocket may need several steps to restore
+                    // spacing. Each one must improve the gap behind cover.
+                    if (threat.Flying || threat.Projected != threat.Body
+                        || nextGap <= MineSurvivalSpacing.GapSquared(body, threat.Sweep)
+                        || MineSurvivalSpacing.LineOpen(body, threat.Body, passable)
+                        || MineSurvivalSpacing.LineOpen(next, threat.Body, passable))
+                        return false;
+                }
+            }
             return MineSurvivalSpacing.SafeStep(from == start ? body : RouteBounds(player, from), next, threats);
         }
         if (!MineSurvivalSpacing.SafeStep(body, body, threats))
             return null;
-        // A tool swing holds the current position. A walk instead checks
-        // the swept body and requires a 64px gap at the destination in Safe.
+        // A tool swing holds the current position. Walking uses the
+        // swept body and destination checks above.
         bool canSwing = threats.All(t => MineSurvivalSpacing.GapSquared(body, t.Sweep) >= 48 * 48);
         // Keep the cheapest route per first edge. A downstream obstacle
         // may rule out the cheapest edge when it comes into immediate range.

@@ -11,9 +11,9 @@ from .mine_shell_pickaxe import shell_pickaxe_hits
 from .season_fishing import _clock_minutes
 from .season_loop import Data, PlannedAction, SeasonLoop, SeasonPaused, _JournalChanged
 from .season_mine_descent import (
-    MineDescentLimits, _SPECIAL_REWARDS, _VISIT_TOOLS, _choose, _special_reward_claimed,
+    MineDescentLimits, _SPECIAL_REWARDS, _VISIT_TOOLS, _choose, _near_threat, _special_reward_claimed,
 )
-from .season_mine_descent_evidence import _bag_gains, _source
+from .season_mine_descent_evidence import _bag_gains, _monster_point, _source
 from .season_mine_materials import _guid, _site
 from .season_mine_recovery import route_target
 from .season_mine_route import _point
@@ -201,6 +201,18 @@ def _resolve(intent, receipt, after, limits):
                     raise SeasonPaused("mine_session_reward_unverified")
         return receipt, "opened", 0
     raise SeasonPaused(_UNCERTAIN)
+
+
+def _local_target(state):
+    probe = _mapping(state["mine_survival"].get("engagement_probe"))
+    identity = _mapping(probe.get("target")).get("id")
+    start = _point(state["player"], state["map_id"])
+    if (not identity or not start or probe.get("visit_id") != _site(state)[1]
+            or _number(probe.get("control_epoch")) != state["control_epoch"]):
+        return False
+    return any(row.get("id") == identity and _number(row.get("health"))
+               and (point := _monster_point(_mapping(row.get("target")), state["map_id"])) is not None
+               and _near_threat(start, point) for row in _rows(state["mining"].get("monsters")) or ())
 
 
 def _local_work(before, after):
@@ -414,6 +426,8 @@ class MineSession(SeasonLoop):
         for _ in range(240):
             try:
                 frame = await self._observe()
+                if frame["seq"] == previous["seq"] and frame == previous:
+                    raise SeasonPaused("stale_observation")
             except SeasonPaused as error:
                 # Retry the passive read only. Scope checks and the command
                 # that led here always stay outside this retry boundary.
@@ -438,17 +452,19 @@ class MineSession(SeasonLoop):
         # read-only recovery. Never send a decision computed from an old map.
         previous = None
         reason = "mine_session_unstable"
-        deadline = monotonic() + 12
-        epoch = trip.anchor["control_epoch"]
-        for _ in range(32):
-            current = await self._settled_frame(trip.anchor, trip.limits)
+        started = monotonic()
+        last = trip.anchor
+        limit, seconds = 32, 12
+        for attempt in range(192):
+            current = await self._settled_frame(last, trip.limits)
             _continuity(trip.anchor, current, trip.limits)
-            if current["control_epoch"] != epoch:
+            if current["control_epoch"] != last["control_epoch"]:
                 # Local combat or food can occupy longer than the planning
                 # window. Give the new world a fresh pair of reads.
                 previous = None
-                epoch = current["control_epoch"]
-                deadline = monotonic() + 12
+                started = monotonic()
+                limit, seconds = attempt + 32, 12
+            last = current
             try:
                 candidate = trip.decision(current)
             except SeasonPaused as error:
@@ -457,12 +473,16 @@ class MineSession(SeasonLoop):
                               "mine_descent_health_limit", "mine_descent_hit_budget", "mine_session_no_progress"}:
                     raise
                 previous = None
+                # A quiet frame between native interventions is not the end
+                # of an encounter. Extend only the read budget, never a write.
+                if _local_target(current):
+                    limit, seconds = 192, 48
                 await asyncio.sleep(self.observe_interval)
             else:
                 if previous and previous[0] == candidate and previous[1] == current["control_epoch"]:
                     return current, candidate
                 previous = candidate, current["control_epoch"]
-            if monotonic() > deadline:
+            if attempt + 1 >= limit or monotonic() - started >= seconds:
                 break
         raise SeasonPaused(reason)
 
