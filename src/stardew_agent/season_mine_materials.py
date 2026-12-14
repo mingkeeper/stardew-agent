@@ -135,7 +135,8 @@ def _totals(raw: object, *, batches: bool = False, items: frozenset[str] | tuple
 
 def _reconcile(intent: Data, proof: Mapping, after: Mapping, *,
                items: frozenset[str] | tuple[str, ...] = _MATERIALS,
-               defense_epoch: int | None = None) -> tuple[Counter[_Stack], int]:
+               defense_epoch: int | None = None,
+               incidental_gains: Counter[_Stack] | None = None) -> tuple[Counter[_Stack], int]:
     evidence = intent["evidence"]
     before, args, tool = evidence["before"], evidence["arguments"], evidence["tool"]
     reported = _mapping(proof.get("after"))
@@ -153,10 +154,19 @@ def _reconcile(intent: Data, proof: Mapping, after: Mapping, *,
         raise SeasonPaused("mine_materials_receipt_mismatch")
     batches = reported.get("pickup_batches")
     confirmed = _totals(batches, batches=True, items=items)
+    reported_gains = _totals(reported.get("inventory_gains"), items=items)
     stock_before, stock_after = _stock(before, items=items), _stock(after, items=items)
+    delta = stock_after - stock_before
     if (confirmed is None or confirmed != _totals(reported.get("picked_up"), items=items)
-            or confirmed != _totals(reported.get("inventory_gains"), items=items)
-            or stock_before - stock_after or confirmed != stock_after - stock_before):
+            or reported_gains is None or stock_before - stock_after):
+        raise SeasonPaused("mine_materials_gain_unverified")
+    if incidental_gains is None:
+        balanced = confirmed == reported_gains == delta
+    else:
+        # The descent host has independently reconciled the whole backpack.
+        # An earlier native receipt can contain only part of the extra gains.
+        balanced = confirmed + incidental_gains == delta and not (confirmed - reported_gains or reported_gains - delta)
+    if not balanced:
         raise SeasonPaused("mine_materials_gain_unverified")
 
     status = (proof.get("status"), proof.get("reason"))
