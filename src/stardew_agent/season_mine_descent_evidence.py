@@ -801,17 +801,101 @@ def engagement_revocation_proved(intent: Data, receipt: Data, frame: Data, recor
             or not durability or _number(current.get("remaining_durability")) != durability
             or current.get("item_id") != original.get("item_id") or pickaxe is None or pickaxe != _pickaxe_identity(frame)):
         return False
+    return _unstruck_inventory(intent, receipt, frame, durability) is not None
+
+
+COMPACT_NODE_REJECTIONS = {
+    "mine_ladder_route_unverified": "ladder_route",
+    "mine_target_route_unverified": "target_route",
+}
+
+
+def compact_node_rejection(intent: Data, receipt: Data, frame: Data, records: Sequence[Data]) -> Data | None:
+    """Settle a refused compact approach using native no-strike evidence."""
+    details = intent["evidence"]
+    before, args = (details[key] for key in ("before", "arguments"))
+    incoming, result = (_mapping(receipt.get(key)) for key in ("before", "after"))
+    reason = receipt.get("reason")
+    route_key = COMPACT_NODE_REJECTIONS.get(reason)
+    if (details.get("tool") != "mine_node" or receipt.get("status") != "failed" or route_key is None
+            or args.keys() & {"ladder_route", "target_route", "engagement_route", "isolated_route"} != {route_key}
+            or result.get("node_strike") != "not_invoked" or not _receipt_identity(args, receipt)
+            or args.get("operation_id") != intent["operation_id"] or not _newer(before, frame)
+            or any(args.get(key) != before.get(key) for key in ("session_id", "control_epoch"))):
+        return None
+    floor, visit = _site(before)
+    location = before["map_id"]
+    route = _mapping(args.get(route_key))
+    if route_key == "ladder_route":
+        approved = route in compact_ladder_routes(before).values()
+    else:
+        approved = any(route == proof for proof, _, _ in compact_target_routes(before).values())
+    if route.get("status") == "clearance":
+        source = _mapping(route.get("clearance"))
+        bound = source.get("kind") == "stone" and args.get("max_hits") == 1
+    else:
+        source = route
+        bound = route_key == "target_route" and route.get("status") == "clear" and route.get("target_kind") == "node"
+    if (not approved or not bound or args.get("visit_id") != visit or _site(frame) != (floor, visit)
+            or frame["map_id"] != location or any(source.get(key) != args.get(key) for key in ("target", "target_id"))):
+        return None
+
+    original, current = (_source(state, "nodes", args) for state in (before, frame))
+    pickaxe = _pickaxe_identity(before)
+    durability = _number(original.get("remaining_durability"))
+    watch = _mapping(frame.get("mine_survival"))
+    initial = _mapping(before.get("mine_survival"))
+    event = _mapping(_mapping(frame.get("social")).get("event_state"))
+    acknowledged = settled_engagement_interruption(before, records)
+    old_food, food = (_mapping(state.get("food")) for state in (initial, watch))
+    start, stopped = (_point(_mapping(native.get("position")), location) for native in (incoming, result))
+    energy = native_stamina(_mapping(before.get("player")).get("energy"))
+    if (not durability or durability != _number(current.get("remaining_durability"))
+            or not original.get("item_id") or original["item_id"] != current.get("item_id")
+            or pickaxe is None or pickaxe != _pickaxe_identity(frame)
+            or start is None or start != _point(before["player"], location)
+            or stopped is None or stopped != _point(frame["player"], location)
+            or stopped != _point(_mapping(receipt.get("position")), location) or _rows(receipt.get("route")) is None
+            or energy is None or any(native_stamina(value) != energy for value in (
+                incoming.get("stamina"), result.get("stamina"), frame["player"].get("energy"),
+            ))
+            or initial.get("enabled") is not True or initial.get("clearance_supported") is not True
+            or initial.get("state") != "watching" or initial.get("reason") is not None
+            or watch.get("enabled") is not True or watch.get("clearance_supported") is not True
+            or watch.get("state") != "watching" or watch.get("reason") is not None
+            or initial.get("interrupted_operation_id") not in (None, acknowledged)
+            or watch.get("interrupted_operation_id") not in (None, acknowledged)
+            or initial.get("recovered_epoch") != watch.get("recovered_epoch")
+            or old_food.get("pending") is not None or food.get("pending") is not None
+            or old_food.get("consumption") != food.get("consumption")
+            or event.get("active") is not False or event.get("controllable") is not True
+            or frame.get("menu") is not None or frame.get("menu_state")):
+        return None
+    gains = _unstruck_inventory(intent, receipt, frame, durability)
+    if gains is None:
+        return None
+    return {"independent_inventory_gains": [
+        {"item_id": item, "quality": quality, "quantity": count} for (item, quality), count in sorted(gains.items())
+    ]}
+
+
+def _unstruck_inventory(intent: Data, receipt: Data, frame: Data, durability: int) -> Counter | None:
+    before, args = (intent["evidence"][key] for key in ("before", "arguments"))
+    incoming, result = (_mapping(receipt.get(key)) for key in ("before", "after"))
+    floor, visit = _site(before)
     for native in (incoming, result):
         if ((native.get("floor"), native.get("visit_id"), native.get("target_id")) != (floor, visit, args["target_id"])
                 or native.get("node_present") is not True or _number(native.get("hits")) != 0
                 or _number(native.get("remaining_durability")) != durability
                 or any(native.get(key) != [] for key in ("picked_up", "pickup_batches", "ground"))):
-            return False
+            return None
     gains = _rows(result.get("inventory_gains"))
     if gains is None or incoming.get("inventory_gains") != []:
-        return False
+        return None
     totals = _totals(gains, items=frozenset(row["item_id"] for row in gains if isinstance(row.get("item_id"), str)))
-    return totals is not None and _observed_other_pickups(before, frame, (), intent["operation_id"], totals)
+    if totals is None or not _observed_other_pickups(before, frame, (), intent["operation_id"], totals):
+        return None
+    return _bag_gains(before, frame)
 
 
 def mine_ladder_arrived_during_defense(intent: Data, receipt: Data, frame: Data) -> bool:

@@ -25,7 +25,8 @@ from .season_mine_descent_evidence import (
     mine_defense_phase, mine_food_same_serving, mine_interrupt_observations, mine_ladder_arrived_during_defense,
     mine_ladder_recovery, mine_node_after_defense,
     mine_interrupted_node, mine_interrupted_work_phase, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
-    compact_clearance_strike_proved, compact_ladder_routes, compact_target_routes,
+    COMPACT_NODE_REJECTIONS, compact_clearance_strike_proved, compact_ladder_routes, compact_node_rejection,
+    compact_target_routes,
     engagement_blockers, engagement_node_routes, engagement_revocation_proved, engagement_strike_proved,
     initial_isolation_watch, isolated_node_routes,
     scythe_not_invoked, scythe_proved, settled_engagement_interruption, stamina_food_threshold, stamina_serving_proved,
@@ -955,7 +956,7 @@ def _ledger(state: Data, records: list[Data], terms: Data):
 
     # Replay only this visit. Coordinates can oscillate without changing the
     # lowest observed HP/durability or opening any new ground.
-    def note_progress(frame, *, strike=False):
+    def note_progress(frame, *, strike=False, prior_plane=None):
         nonlocal latest_seq
         seq = _number(frame.get("seq"))
         if (_site(frame) != site or _context(frame)[:-1] != scope or seq is None or seq <= latest_seq):
@@ -964,7 +965,7 @@ def _ledger(state: Data, records: list[Data], terms: Data):
         plane = route_plane(frame) or {}
         newly_open = {point for point, (walkable, _) in plane.items() if walkable is True} - open_tiles
         open_tiles.update(newly_open)
-        progressed = bool(newly_open)
+        progressed = bool(newly_open if prior_plane is None else newly_open.intersection(prior_plane))
         mining = _mapping(frame.get("mining"))
         for collection, field in (("monsters", "health"), ("nodes", "remaining_durability"), ("weeds", "remaining_durability")):
             for row in _rows(mining.get(collection)) or ():
@@ -985,8 +986,12 @@ def _ledger(state: Data, records: list[Data], terms: Data):
                     del failed_routes[target]
         return progressed
 
-    def note_failure(before, after, tool, args):
-        if _site(before) == site and not note_progress(after):
+    def note_failure(before, after, tool, args, *, compact=False):
+        if _site(before) != site:
+            return
+        # Moving into a new observation window is not itself an open route.
+        prior_plane = (route_plane(before) or {}) if compact else None
+        if not note_progress(after, prior_plane=prior_plane):
             failed_routes[route_target(tool, args)] += 1
     interruption_threats: set[Point] = set()
     receipts = {row["operation_id"]: row["evidence"].get("receipt") for row in records if row["status"] == "receipt"}
@@ -1041,9 +1046,14 @@ def _ledger(state: Data, records: list[Data], terms: Data):
             expected = origin
             continue
         if resolution.get("reason") == ROUTE_REJECTED:
-            if not unreachable_proved(intent, proof, resolution["after"]):
+            compact = proof.get("reason") in COMPACT_NODE_REJECTIONS
+            if compact:
+                verified = compact_node_rejection(intent, proof, resolution["after"], records)
+                if verified is None or resolution.get("independent_inventory_gains") != verified["independent_inventory_gains"]:
+                    raise SeasonPaused("effect_unverified")
+            elif not unreachable_proved(intent, proof, resolution["after"]):
                 raise SeasonPaused("effect_unverified")
-            note_failure(before, resolution["after"], tool, args)
+            note_failure(before, resolution["after"], tool, args, compact=compact)
             actions += 1
             expected = origin
             continue
@@ -1876,6 +1886,13 @@ class MineDescentLoop(SeasonLoop):
             if not unreachable_proved(intent, receipt, state):
                 raise SeasonPaused("effect_unverified")
             self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=ROUTE_REJECTED)
+            return state
+        if tool == "mine_node" and receipt and receipt.get("reason") in COMPACT_NODE_REJECTIONS:
+            self._guard(before, state)
+            verified = compact_node_rejection(intent, receipt, state, records)
+            if verified is None:
+                raise SeasonPaused("effect_unverified")
+            self._append(records, state, "deferred", intent=intent, after=state, tool=tool, reason=ROUTE_REJECTED, **verified)
             return state
         if resume and tool == "mine_node" and receipt and receipt.get("reason") == "stale_control":
             self._guard(before, state, resume=True)
