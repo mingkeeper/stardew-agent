@@ -24,6 +24,7 @@ from .contracts import (
 )
 from .mine_shell_pickaxe import shell_pickaxe_authorized, valid_shell_pickaxe
 from .skills.farming import action_request, run_action, run_action_request, run_batch
+from .skills.farm_work import farm_request, farm_schema
 from .skills.fishing import FISHING_FIELDS, FISHING_TARGETS
 from .skills.homestead import BATCH_ACTIONS, HOMESTEAD_FIELDS, HOMESTEAD_OPTIONAL_FIELDS, MENU_COMMANDS, TARGETLESS_COMMANDS
 from .skills.inventory import ECONOMY_FIELDS, ECONOMY_OPTIONAL_FIELDS
@@ -88,9 +89,9 @@ FARM_SNAPSHOT_TOOL = types.Tool(
 
 FARM_DETAILS_TOOLS = (
     types.Tool(
-        name="farm_details", description="查看当前区域加工机、动物和饲槽，或查询配方、建造订单和出货状态。",
+        name="farm_details", description="查看加工机、动物、配方、建筑及出货。layout 核对标准农场图纸，operations 返回当前区域作业和受管仓储同帧状态。",
         inputSchema={"type": "object", "properties": {"section": {"enum": [
-            "production", "animals", "recipes", "orders", "shipping",
+            "production", "animals", "recipes", "orders", "shipping", "layout", "operations",
         ]}}, "required": ["section"], "additionalProperties": False},
         annotations=types.ToolAnnotations(readOnlyHint=True),
     ),
@@ -108,6 +109,14 @@ ACTION_ID_FIELDS = {
     "control_epoch": {"type": "integer", "minimum": 0, "maximum": 2147483647},
     "operation_id": {"type": "string", "minLength": 1, "maxLength": 128},
 }
+
+FARM_WORK_TOOL = types.Tool(
+    name="farm_work",
+    description="根据 farm_details 的 operations 同帧状态，在标准农场指定格执行一次作业。只用右黄区受管箱。"
+                "stack 为源格当前总量，quantity 为本次授权数量。receipt_only 为真时只复查原回执。",
+    inputSchema=farm_schema(ACTION_ID_FIELDS, TOOLS[0].inputSchema["properties"]["targets"]["items"]),
+    annotations=types.ToolAnnotations(readOnlyHint=False, idempotentHint=True),
+)
 
 
 def _action_tool(name: str, description: str) -> types.Tool:
@@ -420,7 +429,7 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
     batch_plans: dict[tuple[str, str], str] = {}
     storage_plans = {}
     offers_actions = backend_name == "fake" or selected_bridge == "agentcontrol"
-    farm_details_tools = FARM_DETAILS_TOOLS if backend_name == "live" and selected_bridge == "agentcontrol" else ()
+    farm_details_tools = (*FARM_DETAILS_TOOLS, FARM_WORK_TOOL) if backend_name == "live" and selected_bridge == "agentcontrol" else ()
 
     offers_fishing = backend_name == "live" and selected_bridge == "agentcontrol"
 
@@ -463,6 +472,16 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                 or after.get("title_reached") is not True or after.get("session_invalidated") is not True
             ):
                 receipt = {"status": "unknown", "reason": "title_unconfirmed", "operation_id": request.operation_id}
+            return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
+        if name == "farm_work":
+            if not isinstance(backend, AgentControlBackend):
+                return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
+            request = farm_request(arguments)
+            receipt = await run_action_request(backend, request, poll=arguments.get("receipt_only", False))
+            if (receipt.get("operation_id") != request.operation_id or receipt.get("session_id") != request.session_id
+                    or receipt.get("control_epoch") != request.control_epoch and receipt.get("status") == "succeeded"
+                    or receipt.get("target") != request.target.to_dict()):
+                receipt = {"status": "unknown", "reason": "farm_receipt_mismatch", "operation_id": request.operation_id}
             return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
         if name == "shop_buy_receipt":
             if not isinstance(backend, AgentControlBackend):

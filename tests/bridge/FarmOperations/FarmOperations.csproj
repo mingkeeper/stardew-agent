@@ -5,8 +5,10 @@
     <CheckEolTargetFramework>false</CheckEolTargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
     <Compile Include="../../../mods/AgentControl/FarmLayout.cs" />
     <Compile Include="../../../mods/AgentControl/FarmCatalog.cs" />
     <Reference Include="Stardew Valley" HintPath="$(GamePath)/Stardew Valley.dll" />

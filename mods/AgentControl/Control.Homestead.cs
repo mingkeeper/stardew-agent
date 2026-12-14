@@ -165,7 +165,7 @@ internal sealed partial class Control
             Finish(job, "failed", "player_busy");
             return;
         }
-        if (++job.RouteAttempts > 3 || FindRoute(location, player, request.Target, adjacent: true) is not { } path)
+        if (++job.RouteAttempts > 3 || FindRoute(location, player, request.Target, adjacent: true, preferRoads: request.FarmWork) is not { } path)
         {
             Finish(job, "failed", "unreachable");
             return;
@@ -175,6 +175,8 @@ internal sealed partial class Control
 
     private void InvokeHomestead(Job job, GameLocation location, Farmer player, JObject args)
     {
+        if (job.Request.FarmWork && InvokeFarmWork(job, location, player, args))
+            return;
         var target = job.Request.Target;
         var point = target.ToVector2();
         location.Objects.TryGetValue(point, out var obj);
@@ -545,7 +547,7 @@ internal sealed partial class Control
     {
         if (!RequireDay(job, args))
             return;
-        if (farm is null || farm.GetStarterShippingBinLocation() != job.Request.Target.ToVector2())
+        if (farm is null || (!job.Request.FarmWork && farm.GetStarterShippingBinLocation() != job.Request.Target.ToVector2()))
         {
             Finish(job, "failed", "shipping_bin_mismatch");
             return;

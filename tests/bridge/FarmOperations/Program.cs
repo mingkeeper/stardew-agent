@@ -7,11 +7,13 @@ using StardewValley.GameData.BigCraftables;
 using StardewValley.GameData.Buildings;
 using StardewValley.GameData.Objects;
 
-if (args.Length != 2)
-    throw new ArgumentException("Supply the game assembly directory and Content directory. No game or save is opened.");
+if (args.Length != 3)
+    throw new ArgumentException("Supply the game assembly directory, Content directory and AgentControl.dll.");
 AssemblyLoadContext.Default.Resolving += (_, name) =>
 {
     string path = Path.Combine(args[0], name.Name + ".dll");
+    if (!File.Exists(path))
+        path = Path.Combine(args[0], "smapi-internal", name.Name + ".dll");
     return File.Exists(path) ? AssemblyLoadContext.Default.LoadFromAssemblyPath(Path.GetFullPath(path)) : null;
 };
 
@@ -72,6 +74,10 @@ foreach (var (id, group) in new[] { ("(O)388", "materials"), ("(O)72", "minerals
     ("(O)unknown", "other") })
     Require(FarmCatalog.Category(id) == group, $"Category for {id}");
 Console.WriteLine($"PASS: 80x65 Farm, {beds.Count} beds, 120 greenhouse cells, {objects.Count} objects, {machines.Count} big craftables.");
+using var gameContent = new HeadlessContent(new EmptyServices(), Path.GetFullPath(args[1]));
+Game1.content = gameContent;
+Game1.cropData = DataLoader.Crops(gameContent);
+NativeDepot.Check(args[2], farm, objects, machines, buildings);
 
 static void Require(bool condition, string message)
 {
@@ -82,4 +88,9 @@ static void Require(bool condition, string message)
 sealed class EmptyServices : IServiceProvider
 {
     public object? GetService(Type serviceType) => null;
+}
+
+sealed class HeadlessContent(IServiceProvider services, string path) : LocalizedContentManager(services, path)
+{
+    public override T Load<T>(string assetName) => base.Load<T>(assetName.Replace('\\', '/'));
 }

@@ -703,6 +703,52 @@ async def test_mcp_exposes_starter_gift_interaction_and_claim_evidence():
     assert (action["op"], action["target"], action["object_id"]) == ("interact", target, gift["id"])
 
 
+async def test_farm_work_stdio_binds_layout_and_only_polls_after_lost_submission():
+    requests = []
+    tile = {"map_id": "Farm", "x": 69, "y": 20}
+    identity = {"operation_id": "deposit-one", "session_id": "farm", "control_epoch": 5}
+    work = {"task": "depot_deposit", "chest_id": "managed", "item_id": "(O)388", "source_slot": 4.0,
+            "quality": 0, "stack": 30, "quantity": 7.0, "merge_only": True}
+    args = {**identity, "target": tile, "day": 10, "work": work}
+
+    async def bridge(reader, writer):
+        try:
+            request = json.loads(await reader.readline())
+            requests.append(request)
+            if request["op"] == "farm_details":
+                reply = {"schema": 1, "ok": True, "section": request["section"], "data": {"target": tile}}
+            elif not request["poll"]:
+                return  # Simulate a lost response after the mutation.
+            else:
+                reply = {"schema": 1, **identity, "target": tile, "status": "succeeded", "reason": "completed",
+                         "after": {"quantity": 7}}
+            writer.write(json.dumps(reply).encode() + b"\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(bridge, "127.0.0.1", 0) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        async with connect("--backend", "live", env={"STARDEW_BRIDGE_PORT": str(port)}) as client:
+            assert "farm_work" in {tool.name for tool in (await client.list_tools()).tools}
+            for section in ("layout", "operations"):
+                result = await client.call_tool("farm_details", {"section": section})
+                assert result.structuredContent["data"] == {"target": tile}
+            assert (await client.call_tool("farm_work", {**args, "work": {**work, "quantity": -1}})).isError
+            assert (await client.call_tool("farm_work", {**args, "work": {"task": "depot_expand"}})).isError
+            assert (await client.call_tool("farm_work", {**args, "work": {"task": "farm_sleep"}})).isError
+            result = await client.call_tool("farm_work", args)
+            assert not result.isError and result.structuredContent["after"] == {"quantity": 7}
+            replay = await client.call_tool("farm_work", {**args, "receipt_only": True})
+            assert replay.structuredContent == result.structuredContent
+    assert [entry.get("poll") for entry in requests] == [None, None, False, True, True]
+    first, poll, replay = requests[2:]
+    assert {**first, "poll": True} == poll == replay
+    assert first["op"] == "farm_work" and first["action_args"] == {"day": 10, **work}
+    assert type(first["action_args"]["quantity"]) is int and type(first["action_args"]["source_slot"]) is int
+
+
 async def test_chest_place_uses_the_selected_wooden_chest_slot():
     requests = []
 

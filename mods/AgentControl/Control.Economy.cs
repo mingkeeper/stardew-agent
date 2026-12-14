@@ -162,6 +162,11 @@ internal sealed partial class Control
             return;
         }
         var chest = opened.Chest.GetItemsForPlayer(player.UniqueMultiplayerID);
+        TransferStacks(job, player, args, chest, opened.Chest.GetActualCapacity());
+    }
+
+    private void TransferStacks(Job job, Farmer player, JObject args, IList<Item> chest, int chestCapacity)
+    {
         string? direction = ReadId(args["direction"]);
         if (direction is not ("deposit" or "withdraw"))
         {
@@ -171,7 +176,7 @@ internal sealed partial class Control
         bool deposit = direction == "deposit";
         IList<Item> source = deposit ? player.Items : chest;
         IList<Item> destination = deposit ? chest : player.Items;
-        int capacity = deposit ? opened.Chest.GetActualCapacity() : player.maxItems.Value;
+        int capacity = deposit ? chestCapacity : player.maxItems.Value;
         if (!MatchSlot(source, args, out int slot, out var item))
         {
             Finish(job, "failed", "slot_changed");

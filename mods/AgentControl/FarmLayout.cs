@@ -22,6 +22,7 @@ internal static class FarmLayout
     internal static readonly Zone Glass = new("greenhouse_beds", 4, 10, 12, 10);
     internal static readonly Zone[] Zones = Plan().ToArray();
     internal static readonly Zone[] Fields = Zones.Where(z => z.kind == "field").ToArray();
+    internal static readonly HashSet<Point> Roads = Zones.Where(z => z.kind == "road").SelectMany(z => z.Tiles()).ToHashSet();
     internal static readonly Point[] Slots = Depot.Tiles().Where(p => p.Y is 20 or 22).ToArray();
 
     private static IEnumerable<Zone> Plan()
@@ -102,13 +103,13 @@ internal static class FarmLayout
             || farm.Map.GetLayer("Back") is not { LayerWidth: 80, LayerHeight: 65 })
             return false;
         // Both full shorelines are independent of buildings (all of which may be moved).
-        foreach (var (x, y, widths) in new[] {
-            (69, 28, new (int, int)[] { (70,74), (70,75), (70,75), (70,75), (70,75), (71,74) }),
-            (32, 49, new (int, int)[] { (36,42), (35,43), (34,45), (33,46), (33,46),
-                (33,46), (34,46), (34,45), (36,44), (37,41) }),
+        foreach (var (x, end, y, widths) in new[] {
+            (69, 76, 28, new (int, int)[] { (70, 74), (70, 75), (70, 75), (70, 75), (70, 75), (71, 74) }),
+            (32, 47, 49, new (int, int)[] { (36, 42), (35, 43), (34, 45), (33, 46), (33, 46),
+                (33, 46), (34, 46), (34, 45), (36, 44), (37, 41) }),
         })
             for (int i = 0; i < widths.Length; i++)
-                for (int col = x; col <= (x == 69 ? 76 : 47); col++)
+                for (int col = x; col <= end; col++)
                     if (Water(farm, new Point(col, y + i)) != (col >= widths[i].Item1 && col <= widths[i].Item2))
                         return false;
         return !Depot.Tiles().Any(tile => Water(farm, tile));
@@ -118,7 +119,8 @@ internal static class FarmLayout
     {
         if (Water(farm, tile))
             return "natural_pond";
-        return Zones.FirstOrDefault(zone => zone.Contains(tile))?.kind ?? "reserved";
+        return Zones.FirstOrDefault(zone => zone.Contains(tile))?.kind
+            ?? (tile.X is >= 24 and <= 51 && tile.Y is >= 38 and <= 59 ? "pasture" : "reserved");
     }
 
     internal static Zone? BuildingZone(Building building)
