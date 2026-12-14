@@ -388,8 +388,10 @@ def retained_interruption_chain(frame: Data, records: Sequence[Data]) -> str | N
     (_, intent), (_, receipt), (index, settled) = lifecycle
     proof = _mapping(receipt["evidence"].get("receipt"))
     after = settled["evidence"].get("after")
-    if (_MARKER not in intent["metadata"] or intent["evidence"].get("tool") != "mine_node"
-            or proof.get("reason") != _INTERRUPTED or settled["evidence"].get("reason") != _NO_HIT
+    reasons = {"mine_node": {_NO_HIT, _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED},
+               "mine_transition": {_NO_DESCENT}, "mine_scythe": {_NO_SWING, _SCYTHE_CLEARED}}
+    if (_MARKER not in intent["metadata"] or proof.get("reason") != _INTERRUPTED
+            or settled["evidence"].get("reason") not in reasons.get(intent["evidence"].get("tool"), ())
             or not isinstance(after, dict) or _site(after) == _site(frame)):
         return None
 

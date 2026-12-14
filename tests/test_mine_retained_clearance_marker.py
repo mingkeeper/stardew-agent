@@ -14,7 +14,7 @@ from test_season_mine_descent import DescentWorld, GOALS, LIMITS, host, tile
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("fault", [
-    None, "wrong_epoch", "wrong_marker", "takeover", "pending", "invalid_receipt", "missing_transition",
+    None, "ladder", "wrong_epoch", "wrong_marker", "takeover", "pending", "invalid_receipt", "missing_transition",
     "swapped_visit", "marker_gap", "wrong_session",
 ])
 async def test_retained_marker_needs_a_verified_same_session_descent(tmp_path, fault):
@@ -28,21 +28,30 @@ async def test_retained_marker_needs_a_verified_same_session_descent(tmp_path, f
     terms = {"limits": limits.document()}
     loop = host(world, tmp_path / "retained.sqlite", limits)
     rows = []
+    if fault == "ladder":
+        world.ladder()
     before = deepcopy(frame)
     begun = deepcopy(frame)
     begun["seq"] = 1
     loop._append(rows, begun, "started", goals=SeasonPlan.model_validate(GOALS).model_dump(mode="json"), after=begun)
-    node = frame["mining"]["nodes"][0]
+    ladder_start = fault == "ladder"
+    tool = "mine_transition" if ladder_start else "mine_node"
+    node = frame["mining"]["transitions" if ladder_start else "nodes"][0]
     marker = "retained-node-operation"
     args = {"operation_id": marker, "session_id": frame["session_id"], "control_epoch": 2,
             "visit_id": "visit-82", "target": node["target"], "target_id": node["id"], "max_hits": 1}
+    if ladder_start:
+        del args["max_hits"]
+        args["destination_level"] = 83
     node_intent = loop._append(rows, frame, "intent", intent={"goal_id": None, "operation_id": marker,
-                              "metadata": {"mine_descent": terms}}, before=before, tool="mine_node", arguments=args)
+                              "metadata": {"mine_descent": terms}}, before=before, tool=tool, arguments=args)
     bound = {"floor": 82, "visit_id": "visit-82", "target_id": node["id"], "hits": 0, "node_present": True,
              "position": tile(82, 0, 0), "picked_up": [], "inventory_gains": [], "pickup_batches": [], "ground": []}
     proof = {**{key: args[key] for key in ("operation_id", "session_id", "control_epoch", "target")},
              "status": "unknown", "reason": "mine_survival_interrupted",
              "before": bound, "after": {**bound, "node_strike": "not_invoked"}}
+    if ladder_start:
+        proof["after"] = {**bound, "ladder_transition": "not_invoked", "destination_level": 83}
     if fault == "invalid_receipt":
         del proof["after"]["node_strike"]
     loop._append(rows, frame, "receipt", intent=node_intent, receipt=proof)
@@ -52,8 +61,8 @@ async def test_retained_marker_needs_a_verified_same_session_descent(tmp_path, f
     loop._append(rows, frame, "paused", intent=node_intent, reason="mine_survival_interrupted", observed=frame)
     frame.update(seq=4, control_epoch=4)
     watch.update(state="watching", reason=None, recovered_epoch=4)
-    loop._append(rows, frame, "deferred", intent=node_intent, tool="mine_node", after=frame,
-                 reason="mine_descent_cancelled_no_hit")
+    loop._append(rows, frame, "deferred", intent=node_intent, tool=tool, after=frame,
+                 reason="mine_descent_cancelled_no_transition" if ladder_start else "mine_descent_cancelled_no_hit")
 
     world.ladder()
     frame["seq"] = 5
@@ -79,7 +88,7 @@ async def test_retained_marker_needs_a_verified_same_session_descent(tmp_path, f
         loop._append(rows, frame, "observed", intent=descent, after=frame, tool="mine_transition")
 
     saved = deepcopy(frame)
-    if fault is None:
+    if fault in (None, "ladder"):
         assert _retained_clearance_marker(saved, rows, terms) == marker
         assert settled_engagement_interruption(saved, rows) == marker
         later = [*rows, {**descent, "operation_id": "new-clearance", "evidence": {"before": saved}}]
@@ -114,7 +123,7 @@ async def test_retained_marker_needs_a_verified_same_session_descent(tmp_path, f
     loop = host(world, loop.path, limits)
     result = await loop.run(GOALS)
     assert loop.records()[:len(rows)] == rows
-    if fault is None:
+    if fault in (None, "ladder"):
         assert result["status"] == "completed"
         assert [tool for _, tool, _ in world.writes] == ["mine_transition"]
         new = world.writes[0][2]
