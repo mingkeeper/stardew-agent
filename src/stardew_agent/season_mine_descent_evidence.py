@@ -824,7 +824,7 @@ def engagement_revocation_proved(intent: Data, receipt: Data, frame: Data, recor
 
 def engagement_revocation_same_epoch(intent: Data, receipt: Data, sample: Data, first: Data, frame: Data,
                                      records: Sequence[Data]) -> bool:
-    """Prove a stable, freshly issued engagement route without a control handoff."""
+    """Prove a stable route or that the original threat is now outside range."""
     watch = sample["mine_survival"]
     lease = _number(watch.get("remaining_ms"))
     health = _number(sample["player"].get("health"))
@@ -834,6 +834,7 @@ def engagement_revocation_same_epoch(intent: Data, receipt: Data, sample: Data, 
             or health is None or health <= minimum or food.get("pending") is not None
             or "recovered_epoch" not in watch):
         return False
+    monster_id = _mapping(intent["evidence"]["arguments"].get("engagement_route")).get("monster_id")
     routes = None
     for observed in (first, frame):
         protection = _mapping(observed.get("mine_survival"))
@@ -850,7 +851,16 @@ def engagement_revocation_same_epoch(intent: Data, receipt: Data, sample: Data, 
                 or _bag_gains(sample, observed) != Counter()):
             return False
         current = engagement_node_routes(observed)
-        if not current or routes is not None and routes != current:
+        if not current:
+            # Leaving engagement range can revoke the approach without a swing
+            # or a control handoff. Confirm the original actor is still visible.
+            location = observed["map_id"]
+            start = _point(observed["player"], location)
+            actors = _compact_monsters(_mapping(observed.get("mining")), location)
+            if (frame["seq"] != first["seq"] + 1 or start is None or actors is None or monster_id not in actors
+                    or any(threat_distance_squared(start, point) <= 36 for point in actors.values())):
+                return False
+        if routes is not None and routes != current:
             return False
         routes, lease = current, remaining
     return True
