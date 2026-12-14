@@ -4,6 +4,7 @@ using Microsoft.Xna.Framework;
 using Netcode;
 using Newtonsoft.Json.Linq;
 using StardewValley;
+using StardewValley.Audio;
 using StardewValley.Buildings;
 using StardewValley.GameData.BigCraftables;
 using StardewValley.GameData.Buildings;
@@ -12,6 +13,7 @@ using StardewValley.Inventories;
 using StardewValley.ItemTypeDefinitions;
 using StardewValley.Network;
 using StardewValley.Objects;
+using StardewValley.TerrainFeatures;
 using SObject = StardewValley.Object;
 
 internal static class NativeDepot
@@ -45,10 +47,12 @@ internal static class NativeDepot
         ItemRegistry.AddTypeDefinition(new BigCraftableDataDefinition());
         var farmer = (Farmer)RuntimeHelpers.GetUninitializedObject(typeof(Farmer));
         Set(typeof(Game1), null, "_player", farmer);
+        farmer.stats = new Stats();
         Set(typeof(Farmer), farmer, "netItems", new NetRef<Inventory>(new Inventory()));
         Set(typeof(Farmer), farmer, "currentToolIndex", new NetInt(1));
         Set(typeof(Farmer), farmer, "maxItems", new NetInt(12));
         Set(typeof(Farmer), farmer, "netStamina", new NetFloat(100));
+        Set(typeof(Farmer), farmer, "netGender", new NetEnum<Gender>());
         Set(typeof(Farmer), farmer, "craftingRecipes", new NetStringDictionary<int, NetInt>());
         var team = (FarmerTeam)RuntimeHelpers.GetUninitializedObject(typeof(FarmerTeam));
         Set(typeof(FarmerTeam), team, "<NetFields>k__BackingField", new NetFields("team"));
@@ -239,13 +243,127 @@ internal static class NativeDepot
         payload["action_args"] = new JObject { ["day"] = Game1.Date.TotalDays, ["task"] = "obelisk_use",
             ["building_id"] = obelisk.id.Value.ToString("N"), ["destination"] = "Desert" };
         Require((string?)Submit()["reason"] == "farm_target_changed", "Wrong destination allowed.");
+        // Execute post-route handlers in memory. No character walk, audio device or graphics service is used.
+        Game1.sounds = new SilentSounds();
+        Set(typeof(Farmer), farmer, "netItemStowed", new NetBool(false));
+        Set(typeof(Farmer), farmer, "temporaryItem", new NetRef<Item>());
+        coop.tileX.Value = 32;
+        payload["target"] = barn["animal_door"]!.DeepClone();
+        payload["action_args"] = new JObject { ["day"] = Game1.Date.TotalDays, ["task"] = "animal_door",
+            ["building_id"] = coop.id.Value.ToString("N") };
+        string? Perform(string id, GameLocation location)
+        {
+            payload["operation_id"] = id;
+            payload["poll"] = false;
+            var queued = Submit();
+            Require((string?)queued["status"] == "running", $"Request rejected: {queued}");
+            invoke.Invoke(controller, [active.GetValue(controller), location, farmer, payload["action_args"]]);
+            payload["poll"] = true;
+            return (string?)Submit()["reason"];
+        }
+        Require(Perform("rain", farm) == "grazing_unavailable" && !coop.animalDoorOpen.Value, "Grazed in rain.");
+        Game1.netWorldState.Value.GetWeatherForLocation("Default").IsRaining = false;
+        Require(Perform("graze", farm) == "opened" && coop.animalDoorOpen.Value, "Did not open the native coop.");
+        Require(Perform("already-open", farm) == "already_satisfied" && coop.animalDoorOpen.Value, "Closed an open door.");
+        Game1.game1.instanceGameLocation = house;
+        farmer.currentLocation = house;
+        objects["178"].DisplayName = objects["178"].Description = "Hay";
+        var hay = new SObject { ItemId = "178", Stack = 2 };
+        farmer.Items[0] = hay;
+        payload["target"] = sample["data"]!["troughs"]!.First!["target"]!.DeepClone();
+        payload["action_args"] = new JObject { ["day"] = Game1.Date.TotalDays, ["task"] = "animal_feed",
+            ["source_slot"] = 0, ["stack"] = 2, ["stack_id"] = (string)Call("StackId", hay)!,
+            ["item_id"] = "(O)178", ["quality"] = 0 };
+        Require(Perform("feed", house) == "completed" && hay.Stack == 1, "Native trough consumed the wrong amount.");
+        payload["action_args"]!["stack"] = 1;
+        Require(Perform("fed", house) == "already_satisfied" && hay.Stack == 1, "Re-fed a stocked trough.");
+        Game1.game1.instanceGameLocation = farm;
+        farmer.currentLocation = farm;
+        var mill = new Building();
+        mill.buildingType.Value = "Mill";
+        mill.tileX.Value = 25;
+        mill.tileY.Value = 57;
+        mill.tilesWide.Value = 4;
+        mill.tilesHigh.Value = 2;
+        var input = new Chest { Name = "Input" };
+        mill.buildingChests.Add(input);
+        objects["262"].DisplayName = objects["262"].Description = "Wheat";
+        farm.buildings.Add(mill);
+        var wheat = new SObject { ItemId = "262", Name = "Wheat", Stack = 3, Category = -75 };
+        farmer.Items[0] = wheat;
+        payload["target"] = new JObject { ["map_id"] = "Farm", ["x"] = 26, ["y"] = 58 };
+        payload["action_args"] = new JObject { ["day"] = Game1.Date.TotalDays, ["task"] = "mill_load",
+            ["building_id"] = mill.id.Value.ToString("N"), ["source_slot"] = 0, ["stack"] = 3,
+            ["stack_id"] = (string)Call("StackId", wheat)!, ["item_id"] = "(O)262", ["quality"] = 0, ["quantity"] = 2 };
+        Require(Perform("mill-limit", farm) == "input_rejected" && wheat.Stack == 3, "Mill ignored a partial-stack limit.");
+        payload["action_args"]!["quantity"] = 3;
+        Require(Perform("mill-load", farm) == "completed" && farmer.Items[0] is null && input.Items.Single().Stack == 3,
+            "Mill input did not reconcile.");
+        keg.readyForHarvest.Value = false;
+        keg.heldObject.Value = null;
+        keg.GetMachineData().LoadEffects = null; // omit the load animation, keep all input and output rules
+        keg.GetMachineData().WorkingEffects = null;
+        keg.GetMachineData().WorkingEffectChance = 0;
+        objects["400"].DisplayName = objects["400"].Description = "Strawberry";
+        objects["348"].DisplayName = objects["348"].Description = "Wine";
+        var strawberry = new SObject { ItemId = "400", Name = "Strawberry", Stack = 2, Category = -79 };
+        farmer.Items[0] = strawberry;
+        payload["target"] = new JObject { ["map_id"] = "Farm", ["x"] = 62, ["y"] = 20 };
+        payload["action_args"] = new JObject { ["day"] = Game1.Date.TotalDays, ["task"] = "machine_load",
+            ["machine_id"] = "(BC)12", ["source_slot"] = 0, ["stack"] = 2, ["stack_id"] = (string)Call("StackId", strawberry)!,
+            ["item_id"] = "(O)400", ["quality"] = 0, ["quantity"] = 2 };
+        Require(Perform("keg-limit", farm) == "input_rejected" && strawberry.Stack == 2, "Wrong batch accepted.");
+        payload["action_args"]!["quantity"] = 1;
+        Require(Perform("keg-load", farm) == "completed" && strawberry.Stack == 1
+            && keg.heldObject.Value?.QualifiedItemId == "(O)348", "Keg input did not reconcile.");
+        payload["action_args"]!["stack"] = 1;
+        Require(Perform("busy-keg", farm) == "machine_occupied" && strawberry.Stack == 1, "Repeated keg load consumed fruit.");
+        payload["action_args"] = new JObject { ["task"] = "machine_collect", ["day"] = Game1.Date.TotalDays,
+            ["machine_id"] = "(BC)12", ["output_id"] = "(O)348" };
+        Require(Perform("early", farm) == "machine_not_ready", "Collected an unfinished product.");
+        keg.MinutesUntilReady = 0;
+        keg.readyForHarvest.Value = true;
+        keg.heldObject.Value!.HasBeenInInventory = true; // no quest log or HUD in the isolated runner
+        while (farmer.Items.Count < farmer.maxItems.Value)
+            farmer.Items.Add(null!);
+        Require(Perform("collect", farm) == "completed" && keg.heldObject.Value is null
+            && farmer.Items.Any(o => o?.QualifiedItemId == "(O)348" && o.Stack == 1), "Keg collection did not reconcile.");
+        Require(Perform("empty-keg", farm) == "output_changed", "Re-collected an empty keg.");
+        var soil = new HoeDirt();
+        soil.state.Value = HoeDirt.watered;
+        farm.terrainFeatures.Add(new Vector2(4, 19), soil);
+        payload["target"] = new JObject { ["map_id"] = "Farm", ["x"] = 4, ["y"] = 19 };
+        payload["action_args"] = new JObject { ["task"] = "farm_water", ["day"] = Game1.Date.TotalDays };
+        float stamina = farmer.Stamina;
+        Require(Perform("wet", farm) == "already_satisfied" && farmer.Stamina == stamina, "Re-watered wet soil.");
+        payload["action_args"]!["task"] = "farm_till";
+        Require(Perform("tilled", farm) == "already_satisfied" && farmer.Stamina == stamina, "Re-tilled existing dirt.");
+        var tree = new Tree();
+        tree.tapped.Value = true;
+        farm.terrainFeatures.Add(new Vector2(6, 21), tree);
+        payload["target"] = new JObject { ["map_id"] = "Farm", ["x"] = 6, ["y"] = 21 };
+        payload["operation_id"] = "protected-tree";
+        payload["poll"] = false;
+        payload["action_args"] = new JObject { ["task"] = "farm_clear", ["obstacle"] = "tree", ["day"] = Game1.Date.TotalDays };
+        Require((string?)Submit()["reason"] == "protected_obstacle", "Tapped tree was cleared.");
         Console.WriteLine("PASS: ownership, adjacency, protected items, transfers, replay, takeover, delayed lock callback.");
-        Console.WriteLine("PASS: day and road guards, actual sprinkler footprint, rain, keg, coop, troughs and egg.");
+        Console.WriteLine("PASS: day and road guards, sprinkler, wet soil, protected tree, rain, grazing and feeding.");
+        Console.WriteLine("PASS: mill batch limit and input, keg loading, occupied, early, collection and repeated collection.");
     }
 
     private static void Set(Type type, object? instance, string field, object value) =>
         type.GetField(field, BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)!
             .SetValue(instance, value);
+
+    private sealed class SilentSounds : SoundsHelper
+    {
+        public override void PlayAll(string cueName, GameLocation location, Vector2? position, int? pitch, SoundContext context) { }
+        public override bool PlayLocal(string cueName, GameLocation location, Vector2? position, int? pitch, SoundContext context, out ICue cue)
+        {
+            cue = null!;
+            return false;
+        }
+    }
 
     private static void Require(bool condition, string message)
     {
