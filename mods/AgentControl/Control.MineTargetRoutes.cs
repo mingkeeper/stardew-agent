@@ -48,35 +48,58 @@ internal sealed partial class Control
         var rewards = MineRewards.Targets(mine, visit).Where(target => target.State(mine, player) == "available").ToArray();
         var nodes = mine.Objects.Pairs.Where(row => row.Value.IsBreakableStone() && NativeIsolationObject(row.Value)
             && row.Value.MinutesUntilReady > 0 && InRange(row.Key.ToPoint())).ToArray();
-        var candidates = rewards.Where(target => Far(target.Tile) && InRange(target.Tile))
-            .OrderBy(target => MineLadderRoutes.Distance(start, target.Tile)).Take(2)
-            .Select(target => RewardRouteTarget(mine, target))
-            .Concat(nodes.Where(row => Far(row.Key.ToPoint()) && ValuableMineNodes.Contains(row.Value.ItemId))
-                .OrderBy(row => MineLadderRoutes.Distance(start, row.Key.ToPoint())).Take(2)
-                .Select(row => new MineRouteTarget(MineWorld.Id(row.Value), row.Key.ToPoint(), "node", row.Value, null)));
-        Func<MineRouteTarget, MineTargetRoute?>? planner = null;
-        MineTargetRoute? Plan(MineRouteTarget target) => (planner ??= MineTargetPlanner(location, player, visit))(target);
-        var routes = candidates.Select(Plan).OfType<MineTargetRoute>().ToList();
-        if (!rewards.Any(target => !Far(target.Tile)) && !nodes.Any(row => !Far(row.Key.ToPoint()))
-            && !MineWorld.Transitions(location).Any(target => target.Kind == "ladder_down"))
+        MineRouteTarget Node(KeyValuePair<Vector2, SObject> row)
+            => new(MineWorld.Id(row.Value), row.Key.ToPoint(), "node", row.Value, null);
+        var farRewards = rewards.Where(target => Far(target.Tile) && InRange(target.Tile))
+            .Select(target => RewardRouteTarget(mine, target)).ToArray();
+        var ore = nodes.Where(row => Far(row.Key.ToPoint()) && ValuableMineNodes.Contains(row.Value.ItemId)).Select(Node).ToArray();
+        var exploration = nodes.Where(row => Far(row.Key.ToPoint()) && ExploratoryMineStones.Contains(row.Value.ItemId)).Select(Node).ToArray();
+        if (exploration.Length != 0 && MineWorld.Transitions(location).Any(target => target.Kind == "ladder_down"))
+            exploration = [];
+        var local = exploration.Length == 0 ? [] : rewards.Where(target => !Far(target.Tile))
+            .Select(target => RewardRouteTarget(mine, target)).Concat(nodes.Where(row => !Far(row.Key.ToPoint())).Select(Node)).ToArray();
+        if (farRewards.Length == 0 && ore.Length == 0 && exploration.Length == 0)
+            return [];
+
+        var routes = new List<MineTargetRoute>();
+        MineTargetRoute? ordinary = null;
+        bool reachableLocal = false;
+        int rewardsLeft = Math.Min(2, farRewards.Length), oreLeft = Math.Min(2, ore.Length);
+        foreach (var route in PlanMineTargets(location, player, visit, farRewards.Concat(ore).Concat(exploration).Concat(local)))
         {
-            // Only offer an ordinary exploratory stone when local targets and a known ladder are absent.
-            var stone = nodes.Where(row => Far(row.Key.ToPoint()) && ExploratoryMineStones.Contains(row.Value.ItemId))
-                .OrderBy(row => MineLadderRoutes.Distance(start, row.Key.ToPoint())).Take(2)
-                .Select(row => new MineRouteTarget(MineWorld.Id(row.Value), row.Key.ToPoint(), "node", row.Value, null))
-                .Select(Plan).OfType<MineTargetRoute>().FirstOrDefault();
-            if (stone is not null)
-                routes.Add(stone);
+            if (!Far(route.Target.Tile))
+                reachableLocal = true;
+            else if (route.Target.Reward is not null && rewardsLeft > 0)
+            {
+                routes.Add(route);
+                rewardsLeft--;
+            }
+            else if (route.Target.Node is { } node)
+            {
+                if (ValuableMineNodes.Contains(node.ItemId) && oreLeft > 0)
+                {
+                    routes.Add(route);
+                    oreLeft--;
+                }
+                else if (ExploratoryMineStones.Contains(node.ItemId))
+                    ordinary ??= route;
+            }
+            if (rewardsLeft == 0 && oreLeft == 0
+                && (exploration.Length == 0 || reachableLocal || ordinary is not null && local.Length == 0))
+                break;
         }
+        if (!reachableLocal && ordinary is not null)
+            routes.Add(ordinary);
         return routes.Select(MineTargetEvidence).ToArray();
     }
 
-    // Reuse the far-ladder bounds, native obstacle pricing and threat margin.
-    // Cache cell probes across the small candidate set from this game update.
-    private Func<MineRouteTarget, MineTargetRoute?> MineTargetPlanner(GameLocation location, Farmer player, string visit)
+    // One bounded search proves paths for the whole candidate set, in native
+    // cost order. The single-target write preflight uses the same search.
+    private IEnumerable<MineTargetRoute> PlanMineTargets(GameLocation location, Farmer player, string visit,
+        IEnumerable<MineRouteTarget> targets)
     {
         if (HasUnplacedMineActor(location))
-            return _ => null;
+            yield break;
         var start = player.TilePoint;
         var body = player.GetBoundingBox();
         var actors = LadderThreats(location);
@@ -105,24 +128,21 @@ internal sealed partial class Control
             return entry.Cost;
         }
 
-        return target =>
+        if (!Safe(start, start))
+            yield break;
+        var byTile = targets.Where(target => MineLadderRoutes.Distance(start, target.Tile) <= MineLadderRoutes.MaxSteps + 1
+                && EngagementTerrainKnown(location, target.Tile))
+            .ToLookup(target => target.Tile);
+        foreach (var match in MineLadderRoutes.FindTargets(start, byTile.Select(group => group.Key), Cost, Safe))
         {
-            if (MineLadderRoutes.Distance(start, target.Tile) > MineLadderRoutes.MaxSteps + 1
-                || !EngagementTerrainKnown(location, target.Tile) || !Safe(start, start) || !Safe(target.Tile, target.Tile)
-                || MineLadderRoutes.Find(start, target.Tile, Cost, Safe) is not { } path)
-                return null;
+            if (!Safe(match.Target, match.Target))
+                continue;
+            var path = match.Path;
             int index = Array.FindIndex(path, tile => terrain[tile].Obstacle is not null);
-            if (index > MineLadderRoutes.MaxPrefix)
-            {
-                // The cheaper route is not actionable if its first obstacle is too far.
-                if (MineLadderRoutes.Find(start, target.Tile, tile => Cost(tile) == 1 ? 1 : 0, Safe) is not { } detour)
-                    return null;
-                path = detour;
-                index = -1;
-            }
             var first = index < 0 ? null : terrain[path[index]].Obstacle! with { Path = path[..index] };
-            return new(location, visit, Epoch, target, start, path, path.Sum(Cost), first);
-        };
+            foreach (var target in byTile[match.Target])
+                yield return new(location, visit, Epoch, target, start, path, match.Cost, first);
+        }
     }
 
     private static bool HasUnplacedMineActor(GameLocation location)
@@ -190,7 +210,7 @@ internal sealed partial class Control
                 || !ReadInt(target["x"], out int x) || !ReadInt(target["y"], out int y)
                 || !InBounds(location, new Point(x, y)) || ReadId(evidence["target_id"]) is not { } id
                 || ReadMineRouteTarget(mine, player, action.Visit, new(x, y), id, ReadId(evidence["target_kind"])) is not { } root
-                || MineTargetPlanner(location, player, action.Visit)(root) is not { } fresh
+                || PlanMineTargets(location, player, action.Visit, [root]).FirstOrDefault() is not { } fresh
                 || !JToken.DeepEquals(evidence, JObject.FromObject(MineTargetEvidence(fresh))))
                 return Reject();
             route = action.TargetRoute = fresh;

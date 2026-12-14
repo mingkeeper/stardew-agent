@@ -16,6 +16,7 @@ internal sealed partial class Control
         internal Point[] Walk => Clearance?.Path ?? Path;
         internal Point[] DefensePrefix { get; init; } = [];
         internal string[] LeadBlockers { get; init; } = [];
+        internal int? Cost { get; init; }
     }
 
     internal object[] ObserveLadderRoutes(GameLocation location, Farmer player, string session, int radius)
@@ -24,12 +25,18 @@ internal sealed partial class Control
             return [];
         var start = player.TilePoint;
         radius = Math.Clamp(radius, 1, 16);
+        // The old two candidates each allowed four searches. Share that
+        // existing expansion ceiling across a small set of alternatives.
+        var budget = new MineLadderRoutes.ExpansionBudget(8 * MineLadderRoutes.MaxCells);
         return MineWorld.Transitions(location)
             .Where(ladder => ladder.Kind == "ladder_down"
                 && Math.Max(Math.Abs(ladder.Tile.X - start.X), Math.Abs(ladder.Tile.Y - start.Y)) > radius
                 && MineLadderRoutes.Distance(start, ladder.Tile) <= MineLadderRoutes.MaxSteps + 1)
-            .OrderBy(ladder => MineLadderRoutes.Distance(start, ladder.Tile)).Take(2)
-            .Select(ladder => PlanLadderRoute(location, player, ladder)).OfType<LadderRoute>()
+            .OrderBy(ladder => MineLadderRoutes.Distance(start, ladder.Tile)).Take(6)
+            .TakeWhile(_ => budget.Remaining > 0)
+            .Select(ladder => PlanLadderRouteCore(location, player, ladder, budget)).OfType<LadderRoute>()
+            .OrderBy(route => route.Status == "clear" ? 0 : route.Status == "clearance" ? 1 : 2)
+            .ThenBy(route => route.Cost ?? route.Path.Length).Take(2)
             .Select(LadderRouteEvidence).ToArray();
     }
 
@@ -71,6 +78,10 @@ internal sealed partial class Control
                 player.GetBoundingBox(), RouteBounds(player, tile)));
 
     private LadderRoute? PlanLadderRoute(GameLocation location, Farmer player, MineWorld.Transition ladder)
+        => PlanLadderRouteCore(location, player, ladder, budget: null);
+
+    private LadderRoute? PlanLadderRouteCore(GameLocation location, Farmer player, MineWorld.Transition ladder,
+        MineLadderRoutes.ExpansionBudget? budget)
     {
         if (MineWorld.Visit(location) is not { } visit)
             return null;
@@ -104,7 +115,7 @@ internal sealed partial class Control
         }
         bool safeLadder = Safe(ladder.Tile, ladder.Tile);
         if (safeLadder && Safe(start, start)
-            && MineLadderRoutes.Find(start, ladder.Tile, tile => Walkable(tile) ? 1 : 0, Safe) is { } clear)
+            && MineLadderRoutes.Find(start, ladder.Tile, tile => Walkable(tile) ? 1 : 0, Safe, budget: budget) is { } clear)
             return new(location, visit, Epoch, ladder, start, "clear", clear, []);
 
         if (actors.Length > 0)
@@ -124,7 +135,7 @@ internal sealed partial class Control
                     && !location.isCollidingPosition(bounds, Game1.viewport, true, 0, false, player, pathfinding: true,
                         skipCollisionEffects: true) ? 1 : 0;
             }
-            if (MineLadderRoutes.Find(start, ladder.Tile, Terrain, (_, _) => true) is { } terrain
+            if (MineLadderRoutes.Find(start, ladder.Tile, Terrain, (_, _) => true, budget: budget) is { } terrain
                 && ThreatRoute(terrain) is { } blocked)
                 return blocked;
         }
@@ -138,15 +149,16 @@ internal sealed partial class Control
                 obstacles[tile] = obstacle = LadderObstacle(location, player, tile);
             return obstacle?.Cost ?? 0;
         }
-        var clearance = safeLadder && Safe(start, start) ? MineLadderRoutes.Find(start, ladder.Tile, Prospect, Safe) : null;
-        clearance ??= MineLadderRoutes.Find(start, ladder.Tile, Prospect, (_, _) => true);
+        var clearance = safeLadder && Safe(start, start) ? MineLadderRoutes.Find(start, ladder.Tile, Prospect, Safe, actionable: true, budget: budget) : null;
+        clearance ??= MineLadderRoutes.Find(start, ladder.Tile, Prospect, (_, _) => true, budget: budget);
         if (clearance is null)
             return null;
         int first = Array.FindIndex(clearance, tile => obstacles.ContainsKey(tile));
         if (first < 0)
             return null;
         return ThreatRoute(clearance, first) ?? (first <= MineLadderRoutes.MaxPrefix && obstacles[clearance[first]] is { } action
-            ? new LadderRoute(location, visit, Epoch, ladder, start, "clearance", clearance, [], action with { Path = clearance[..first] }) : null);
+            ? new LadderRoute(location, visit, Epoch, ladder, start, "clearance", clearance, [], action with { Path = clearance[..first] })
+                { Cost = clearance.Sum(Prospect) } : null);
     }
 
     private static LadderClearance? LadderObstacle(GameLocation location, Farmer player, Point tile)
