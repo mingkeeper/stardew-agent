@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import Counter, deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from math import isfinite
 from time import monotonic
@@ -48,6 +48,8 @@ _SPECIAL_REWARDS = {100: "stardrop", 120: "skull_key"}
 _REWARD_UNVERIFIED = "mine_descent_reward_unverified"
 _THREAT_ROUTE = "mine_descent_threat_route_unverified"
 _LADDER_THREAT = "mine_descent_ladder_threat_blocked"
+_ROUTE_WAIT_REASONS = {_THREAT_ROUTE, _LADDER_THREAT, "mine_descent_nearby_monster"}
+_ROUTE_PROOF_MISSING = {"mine_descent_ladder_route_unverified", "mine_descent_no_verified_route"}
 _LADDER_DEFENSE = "mine_descent_ladder_defense_unverified"
 _FOOD_PENDING = "mine_descent_food_pending"
 _STAMINA_FOOD_WAIT = "mine_descent_stamina_food_wait"
@@ -173,6 +175,7 @@ class _DescentDecision:
     callback: Decide
     objective: Literal["ore", "depth"]
     shell_pickaxe: Data | None
+    preview: Callable[[Data, list[Data]], PlannedAction | None]
 
     async def __call__(self, state, plan, records, read):
         return await self.callback(state, plan, records, read)
@@ -1201,7 +1204,7 @@ def make_mine_descent_policy(
                         planned = (before, records, action, latest)
         return response
 
-    return _DescentDecision(decide, limits.objective, shell), call
+    return _DescentDecision(decide, limits.objective, shell, propose), call
 
 
 class MineDescentLoop(SeasonLoop):
@@ -1263,6 +1266,7 @@ class MineDescentLoop(SeasonLoop):
 
     async def _run_local_events(self, goals, records, *, resume_control):
         observed_visit = None
+        route_replanned = None
         combat = _ClearanceProgress()
         stalled = False
         completed_actions = sum(row["status"] in COMPLETED_ACTION_STATUSES and row["operation_id"] is not None
@@ -1279,18 +1283,19 @@ class MineDescentLoop(SeasonLoop):
                     return {**result, "status": "paused", "reason": _REWARD_UNVERIFIED}
                 return result
             reason = result.get("reason")
-            if reason not in {
-                _THREAT_ROUTE, _LADDER_THREAT, _INTERRUPTED, _FOOD_PENDING, _STAMINA_FOOD_WAIT,
-                "mine_descent_nearby_monster", "control_changed",
+            if reason not in _ROUTE_WAIT_REASONS | _ROUTE_PROOF_MISSING | {
+                _INTERRUPTED, _FOOD_PENDING, _STAMINA_FOOD_WAIT, "control_changed",
             }:
                 return result
             records = self.records()
             if not records or records[-1]["status"] != "paused" or records[-1]["evidence"].get("reason") != reason:
                 return result
+            checkpoint = next((row for row in reversed(records) if row["status"] != "paused"), {})
+            if checkpoint.get("status") in {"intent", "receipt"}:
+                return result
             if (operation := result.get("operation_id")) is not None:
                 # The first fresh read after settling a reopened intent may
                 # fail while SeasonLoop still carries that intent in its result.
-                checkpoint = next(row for row in reversed(records) if row["status"] != "paused")
                 settled = checkpoint["status"] in COMPLETED_ACTION_STATUSES or (
                     checkpoint["status"] == "deferred" and checkpoint["evidence"].get("reason") in {
                         _NO_DESCENT, _NO_HIT, _NO_SWING, _INTERRUPTED_DAMAGED, _INTERRUPTED_BROKEN, _STALE_REJECTED, ROUTE_REJECTED,
@@ -1311,9 +1316,20 @@ class MineDescentLoop(SeasonLoop):
                 protection = _mapping(_mapping(before).get("mine_survival"))
                 if protection.get("clearance_supported") is not True or protection.get("enabled") is not True:
                     return result
-                if (observed_visit is not None and protection.get("state") == "watching" and reason in {
-                    _THREAT_ROUTE, _LADDER_THREAT, "mine_descent_nearby_monster",
-                }):
+                visit = _site(before)
+                completed = sum(row["status"] in COMPLETED_ACTION_STATUSES and row["operation_id"] is not None
+                                for row in records)
+                mining = _mapping(before.get("mining"))
+                decision = self.decide
+                modern_route = (isinstance(decision, _DescentDecision)
+                                and bool(_number(protection.get("min_health")))
+                                and any(key in mining for key in ("engagement_node_routes", "ladder_routes", "target_routes"))
+                                and reason in _ROUTE_WAIT_REASONS | _ROUTE_PROOF_MISSING)
+                if reason in _ROUTE_PROOF_MISSING and not modern_route:
+                    return result
+                if (observed_visit == visit and protection.get("state") == "watching"
+                        and reason in _ROUTE_WAIT_REASONS | _ROUTE_PROOF_MISSING
+                        and (not modern_route or route_replanned == (visit, completed))):
                     # A second route veto alone does not witness a new local event.
                     return result
                 if reason == "control_changed" and protection.get("state") in _DEFENSE_STATES:
@@ -1333,21 +1349,33 @@ class MineDescentLoop(SeasonLoop):
                 def record_wave(frame):
                     self._append(records, frame, "paused", reason=_COMBAT_WAVE_SAMPLE, observed=frame)
 
+                def preview_route(frame):
+                    try:
+                        action = decision.preview(frame, records)
+                    except SeasonPaused as error:
+                        if str(error) in _ROUTE_WAIT_REASONS | _ROUTE_PROOF_MISSING:
+                            return None
+                        raise
+                    return action if action is not None and action.tool != "mine_survival" else None
+
                 current = await self._wait_for_local_clearance(
                     before, after_threat_pause=reason == _THREAT_ROUTE, stamina_wait=stamina_wait,
                     record_wave=record_wave, records=records, first_read=first_read,
+                    preview_route=preview_route if modern_route else None,
                 )
                 if current is None:
-                    return {**result, "reason": _CLEARANCE_TIMEOUT}
+                    return result if reason in _ROUTE_PROOF_MISSING else {**result, "reason": _CLEARANCE_TIMEOUT}
 
-                visit = _site(current)
                 if visit != observed_visit:
-                    observed_visit, combat = visit, _ClearanceProgress()
+                    observed_visit, combat, stalled = visit, _ClearanceProgress(), False
                 combat.observe(before, before, controlled=False)
                 damage = combat.observe(before, current, controlled=True)
                 after_food = _mapping(current["mine_survival"].get("food"))
-                completed = sum(row["status"] in COMPLETED_ACTION_STATUSES and row["operation_id"] is not None for row in records)
-                progressed = damage or len(_rows(after_food.get("consumption")) or ()) > len(servings) or completed > completed_actions
+                fresh_route = modern_route and current["control_epoch"] == before["control_epoch"]
+                if fresh_route:
+                    route_replanned = (visit, completed)
+                progressed = (damage or fresh_route or len(_rows(after_food.get("consumption")) or ()) > len(servings)
+                              or completed > completed_actions)
                 if stalled and not progressed:
                     self._append(records, current, "paused", reason="mine_descent_no_progress", observed=current)
                     return {**result, "reason": "mine_descent_no_progress"}
@@ -1445,7 +1473,7 @@ class MineDescentLoop(SeasonLoop):
         return {**result, "reason": reason}
 
     async def _wait_for_local_clearance(self, before, *, after_threat_pause, stamina_wait=False,
-                                        record_wave=None, records=(), first_read=None):
+                                        record_wave=None, records=(), first_read=None, preview_route=None):
         initial = before["mine_survival"]
         site = _site(before)
         minimum = _number(initial.get("min_health"))
@@ -1463,13 +1491,14 @@ class MineDescentLoop(SeasonLoop):
         last_recovered = initial.get("recovered_epoch")
         acknowledged = (settled_engagement_interruption(before, records)
                         if "engagement_node_routes" in before["mining"] else None)
-        same_epoch_wait = (after_threat_pause and initial.get("state") == "watching"
+        same_epoch_wait = ((after_threat_pause or preview_route is not None) and initial.get("state") == "watching"
                            and initial.get("interrupted_operation_id", False) in (None, acknowledged)
                            and initial.get("reason") is None)
         post_combat = same_epoch_wait and _number(last_recovered) == epoch
         first_watch = same_epoch_wait and initial_isolation_watch(initial, epoch)
         origin = _point(before["player"], before["map_id"])
-        clear_sample = None
+        original_route = clear_sample = None
+        original_checked = False
         serving_sample = None
         previous = before
         started = monotonic()
@@ -1536,7 +1565,18 @@ class MineDescentLoop(SeasonLoop):
                          and _point(current["player"], current["map_id"]) == origin
                          and _bag_gains(before, current) is not None)
                 sample = None
-                if clear:
+                if (clear and preview_route is not None and not stamina_wait
+                        and _mapping(initial.get("food")).get("pending") is None):
+                    # The policy can recognize new route evidence without
+                    # writing an intent or caching a preflight decision.
+                    candidate = preview_route(current)
+                    if candidate is not None:
+                        if not original_checked:
+                            original_checked = True
+                            original_route = preview_route(before)
+                        if candidate != original_route:
+                            sample = candidate
+                elif clear and preview_route is None:
                     mining = _mapping(current.get("mining"))
                     if ("engagement_node_routes" in mining and _engagement_threats_moved(before, current)
                             or recovered and _rows(mining.get("monsters")) in ([], ())):
@@ -1546,7 +1586,7 @@ class MineDescentLoop(SeasonLoop):
                             sample = engagement_node_routes(current, acknowledged) or stationary_shell_routes(current) or None
                         else:
                             sample = isolated_node_routes(current) or None
-                if sample is not None and sample == clear_sample:
+                if sample is not None and sample == clear_sample and monotonic() < deadline:
                     return current
                 clear_sample = sample
                 if not stamina_wait:
