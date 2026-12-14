@@ -638,3 +638,27 @@ def test_outdoor_batch_does_not_walk_to_storage_after_every_seed():
     assert next(Schedule(plan, frame(data), progress, crops).candidates()).task == "farm_plant"
     data["inventory"].clear()
     assert next(Schedule(plan, frame(data), progress, crops).candidates()).task == "depot_withdraw"
+
+
+def test_organize_uses_actual_count_for_partial_transfer_and_only_redeposits_the_gain():
+    misplaced = stack("(O)24", 7)
+    source = chest(69, "materials", items=[misplaced])
+    dest = chest(75)
+    data = world(depot={"chests": [source, dest], "candidates": {}})
+
+    def handle(bridge, work, target):
+        if work["task"] == "depot_withdraw":
+            assert target == source["target"] and work["quantity"] == 7
+            misplaced["quantity"] = 4
+            data["inventory"].append(stack("(O)24", 3, 1))
+            return {"reason": "partial", "before": {"source": 7, "destination": 0},
+                    "after": {"source": 4, "destination": 3, "quantity": 3}}
+        assert work["task"] == "depot_deposit" and target == dest["target"] and work["quantity"] == 3
+        dest["items"].append(data["inventory"].pop())
+        return {"before": {"source": 3, "destination": 0}, "after": {"source": 0, "destination": 3, "quantity": 3}}
+
+    bridge = Bridge(data, handle)
+    plan = FarmPlan(modules=["storage"], max_actions=2, organize=True)
+    result = run(bridge, plan)
+    assert result["reason"] == "action_limit" and result["spent"] == {"organize": 3}
+    assert not data["inventory"] and misplaced["quantity"] == 4 and dest["items"][0]["quantity"] == 3

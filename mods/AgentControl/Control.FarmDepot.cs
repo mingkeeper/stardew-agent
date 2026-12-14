@@ -47,7 +47,8 @@ internal sealed partial class Control
                 }
                 if (requested > room && FarmDepot.Boxes(farm).Any(other =>
                     other.Id != box.Id && other.Category == box.Category && !other.Chest.GetMutex().IsLocked()
-                    && FarmDepot.MergeRoom(other.Chest.GetItemsForPlayer(player.UniqueMultiplayerID), source) > 0))
+                    && FarmDepot.MergeRoom(other.Chest.GetItemsForPlayer(player.UniqueMultiplayerID), source) > 0
+                    && FindRoute(farm, player, other.Tile, adjacent: true) is not null))
                 {
                     Finish(job, "failed", "merge_available");
                     return;

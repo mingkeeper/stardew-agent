@@ -742,8 +742,11 @@ async def test_farm_work_stdio_binds_layout_and_only_polls_after_lost_submission
             assert not result.isError and result.structuredContent["after"] == {"quantity": 7}
             replay = await client.call_tool("farm_work", {**args, "receipt_only": True})
             assert replay.structuredContent == result.structuredContent
-    assert [entry.get("poll") for entry in requests] == [None, None, False, True, True]
-    first, poll, replay = requests[2:]
+            trip = await client.call_tool("travel_to", {**identity, "target": tile, "receipt_only": True})
+            assert not trip.isError
+    assert [entry.get("poll") for entry in requests] == [None, None, False, True, True, True]
+    assert requests[-1]["op"] == "travel_to" and "receipt_only" not in requests[-1]
+    first, poll, replay = requests[2:5]
     assert {**first, "poll": True} == poll == replay
     assert first["op"] == "farm_work" and first["action_args"] == {"day": 10, **work}
     assert type(first["action_args"]["quantity"]) is int and type(first["action_args"]["source_slot"]) is int

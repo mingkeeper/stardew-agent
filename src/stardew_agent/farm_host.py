@@ -81,7 +81,12 @@ def _record(progress: dict, action: Action, after: dict, inventory: list[dict]):
         else:
             spent["placed"] += 1
     elif action.budget:
-        spent[action.budget] += after["gained"] if task == "hay_take" else action.work.get("quantity", 1)
+        if task == "hay_take":
+            spent[action.budget] += after["gained"]
+        elif action.budget == "organize":
+            spent[action.budget] += after["quantity"]
+        else:
+            spent[action.budget] += action.work.get("quantity", 1)
     product = None
     if task in {"farm_harvest", "machine_collect", "animal_collect", "ground_collect", "pond_collect"}:
         product = after.get("item_id")
