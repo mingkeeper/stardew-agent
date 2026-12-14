@@ -19,6 +19,7 @@ _DEFENSE_PENDING = "mine_descent_defense_pending"
 _DEFENSE_UNVERIFIED = "mine_descent_defense_unverified"
 _STALE_REJECTED = "mine_descent_stale_control_rejected"
 _NO_SWING = "mine_descent_cancelled_no_swing"
+_SCYTHE_CLEARED = "mine_descent_interrupted_scythe_cleared"
 _SCYTHE_UNVERIFIED = "mine_descent_scythe_unverified"
 _NO_DESCENT = "mine_descent_cancelled_no_transition"
 _TRANSITION_UNVERIFIED = "mine_descent_transition_unverified"
@@ -358,7 +359,7 @@ def settled_engagement_interruption(frame: Data, records: Sequence[Data]) -> str
             continue
         evidence = row["evidence"]
         after = evidence.get("after")
-        if (evidence.get("reason") in {_NO_DESCENT, _NO_SWING, _NO_HIT, _INTERRUPTED_DAMAGED, _INTERRUPTED_BROKEN}
+        if (evidence.get("reason") in {_NO_DESCENT, _NO_SWING, _NO_HIT, _SCYTHE_CLEARED, _INTERRUPTED_DAMAGED, _INTERRUPTED_BROKEN}
                 and isinstance(after, dict) and after["seq"] <= frame["seq"]
                 and _context(after) == _context(frame) and _site(after) == _site(frame)):
             return identity
@@ -526,7 +527,7 @@ def mine_interrupt_observations(records: Sequence[Data], operation: str) -> list
         if row["operation_id"] != operation:
             continue
         if row["status"] == "deferred" and row["evidence"].get("reason") in {
-            _NO_HIT, _NO_SWING, _NO_DESCENT, _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED,
+            _NO_HIT, _NO_SWING, _SCYTHE_CLEARED, _NO_DESCENT, _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED,
         }:
             break
         if row["status"] == "paused" and row["evidence"].get("reason") in {
@@ -1234,7 +1235,7 @@ def _interrupted_control_phase(before: Data, current: Data, samples: Sequence[Da
     return "recovered"
 
 
-def _ladder_pickups(before: Data, current: Data, samples: Sequence[Data], operation: str, totals: Counter) -> bool:
+def _interrupted_ground_pickups(before: Data, current: Data, samples: Sequence[Data], operation: str, totals: Counter) -> bool:
     if _bag_gains(before, current) is None:
         return False
     settled = _rows(_mapping(_mapping(current.get("mine_survival")).get("food")).get("consumption")) or ()
@@ -1288,7 +1289,7 @@ def mine_ladder_recovery(intent: Data, receipt: Data, current: Data, samples: Se
     if totals is None or not same_ladder(before, args):
         return None
     phase = _interrupted_control_phase(before, current, samples, args, same_ladder)
-    if phase == "recovered" and not _ladder_pickups(before, current, samples, intent["operation_id"], totals):
+    if phase == "recovered" and not _interrupted_ground_pickups(before, current, samples, intent["operation_id"], totals):
         return None
     return phase if phase != "retreat" else None
 
@@ -1296,6 +1297,26 @@ def mine_ladder_recovery(intent: Data, receipt: Data, current: Data, samples: Se
 def mine_interrupted_work_phase(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> str | None:
     """Fence read-only waiting to the native receipt and its protection chain."""
     tool, before, args = (intent["evidence"][key] for key in ("tool", "before", "arguments"))
+    if tool == "mine_scythe" and not scythe_not_invoked(receipt):
+        cleared = scythe_interrupted_native_clearance(intent, receipt)
+        if cleared is None:
+            return None
+
+        def still_cleared(frame, arguments):
+            watch = _mapping(frame.get("mine_survival"))
+            weeds = _rows(_mapping(frame.get("mining")).get("weeds"))
+            return (watch.get("clearance_supported") is True and "recovered_epoch" in watch
+                    and _scythe_slot_matches(frame, arguments) and weeds is not None
+                    and all(row.get("id") != arguments["target_id"] and row.get("target") not in cleared for row in weeds)
+                    and all((tile := tile_at(frame, target)).get("same_frame") is True
+                            and tile.get("in_bounds") is True and tile.get("obstacle") != "weed" for target in cleared))
+
+        phase = _interrupted_control_phase(before, current, samples, args, still_cleared)
+        if phase == "recovered" and not any(
+            frame["seq"] > before["seq"] and frame["control_epoch"] == before["control_epoch"] + 1 for frame in samples
+        ):
+            return None
+        return phase
     result = _mapping(receipt.get("after"))
     floor, visit = _site(before)
     if (receipt.get("reason") != _INTERRUPTED or args.get("operation_id") != intent["operation_id"]
@@ -1329,6 +1350,68 @@ def mine_interrupted_work_phase(intent: Data, receipt: Data, current: Data, samp
                      _source(frame, field, arguments).get("item_id") == original["item_id"]))
 
     return _interrupted_control_phase(before, current, samples, args, same_target)
+
+
+def _scythe_slot_matches(frame: Data, args: Data) -> bool:
+    scythe = _mapping(_mapping(frame.get("mining")).get("scythe"))
+    bag = _backpack(frame)
+    slot, item = _number(args.get("tool_slot")), args.get("tool_item_id")
+    return (bag is not None and slot is not None and isinstance(item, str) and bool(item)
+            and _number(scythe.get("slot")) == slot and scythe.get("item_id") == item
+            and bag[1].get(slot, ())[:2] == (item, 1))
+
+
+def scythe_interrupted_native_clearance(intent: Data, receipt: Data) -> list[Data] | None:
+    """Bind an interrupted single sweep to its original weed and reported effects."""
+    tool, before, args = (intent["evidence"][key] for key in ("tool", "before", "arguments"))
+    native, outcome = (_mapping(receipt.get(key)) for key in ("before", "after"))
+    original = _source(before, "weeds", args)
+    old = _number(original.get("remaining_durability"))
+    if (tool != "mine_scythe" or (receipt.get("status"), receipt.get("reason")) != ("unknown", _INTERRUPTED)
+            or not _receipt_identity(args, receipt) or args.get("operation_id") != intent["operation_id"]
+            or any(args.get(key) != before.get(key) for key in ("session_id", "control_epoch"))
+            or _site(before)[1] != args["visit_id"] or not _scythe_slot_matches(before, args)
+            or any(frame.get(key) != args[key] for frame in (native, outcome)
+                   for key in ("visit_id", "target_id", "tool_slot", "tool_item_id"))
+            or old is None or old < 0 or _number(native.get("remaining_durability")) != old or not original.get("item_id")
+            or native.get("item_id") != original["item_id"] or outcome.get("same_visit") is not True
+            or _number(outcome.get("swings")) != 1 or outcome.get("target_cleared") is not True
+            or outcome.get("scythe_swing") == "not_invoked"
+            or "remaining_durability" not in outcome or outcome["remaining_durability"] is not None):
+        return None
+
+    points = {}
+    for key in ("swept_tiles", "changed_tiles", "cleared"):
+        rows = _rows(outcome.get(key))
+        if not rows:
+            return None
+        positions = {_point(tile, before["map_id"]) for tile in rows}
+        if None in positions or len(positions) != len(rows):
+            return None
+        points[key] = positions
+    target = _point(args["target"], before["map_id"])
+    if (target not in points["cleared"] or not points["cleared"] <= points["changed_tiles"] <= points["swept_tiles"]):
+        return None
+    weeds = _rows(_mapping(before["mining"]).get("weeds")) or ()
+    if not points["cleared"] <= {_point(_mapping(weed.get("target")), before["map_id"]) for weed in weeds}:
+        return None
+    return outcome["cleared"]
+
+
+def mine_interrupted_scythe(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> Data:
+    if scythe_not_invoked(receipt):
+        if not mine_scythe_cancelled(intent, receipt, current, samples):
+            raise SeasonPaused(_SCYTHE_UNVERIFIED)
+        return {"reason": _NO_SWING}
+
+    before = intent["evidence"]["before"]
+    gains = _bag_gains(before, current)
+    if (gains is None or mine_interrupted_work_phase(intent, receipt, current, samples) != "recovered"
+            or not _interrupted_ground_pickups(before, current, samples, intent["operation_id"], Counter())):
+        raise SeasonPaused(_SCYTHE_UNVERIFIED)
+    return {"reason": _SCYTHE_CLEARED, "swings": 1, "independent_inventory_gains": [
+        {"item_id": item, "quality": quality, "quantity": count} for (item, quality), count in sorted(gains.items())
+    ]}
 
 
 def mine_scythe_cancelled(intent: Data, receipt: Data, current: Data, samples: Sequence[Data]) -> bool:

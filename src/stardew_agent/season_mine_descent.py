@@ -21,16 +21,18 @@ from .season_loop import (
 from .season_mine_descent_evidence import (
     _DEFENSE_PENDING, _DEFENSE_STATES, _DEFENSE_UNVERIFIED, _INTERRUPTED,
     _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _INTERRUPTED_UNVERIFIED, _MARKER, _NO_DESCENT, _NO_HIT, _NO_SWING,
-    _SCYTHE_UNVERIFIED, _STALE_REJECTED, _TRANSITION_READY, _TRANSITION_SAMPLE, _TRANSITION_UNVERIFIED,
+    _SCYTHE_CLEARED, _SCYTHE_UNVERIFIED, _STALE_REJECTED, _TRANSITION_READY, _TRANSITION_SAMPLE, _TRANSITION_UNVERIFIED,
     mine_defense_phase, mine_food_same_serving, mine_interrupt_observations, mine_ladder_arrived_during_defense,
     mine_ladder_recovery, mine_node_after_defense,
-    mine_interrupted_node, mine_interrupted_work_phase, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
+    mine_interrupted_node, mine_interrupted_scythe, mine_interrupted_work_phase,
+    mine_node_before_defense, mine_node_stale_rejected,
     COMPACT_NODE_REJECTIONS, compact_clearance_strike_proved, compact_ladder_routes, compact_node_rejection,
     compact_target_routes,
     engagement_blockers, engagement_node_routes, engagement_revocation_proved, engagement_revocation_same_epoch,
     engagement_strike_proved,
     initial_isolation_watch, isolated_node_routes,
-    scythe_not_invoked, scythe_proved, settled_engagement_interruption, stamina_food_threshold, stamina_serving_proved,
+    scythe_interrupted_native_clearance, scythe_not_invoked, scythe_proved, settled_engagement_interruption,
+    stamina_food_threshold, stamina_serving_proved,
     stationary_shell_routes,
     threat_distance_squared, _bag_gains, _monster_point,
 )
@@ -1006,7 +1008,7 @@ def _ledger(state: Data, records: list[Data], terms: Data):
     interruptions = {row["operation_id"]: row["evidence"] for row in records if row["status"] == "deferred"
                      and row["evidence"].get("reason") in {
                          _NO_HIT, _NO_SWING, _NO_DESCENT, _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _STALE_REJECTED,
-                         ROUTE_REJECTED,
+                         ROUTE_REJECTED, _SCYTHE_CLEARED,
                      }}
     for intent in records:
         if intent["status"] != "intent" or _MARKER not in intent["metadata"]:
@@ -1097,12 +1099,18 @@ def _ledger(state: Data, records: list[Data], terms: Data):
                 continue
             if tool == "mine_scythe":
                 samples = mine_interrupt_observations(records, operation)
-                if (resolution is None or resolution.get("reason") != _NO_SWING
-                        or not mine_scythe_cancelled(intent, proof, resolution["after"], samples)):
+                if resolution is None:
                     raise SeasonPaused(_SCYTHE_UNVERIFIED)
-                note_failure(before, resolution["after"], tool, args)
-                interruption_threats |= _interruption_threat_positions(state, proof, resolution["after"], args["target"],
-                                                                       approach_from=before)
+                resumed = resolution["after"]
+                verified = mine_interrupted_scythe(intent, proof, resumed, samples)
+                if any(resolution.get(key) != value for key, value in verified.items()):
+                    raise SeasonPaused(_SCYTHE_UNVERIFIED)
+                if verified["reason"] == _NO_SWING:
+                    note_failure(before, resumed, tool, args)
+                    interruption_threats |= _interruption_threat_positions(state, proof, resumed, args["target"],
+                                                                           approach_from=before)
+                elif origin == site:
+                    note_progress(resumed, strike=True)
                 actions += 1
                 expected = origin
                 continue
@@ -1430,7 +1438,8 @@ class MineDescentLoop(SeasonLoop):
                 # fail while SeasonLoop still carries that intent in its result.
                 settled = checkpoint["status"] in COMPLETED_ACTION_STATUSES or (
                     checkpoint["status"] == "deferred" and checkpoint["evidence"].get("reason") in {
-                        _NO_DESCENT, _NO_HIT, _NO_SWING, _INTERRUPTED_DAMAGED, _INTERRUPTED_BROKEN, _STALE_REJECTED, ROUTE_REJECTED,
+                        _NO_DESCENT, _NO_HIT, _NO_SWING, _INTERRUPTED_DAMAGED, _INTERRUPTED_BROKEN, _STALE_REJECTED,
+                        ROUTE_REJECTED, _SCYTHE_CLEARED,
                     }
                 )
                 if (records[-1]["operation_id"] != operation or checkpoint["operation_id"] != operation
@@ -2040,7 +2049,8 @@ class MineDescentLoop(SeasonLoop):
             samples = mine_interrupt_observations(records, intent["operation_id"])
             clearance = _mapping(before.get("mine_survival")).get("clearance_supported") is True
             unverified = _SCYTHE_UNVERIFIED if tool == "mine_scythe" else _INTERRUPTED_UNVERIFIED
-            if tool == "mine_scythe" and not scythe_not_invoked(receipt):
+            if (tool == "mine_scythe" and not scythe_not_invoked(receipt)
+                    and scythe_interrupted_native_clearance(intent, receipt) is None):
                 raise SeasonPaused(unverified)
             if clearance:
                 state = await self._wait_for_interrupted_work(records, intent, state, receipt, samples, unverified)
@@ -2058,9 +2068,7 @@ class MineDescentLoop(SeasonLoop):
                     raise SeasonPaused(_INTERRUPTED)
             try:
                 if tool == "mine_scythe":
-                    if not mine_scythe_cancelled(intent, receipt, state, samples):
-                        raise SeasonPaused(unverified)
-                    verified = {"reason": _NO_SWING}
+                    verified = mine_interrupted_scythe(intent, receipt, state, samples)
                 else:
                     verified = mine_interrupted_node(intent, receipt, state, samples)
             except SeasonPaused:
