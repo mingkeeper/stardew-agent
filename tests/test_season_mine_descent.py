@@ -550,7 +550,7 @@ async def test_risk_between_operations_resumes_across_new_control_epoch(tmp_path
 @pytest.mark.anyio
 @pytest.mark.parametrize("change", [None, "disconnect", "still_defending", "takeover", "skipped_epoch", "no_defense",
                                     "fresh_lease", "wrong_operation", "wrong_visit", "lobby", "unknown",
-                                    "wrong_stone_batch", "wrong_stone_count", "late_unrelated_gain", "node_reappeared"])
+                                    "wrong_stone_batch", "extra_stone", "late_unrelated_gain", "node_reappeared"])
 async def test_finished_floor_82_node_waits_for_defense_and_never_replays(tmp_path, change):
     world = DescentWorld()
     world.reenter(82)
@@ -592,7 +592,7 @@ async def test_finished_floor_82_node_waits_for_defense_and_never_replays(tmp_pa
                 state["mine_survival"]["interrupted_operation_id"] = "some-other-operation"
         result = await native_call(tool, args)
         if tool == "mine_node" and args["target_id"] == "nearest":
-            world.gain("(O)390", 2 if change == "wrong_stone_count" else 1)
+            world.gain("(O)390", 2 if change == "extra_stone" else 1)
             stone = {"item_id": "(O)390", "quantity": 1, "quality": 0}
             result["after"].update(picked_up=[stone], inventory_gains=[stone],
                                    pickup_batches=[{**stone, "drop_id": "invalid" if change == "wrong_stone_batch" else "f" * 32}])
@@ -612,15 +612,21 @@ async def test_finished_floor_82_node_waits_for_defense_and_never_replays(tmp_pa
         outcome = await loop.run(GOALS)
     operation = world.writes[0][2]["operation_id"]
     observed = [row for row in loop.records() if row["operation_id"] == operation and row["status"] == "observed"]
-    if change in (None, "disconnect"):
+    if change in (None, "disconnect", "extra_stone", "late_unrelated_gain"):
         assert outcome["status"] == "completed"
-        assert samples == [("defending", 1), ("disconnected" if change else "rechecking", 1), ("watching", 1)]
+        assert samples == [("defending", 1), ("disconnected" if change == "disconnect" else "rechecking", 1), ("watching", 1)]
         assert world.state["mining"]["floor"] == 85
         assert sum(args["operation_id"] == operation for _, _, args in world.writes) == 1
         assert len(observed) == 1 and observed[0]["evidence"]["after"]["control_epoch"] == 2
         receipt = next(row["evidence"]["receipt"] for row in loop.records()
                        if row["operation_id"] == operation and row["status"] == "receipt")
         assert receipt["after"]["hits"] == 2
+        if change in {"extra_stone", "late_unrelated_gain"}:
+            assert receipt["after"]["picked_up"] == [{"item_id": "(O)390", "quantity": 1, "quality": 0}]
+            extra = "(O)390" if change == "extra_stone" else "(O)771"
+            assert observed[0]["evidence"]["non_action_inventory_gains"] == [
+                {"item_id": extra, "quality": 0, "quantity": 1}
+            ]
     else:
         assert outcome["status"] == "paused" and outcome["operation_id"] == operation
         assert len(world.writes) == 1 and not observed

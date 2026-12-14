@@ -12,7 +12,7 @@ from test_season_mine_descent import DescentWorld, GOALS, LIMITS, host, stack, t
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("case", ["matched", "disconnect", "missing", "wrong_quantity", "node_source", "unrelated_debit", "food", "takeover"])
-async def test_post_defense_pickups_need_independent_batch_evidence(tmp_path, case):
+async def test_post_defense_pickups_separate_unattributed_gains_and_reject_conflicts(tmp_path, case):
     world = DescentWorld()
     world.reenter(82)
     state = world.state
@@ -76,7 +76,7 @@ async def test_post_defense_pickups_need_independent_batch_evidence(tmp_path, ca
         result = await loop.run(GOALS)
     rows = loop.records()
     settled = [row for row in rows if row["operation_id"] == operation and row["status"] == "observed"]
-    if case not in {"matched", "disconnect"}:
+    if case not in {"matched", "disconnect", "missing"}:
         assert result["reason"] == "mine_descent_defense_unverified"
         assert result["operation_id"] == operation and not settled and len(world.writes) == 1
         return
@@ -84,9 +84,11 @@ async def test_post_defense_pickups_need_independent_batch_evidence(tmp_path, ca
     assert result["status"] == "completed"
     outcome, = settled
     evidence = outcome["evidence"]
-    sample, = evidence["defense_pickup_samples"]
-    assert [row["id"] for row in sample["pickups"]] == [keeps, picked]
-    assert [row["id"] for row in evidence["after"]["pickups"]] == [keeps]
+    assert evidence["non_action_inventory_gains"] == [{"item_id": "(O)771", "quality": 0, "quantity": 1}]
+    if case != "missing":
+        sample, = evidence["defense_pickup_samples"]
+        assert [row["id"] for row in sample["pickups"]] == [keeps, picked]
+        assert [row["id"] for row in evidence["after"]["pickups"]] == [keeps]
     receipt = next(row["evidence"]["receipt"] for row in rows if row["status"] == "receipt" and row["operation_id"] == operation)
     assert receipt["after"]["inventory_gains"] == [{"item_id": "(O)384", "quality": 0, "quantity": 1}]
     assert _ledger(evidence["after"], rows[:rows.index(outcome) + 1], {"limits": limits.document()})[:2] == (1, 2)

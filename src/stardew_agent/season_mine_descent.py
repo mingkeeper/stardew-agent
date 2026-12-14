@@ -824,7 +824,7 @@ def _prove_reward(before: Data, after: Data, args: Data, proof: Data) -> bool:
     items = frozenset(row["item_id"] for row in rows)
     received = _totals(rows, items=items)
     old, new = _stock(before, items=items), _stock(after, items=items)
-    return bool(received and not old - new and new - old == received)
+    return bool(received and not old - new and not (received - (new - old)))
 
 
 def _completed_local_phase(before: Data, frame: Data, *, arrived=False) -> str | None:
@@ -952,6 +952,36 @@ def _ladder_defense_phase(before: Data, frame: Data, args: Data) -> str | None:
     if defense.get("state") in {"armed", "engaging", "cleared"}:
         return "waiting"
     return None
+
+
+def _claimed_pickups(receipt: Data) -> Counter | None:
+    rows = _rows(_mapping(receipt.get("after")).get("picked_up", []))
+    if rows is None:
+        return None
+    items = frozenset(row["item_id"] for row in rows if isinstance(row.get("item_id"), str))
+    return _totals(rows, items=items)
+
+
+def _settlement_extras(intent: Data, receipt: Data, after: Data) -> list[Data]:
+    """Check the full backpack before committing and on replay, even for movement."""
+    details = intent["evidence"]
+    before, tool = details["before"], details["tool"]
+    gains = _bag_gains(before, after, pending_serving=True)
+    if gains is None:
+        # Older read-only food configurations omit the consumption log. They
+        # cannot explain any change to a stack, including a single debit.
+        old, new = (_mapping(_mapping(frame.get("mine_survival")).get("food")) for frame in (before, after))
+        if (old != new or "consumption" in old or old.get("pending") is not None
+                or _backpack(before) is None or before["inventory"] != after.get("inventory")):
+            raise SeasonPaused("mine_materials_gain_unverified")
+        gains = Counter()
+    if tool == "mine_reward" and not _prove_reward(before, after, details["arguments"], receipt):
+        raise SeasonPaused(_REWARD_UNVERIFIED)
+    claimed = _claimed_pickups(receipt) if tool in {"mine_node", "mine_pickup", "mine_reward"} else Counter()
+    if claimed is None or claimed - gains:
+        raise SeasonPaused("mine_materials_gain_unverified")
+    return [{"item_id": item, "quality": quality, "quantity": qty}
+            for (item, quality), qty in sorted((gains - claimed).items())]
 
 
 def _ledger(state: Data, records: list[Data], terms: Data):
@@ -1147,6 +1177,9 @@ def _ledger(state: Data, records: list[Data], terms: Data):
             continue
         if after is None or not proof:
             raise SeasonPaused("mine_descent_operation_unverified")
+        extras = _settlement_extras(intent, proof, after)
+        if outcome.get("non_action_inventory_gains", extras) != extras:
+            raise SeasonPaused("mine_materials_gain_unverified")
         destination = _site(after)
         defense = outcome.get("defense_observed")
         if "engagement_route" in args:
@@ -1196,7 +1229,7 @@ def _ledger(state: Data, records: list[Data], terms: Data):
         elif tool == "mine_scythe":
             if not scythe_proved(before, after, args, proof):
                 raise SeasonPaused("mine_descent_clearance_unverified")
-        elif tool != "mine_reward" or not _prove_reward(before, after, args, proof):
+        elif tool != "mine_reward":
             raise SeasonPaused("mine_descent_reward_unverified")
         if origin == site and destination == site:
             note_progress(after, strike=tool in {"mine_node", "mine_scythe"})
@@ -1378,6 +1411,15 @@ class MineDescentLoop(SeasonLoop):
             fields["objective"] = self.decide.objective
             if self.decide.shell_pickaxe is not None:
                 fields["shell_pickaxe"] = self.decide.shell_pickaxe
+        intent = fields.get("intent")
+        if status in COMPLETED_ACTION_STATUSES and intent and _MARKER in intent["metadata"]:
+            receipt = next((row["evidence"]["receipt"] for row in reversed(records)
+                            if row["status"] == "receipt" and row["operation_id"] == intent["operation_id"]), None)
+            if not receipt:
+                raise SeasonPaused("mine_descent_operation_unverified")
+            extras = _settlement_extras(intent, receipt, fields["after"])
+            if extras and fields.get("verified_by") != "mine_pickup_accounting":
+                fields["non_action_inventory_gains"] = extras
         return super()._append(records, state, status, **fields)
 
     async def _observe(self, targets=None):
@@ -2047,11 +2089,36 @@ class MineDescentLoop(SeasonLoop):
                 raise SeasonPaused(_INTERRUPTED) from None
             polls += 1
 
+    async def _wait_for_pickup_posting(self, before, state, receipt):
+        """A native receipt can precede its inventory snapshot. Never resend the action."""
+        claimed = _claimed_pickups(receipt)
+        if not claimed:
+            return state
+        for _ in range(2):
+            watch = _mapping(state.get("mine_survival"))
+            normal = _newer(before, state) and watch.get("state") == "watching"
+            defending = mine_defense_phase(before, state) == "active" and watch.get("state") == "defending"
+            if (not (normal or defending) or state.get("menu") or _site(before) != _site(state)
+                    or not _number(watch.get("remaining_ms")) or watch.get("enabled") is not True):
+                break
+            gains = _bag_gains(before, state)
+            if gains is None or not claimed - gains:
+                break
+            await asyncio.sleep(self.observe_interval)
+            latest = await self._observe()
+            self._guard(state, latest)
+            if _site(latest) != _site(state) or _bag_gains(state, latest) is None:
+                raise SeasonPaused("mine_materials_gain_unverified")
+            state = latest
+        return state
+
     async def _finish_intent(self, records, intent, state, receipt, *, resume):
         details = intent["evidence"]
         tool, args, before = (details[key] for key in ("tool", "arguments", "before"))
         if _MARKER not in intent["metadata"]:
             return await super()._finish_intent(records, intent, state, receipt, resume=resume)
+        if tool in {"mine_node", "mine_pickup", "mine_reward"} and receipt and receipt.get("status") == "succeeded":
+            state = await self._wait_for_pickup_posting(before, state, receipt)
         if (tool in {"mine_transition", "mine_scythe", "mine_reward"} and receipt and receipt.get("status") == "succeeded"
                 and before["control_epoch"] != state["control_epoch"]):
             self._guard(before, state, resume=True)
