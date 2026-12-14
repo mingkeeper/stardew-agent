@@ -23,7 +23,7 @@ from .season_mine_descent_evidence import (
     _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _INTERRUPTED_UNVERIFIED, _MARKER, _NO_DESCENT, _NO_HIT, _NO_SWING,
     _SCYTHE_CLEARED, _SCYTHE_UNVERIFIED, _STALE_REJECTED, _TRANSITION_READY, _TRANSITION_SAMPLE, _TRANSITION_UNVERIFIED,
     mine_defense_phase, mine_food_same_serving, mine_interrupt_observations, mine_ladder_arrived_during_defense,
-    mine_ladder_recovery, mine_node_after_defense,
+    mine_ladder_recovery, mine_node_after_defense, mine_obstacle_hits,
     mine_interrupted_node, mine_interrupted_scythe, mine_interrupted_work_phase,
     mine_node_before_defense, mine_node_stale_rejected,
     COMPACT_NODE_REJECTIONS, compact_clearance_strike_proved, compact_ladder_routes, compact_node_rejection,
@@ -452,11 +452,12 @@ def _choose(
     strikes, blockers = {}, {}
     for node in nodes:
         point = _point(_mapping(node.get("target")), location)
-        durability = _number(node.get("remaining_durability"))
-        if point is None or durability is None or not node.get("id") or (visit, node["id"]) in tried or pickaxe is None:
+        if point is None or not node.get("id") or (visit, node["id"]) in tried or pickaxe is None:
             continue
         damage, per_hit = pickaxe
-        count = max(1, (durability + damage - 1) // damage)
+        count = mine_obstacle_hits("stone", node.get("remaining_durability"), damage)
+        if count is None:
+            continue
         strikes[node["id"]] = (count, count * per_hit)
         if (point in blocked and "mine_node" in tools and ("mine_node", node["id"], point) not in avoided
                 and count <= min(hits_left, 12) and count * per_hit <= energy):
@@ -466,12 +467,11 @@ def _choose(
         if point not in blocked:
             continue
         weeds.add(point)
-        durability = _number(weed.get("remaining_durability"))
-        if (can_clear_weed and durability is not None
+        swings = mine_obstacle_hits("weed", weed.get("remaining_durability"), scythe_damage)
+        if (can_clear_weed and swings is not None
                 and all(isinstance(weed.get(key), str) and weed[key] for key in ("id", "item_id"))
                 and ("mine_scythe", weed["id"], point) not in avoided):
             action = _target_action("mine_scythe", weed, visit, tool_slot=slot, tool_item_id=tool_id)
-            swings = max(1, (durability + scythe_damage - 1) // scythe_damage)
             blockers[point] = (replace(action, metadata={"expected_swings": swings}), Clearance(1.2 * swings, 0))
 
     def route_for(action: PlannedAction, *, diagnostic_weeds: bool = False):
@@ -726,8 +726,8 @@ def _choose(
                         })
                 elif can_clear_weed:
                     weed = next(row for row in _rows(mining["weeds"]) if row.get("id") == source["target_id"])
-                    durability = weed["remaining_durability"]
-                    if (durability + scythe_damage - 1) // scythe_damage < budget:
+                    swings = mine_obstacle_hits("weed", weed.get("remaining_durability"), scythe_damage)
+                    if swings is not None and swings < budget:
                         return _target_action("mine_scythe", weed, visit, tool_slot=slot, tool_item_id=tool_id,
                                               ladder_route=proof)
             if reason := failures.get("mine_transition"):
