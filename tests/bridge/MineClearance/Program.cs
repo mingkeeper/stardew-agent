@@ -957,6 +957,31 @@ void CheckEngagementNodeOffer()
     Require(Floor82().Route is null, "A short native collision detour invalidates the stone as protection.");
     foreach (var weed in flankWeeds)
         objects.Add(weed.TileLocation, weed);
+    // Floor 95: a stationary ranged monster behind one full stone. This
+    // authorizes only removing the barrier, not ignoring a ranged threat.
+    mine.characters.Remove(brute);
+    var shaman = new ShadowShaman { Name = "Shadow Shaman", Health = 80, Position = brute.Position, currentLocation = mine,
+        willDestroyObjectsUnderfoot = false, Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 32 } };
+    mine.characters.Add(shaman);
+    Sample();
+    Sample();
+    var offer = Floor82();
+    Require(offer.Route?["guarded_approach"] is JArray { Count: 1 },
+        $"A stationary shaman behind one barrier needs a one-hit route: {offer.Probe}");
+    Require(control.GetMethod("IsolationEligible", BindingFlags.Static | BindingFlags.NonPublic)!
+        .Invoke(null, new object[] { shaman }) is false, "Do not treat a ranged actor as safely isolated.");
+    shaman.isCharging = true;
+    Require(Floor82().Route is null, "A changing ranged threat must revoke the route.");
+    shaman.isCharging = false;
+    var inReach = control.GetMethod("WithinMinePickupReach", BindingFlags.Static | BindingFlags.NonPublic);
+    Require(inReach is not null && inReach.Invoke(null, new object[] { new Vector2(10, 89), 128 }) is true
+        && inReach.Invoke(null, new object[] { new Vector2(10, 89), 64 }) is false
+        && inReach.Invoke(null, new object[] { new Vector2(0, 131), 128 }) is false,
+        "Floor 92 edge pickup must use a reachable stand within native magnetic range.");
+    var balance = control.GetMethod("MinePickupBalanced", BindingFlags.Static | BindingFlags.NonPublic)!;
+    bool Balanced(int collected, int gained) => (bool)balance.Invoke(null, new object[] { collected, gained, 1 })!;
+    Require(Balanced(1, 2) && Balanced(1, 1) && Balanced(0, 0) && !Balanced(0, 1)
+        && !Balanced(1, 0) && !Balanced(2, 2), "Adjacent coal drops must not obscure the target GUID or mask a loss.");
     objects.Remove(second230.TileLocation);
     Require(Floor82().Route is null, "A broken protective stone cannot authorize another strike.");
     Console.WriteLine("ENGAGEMENT_NODE_MISSING []");

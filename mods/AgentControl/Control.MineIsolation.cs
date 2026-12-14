@@ -72,7 +72,7 @@ internal sealed partial class Control
             isolationSamples.Remove(monster);
         foreach (var monster in monsters)
         {
-            if (!IsolationEligible(monster) && !QuietShelledCrab(monster))
+            if (!BarrierActor(monster) && !QuietShelledCrab(monster))
                 isolationSamples.Remove(monster);
             else
             {

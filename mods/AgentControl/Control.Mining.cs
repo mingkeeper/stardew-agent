@@ -523,6 +523,12 @@ internal sealed partial class Control
         }
     }
 
+    private static bool WithinMinePickupReach(Vector2 offset, int magneticRadius)
+    {
+        int reach = Math.Max(64, magneticRadius);
+        return Math.Abs(offset.X) <= reach && Math.Abs(offset.Y) <= reach;
+    }
+
     private void MinePickup(Job job, MiningJob action, GameLocation location, Farmer player)
     {
         if (!Guid.TryParseExact(action.TargetId, "N", out var id))
@@ -591,12 +597,21 @@ internal sealed partial class Control
             if (FollowRoute(job, player))
                 return;
             Vector2 footOffset = foot - player.TilePoint.ToVector2() * 64;
+            // Walking into magnetic range is enough at an impassable edge.
+            // Direct collection below still requires the original 64 pixels.
+            int magneticRadius = player.GetAppliedMagneticRadius();
+            if (WithinMinePickupReach(offset, magneticRadius))
+            {
+                action.SettlingUntil ??= Environment.TickCount64 + 850;
+                if (Environment.TickCount64 < action.SettlingUntil)
+                    return;
+            }
             var route = Directions.Select(offset => tile + offset).Prepend(tile)
                 .Where(point => InBounds(location, point))
                 .Where(point =>
                 {
                     Vector2 delta = point.ToVector2() * 64 + footOffset - position;
-                    return Math.Abs(delta.X) <= 64 && Math.Abs(delta.Y) <= 64;
+                    return WithinMinePickupReach(delta, magneticRadius);
                 })
                 .Select(point => FindRoute(location, player, point, adjacent: false))
                 .OfType<Stack<Point>>().Where(path => path.Count > 0).OrderBy(path => path.Count).FirstOrDefault();
@@ -627,6 +642,11 @@ internal sealed partial class Control
         FinishMinePickup(job, action, location, player, id, "pickup_unverified");
     }
 
+    // Collection is bound to the requested debris GUID. Same-item drops can
+    // arrive during the walk, but no net gain can replace a missing GUID.
+    private static bool MinePickupBalanced(int collected, int gained, int requested)
+        => collected == 0 ? gained == 0 : collected > 0 && collected <= requested && collected <= gained;
+
     private void FinishMinePickup(Job job, MiningJob action, GameLocation location, Farmer player, Guid id, string reason)
     {
         var pickup = action.Drop is { } drop ? action.Collected(drop, id) : null;
@@ -635,7 +655,7 @@ internal sealed partial class Control
             var key = (item.QualifiedItemId, item.Quality);
             int gained = MiningInventory(player).GetValueOrDefault(key) - action.Before.GetValueOrDefault(key);
             int collected = pickup?.Quantity ?? 0;
-            if (collected != gained || collected > action.DropQuantity)
+            if (!MinePickupBalanced(collected, gained, action.DropQuantity))
             {
                 Finish(job, "unknown", "pickup_unverified");
                 return;
