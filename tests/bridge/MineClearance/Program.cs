@@ -754,6 +754,134 @@ void CheckCompactLadderRoutes()
     }
     string firstId = (string)obstacle["target_id"]!;
     string distantId = (string)targetClearance["target_id"]!;
+    farmer.movementDirections = new List<int>();
+    farmer.isSitting = new NetBool();
+    var activeJob = control.GetField("active", members)!;
+    var poll = control.GetMethod("Handle", members)!;
+    var finish = control.GetMethod("Finish", members)!;
+    JObject RejectAfterWalk(string scenario, string routeArg, JToken proof)
+    {
+        var aimed = proof["clearance"] as JObject ?? proof;
+        var tile = new Point((int)aimed["target"]!["x"]!, (int)aimed["target"]!["y"]!);
+        var id = (string)aimed["target_id"]!;
+        var stone = objects[tile.ToVector2()];
+        var args = new JObject { ["visit_id"] = proof["visit_id"], ["target_id"] = id,
+            ["max_hits"] = 1, [routeArg] = proof };
+        var request = Activator.CreateInstance(requestType, "fixture-owner", scenario, "fixture-session", 0,
+            "mine_node", mine.NameOrUniqueName, tile, null, null, null, null, args.ToString(Newtonsoft.Json.Formatting.None))!;
+        var job = Activator.CreateInstance(jobType, request)!;
+        var mining = Activator.CreateInstance(miningType, mine, farmer, (string)proof["visit_id"]!, id)!;
+        miningType.GetProperty("Node")!.SetValue(mining, stone);
+        miningType.GetProperty("EffectTile")!.SetValue(mining, tile);
+        jobType.GetProperty("Mining")!.SetValue(job, mining);
+        jobType.GetProperty("NavigationBefore")!.SetValue(job, miningType.GetMethod("Evidence")!.Invoke(mining, new object[] { mine, farmer }));
+        activeJob.SetValue(bridge, job);
+        var oldPosition = farmer.Position;
+        object? Approach() => routeArg == "ladder_route" ? walkMethod.Invoke(bridge, new[] { job, mining, mine, farmer, proof, null, heldPickaxe })
+            : routeMethod.Invoke(bridge, new[] { job, mining, mine, farmer, proof, heldPickaxe, 1 });
+        Point? blockedStep = null;
+        xTile.Tiles.Tile? previousTerrain = null;
+        Monster? entered = null;
+        if (scenario != "unbound")
+        {
+            Require(Approach() is false && routeProperty.GetValue(job) is { }, "The prefix must be verified before this rejection fixture.");
+            var route = routeProperty.GetValue(job)!;
+            var pending = (Stack<Point>)route.GetType().GetField("pathToEndPoint", members)!.GetValue(route)!;
+            var arrived = pending.Pop();
+            farmer.Position += (arrived - farmer.TilePoint).ToVector2() * 64;
+            ((List<object>)jobType.GetProperty("Traversed")!.GetValue(job)!).Add(new { x = arrived.X, y = arrived.Y });
+            var next = pending.Peek();
+            if (scenario == "ladder-threat")
+            {
+                entered = new GreenSlime { Name = "Sludge", Health = 205, Position = next.ToVector2() * 64,
+                    currentLocation = mine, Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 32 } };
+                mine.characters.Add(entered);
+            }
+            else
+            {
+                blockedStep = next;
+                previousTerrain = back.Tiles[next.X, next.Y];
+                back.Tiles[next.X, next.Y] = null;
+            }
+        }
+        var incidental = new SObject { ItemId = "751", Stack = 1 };
+        farmer.Items.Add(incidental);
+        var slot = farmer.Items.IndexOf(heldPickaxe);
+        if (scenario == "changed-tool")
+            farmer.Items[slot] = new Pickaxe { ItemId = heldPickaxe.ItemId };
+        if (scenario == "changed-stone")
+            stone.MinutesUntilReady--;
+        if (scenario == "replaced-stone")
+            objects[tile.ToVector2()] = new SObject { ItemId = stone.ItemId, Category = -999,
+                MinutesUntilReady = stone.MinutesUntilReady, TileLocation = tile.ToVector2() };
+        var epoch = control.GetProperty("Epoch", members)!;
+        if (scenario == "changed-epoch")
+            epoch.SetValue(bridge, 1);
+        if (scenario == "changed-visit")
+            miningType.GetField("<Visit>k__BackingField", members)!.SetValue(mining, "earlier-visit");
+        if (scenario == "pending-action")
+            miningType.GetProperty("NextAction")!.SetValue(mining, 1L);
+        if (scenario == "already-hit")
+            miningType.GetProperty("Hits")!.SetValue(mining, 1);
+        farmer.UsingTool = scenario == "busy-tool";
+        jobType.GetProperty("Invoked")!.SetValue(job, scenario == "already-invoked");
+        string reason = routeArg == "ladder_route" ? "mine_ladder_route_unverified" : "mine_target_route_unverified";
+        string status = scenario is "unknown" or "partial" ? scenario : "failed";
+        if (scenario is "direct-terrain" or "target-terrain" or "ladder-threat" or "changed-tool" or "changed-stone"
+            or "replaced-stone" or "changed-epoch" or "changed-visit")
+            Require(Approach() is false, "The changed step or binding must reject without invoking the pickaxe.");
+        else
+            finish.Invoke(bridge, new object?[] { job, status, reason, null, null });
+        var raw = new JObject
+        {
+            ["op"] = "mine_node", ["owner"] = "fixture-owner", ["operation_id"] = scenario, ["session_id"] = "fixture-session",
+            ["control_epoch"] = 0, ["poll"] = true, ["action_args"] = args,
+            ["target"] = aimed["target"]!.DeepClone(),
+        };
+        var receipt = JObject.FromObject(poll.Invoke(bridge, new object[] { raw, "fixture-session" })!);
+        Require((string?)receipt["status"] == status && (string?)receipt["reason"] == reason
+            && JToken.DeepEquals(receipt, JObject.FromObject(poll.Invoke(bridge, new object[] { raw, "fixture-session" })!)),
+            "Route rejection must preserve its original status and replay exactly.");
+        if (blockedStep is { } cell)
+            back.Tiles[cell.X, cell.Y] = previousTerrain;
+        if (entered is not null)
+            mine.characters.Remove(entered);
+        if (scenario == "replaced-stone")
+            objects[tile.ToVector2()] = stone;
+        if (scenario == "changed-stone")
+            stone.MinutesUntilReady++;
+        farmer.Items[slot] = heldPickaxe;
+        farmer.Items.Remove(incidental);
+        farmer.UsingTool = false;
+        farmer.Position = oldPosition;
+        epoch.SetValue(bridge, 0);
+        return receipt;
+    }
+    void RequireUnstruck(JObject receipt)
+    {
+        Require((string?)receipt["after"]?["node_strike"] == "not_invoked" && (int?)receipt["after"]?["hits"] == 0
+            && (int?)receipt["after"]?["remaining_durability"] == 4
+            && (int?)receipt["before"]?["position"]?["x"] == 4 && (int?)receipt["after"]?["position"]?["x"] == 5
+            && receipt["route"] is JArray { Count: 1 } && receipt["after"]?["inventory_gains"] is JArray { Count: 1 }
+            && receipt["after"]?["picked_up"] is JArray { Count: 0 } && receipt["after"]?["pickup_batches"] is JArray { Count: 0 },
+            "A verified prefix rejection should attest no pickaxe call while preserving travel and incidental inventory gains.");
+    }
+    RequireUnstruck(RejectAfterWalk("target-terrain", "target_route", targetClearance));
+    for (int x = 9; x <= 15; x++)
+        back.Tiles[x, 5] = new xTile.Tiles.StaticTile(back, sheet, xTile.Tiles.BlendMode.Alpha, 0);
+    RequireUnstruck(RejectAfterWalk("direct-terrain", "target_route", Targets().Single()));
+    for (int x = 9; x <= 15; x++)
+        back.Tiles[x, 5] = null;
+    walls.Tiles[29, 6] = new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 173);
+    var ladderClearance = JArray.FromObject(control.GetMethod("ObserveLadderRoutes", members)!
+        .Invoke(bridge, new object[] { mine, farmer, "fixture-session", 16 })!).Single();
+    RequireUnstruck(RejectAfterWalk("ladder-threat", "ladder_route", ladderClearance));
+    walls.Tiles[29, 6] = null;
+    foreach (string scenario in new[] { "unbound", "unknown", "partial", "already-invoked", "already-hit", "busy-tool",
+        "pending-action", "changed-tool", "changed-stone", "replaced-stone", "changed-epoch", "changed-visit" })
+        Require(RejectAfterWalk(scenario, "target_route", targetClearance)["after"]?["node_strike"] is null,
+            $"The {scenario} rejection must not get a no-strike marker.");
+    Console.WriteLine("Far ladder and target rejection preserve travel and incidental pickup with native no-strike proof.");
     var staleTarget = (JObject)targetClearance.DeepClone();
     staleTarget["control_epoch"] = 1;
     Require(routeProperty.GetValue(BindTarget("target-epoch", "mine_node", firstTile, staleTarget, firstId, heldPickaxe).Job) is null
