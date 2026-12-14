@@ -205,7 +205,177 @@ CheckNativeBruteIsolation();
 CheckEngagementNodeOffer();
 CheckCrabIsolation();
 CheckCompactLadderRoutes();
+CheckEngagementRangeDetour();
 Console.WriteLine("Native mine rock and weed classification, tools, durability, visits and observed sweep effects passed.");
+
+void CheckEngagementRangeDetour()
+{
+    const BindingFlags fields = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+    const BindingFlags methods = BindingFlags.Static | BindingFlags.NonPublic;
+    var type = world.Assembly.GetType("AgentControl.Control", true)!;
+    var bridge = Activator.CreateInstance(type, nonPublic: true)!;
+    var start = new Point(10, 4);
+    var target = new Point(12, 8);
+    var stand = new Point(11, 8);
+    var path = new[] { new Point(9, 4), new Point(8, 4), new Point(8, 5), new Point(8, 6), new Point(8, 7),
+        new Point(9, 7), new Point(9, 8), new Point(10, 8), stand };
+    // Observed frame 15 at x=4..15 and y=2..10. Other tiles close the
+    // headless fixture. Actor positions after the recorded cancellation are synthetic.
+    string[] rows = {
+        "############", "############", "####....####", "..#S.S#SWWW#",
+        "..S..SW..SS.", "S.....SWWWW.", ".S..S...S#..", ".S.....S.W..", "SWW.W.SSS.S.",
+    };
+    var map = new xTile.Map();
+    var size = new xTile.Dimensions.Size(20, 14);
+    var cell = new xTile.Dimensions.Size(64, 64);
+    var back = new xTile.Layers.Layer("Back", map, size, cell);
+    var walls = new xTile.Layers.Layer("Buildings", map, size, cell);
+    var sheet = new xTile.Tiles.TileSheet("mine", map, "fixture.png", size, cell);
+    map.AddLayer(back);
+    map.AddLayer(walls);
+    map.AddTileSheet(sheet);
+    mine.Map = map;
+    mine.mineLevel = 81;
+    ((NetString)typeof(GameLocation).GetField("name")!.GetValue(mine)!).Value = "UndergroundMine81";
+    Game1.game1.instanceGameLocation = mine;
+    farmer.currentLocation = mine;
+    farmer.health = 100;
+    ((NetFloat)typeof(Farmer).GetField("netStamina", fields)!.GetValue(farmer)!).Value = 40;
+    farmer.Items.Clear();
+    farmer.Items.Add(new MeleeWeapon { ItemId = "4" });
+    var pickaxe = new Pickaxe { ItemId = "Pickaxe" };
+    farmer.Items.Add(pickaxe);
+    objects.Clear();
+    mine.characters.Clear();
+    var brute = new ShadowBrute { Name = "Shadow Brute", Health = 160, currentLocation = mine,
+        Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 32 }, willDestroyObjectsUnderfoot = false,
+        Position = new Vector2(13, 8) * 64 };
+    mine.characters.Add(brute);
+    SObject At(Point tile, string itemId, string name, int health)
+    {
+        var obj = new SObject { ItemId = itemId, Name = name, MinutesUntilReady = health,
+            Category = -999, TileLocation = tile.ToVector2() };
+        obj.boundingBox.Value = new Rectangle(tile.X * 64, tile.Y * 64, 64, 64);
+        objects.Add(tile.ToVector2(), obj);
+        return obj;
+    }
+    for (int x = 0; x < size.Width; x++)
+    for (int y = 0; y < size.Height; y++)
+    {
+        back.Tiles[x, y] = new xTile.Tiles.StaticTile(back, sheet, xTile.Tiles.BlendMode.Alpha, 0);
+        char tile = x is >= 4 and <= 15 && y is >= 2 and <= 10 ? rows[y - 2][x - 4] : '#';
+        if (tile == '#' && (x, y) != (13, 8))
+            walls.Tiles[x, y] = new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1);
+        if (tile == 'S')
+            At(new Point(x, y), "751", "Stone", 2);
+        if (tile == 'W')
+            At(new Point(x, y), "316", "Weeds", 0);
+    }
+    var stone = objects[target.ToVector2()];
+    var guard = type.GetField("mineSurvival", fields)!.GetValue(bridge)!;
+    guard.GetType().GetMethod("Enable", fields)!.Invoke(guard,
+        new object?[] { "fixture-owner", "fixture-session", farmer.UniqueMultiplayerID, 10, 60, Environment.TickCount64, null });
+    type.GetField("survivalLocation", fields)!.SetValue(bridge, mine);
+    var sample = type.GetMethod("SampleSurvivalThreats", fields)!;
+    void Sample()
+    {
+        long now = Environment.TickCount64;
+        sample.Invoke(bridge, new object[] { mine, now - 16 });
+        sample.Invoke(bridge, new object[] { mine, now });
+    }
+    void Move(Point tile)
+    {
+        farmer.Position = tile.ToVector2() * 64 + new Vector2(0, 32);
+        Sample();
+    }
+    object[] Observe() => (object[])type.GetMethod("ObserveEngagementNodeRoutes", fields)!
+        .Invoke(bridge, new object[] { mine, farmer, "fixture-session" })!;
+    Move(start);
+    var offeredAt = Environment.TickCount64;
+    var offers = Observe();
+    Require(offers.Length == 1, "Frame 15 must acquire the initial in-range ground target.");
+    var proof = JObject.FromObject(offers[0]);
+    Require(proof["path"] is JArray moves && moves.Select(row => new Point((int)row["x"]!, (int)row["y"]!)).SequenceEqual(path)
+        && (int?)proof["target"]?["x"] == target.X && (int?)proof["target"]?["y"] == target.Y,
+        "The first two steps lead west before the nine-step route returns to the recorded stand.");
+    var route = type.GetField("offeredEngagement", fields)!.GetValue(bridge)!;
+    var expires = route.GetType().GetProperty("Expires", fields)!;
+    var deadline = (long)expires.GetValue(route)!;
+    Require(deadline >= offeredAt + 3000 && deadline <= Environment.TickCount64 + 3000,
+        "The original offer retains its three-second deadline.");
+
+    var requestType = type.GetNestedType("Request", BindingFlags.NonPublic)!;
+    var jobType = type.GetNestedType("Job", BindingFlags.NonPublic)!;
+    var miningType = type.GetNestedType("MiningJob", BindingFlags.NonPublic)!;
+    object Job(Point rock, int epoch) => Activator.CreateInstance(jobType,
+        Activator.CreateInstance(requestType, "fixture-owner", "detour-233", "fixture-session", epoch,
+            "mine_node", mine.NameOrUniqueName, rock, null, null, null, null, null)!)!;
+    var job = Job(target, 0);
+    var mining = Activator.CreateInstance(miningType, mine, farmer, (string)proof["visit_id"]!, (string)proof["target_id"]!)!;
+    miningType.GetProperty("Node", fields)!.SetValue(mining, stone);
+    var verify = type.GetMethod("VerifyEngagementNodeRoute", fields)!;
+    bool Verify(object active) => (bool)verify.Invoke(bridge, new[] { active, mining, mine, farmer, proof })!;
+    void SetSuffix(int visited)
+        => type.GetMethod("StartRoute", methods)!.Invoke(null,
+            new object[] { job, mine, farmer, new Stack<Point>(path.Skip(visited).Reverse()) });
+    Require(Verify(job), "The original offer binds at the actual starting tile.");
+    Move(path[0]);
+    SetSuffix(1);
+    Require(Verify(job), "The first west step stays inside the original radius.");
+    Move(path[1]);
+    SetSuffix(2);
+    Require((path[1] - brute.TilePoint).ToVector2().LengthSquared() == 41 && Observe().Length == 0,
+        "At the second step, a fresh observation cannot acquire a new target beyond six tiles.");
+    Require(Verify(job), "The already accepted native suffix retains this same target through the transient range gap.");
+
+    SetSuffix(3);
+    Require(!Verify(job), "A controller that skips part of the approved prefix cannot use the route.");
+    SetSuffix(2);
+    Require(!Verify(Job(new Point(11, 9), 0)) && !Verify(Job(target, 1)),
+        "A different requested stone or generation cannot borrow the accepted route.");
+    farmer.Items[1] = new Pickaxe { ItemId = "Pickaxe" };
+    Require(!Verify(job), "A replacement pickaxe cannot continue an accepted detour.");
+    farmer.Items[1] = pickaxe;
+    objects.Remove(target.ToVector2());
+    At(target, "751", "Stone", 2);
+    Require(!Verify(job), "A replacement stone on the same tile cannot borrow the accepted route.");
+    objects[target.ToVector2()] = stone;
+    brute.Position += new Vector2(1, 0);
+    Sample();
+    Require(!Verify(job), "Even movement within the bound monster's original tile revokes the detour.");
+    brute.Position -= new Vector2(1, 0);
+    Sample();
+    var other = new ShadowBrute { Name = "Shadow Brute", currentLocation = mine, Health = 160,
+        Position = new Vector2(8, 6) * 64, Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 32 } };
+    mine.characters.Add(other);
+    Sample();
+    Require(!Verify(job), "A newly nearby monster invalidates the remaining approach.");
+    mine.characters.Remove(other);
+    Sample();
+    expires.SetValue(route, Environment.TickCount64 - 1);
+    Require(!Verify(job), "An expired accepted route cannot be renewed from an out-of-range cell.");
+    expires.SetValue(route, deadline);
+
+    for (int index = 2; index < path.Length; index++)
+    {
+        Move(path[index]);
+        if (index + 1 < path.Length)
+            SetSuffix(index + 1);
+        else
+            jobType.GetProperty("Route", fields)!.SetValue(job, null);
+        Require(Verify(job), "Each remaining tile must independently revalidate the original accepted route.");
+    }
+    Require((long)expires.GetValue(route)! == deadline, "Validating movement cannot extend the offer deadline.");
+    stone.MinutesUntilReady = 1;
+    Require(!Verify(job), "A changed durability invalidates the original hit authorization.");
+    var fromStand = JObject.FromObject(Observe().Single());
+    Require(fromStand["path"] is JArray { Count: 0 } && (int?)fromStand["required_hits"] == 1
+        && JToken.DeepEquals(fromStand["guarded_approach"]?[0], fromStand["start"]),
+        "The guarded stand may independently offer one new hit after a held stone's durability changes.");
+    mine.mineLevel = 82;
+    Require(!Verify(job), "The same map and objects under a new native visit cannot continue an old intent.");
+    Console.WriteLine("Floor 81 frame 15: retained the nine-step accepted approach across squared range 41 without extending its deadline.");
+}
 
 void CheckNativeMineIsolation()
 {
@@ -503,7 +673,7 @@ void CheckEngagementNodeOffer()
     var probeField = control.GetField("engagementProbe", fields)!;
     JObject Probe()
     {
-        probeMethod.Invoke(bridge, new object[] { mine, farmer, true });
+        probeMethod.Invoke(bridge, new object?[] { mine, farmer, true, null });
         return JObject.FromObject(probeField.GetValue(bridge)!);
     }
     var unverified = Probe();
@@ -564,7 +734,7 @@ void CheckEngagementNodeOffer()
     void Sample() => sampling.Invoke(bridge, new object[] { mine, sampleTime++ });
     (JObject? Route, JObject Probe) Floor82()
     {
-        var route = probeMethod.Invoke(bridge, new object[] { mine, farmer, true });
+        var route = probeMethod.Invoke(bridge, new object?[] { mine, farmer, true, null });
         return (route is null ? null : Evidence(route), JObject.FromObject(probeField.GetValue(bridge)!));
     }
     Sample();
@@ -1162,7 +1332,7 @@ void CheckCrabIsolation()
         => (string[]?)prove.Invoke(bridge, new object?[] { mine, farmer, tile, path, accepted });
     (object? Plan, JObject Probe) Observe()
     {
-        var route = plan.Invoke(bridge, new object[] { mine, farmer, true });
+        var route = plan.Invoke(bridge, new object?[] { mine, farmer, true, null });
         return (route, JObject.FromObject(probeField.GetValue(bridge)!));
     }
     var path = PathFor(rockTile);

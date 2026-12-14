@@ -14,7 +14,10 @@ internal sealed partial class Control
         Point Start, Monster Monster, EngagementStone[] Stones, Pickaxe Tool, int HitDamage, int HitStamina, MineEngagementRoute.Plan Plan)
     {
         internal Point[] GuardedApproach { get; init; } = [];
-        internal Rectangle GuardedMonsterBounds { get; init; }
+        internal Rectangle MonsterBounds { get; init; }
+        internal Vector2 MonsterPosition { get; init; }
+        internal Point MonsterTile { get; init; }
+        internal bool UsesRangeDetour => Plan.Path.Any(tile => !WithinEngagementRange(tile, MonsterTile));
     }
 
     private EngagementNodeRoute? offeredEngagement;
@@ -75,7 +78,7 @@ internal sealed partial class Control
     private EngagementNodeRoute? PlanEngagementNode(GameLocation location, Farmer player)
         => PlanEngagementNodeCore(location, player, observe: false);
 
-    private EngagementNodeRoute? PlanEngagementNodeCore(GameLocation location, Farmer player, bool observe)
+    private EngagementNodeRoute? PlanEngagementNodeCore(GameLocation location, Farmer player, bool observe, Monster? retained = null)
     {
         void Record(string reason, Monster? monster = null, int? freeSteps = null, int? stones = null)
         {
@@ -123,7 +126,8 @@ internal sealed partial class Control
                 survivalActors.TryGetValue(monster, out var previous) ? previous.Body : monster.GetBoundingBox(),
                 Environment.TickCount64 - survivalSampleAt, monster.isGlider.Value))).ToArray();
         var threats = actors.Select(row => row.Threat).ToArray();
-        var nearby = actors.Where(row => WithinEngagementRange(start, ThreatTile(row.Monster)))
+        var nearby = actors.Where(row => ReferenceEquals(row.Monster, retained)
+                || WithinEngagementRange(start, ThreatTile(row.Monster)))
             .OrderBy(row => MineSurvivalSpacing.GapSquared(body, row.Threat.Sweep)).ToArray();
         var bounds = new Dictionary<Point, Rectangle?>();
         Rectangle? Passable(Point tile)
@@ -219,7 +223,9 @@ internal sealed partial class Control
                     tool, (int)damage, stamina, plan)
                 {
                     GuardedApproach = plan.Path.Prepend(start).Where(tile => Distance(tile) == 2).ToArray(),
-                    GuardedMonsterBounds = row.Threat.Body,
+                    MonsterBounds = row.Threat.Body,
+                    MonsterPosition = monster.Position,
+                    MonsterTile = monsterTile,
                 };
         }
         bool stationaryShell = best is null && nearby.Length == 1
@@ -275,7 +281,7 @@ internal sealed partial class Control
         var route = action.EngagementRoute ?? offeredEngagement;
         if (route is null || !CanReadIsolation(location, player, job.Request.Session)
             || mineSurvival.Owner != job.Request.Owner || route.Epoch != Epoch || job.Request.Epoch != Epoch
-            || !ReferenceEquals(location, route.Location) || action.Visit != route.Visit
+            || !ReferenceEquals(location, route.Location) || action.Visit != route.Visit || MineWorld.Visit(location) != route.Visit
             || Environment.TickCount64 >= route.Expires || !ReferenceEquals(action.Node, route.Stones[0].Node)
             || job.Request.Target != route.Plan.Target
             || action.EngagementRoute is null && !JToken.DeepEquals(submitted, EngagementEvidence(route)))
@@ -287,14 +293,24 @@ internal sealed partial class Control
         var actual = job.Route?.pathToEndPoint?.SkipWhile(tile => tile == player.TilePoint);
         if (actual is not null && !actual.SequenceEqual(remaining))
             return false;
-        if (PlanEngagementNode(location, player) is not { } fresh || !ReferenceEquals(fresh.Monster, route.Monster)
+        bool outside = !WithinEngagementRange(player.TilePoint, route.MonsterTile);
+        // The exception belongs only to a started route and never an offer.
+        // Keep its original deadline and require the native controller's suffix.
+        if ((outside || route.UsesRangeDetour) && (route.Monster.Position != route.MonsterPosition
+                || route.Monster.GetBoundingBox() != route.MonsterBounds || ThreatTile(route.Monster) != route.MonsterTile)
+            || outside && (action.EngagementRoute is null || arrived < 0 || actual is null || !remaining.Any()))
+            return false;
+        var fresh = outside
+            ? PlanEngagementNodeCore(location, player, observe: false, retained: route.Monster)
+            : PlanEngagementNode(location, player);
+        if (fresh is null || !ReferenceEquals(fresh.Monster, route.Monster)
             || !ReferenceEquals(fresh.Tool, route.Tool) || fresh.HitDamage != route.HitDamage
             || fresh.HitStamina != route.HitStamina || !fresh.Plan.Blockers.SequenceEqual(route.Plan.Blockers)
             || !fresh.Stones.Zip(route.Stones).All(pair => ReferenceEquals(pair.First.Node, pair.Second.Node)
                 && pair.First.Durability == pair.Second.Durability)
             || !fresh.Plan.Path.SequenceEqual(remaining)
             || !fresh.GuardedApproach.SequenceEqual(remaining.Prepend(player.TilePoint).Where(route.GuardedApproach.Contains))
-            || route.GuardedApproach.Length != 0 && fresh.GuardedMonsterBounds != route.GuardedMonsterBounds
+            || route.GuardedApproach.Length != 0 && fresh.MonsterBounds != route.MonsterBounds
             || !fresh.Plan.EngagementPath.SequenceEqual(route.Plan.EngagementPath.Skip(arrived + 1)))
             return false;
         action.EngagementRoute = route;
