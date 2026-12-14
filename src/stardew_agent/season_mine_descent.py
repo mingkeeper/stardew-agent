@@ -33,7 +33,7 @@ from .season_mine_descent_evidence import (
     initial_isolation_watch, isolated_node_routes,
     scythe_interrupted_native_clearance, scythe_not_invoked, scythe_proved, settled_engagement_interruption,
     stamina_food_threshold, stamina_serving_proved,
-    stationary_shell_routes,
+    retained_interruption_chain, stationary_shell_routes,
     threat_distance_squared, _backpack, _bag_gains, _monster_point,
 )
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _site, _stock, _totals
@@ -1347,60 +1347,8 @@ def _ledger(state: Data, records: list[Data], terms: Data):
 
 def _retained_clearance_marker(frame: Data, records: list[Data], terms: Data) -> str | None:
     """Check whether a settled native interruption followed a verified descent."""
-    watch = _mapping(frame.get("mine_survival"))
-    marker = watch.get("interrupted_operation_id")
-    epoch = _number(frame.get("control_epoch"))
-    if (not isinstance(marker, str) or not marker or epoch is None
-            or _number(watch.get("recovered_epoch")) != epoch):
-        return None
-    lifecycle = [(index, row) for index, row in enumerate(records) if row["operation_id"] == marker
-                 and row["status"] not in {"paused", "resumed"}]
-    if [row["status"] for _, row in lifecycle] != ["intent", "receipt", "deferred"]:
-        return None
-    (_, intent), (_, receipt), (index, settled) = lifecycle
-    proof = _mapping(receipt["evidence"].get("receipt"))
-    after = settled["evidence"].get("after")
-    if (_MARKER not in intent["metadata"] or intent["evidence"].get("tool") != "mine_node"
-            or proof.get("reason") != _INTERRUPTED or settled["evidence"].get("reason") != _NO_HIT
-            or not isinstance(after, dict) or _site(after) == _site(frame)):
-        return None
-
-    context = _context(frame)
-
-    def retained(observed):
-        protection = _mapping(observed.get("mine_survival"))
-        return (_context(observed) == context and protection.get("interrupted_operation_id") == marker
-                and _number(protection.get("recovered_epoch")) == epoch and protection.get("enabled") is True
-                and protection.get("state") == "watching" and protection.get("reason") is None)
-
-    if not retained(after) or not retained(frame):
-        return None
-    previous = after
-    pending = None
-    received = False
-    for row in records[index + 1:]:
-        if any(row.get(key) != settled.get(key) for key in ("run_id", "mode", "save_id", "farmer_id")):
-            return None
-        status, operation = row["status"], row["operation_id"]
-        if status == "intent":
-            if pending is not None or not operation or _MARKER not in row["metadata"]:
-                return None
-            pending, received = operation, False
-        elif status == "receipt":
-            if not pending or operation != pending or received:
-                return None
-            received = True
-        elif status in COMPLETED_ACTION_STATUSES | {"deferred"}:
-            if not pending or operation != pending or not received:
-                return None
-            pending = None
-        for key in ("before", "after"):
-            observed = row["evidence"].get(key)
-            if isinstance(observed, dict) and observed != previous:
-                if not _newer(previous, observed) or not retained(observed):
-                    return None
-                previous = observed
-    if pending or _site(previous) != _site(frame) or (frame != previous and not _newer(previous, frame)):
+    marker = retained_interruption_chain(frame, records)
+    if marker is None:
         return None
     # Replay the original cancellation and every effect, including the ladder
     # receipts that link its visit to the current one.
