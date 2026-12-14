@@ -5,7 +5,7 @@ namespace AgentControl;
 /// <summary>Conservative, read-only geometry for local mine defense.</summary>
 internal static class MineSurvivalSpacing
 {
-    internal readonly record struct Threat(Rectangle Body, Rectangle Sweep, bool Flying);
+    internal readonly record struct Threat(Rectangle Body, Rectangle Projected, Rectangle Sweep, bool Flying);
 
     internal static Threat Predict(Rectangle body, Rectangle previous, long elapsedMs, bool flying)
     {
@@ -19,7 +19,7 @@ internal static class MineSurvivalSpacing
         }
         var sweep = Rectangle.Union(body, projected);
         sweep.Inflate(4, 4);
-        return new Threat(body, sweep, flying);
+        return new Threat(body, projected, sweep, flying);
     }
 
     internal static int GapSquared(Rectangle a, Rectangle b)
@@ -33,6 +33,25 @@ internal static class MineSurvivalSpacing
     {
         int range = (threat.Flying ? 320 : 256) + (clearing ? 64 : 0);
         return GapSquared(player, threat.Sweep) <= range * range;
+    }
+
+    internal static int ContactUrgency(Rectangle player, Threat threat, bool lineOpen, int jumpCountdown)
+    {
+        if (!lineOpen && !threat.Flying)
+            return 2;
+        int gap = GapSquared(player, threat.Sweep);
+        // The final native windup frame can lead to contact before the next
+        // planned step. An earlier windup or a wall is not imminent contact.
+        if (gap <= 24 * 24 || jumpCountdown is >= 0 and <= 200 && gap <= 64 * 64)
+            return 0;
+        return gap <= 64 * 64 ? 1 : 2;
+    }
+
+    internal static bool MovingAway(Rectangle player, Threat threat)
+    {
+        int projected = GapSquared(player, threat.Projected);
+        int current = GapSquared(player, threat.Body);
+        return projected > 64 * 64 && Math.Sqrt(projected) - Math.Sqrt(current) >= 16;
     }
 
     internal static bool SafeStep(Rectangle from, Rectangle to, IReadOnlyList<Threat> threats)
