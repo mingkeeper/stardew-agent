@@ -20,8 +20,26 @@ _ENGAGEMENT_ROUTE_FIELDS = {
 }
 _ENGAGEMENT_BLOCKER_FIELDS = {key: _ENGAGEMENT_ROUTE_FIELDS[key]
                               for key in ("target_id", "target", "required_hits", "hit_stamina")}
+_LADDER_CLEARANCE_FIELDS = {
+    "kind": {"enum": ["stone", "weed"]}, "target_id": _ID, "target": _TILE, "stand": _TILE,
+    "path": {"type": "array", "maxItems": 40, "items": _TILE},
+}
+_LADDER_ROUTE_FIELDS = {
+    **_TARGET, "control_epoch": _COORDINATE, "start": _TILE, "target": _TILE,
+    "destination_level": {"type": "integer", "minimum": 1, "maximum": 120},
+    "status": {"enum": ["clear", "clearance"]},
+    "path": {"type": "array", "maxItems": 96, "items": _TILE},
+    "blocker_ids": {"type": "array", "maxItems": 0, "items": _ID},
+}
+_LADDER_ROUTE = {
+    "type": "object", "description": "原样传入当前观测中的远梯路线或首块清障证明",
+    "properties": {**_LADDER_ROUTE_FIELDS, "clearance": {
+        "type": ["object", "null"], "properties": _LADDER_CLEARANCE_FIELDS,
+        "required": list(_LADDER_CLEARANCE_FIELDS), "additionalProperties": False,
+    }}, "required": list(_LADDER_ROUTE_FIELDS), "additionalProperties": False,
+}
 MINING_OPTIONAL_FIELDS = {
-    "mine_node": {"isolated_route": {
+    "mine_node": {"ladder_route": _LADDER_ROUTE, "isolated_route": {
         "type": "object", "description": "原样传入当前 observe 为同一矿点给出的 mining.isolated_node_routes 条目",
         "properties": _ISOLATED_ROUTE_FIELDS, "required": list(_ISOLATED_ROUTE_FIELDS), "additionalProperties": False,
     }, "engagement_route": {
@@ -33,6 +51,8 @@ MINING_OPTIONAL_FIELDS = {
             },
         }}, "required": list(_ENGAGEMENT_ROUTE_FIELDS), "additionalProperties": False,
     }},
+    "mine_transition": {"ladder_route": _LADDER_ROUTE},
+    "mine_scythe": {"ladder_route": _LADDER_ROUTE},
 }
 
 MINING_FIELDS = {
