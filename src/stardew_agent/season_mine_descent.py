@@ -178,6 +178,7 @@ class _DescentDecision:
     objective: Literal["ore", "depth"]
     shell_pickaxe: Data | None
     preview: Callable[[Data, list[Data]], PlannedAction | None]
+    retained_clearance_marker: Callable[[Data, list[Data]], str | None]
 
     async def __call__(self, state, plan, records, read):
         return await self.callback(state, plan, records, read)
@@ -1183,6 +1184,69 @@ def _ledger(state: Data, records: list[Data], terms: Data):
     return actions, hits + used_shell_hits, tried, interruption_threats, avoided, defended_ladder
 
 
+def _retained_clearance_marker(frame: Data, records: list[Data], terms: Data) -> str | None:
+    """Check whether a settled native interruption followed a verified descent."""
+    watch = _mapping(frame.get("mine_survival"))
+    marker = watch.get("interrupted_operation_id")
+    epoch = _number(frame.get("control_epoch"))
+    if (not isinstance(marker, str) or not marker or epoch is None
+            or _number(watch.get("recovered_epoch")) != epoch):
+        return None
+    lifecycle = [(index, row) for index, row in enumerate(records) if row["operation_id"] == marker
+                 and row["status"] not in {"paused", "resumed"}]
+    if [row["status"] for _, row in lifecycle] != ["intent", "receipt", "deferred"]:
+        return None
+    (_, intent), (_, receipt), (index, settled) = lifecycle
+    proof = _mapping(receipt["evidence"].get("receipt"))
+    after = settled["evidence"].get("after")
+    if (_MARKER not in intent["metadata"] or intent["evidence"].get("tool") != "mine_node"
+            or proof.get("reason") != _INTERRUPTED or settled["evidence"].get("reason") != _NO_HIT
+            or not isinstance(after, dict) or _site(after) == _site(frame)):
+        return None
+
+    context = _context(frame)
+
+    def retained(observed):
+        protection = _mapping(observed.get("mine_survival"))
+        return (_context(observed) == context and protection.get("interrupted_operation_id") == marker
+                and _number(protection.get("recovered_epoch")) == epoch and protection.get("enabled") is True
+                and protection.get("state") == "watching" and protection.get("reason") is None)
+
+    if not retained(after) or not retained(frame):
+        return None
+    previous = after
+    pending = None
+    received = False
+    for row in records[index + 1:]:
+        if any(row.get(key) != settled.get(key) for key in ("run_id", "mode", "save_id", "farmer_id")):
+            return None
+        status, operation = row["status"], row["operation_id"]
+        if status == "intent":
+            if pending is not None or not operation or _MARKER not in row["metadata"]:
+                return None
+            pending, received = operation, False
+        elif status == "receipt":
+            if not pending or operation != pending or received:
+                return None
+            received = True
+        elif status in COMPLETED_ACTION_STATUSES | {"deferred"}:
+            if not pending or operation != pending or not received:
+                return None
+            pending = None
+        for key in ("before", "after"):
+            observed = row["evidence"].get(key)
+            if isinstance(observed, dict) and observed != previous:
+                if not _newer(previous, observed) or not retained(observed):
+                    return None
+                previous = observed
+    if pending or _site(previous) != _site(frame) or (frame != previous and not _newer(previous, frame)):
+        return None
+    # Replay the original cancellation and every effect, including the ladder
+    # receipts that link its visit to the current one.
+    _ledger(frame, records, terms)
+    return marker
+
+
 def make_mine_descent_policy(
     call_tool: CallTool, limits: MineDescentLimits, *, tools: frozenset[str] = frozenset(_VISIT_TOOLS),
 ) -> tuple[Decide, CallTool]:
@@ -1264,7 +1328,10 @@ def make_mine_descent_policy(
                         planned = (before, records, action, latest)
         return response
 
-    return _DescentDecision(decide, limits.objective, shell, propose), call
+    def retained_clearance_marker(frame, records):
+        return _retained_clearance_marker(frame, records, terms)
+
+    return _DescentDecision(decide, limits.objective, shell, propose, retained_clearance_marker), call
 
 
 class MineDescentLoop(SeasonLoop):
@@ -1418,10 +1485,13 @@ class MineDescentLoop(SeasonLoop):
                         raise
                     return action if action is not None and action.tool != "mine_survival" else None
 
+                retained_marker = (decision.retained_clearance_marker(before, records)
+                                   if modern_route and protection.get("interrupted_operation_id") else None)
                 current = await self._wait_for_local_clearance(
                     before, after_threat_pause=reason == _THREAT_ROUTE, stamina_wait=stamina_wait,
                     record_wave=record_wave, records=records, first_read=first_read,
                     preview_route=preview_route if modern_route else None,
+                    retained_marker=retained_marker,
                 )
                 if current is None:
                     return result if reason in _ROUTE_PROOF_MISSING else {**result, "reason": _CLEARANCE_TIMEOUT}
@@ -1534,7 +1604,7 @@ class MineDescentLoop(SeasonLoop):
 
     async def _wait_for_local_clearance(self, before, *, after_threat_pause, stamina_wait=False,
                                         record_wave=None, records=(), first_read=None, preview_route=None,
-                                        confirm_revocation=None):
+                                        confirm_revocation=None, retained_marker=None):
         initial = before["mine_survival"]
         site = _site(before)
         minimum = _number(initial.get("min_health"))
@@ -1552,6 +1622,7 @@ class MineDescentLoop(SeasonLoop):
         last_recovered = initial.get("recovered_epoch")
         acknowledged = (settled_engagement_interruption(before, records)
                         if "engagement_node_routes" in before["mining"] else None)
+        acknowledged = acknowledged or retained_marker
         same_epoch_wait = ((after_threat_pause or preview_route is not None) and initial.get("state") == "watching"
                            and initial.get("interrupted_operation_id", False) in (None, acknowledged)
                            and initial.get("reason") is None)
@@ -1625,6 +1696,7 @@ class MineDescentLoop(SeasonLoop):
                 initial_proof = first_watch and initial_isolation_watch(watch, generation)
                 clear = ((recovered or initial_proof) and watch.get("clearance_supported") is True
                          and watch.get("interrupted_operation_id", False) in (None, acknowledged) and watch.get("reason") is None
+                         and (retained_marker is None or watch.get("interrupted_operation_id") == retained_marker)
                          and _mapping(watch.get("food")).get("pending") is None
                          and health == old_health and origin is not None
                          and _point(current["player"], current["map_id"]) == origin
