@@ -82,6 +82,27 @@ def _compact_threats(actors, path):
             if any(abs(x - point[0]) + abs(y - point[1]) <= 2 for x, y in path)}
 
 
+def mine_obstacle_durability(kind: str, value: object) -> int | None:
+    durability = _number(value)
+    # Native weeds at zero still occupy their tile until a scythe sweep.
+    return durability if kind == "weed" or (kind == "stone" and durability) else None
+
+
+def mine_obstacle_hits(kind: str, value: object, damage: int | None) -> int | None:
+    durability = mine_obstacle_durability(kind, value)
+    return max(1, (durability + damage - 1) // damage) if durability is not None and damage else None
+
+
+def _compact_obstacles(mine, location):
+    obstacles = {}
+    for kind, field in (("stone", "nodes"), ("weed", "weeds")):
+        for row in _rows(mine.get(field)) or ():
+            point = _point(_mapping(row.get("target")), location)
+            if point is not None:
+                obstacles.setdefault(point, []).append((kind, row))
+    return obstacles
+
+
 def compact_ladder_routes(frame: Data) -> dict[str, Data]:
     """Check compact native proofs against the same observation and known cells."""
     mine = _mapping(frame.get("mining"))
@@ -100,8 +121,9 @@ def compact_ladder_routes(frame: Data) -> dict[str, Data]:
     ladder_tiles = {_point(_mapping(row.get("target")), location) for row in transitions
                     if row.get("kind") == "ladder_down"}
     cells, outside = _compact_cells(frame, location)
-    clearable = {_point(_mapping(row.get("target")), location) for field in ("nodes", "weeds")
-                 for row in _rows(mine.get(field)) or () if _number(row.get("remaining_durability"))}
+    obstacles = _compact_obstacles(mine, location)
+    clearable = {point for point, rows in obstacles.items() if len(rows) == 1
+                 for kind, row in rows if mine_obstacle_durability(kind, row.get("remaining_durability")) is not None}
     actors = _compact_monsters(mine, location)
     if actors is None:
         return {}
@@ -125,6 +147,8 @@ def compact_ladder_routes(frame: Data) -> dict[str, Data]:
         path = _compact_path(start, steps, location, ladder_tiles | outside | {target})
         if path is None or start in (outside | {target}) or target in outside or path[-1] not in neighbors(target):
             continue
+        if any(step in obstacles and step not in clearable for step in path[1:]):
+            continue
         clearance = proof.get("clearance")
         walk = path
         if status == "clearance":
@@ -137,7 +161,7 @@ def compact_ladder_routes(frame: Data) -> dict[str, Data]:
             matches = [row for row in _rows(mine.get(field)) or () if row.get("id") == source.get("target_id")]
             if (len(matches) != 1 or not isinstance(source.get("target_id"), str) or not source["target_id"]
                     or matches[0].get("target") != source.get("target")
-                    or not _number(matches[0].get("remaining_durability"))
+                    or mine_obstacle_durability(kind, matches[0].get("remaining_durability")) is None
                     or list(prefix) != list(steps[:len(prefix)]) or source.get("target") != steps[len(prefix)]
                     or _point(_mapping(source.get("stand")), location) != path[len(prefix)]
                     or cells.get(path[len(prefix) + 1]) is True):
@@ -182,12 +206,7 @@ def compact_target_routes(frame: Data) -> dict[tuple[str, str], tuple[Data, int,
     ladder_tiles = {_point(_mapping(row.get("target")), location) for row in _rows(mine.get("transitions")) or ()
                     if row.get("kind") == "ladder_down"}
     nodes = _rows(mine.get("nodes")) or ()
-    obstacles = {}
-    for kind, rows in (("stone", nodes), ("weed", _rows(mine.get("weeds")) or ())):
-        for row in rows:
-            point = _point(_mapping(row.get("target")), location)
-            if point is not None:
-                obstacles.setdefault(point, []).append((kind, row))
+    obstacles = _compact_obstacles(mine, location)
     tool_damage = {}
     if pickaxe := _pickaxe_identity(frame):
         tool_damage["stone"] = pickaxe[2]
@@ -218,8 +237,10 @@ def compact_target_routes(frame: Data) -> dict[tuple[str, str], tuple[Data, int,
                 or start == target or target in outside or start in outside):
             continue
         if kind == "node":
-            if (stand not in neighbors(target) or not _number(proof.get("remaining_durability"))
-                    or any(proof.get(key) != matches[0].get(key) for key in ("item_id", "remaining_durability"))):
+            durability = mine_obstacle_durability("stone", proof.get("remaining_durability"))
+            if (stand not in neighbors(target) or durability is None
+                    or durability != mine_obstacle_durability("stone", matches[0].get("remaining_durability"))
+                    or proof.get("item_id") != matches[0].get("item_id")):
                 continue
         elif proof.get("stand") != matches[0].get("approach"):
             continue
@@ -236,12 +257,10 @@ def compact_target_routes(frame: Data) -> dict[tuple[str, str], tuple[Data, int,
             if len(objects) != 1 or cells.get(step) is True:
                 break
             obstacle_kind, obstacle = objects[0]
-            damage = tool_damage.get(obstacle_kind)
-            durability = _number(obstacle.get("remaining_durability"))
-            if (not damage or not durability or any(not isinstance(obstacle.get(key), str) or not obstacle[key]
-                                                    for key in ("id", "item_id"))):
+            swings = mine_obstacle_hits(obstacle_kind, obstacle.get("remaining_durability"), tool_damage.get(obstacle_kind, 0))
+            if swings is None or any(not isinstance(obstacle.get(key), str) or not obstacle[key] for key in ("id", "item_id")):
                 break
-            hits[obstacle_kind] += (durability + damage - 1) // damage
+            hits[obstacle_kind] += swings
             blocks.append((index, obstacle_kind, obstacle))
         else:
             if _number(proof.get("cost")) != len(steps) + 5 * hits.total():
@@ -258,7 +277,8 @@ def compact_target_routes(frame: Data) -> dict[tuple[str, str], tuple[Data, int,
                 if (index > 40 or source.get("path") != list(steps[:index])
                         or _point(_mapping(source.get("stand")), location) != path[index]
                         or source.get("kind") != obstacle_kind or source.get("target_id") != obstacle.get("id")
-                        or _number(source.get("remaining_durability")) != obstacle["remaining_durability"]
+                        or mine_obstacle_durability(obstacle_kind, source.get("remaining_durability"))
+                        != obstacle["remaining_durability"]
                         or source.get("target") != obstacle.get("target") or source.get("item_id") != obstacle.get("item_id")
                         or _compact_threats(actors, path[:index + 2])):
                     continue
@@ -482,27 +502,31 @@ def scythe_proved(before: Data, after: Data, args: Data, receipt: Data) -> bool:
     changed = _rows(outcome.get("changed_tiles"))
     cleared = _rows(outcome.get("cleared"))
     tile = tile_at(after, args["target"])
-    old = _number(original.get("remaining_durability"))
+    old = mine_obstacle_durability("weed", original.get("remaining_durability"))
     target = args["target"]
     if (not _newer(before, after) or _site(after) != site or site[1] != args["visit_id"]
             or any(args[key] != before[key] for key in ("session_id", "control_epoch"))
             or not _receipt_identity(args, receipt) or outcome.get("same_visit") is not True
             or any(frame.get(key) != args[key] for frame in (native, outcome)
                    for key in ("visit_id", "target_id", "tool_slot", "tool_item_id"))
-            or old is None or native.get("remaining_durability") != old or native.get("item_id") != original.get("item_id")
+            or old is None or mine_obstacle_durability("weed", native.get("remaining_durability")) != old
+            or not original.get("item_id") or native.get("item_id") != original["item_id"]
             or _number(outcome.get("swings")) != 1 or swept is None or target not in swept or changed is None or target not in changed
             or cleared is None or weeds is None or tile.get("in_bounds") is not True):
         return False
     result = receipt.get("status"), receipt.get("reason")
     if result == ("succeeded", "weed_cleared"):
-        return (outcome.get("target_cleared") is True and target in cleared and tile.get("obstacle") != "weed"
+        return (outcome.get("target_cleared") is True
+                and "remaining_durability" in outcome and outcome["remaining_durability"] is None
+                and target in cleared and tile.get("obstacle") != "weed"
                 and all(row.get("target") != target and row.get("id") != args["target_id"] for row in weeds))
     refreshed = _source(after, "weeds", args)
-    new = _number(refreshed.get("remaining_durability"))
+    new = mine_obstacle_durability("weed", refreshed.get("remaining_durability"))
     damage = _number(_mapping(_mapping(before.get("mining")).get("scythe")).get("hit_damage"))
     return (result == ("partial", "weed_damaged") and outcome.get("target_cleared") is False and target not in cleared
             and new is not None and damage is not None and 1 <= old - new <= damage
-            and outcome.get("remaining_durability") == new and refreshed.get("item_id") == original.get("item_id"))
+            and mine_obstacle_durability("weed", outcome.get("remaining_durability")) == new
+            and refreshed.get("item_id") == original.get("item_id"))
 
 
 def _backpack(frame: Data) -> tuple[int, dict] | None:

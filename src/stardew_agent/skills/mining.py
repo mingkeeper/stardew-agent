@@ -46,7 +46,7 @@ _COMPACT_TARGET_FIELDS = {
     "target_kind": {"enum": ["node", "chest", "coal_bag"]}, "status": {"enum": ["clear", "clearance"]},
     "path": {"type": "array", "maxItems": 96, "items": _TILE}, "cost": _COORDINATE,
 }
-_TARGET_CLEARANCE_FIELDS = {**_LADDER_CLEARANCE_FIELDS, **_TARGET_IDENTITY_FIELDS}
+_TARGET_CLEARANCE_FIELDS = {**_LADDER_CLEARANCE_FIELDS, "item_id": _ID, "remaining_durability": _COORDINATE}
 _TARGET_ROUTE = {
     "type": "object", "description": "原样传入当前观测中的矿点、奖励或首块清障路线",
     "properties": {**_COMPACT_TARGET_FIELDS, **{
@@ -54,6 +54,8 @@ _TARGET_ROUTE = {
     }, "clearance": {
         "type": ["object", "null"], "properties": _TARGET_CLEARANCE_FIELDS,
         "required": list(_TARGET_CLEARANCE_FIELDS), "additionalProperties": False,
+        "if": {"properties": {"kind": {"const": "stone"}}},
+        "then": {"properties": {"remaining_durability": _TARGET_IDENTITY_FIELDS["remaining_durability"]}},
     }},
     "required": list(_COMPACT_TARGET_FIELDS), "additionalProperties": False,
 }
