@@ -29,8 +29,13 @@ internal sealed partial class Control
                 || obstacle.TileLocation == tile.ToVector2()
                     && obstacle.boundingBox.Value.Location == new Point(tile.X * 64, tile.Y * 64));
 
+    // A grounded shaman can be approached through a barrier, but its
+    // ranged attack must never qualify it for unattended isolation.
+    private static bool BarrierActor(Monster target)
+        => IsolationEligible(target) || target.GetType() == typeof(ShadowShaman) && OrdinaryGroundCollision(target);
+
     private static bool EngagementGround(Monster target)
-        => IsolationEligible(target) || MineShellPickaxe.IsExposedLavaCrab(target) && OrdinaryGroundCollision(target);
+        => BarrierActor(target) || MineShellPickaxe.IsExposedLavaCrab(target) && OrdinaryGroundCollision(target);
 
     private static int EngagementLookahead(Point start, Monster target, int remaining, bool ladder = false)
         => ladder || WithinEngagementRange(start, target.TilePoint) && EngagementGround(target)
@@ -242,7 +247,7 @@ internal sealed partial class Control
         var tile = ThreatTile(monster);
         var standBounds = stand == player.TilePoint ? body : RouteBounds(player, stand);
         if (stand + tile != stone + stone || MineLadderRoutes.Distance(stand, stone) != 1
-            || !IsolationEligible(monster) || monster.IsInvisible || threat.Flying || threat.Projected != threat.Body
+            || !BarrierActor(monster) || monster.IsInvisible || threat.Flying || threat.Projected != threat.Body
             || !survivalActors.TryGetValue(monster, out var sampled) || sampled.Body != threat.Body || sampled.Projected != sampled.Body
             || Environment.TickCount64 - survivalSampleAt > 120
             || !isolationSamples.TryGetValue(monster, out var stable) || stable.Position != monster.Position
