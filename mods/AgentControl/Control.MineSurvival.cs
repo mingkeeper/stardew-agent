@@ -287,8 +287,7 @@ internal sealed partial class Control
         }
 
         // SMAPI can still call the bridge when vanilla has paused its world update.
-        bool frozen = Game1.paused || Game1.game1?.IsActiveNoOverlay == false
-            && Game1.options?.pauseWhenOutOfFocus == true;
+        bool frozen = MineFrozen(Game1.game1?.IsActiveNoOverlay);
         var elapsed = Game1.currentGameTime?.ElapsedGameTime ?? TimeSpan.Zero;
         long combatNow = mineSurvival.AdvanceCombatTime(elapsed, frozen);
         if (frozen || ContinueMineArtifact(location, player))

@@ -2014,7 +2014,8 @@ void CheckInterruptedMining()
     var moved = Interrupted("walked-no-hit");
     var execution = controlType.GetMethod("ObserveMineSurvival", members)
         ?? throw new InvalidOperationException("The mine execution boundary must report a terminal operation.");
-    JObject ReadExecution() => (JObject)JObject.FromObject(execution.Invoke(control, new object[] { mine, farmer })!)["execution"]!;
+    JObject ReadExecution(bool focused = true)
+        => (JObject)JObject.FromObject(execution.Invoke(control, new object[] { mine, farmer, focused })!)["execution"]!;
     farmer.CanMove = true;
     var screen = typeof(Game1).GetField("screenFade", BindingFlags.Static | BindingFlags.NonPublic)!;
     screen.SetValue(null, FormatterServices.GetUninitializedObject(screen.FieldType));
@@ -2028,12 +2029,26 @@ void CheckInterruptedMining()
     var idle = ReadExecution();
     Require((bool?)idle["ready"] == true && JToken.DeepEquals(fading["last"], idle["last"])
         && !idle.ToString().Contains("fixture-owner"), "Observing twice must neither resubmit nor expose the owner.");
+    var savedOptions = Game1.options;
+    try
+    {
+        Game1.options = (Options)FormatterServices.GetUninitializedObject(typeof(Options));
+        Game1.options.pauseWhenOutOfFocus = true;
+        Require((bool?)ReadExecution(focused: false)["ready"] == false && (bool?)ReadExecution()["ready"] == true,
+            "Do not issue a command while inactive vanilla updates are frozen.");
+        Game1.options.pauseWhenOutOfFocus = false;
+        Require((bool?)ReadExecution(focused: false)["ready"] == true, "An unfrozen background world can proceed.");
+    }
+    finally
+    {
+        Game1.options = savedOptions;
+    }
     var acted = Interrupted("confirmed-call", invoked: true);
     var changed = ReadExecution();
     Require((int?)changed["serial"] == 2 && (bool?)changed["last"]?["invoked"] == true
         && JToken.DeepEquals(changed["last"]?["receipt"], acted), "Exactly one terminal outcome per external job.");
     guard.GetType().GetMethod("Disable", members)!.Invoke(guard, new object[] { "player_takeover" });
-    var released = JObject.FromObject(execution.Invoke(control, new object[] { mine, farmer })!);
+    var released = JObject.FromObject(execution.Invoke(control, new object[] { mine, farmer, true })!);
     Require(released["execution"] is null && (bool?)released["execution_supported"] == true,
         "Advertise the capability before enable without exposing a previous action window.");
     Require((int?)moved["before"]?["position"]?["x"] == 4 && (int?)moved["after"]?["position"]?["x"] == 5,

@@ -217,3 +217,22 @@ def test_native_clearance_and_host_apply_one_consistent_distance_rule(objective,
                      actions_left=8, hits_left=8, tried=set(), interruption_threats=set(), avoided=set())
     assert action.tool == "mine_node" and action.arguments["max_hits"] == 1
     assert action.arguments["target_id"] == "second" and action.arguments["engagement_route"] == proof
+
+
+@pytest.mark.parametrize("fault", ["ok", "busy", "wrong_epoch", "wrong_visit", "missing_id"])
+def test_a_new_lease_can_start_with_a_nonzero_control_epoch(fault):
+    world = mine_setup()
+    state = world.state
+    state["control_epoch"] = 13
+    proof = open_first(world, (2, 8))
+    window = {"ready": True, "control_epoch": 13, "visit_id": proof["visit_id"], "authorization_id": "1" * 32, "serial": 0}
+    state["mine_survival"]["execution"] = window
+    if fault == "busy":
+        window.update(ready=False)
+    if fault == "wrong_epoch":
+        window.update(control_epoch=11)
+    if fault == "wrong_visit":
+        window.update(visit_id="other")
+    if fault == "missing_id":
+        del window["authorization_id"]
+    assert engagement_node_routes(state) == ([proof] if fault == "ok" else [])

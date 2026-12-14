@@ -43,6 +43,17 @@ def initial_isolation_watch(protection: Mapping, epoch: int | None) -> bool:
     return epoch == 0 and "recovered_epoch" in protection and protection["recovered_epoch"] is None
 
 
+def _ready_watch(frame, watch, epoch):
+    # The current lease may start after previous visits or survive the end
+    # of a shorter command. Its ready flag is scoped to this visit and tick.
+    if "execution" in watch:
+        window = _mapping(watch["execution"])
+        return (window.get("ready") is True and _guid(window.get("authorization_id"))
+                and _number(window.get("serial")) is not None and _number(window.get("control_epoch")) == epoch
+                and window.get("visit_id") == _site(frame)[1])
+    return epoch == _number(watch.get("recovered_epoch")) or initial_isolation_watch(watch, epoch)
+
+
 def _compact_path(start, steps, location, forbidden):
     if steps is None or len(steps) > 96:
         return None
@@ -300,8 +311,7 @@ def isolated_node_routes(frame: Data) -> dict[str, Data]:
     if (not proofs or protection.get("clearance_supported") is not True or protection.get("enabled") is not True
             or protection.get("state") != "watching" or protection.get("reason") is not None
             or protection.get("interrupted_operation_id", False) is not None
-            or epoch is None or (epoch != _number(protection.get("recovered_epoch"))
-                                 and not initial_isolation_watch(protection, epoch))):
+            or epoch is None or not _ready_watch(frame, protection, epoch)):
         return {}
     _, visit = _site(frame)
     location = frame["map_id"]
@@ -532,7 +542,7 @@ def engagement_node_routes(frame: Data, settled_interruption: str | None = None)
     if (not proofs or epoch is None or watch.get("clearance_supported") is not True
             or watch.get("enabled") is not True or watch.get("state") != "watching" or watch.get("reason") is not None
             or watch.get("interrupted_operation_id", False) not in (None, settled_interruption)
-            or (epoch != _number(watch.get("recovered_epoch")) and not initial_isolation_watch(watch, epoch))):
+            or not _ready_watch(frame, watch, epoch)):
         return []
     _, visit = _site(frame)
     location = frame["map_id"]

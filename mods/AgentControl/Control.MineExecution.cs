@@ -18,15 +18,18 @@ internal sealed partial class Control
         lastMineCommand = new { tool = request.Command, request_epoch = request.Epoch, invoked, hits, receipt = result };
     }
 
-    private bool MineReady(Farmer player)
+    private static bool MineFrozen(bool? focused)
+        => Game1.paused || focused == false && Game1.options?.pauseWhenOutOfFocus == true;
+
+    private bool MineReady(Farmer player, bool? focused)
         => active is null && survivalJob is null && !mineSurvival.Intervening && mineSurvival.State == "watching"
-            && ladderDefense?.Pending != true && artifactHold is null && !Game1.paused
+            && ladderDefense?.Pending != true && artifactHold is null && !MineFrozen(focused)
             && !SpecialWorld.Transitioning && !Game1.globalFade && Game1.fadeToBlackAlpha <= 0 && Game1.afterFade is null
             && Game1.locationRequest is null && Game1.activeClickableMenu is null && Game1.overlayMenu is null
             && !Game1.eventUp && Game1.CurrentEvent is null && !Game1.dialogueUp && Game1.currentMinigame is null
             && player.CanMove && !player.UsingTool && !player.isEating && player.controller is null;
 
-    internal object ObserveMineSurvival(GameLocation location, Farmer player)
+    internal object ObserveMineSurvival(GameLocation location, Farmer player, bool? focused)
     {
         var snapshot = (JObject)MineSurvivalActivity;
         snapshot["execution_supported"] = true;
@@ -34,7 +37,7 @@ internal sealed partial class Control
             snapshot["execution"] = JObject.FromObject(new
             {
                 authorization_id = mineSurvival.AuthorizationId, serial = mineCommandSerial,
-                ready = MineReady(player), visit_id = MineWorld.Visit(location), control_epoch = Epoch,
+                ready = MineReady(player, focused), visit_id = MineWorld.Visit(location), control_epoch = Epoch,
                 last = lastMineCommand,
             });
         return snapshot;

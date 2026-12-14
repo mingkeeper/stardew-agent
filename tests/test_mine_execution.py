@@ -482,3 +482,51 @@ if __name__ == "__main__":
             await server.run(reader, writer, server.create_initialization_options())
 
     asyncio.run(serve())
+
+
+@pytest.mark.parametrize("fault", ["ok", "lost_reply", "not_expired", "foreign", "unbound", "gap", "takeover", "conflict"])
+def test_an_expired_command_is_distinct_from_losing_the_mine_lease(fault):
+    from stardew_agent.season_loop import SeasonPaused
+    from stardew_agent.season_mine_session import _resolve
+
+    world = SessionWorld()
+    before = world.state
+    target = tile(80, 2, 1)
+    world.node("rock", "(O)760", 2, 6)
+    before["mining"]["nodes"][0]["target"] = target
+    args = {"operation_id": "timeout", "session_id": before["session_id"], "control_epoch": 0, "target": target,
+            "visit_id": "visit-80", "target_id": "rock", "max_hits": 2}
+    intent = {"operation_id": "timeout", "evidence": {"tool": "mine_node", "arguments": args, "before": before}}
+    native = {key: args[key] for key in ("operation_id", "session_id", "control_epoch", "target")}
+    native.update(schema=1, status="unknown", reason="control_expired", after={
+        "hits": 2, "target_id": "rock", "visit_id": "visit-80", "node_present": False, "remaining_durability": 0,
+    })
+    after = deepcopy(before)
+    after.update(seq=17, control_epoch=1)
+    after["mining"]["nodes"] = []
+    after["player"]["energy"] -= 4
+    guard = after["mine_survival"]
+    guard["execution"].update(serial=1, control_epoch=1, last={
+        "tool": "mine_node", "request_epoch": 0, "receipt": native, "invoked": True, "hits": 2,
+    })
+    wire = dict(backend="live", operation_id="timeout", status="unknown", reason="action_timeout")
+    if fault == "lost_reply":
+        wire = None
+    if fault == "not_expired":
+        native.update(reason="player_takeover")
+    if fault == "foreign":
+        wire.update(operation_id="another")
+    if fault == "unbound":
+        native.update(control_epoch=1)
+    if fault == "gap":
+        guard["execution"].update(serial=2)
+    if fault == "takeover":
+        guard.update(enabled=False)
+    if fault == "conflict":
+        wire.update(schema=1, after={"hits": 0})
+    if fault in {"ok", "lost_reply"}:
+        receipt, outcome, hits = _resolve(intent, wire, after, LIMITS)
+        assert (receipt["reason"], outcome, hits) == ("control_expired", "cleared", 2)
+    else:
+        with pytest.raises(SeasonPaused):
+            _resolve(intent, wire, after, LIMITS)

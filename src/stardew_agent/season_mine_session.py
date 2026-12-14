@@ -52,6 +52,15 @@ def _scope(reference, state, limits):
     base = reference["control_epoch"]
     if reference["mine_survival"]["state"] != "watching":
         base -= 1
+    # The game can expire an unpolled external job without cancelling the
+    # owner's longer protection lease. Only this one terminal command can
+    # explain a single epoch change. _native_command binds its full identity.
+    last = _mapping(execution.get("last"))
+    receipt = _mapping(last.get("receipt"))
+    if (execution["serial"] == _execution(reference)["serial"] + 1 and last.get("request_epoch") == base
+            and receipt.get("control_epoch") == base and receipt.get("reason") == "control_expired"
+            and receipt.get("status") in {"unknown", "cancelled"}):
+        base += 1
     if (state["control_epoch"] != base and (state["control_epoch"] < base or (state["control_epoch"] - base) % 2
             or watch.get("recovered_epoch") != state["control_epoch"])):
         raise SeasonPaused("mine_session_epoch_unverified")
@@ -86,7 +95,12 @@ def _native_command(intent, receipt, after):
                 or not cached or cached.get("control_epoch") != before["control_epoch"]):
             raise SeasonPaused(_UNCERTAIN)
         native = {"backend": "live", **cached}
-        if receipt is not None and receipt != native:
+        # run_action_request can only return these four fields when the
+        # transport timed out. It has no information about physical effects.
+        timeout = (receipt is not None and receipt.keys() == {"backend", "status", "reason", "operation_id"}
+                   and receipt["backend"] == "live" and receipt["status"] == "unknown"
+                   and receipt["operation_id"] == intent["operation_id"])
+        if receipt is not None and not timeout and receipt != native:
             raise SeasonPaused("mine_session_receipt_conflict")
         receipt = native
     elif (serial == 0 and receipt and receipt.get("status") == "failed"
