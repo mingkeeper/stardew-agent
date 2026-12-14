@@ -88,7 +88,7 @@ farmer.Items.Add(copper);
 var world = Assembly.LoadFrom(Path.GetFullPath(args[1])).GetType("AgentControl.MineWorld", throwOnError: true)!;
 var snapshot = world.GetMethod("Snapshot", BindingFlags.Static | BindingFlags.NonPublic)!;
 var selected = world.GetMethod("FirstPickaxe", BindingFlags.Static | BindingFlags.NonPublic)!;
-JsonElement Frame() => JsonSerializer.SerializeToElement(snapshot.Invoke(null, new object?[] { mine, farmer, null, null }));
+JsonElement Frame() => JsonSerializer.SerializeToElement(snapshot.Invoke(null, new object?[] { mine, farmer, null, null, null }));
 void Tool(JsonElement frame, int slot, Pickaxe pickaxe, int? hit, int? stamina)
 {
     var row = frame.GetProperty("pickaxe");
@@ -204,6 +204,7 @@ CheckNativeMineIsolation();
 CheckNativeBruteIsolation();
 CheckEngagementNodeOffer();
 CheckCrabIsolation();
+CheckCompactLadderRoutes();
 Console.WriteLine("Native mine rock and weed classification, tools, durability, visits and observed sweep effects passed.");
 
 void CheckNativeMineIsolation()
@@ -526,6 +527,170 @@ void CheckEngagementNodeOffer()
     Console.WriteLine($"ENGAGEMENT_NODE_DOUBLE {twoStones.ToString(Newtonsoft.Json.Formatting.None)}");
     Console.WriteLine($"ENGAGEMENT_NODE_ALTERNATE {alternate.ToString(Newtonsoft.Json.Formatting.None)}");
     Console.WriteLine("ENGAGEMENT_NODE_MISSING []");
+}
+
+void CheckCompactLadderRoutes()
+{
+    const BindingFlags members = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+    var control = world.Assembly.GetType("AgentControl.Control", throwOnError: true)!;
+    var bridge = Activator.CreateInstance(control, nonPublic: true)!;
+    var plan = control.GetMethod("PlanLadderRoute", members)!;
+    var evidence = control.GetMethod("LadderRouteEvidence", members)!;
+    var transitionType = world.GetNestedType("Transition", BindingFlags.NonPublic)!;
+    var nativeId = world.GetMethod("Id", BindingFlags.Static | BindingFlags.NonPublic)!;
+    var rockTile = new Point(16, 23);
+    var ladder = new Point(29, 21);
+    // Synthetic geometry assembled offline from frame 23 and the separately
+    // recorded diagnostic tiles. This is not a same-frame observation.
+    string[] cells = {
+        ".......####........................?", "..###############..................?",
+        ".#################.................?", ".#################.................?",
+        ".#################.................?", ".###.#....#....###.................?",
+        ".#............#..#.................?", "##............##.#.................?",
+        "##...#.....#.....#.................?", "##.#...#....#....#.................?",
+        "##...........#.###.................?", "#..#..........#.........#######....?",
+        "#.#........#.##.......#########....?", "#..........#.##......##############?",
+        "####.........##......##############?", "..###.......###......######...#####?",
+        "....######...##......###......#####?", ".........#.#..#....#####.#.....#..#?",
+        "..........##..#..#####...#.#......#?", "..........#.#.#########.#......##.#?",
+        "..........##..#########.....##....#?", "..........#.#.#######...#..#.#....#?",
+        "..........#...#####.#............#.?", "..........#.....S...##.#....#.####.?",
+        "..........#....#.#..###.......##.#.?", "..........##..###.......##.......#.?",
+        "...........##....#######......#..#.?", "............######...##.......#.##.?",
+        ".....................###........#..?", ".....................###...#...##..?",
+        "......................###......##..?", ".......................###....##...?",
+        "..........................####.....?", "...................................?",
+    };
+    var map = new xTile.Map();
+    var size = new xTile.Dimensions.Size(36, 34);
+    var tileSize = new xTile.Dimensions.Size(64, 64);
+    var back = new xTile.Layers.Layer("Back", map, size, tileSize);
+    var walls = new xTile.Layers.Layer("Buildings", map, size, tileSize);
+    map.AddLayer(back);
+    map.AddLayer(walls);
+    var sheet = new xTile.Tiles.TileSheet("mine", map, "fixture.png", new xTile.Dimensions.Size(16, 16), tileSize);
+    map.AddTileSheet(sheet);
+    void Terrain(bool partial)
+    {
+        for (int y = 0; y < cells.Length; y++)
+        for (int x = 0; x < cells[y].Length; x++)
+        {
+            back.Tiles[x, y] = cells[y][x] == '?' || partial && (x > 20 || y > 22)
+                ? null : new xTile.Tiles.StaticTile(back, sheet, xTile.Tiles.BlendMode.Alpha, 0);
+            walls.Tiles[x, y] = cells[y][x] == '#'
+                ? new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1) : null;
+        }
+    }
+    Terrain(partial: true);
+    mine.Map = map;
+    mine.mineLevel = 82;
+    farmer.TemporaryPassableTiles = new();
+    typeof(GameLocation).GetField("projectiles")!.SetValue(mine, new GameLocation().projectiles);
+    farmer.Position = new Vector2(4 * 64, 6 * 64 + 32);
+    mine.characters.Clear();
+    objects.Clear();
+    SObject AddObstacle(Point tile, string id, string name)
+    {
+        var item = new SObject { ItemId = id, Name = name, Category = -999, MinutesUntilReady = 4, TileLocation = tile.ToVector2() };
+        item.boundingBox.Value = new Rectangle(tile.X * 64, tile.Y * 64, 64, 64);
+        objects.Add(tile.ToVector2(), item);
+        return item;
+    }
+    var rock = AddObstacle(rockTile, "751", "Stone");
+    object BindLadder()
+    {
+        walls.Tiles[ladder.X, ladder.Y] = new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 173);
+        string id = (string)nativeId.Invoke(null, new object[] { walls.Tiles[ladder.X, ladder.Y]! })!;
+        return Activator.CreateInstance(transitionType, $"ladder_down:{id}", "ladder_down", ladder, 83)!;
+    }
+    var bound = BindLadder();
+    object? Plan() => plan.Invoke(bridge, new[] { mine, farmer, bound });
+    JObject Proof(object route) => JObject.FromObject(evidence.Invoke(bridge, new[] { route })!);
+    Require(Plan() is null, "The incomplete frame-23 plane must not invent a route to the observed ladder.");
+    Terrain(partial: false);
+    bound = BindLadder();
+    var clearance = Proof(Plan() ?? throw new InvalidOperationException("No native clearance proof on the synthetic full layout."));
+    Require((string?)clearance["status"] == "clearance" && (int?)clearance["clearance"]?["target"]?["x"] == 16
+        && (int?)clearance["clearance"]?["target"]?["y"] == 23 && clearance["path"] is JArray { Count: 47 }
+        && clearance["clearance"]?["path"] is JArray { Count: > 16 and <= 40 } && rock.MinutesUntilReady == 4,
+        "A compact full-layout proof binds the original first stone and read-only walk prefix.");
+    var crab = new RockCrab { Name = "Lava Crab", Health = 120, Position = new Vector2(16, 25) * 64,
+        currentLocation = mine, Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 32 } };
+    mine.characters.Add(crab);
+    var danger = Plan() ?? throw new InvalidOperationException("No mixed obstruction diagnostic on the synthetic full layout.");
+    var blocked = Proof(danger);
+    var prefix = (Point[])danger.GetType().GetProperty("DefensePrefix", members)!.GetValue(danger)!;
+    Require((string?)blocked["status"] == "threat_blocked" && blocked["blocker_ids"] is JArray { Count: 1 }
+        && blocked["clearance"]?.Type == JTokenType.Null && prefix.Length > 0 && !prefix.Contains(rockTile),
+        "A monster within two tiles of the first rock permits only safe defense staging.");
+    var step = control.GetMethod("SafeLadderApproachStep", members)!;
+    Require(step.Invoke(bridge, new object[] { mine, farmer, prefix[0] }) is true,
+        "Staging can move along its currently safe native prefix.");
+    var oldPosition = crab.Position;
+    crab.Position = prefix[0].ToVector2() * 64;
+    Require(step.Invoke(bridge, new object[] { mine, farmer, prefix[0] }) is false,
+        "A monster entering a certified step blocks it before movement.");
+    crab.Position = oldPosition;
+    var slime = new GreenSlime { Name = "Sludge", Health = 205, Position = new Vector2(10, 5) * 64,
+        currentLocation = mine, Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 32 } };
+    mine.characters.Add(slime);
+    var layeredThreats = Plan() ?? throw new InvalidOperationException("The nearer replay threat must retain a defense route.");
+    var lead = (string[])layeredThreats.GetType().GetProperty("LeadBlockers", members)!.GetValue(layeredThreats)!;
+    Require(Proof(layeredThreats)["blocker_ids"] is JArray { Count: 2 }
+        && lead.SequenceEqual(new[] { (string)nativeId.Invoke(null, new object[] { slime })! }),
+        "An earlier threat takes precedence over the crab next to the first stone.");
+    mine.characters.Remove(slime);
+    mine.characters.Remove(crab);
+    objects.Remove(rockTile.ToVector2());
+    var clear = Proof(Plan() ?? throw new InvalidOperationException("No clear route after the simulated stone removal."));
+    Require((string?)clear["status"] == "clear" && clear["path"] is JArray { Count: 47 }
+        && clear["blocker_ids"] is JArray { Count: 0 }, "A fresh native clear proof can authorize the full route.");
+    var survival = control.GetField("mineSurvival", members)!.GetValue(bridge)!;
+    survival.GetType().GetMethod("Enable", members)!.Invoke(survival,
+        new object?[] { "fixture-owner", "fixture-session", farmer.UniqueMultiplayerID, 10, 60, Environment.TickCount64, null });
+    control.GetField("survivalLocation", members)!.SetValue(bridge, mine);
+    control.GetField("isolationEpoch", members)!.SetValue(bridge, 0);
+    farmer.health = 100;
+    var observed = (object[])control.GetMethod("ObserveLadderRoutes", members)!
+        .Invoke(bridge, new object[] { mine, farmer, "fixture-session", 16 })!;
+    Require(observed.Length == 1 && JToken.DeepEquals(clear, JObject.FromObject(observed[0])),
+        "The public same-frame observation must serialize the native route beyond the ordinary radius.");
+    var walkMethod = control.GetMethod("ApproachLadderRoute", members)!;
+    var requestType = control.GetNestedType("Request", BindingFlags.NonPublic)!;
+    var jobType = control.GetNestedType("Job", BindingFlags.NonPublic)!;
+    var miningType = control.GetNestedType("MiningJob", BindingFlags.NonPublic)!;
+    object BindWalk(string operation, JObject submitted)
+    {
+        var request = Activator.CreateInstance(requestType, "fixture-owner", operation, "fixture-session", 0,
+            "mine_transition", mine.NameOrUniqueName, ladder, null, null, null, null, null)!;
+        var job = Activator.CreateInstance(jobType, request)!;
+        var mining = Activator.CreateInstance(miningType, mine, farmer,
+            (string)clear["visit_id"]!, (string)clear["target_id"]!)!;
+        jobType.GetProperty("Mining")!.SetValue(job, mining);
+        Require(walkMethod.Invoke(bridge, new[] { job, mining, mine, farmer, submitted, bound, null }) is false,
+            "A distant ladder may never be invoked while binding the route.");
+        return job;
+    }
+    var stale = (JObject)clear.DeepClone();
+    stale["control_epoch"] = 1;
+    Require(jobType.GetProperty("Route")!.GetValue(BindWalk("stale-proof", stale)) is null,
+        "A mismatched generation must fail before a native walk is prepared.");
+    var walk = jobType.GetProperty("Route")!.GetValue(BindWalk("matching-proof", clear));
+    var walkPath = walk?.GetType().GetField("pathToEndPoint", members)?.GetValue(walk) as Stack<Point>;
+    Require(walkPath is { Count: 47 } && walkPath.Select(tile => (tile.X, tile.Y))
+            .SequenceEqual(clear["path"]!.Select(tile => ((int)tile["x"]!, (int)tile["y"]!))),
+        "The bridge must prepare exactly the witnessed path, not a separate unguarded route.");
+    AddObstacle(rockTile, "316", "Weeds");
+    farmer.Items.Add(new MeleeWeapon("47"));
+    Require((string?)Proof(Plan()!)["clearance"]?["kind"] == "weed", "A native weed uses the same first-obstacle route evidence.");
+    var sameDownLadder = world.GetMethod("SameDownLadder", BindingFlags.Static | BindingFlags.NonPublic)!;
+    Require(sameDownLadder.Invoke(null, new[] { mine, bound }) is true, "The native ladder ID is bound to the planned tile.");
+    BindLadder();
+    Require(sameDownLadder.Invoke(null, new[] { mine, bound }) is false, "A replacement ladder at the same coordinates invalidates the proof.");
+    Console.WriteLine($"FAR_LADDER_CLEARANCE {clearance.ToString(Newtonsoft.Json.Formatting.None)}");
+    Console.WriteLine($"FAR_LADDER_THREAT {blocked.ToString(Newtonsoft.Json.Formatting.None)}");
+    Console.WriteLine($"FAR_LADDER_CLEAR {clear.ToString(Newtonsoft.Json.Formatting.None)}");
+    Console.WriteLine("FAR_LADDER_MISSING []");
 }
 
 void CheckCrabIsolation()

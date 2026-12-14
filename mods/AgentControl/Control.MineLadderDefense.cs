@@ -17,6 +17,9 @@ internal sealed partial class Control
         internal string? Reason { get; private set; }
         internal bool Pending => State is "armed" or "engaging";
         internal Monster[] Blockers { get; set; } = [];
+        internal Point? Approach { get; set; }
+        internal int ApproachSteps { get; set; }
+        internal long ApproachUntil { get; } = Environment.TickCount64 + 20000;
         internal long CheckAt { get; set; }
 
         internal void Set(string state, string? reason)
@@ -24,7 +27,10 @@ internal sealed partial class Control
             State = state;
             Reason = reason;
             if (!Pending)
+            {
                 Blockers = [];
+                Approach = null;
+            }
         }
 
         internal object Snapshot() => new
@@ -75,10 +81,10 @@ internal sealed partial class Control
             defense.Set("ended", "ladder_context_changed");
             return;
         }
-        if (now < defense.CheckAt)
+        if (now < defense.CheckAt || survivalJob?.IsLadderApproach == true)
             return;
         defense.CheckAt = now + 125;
-        if (!MineWorld.Transitions(location).Contains(defense.Ladder))
+        if (!MineWorld.SameDownLadder(location, defense.Ladder))
         {
             defense.Set("ended", "ladder_changed");
             return;
@@ -87,6 +93,24 @@ internal sealed partial class Control
         var monsters = survivalActors.Keys.ToArray();
         var blockers = MineSurvivalSpacing.LadderBlockers(start, defense.Ladder.Tile, Directions,
             tile => passable(tile) is not null, monsters.Select(monster => monster.TilePoint).ToArray(), MineSurvivalPursuit.StepLimit);
+        defense.Approach = null;
+        // The long route can supply a walk-only staging prefix. It cannot
+        // increase the separate local combat pursuit budget.
+        if (blockers is null && Game1.player is { } player && PlanLadderRoute(location, player, defense.Ladder) is { } remote)
+        {
+            if (remote.Status is "clear" or "clearance")
+                blockers = [];
+            else if (remote.Status == "threat_blocked")
+            {
+                blockers = Enumerable.Range(0, monsters.Length)
+                    .Where(index => remote.LeadBlockers.Contains(MineWorld.Id(monsters[index]))).ToArray();
+                if (blockers.Length == 0)
+                    blockers = null;
+                else if (location.projectiles.Count == 0 && remote.DefensePrefix.Length > 0 && now < defense.ApproachUntil
+                    && defense.ApproachSteps < MineLadderRoutes.MaxPrefix)
+                    defense.Approach = remote.DefensePrefix[0];
+            }
+        }
         if (blockers is null)
             defense.Set("blocked", "ladder_route_unknown");
         else if (blockers.Length == 0)

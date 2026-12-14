@@ -133,7 +133,7 @@ internal sealed partial class Control
         if (command == MineSurvival.Command)
             return receipts.Count + (active is null ? 0 : 1) >= MaxReceipts ? Result(request, "failed", "receipt_limit")
                 : HandleMineSurvival(request, Game1.player, Game1.currentLocation);
-        if (mineSurvival.Intervening && command != "stop")
+        if ((mineSurvival.Intervening || ladderDefense is { Pending: true, ApproachSteps: > 0 }) && command != "stop")
             return Result(request, "failed", "mine_survival_active");
         if (active is not null && (command != "stop" || active.Request.Owner != owner))
             return Result(request, "failed", "control_busy");
@@ -901,7 +901,10 @@ internal sealed partial class Control
                 if (job.Invoked)
                     survivalRejectedExit = job.Mining?.TargetId;
             }
-            mineSurvival.Set("rechecking", reason);
+            if (job.IsLadderApproach && !mineSurvival.Intervening)
+                mineSurvival.Set("watching", null);
+            else
+                mineSurvival.Set("rechecking", reason);
             return;
         }
         var result = Result(job.Request, status, reason, job.NavigationBefore ?? job.Before, after, job.Traversed.ToArray());
@@ -950,6 +953,7 @@ internal sealed partial class Control
         public bool IsSurvival { get; init; }
         public bool IsSurvivalClearance { get; init; }
         public bool IsSurvivalApproach { get; init; }
+        public bool IsLadderApproach { get; init; }
         public BackpackPickup? Pickup { get; set; }
         public SocialJob? Social { get; set; }
         public GameLocation? SocialOrigin { get; set; }

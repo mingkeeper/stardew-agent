@@ -205,7 +205,18 @@ internal static class MineWorld
             }
     }
 
-    internal static object? Snapshot(GameLocation location, Farmer player, object[]? isolatedNodeRoutes = null, object[]? engagementNodeRoutes = null)
+    internal static bool SameDownLadder(GameLocation location, Transition transition)
+    {
+        var tile = transition.Tile;
+        return Floor(location) is int floor and > 0 and < 120 && transition.Destination == floor + 1
+            && location.Map.GetLayer("Buildings") is { } buildings
+            && tile.X >= 0 && tile.Y >= 0 && tile.X < buildings.LayerWidth && tile.Y < buildings.LayerHeight
+            && buildings.Tiles[tile.X, tile.Y] is { TileSheet.Id: "mine", TileIndex: 173 } native
+            && transition.Id == $"ladder_down:{Id(native)}";
+    }
+
+    internal static object? Snapshot(GameLocation location, Farmer player, object[]? isolatedNodeRoutes = null,
+        object[]? engagementNodeRoutes = null, object[]? ladderRoutes = null)
     {
         if (Game1.isWarping || player.TilePoint.X < 0 || player.TilePoint.Y < 0 || Visit(location) is not { } visitId)
             return null;
@@ -216,6 +227,7 @@ internal static class MineWorld
             special_reward = MineRewards.SpecialSnapshot(location, player),
             isolated_node_routes = isolatedNodeRoutes ?? [],
             engagement_node_routes = engagementNodeRoutes ?? [],
+            ladder_routes = ladderRoutes ?? [],
             rewards = MineRewards.Observe(location, player, visitId),
             pickaxe = floor > 0 ? PickaxeEvidence(player) : null,
             scythe = floor > 0 ? ScytheEvidence(player) : null,

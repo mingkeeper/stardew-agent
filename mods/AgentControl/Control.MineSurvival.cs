@@ -422,7 +422,7 @@ internal sealed partial class Control
             && MineSurvivalSpacing.SafeEngagementStep(body, nextBody, approachThreat.Body, survivalThreats, AttackPassable,
                 EngagementGround(nextApproach.Target));
         if (ladderDefense is { Pending: true, Blockers.Length: > 0 } guarded && shellBlocker is null
-            && (slot < 0 || replan && survivalApproach is null))
+            && (slot < 0 || replan && survivalApproach is null && guarded.Approach is null && survivalJob?.IsLadderApproach != true))
             guarded.Set("blocked", slot < 0 ? "ladder_weapon_missing" : "ladder_engagement_unreachable");
         bool nearby = exposed || approach || shellBlocker is not null || currentStrike.Facing is not null || waitForInvulnerability;
         bool clear = !nearby && !survivalThreats.Any(threat => threat.Flying
@@ -463,6 +463,8 @@ internal sealed partial class Control
         {
             bool unavailable = current.Request.Command == "move_to"
                 && (Game1.eventUp || Game1.activeClickableMenu is not null || player.controller is not null
+                    || current.IsLadderApproach && (response is not (MineSurvival.Response.Watch or MineSurvival.Response.Hold)
+                        || ladderDefense is not { Pending: true } movingDefense || now >= movingDefense.ApproachUntil)
                     || current.IsSurvivalApproach && (response != MineSurvival.Response.Fight || !nearby || waitForInvulnerability
                         || survivalLadderStep && survivalPursuit.Target is Monster pursuing && !OnLadderRoute(pursuing)
                         || !(survivalPursuit.IsSideStep ? attackable : ready)
@@ -473,7 +475,9 @@ internal sealed partial class Control
             {
                 var next = path.Peek();
                 var nextBounds = RouteBounds(player, next);
-                if (current.IsSurvivalApproach && !survivalPursuit.IsSideStep)
+                if (current.IsLadderApproach)
+                    blocked = !SafeLadderApproachStep(location, player, next);
+                else if (current.IsSurvivalApproach && !survivalPursuit.IsSideStep)
                     blocked = AttackPassable(next) is null || survivalPursuit.Target is not Monster approachActor
                         || !survivalActors.TryGetValue(approachActor, out var movingThreat)
                         || !MineSurvivalSpacing.SafeEngagementStep(body, nextBounds, movingThreat.Body, survivalThreats, AttackPassable,
@@ -520,6 +524,18 @@ internal sealed partial class Control
             return true;
         }
 
+        if (response is MineSurvival.Response.Watch or MineSurvival.Response.Hold && playerFree && active is null
+            && ladderDefense is { Pending: true, Approach: Point staging } stagingDefense
+            && now < stagingDefense.ApproachUntil && stagingDefense.ApproachSteps < MineLadderRoutes.MaxPrefix
+            && MineLadderRoutes.Distance(playerTile, staging) == 1 && SafeLadderApproachStep(location, player, staging))
+        {
+            stagingDefense.ApproachSteps++;
+            stagingDefense.Approach = null;
+            stagingDefense.CheckAt = 0;
+            stagingDefense.Set("engaging", null);
+            StartSurvivalMove(location, player, new Stack<Point>([staging]), clearance: false, ladderApproach: true);
+            return true;
+        }
         if (response == MineSurvival.Response.Watch && (!mineSurvival.Intervening || !player.UsingTool))
         {
             survivalWeapon = null;
@@ -756,13 +772,15 @@ internal sealed partial class Control
         return current.All(PassableWithoutShell) && Safe(current, others) ? shell : null;
     }
 
-    private void StartSurvivalMove(GameLocation location, Farmer player, Stack<Point> path, bool clearance, bool approach = false)
+    private void StartSurvivalMove(GameLocation location, Farmer player, Stack<Point> path, bool clearance, bool approach = false,
+        bool ladderApproach = false)
     {
         var move = new Job(SurvivalRequest(location, path.Last(), "move_to", null))
-            { IsSurvival = true, IsSurvivalClearance = clearance, IsSurvivalApproach = approach };
+            { IsSurvival = true, IsSurvivalClearance = clearance, IsSurvivalApproach = approach, IsLadderApproach = ladderApproach };
         survivalJob = move;
-        mineSurvival.Set(approach ? "defending" : "evading", approach ? "approaching_threat" : clearance ? "making_space" : null);
-        if (!approach)
+        mineSurvival.Set(ladderApproach && !mineSurvival.Intervening ? "watching" : approach || ladderApproach ? "defending" : "evading",
+            approach ? "approaching_threat" : clearance ? "making_space" : null);
+        if (!approach && !ladderApproach)
             survivalCombat.Evade();
         StartRoute(move, location, player, path);
     }
