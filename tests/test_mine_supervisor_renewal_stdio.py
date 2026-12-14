@@ -18,7 +18,7 @@ from mcp.server.stdio import stdio_server
 from stardew_agent import season_mine_supervisor as supervisor
 from test_mcp_server import anyio_backend
 from test_mine_supervisor_stdio import recorded, waits
-from test_season_mine_descent import DescentWorld, tile
+from test_season_mine_descent import DescentWorld, stack, tile
 from test_season_mine_long_budget import FortyFloors, GOALS, LIMITS
 
 
@@ -43,6 +43,9 @@ async def serve_fixture(root, fault):
             min_health=35, clearance_supported=True, interrupted_operation_id=None, recovered_epoch=None,
             food={"food_allowlist": [{"item_id": "(O)424", "reserve": 2}], "food_stamina_threshold": 10},
         )
+        if fault.startswith("defense_"):
+            world.state["mine_survival"]["food"]["consumption"] = []
+            world.state["inventory"]["items"].append(stack("(O)424", 3, slot=3))
     watch = world.state["mine_survival"]
 
     def note(tool, args=None):
@@ -60,12 +63,51 @@ async def serve_fixture(root, fault):
                 for name in ("observe", "mine_survival", "mine_transition")]
 
     renewed = False
+    reads = 0
 
     @server.call_tool()
     async def call(tool, args):
-        nonlocal renewed
+        nonlocal renewed, reads
         note(tool, args)
         if tool == "observe":
+            reads += 1
+            if generation == 2 and fault.startswith("defense_") and not renewed:
+                food = watch["food"]
+                if reads == 1:
+                    world.state["control_epoch"] = 1
+                    watch.update(state="defending", reason="approaching_threat", remaining_ms=24_000)
+                    if fault == "defense_missing":
+                        world.state["control_epoch"] = 2
+                        watch.update(state="watching", reason=None, recovered_epoch=2)
+                    if fault == "defense_seq_gap":
+                        world.state["seq"] += 1
+                    if fault in {"defense_food", "defense_bad_food"}:
+                        food["pending"] = {
+                            "id": "serving", "session_id": world.state["session_id"], "visit_id": world.state["mining"]["visit_id"],
+                            "farmer_id": world.state["player"]["farmer_id"], "control_epoch": 1, "slot": 3,
+                            "item_id": "(O)424", "quality": 0, "slot_before": 3, "inventory_before": 3,
+                            "slot_after": None, "inventory_after": None, "status": "pending", "debit_verified": False,
+                            "health_before": 40, "trigger": "health",
+                        }
+                elif fault != "defense_stalled":
+                    if fault == "defense_lost_while_waiting":
+                        os._exit(24)
+                    world.state["control_epoch"] = 2
+                    watch.update(state="watching", reason=None, recovered_epoch=2, remaining_ms=23_000)
+                    if fault == "defense_takeover":
+                        watch.update(enabled=False, state="disabled", reason="player_takeover")
+                    if fault == "defense_expired":
+                        watch.update(enabled=False, state="disabled", remaining_ms=0)
+                    if fault in {"defense_food", "defense_bad_food"}:
+                        food["consumption"] = [{
+                            **food["pending"], "status": "succeeded", "reason": "food_consumed", "quantity": 1,
+                            "slot_after": 2, "inventory_after": 2, "health_after": 100,
+                            "debit_verified": fault == "defense_food",
+                        }]
+                        food["pending"] = None
+                        world.state["inventory"]["items"][-1]["quantity"] = 2
+            if renewed and fault == "defense_lost_after_receipt":
+                os._exit(25)
             if fault == "disconnect" and (generation == 1 or renewed):
                 os._exit(21)
             if generation == 2 and fault == "expired":
@@ -131,6 +173,37 @@ async def run(root, fault, *, renew=None, budget=40, owner="1" * 32):
 
 def calls(root, name):
     return [(generation, args) for tool, generation, args in recorded(root / "calls.jsonl") if tool == name]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", [
+    "defense_normal", "defense_food", "defense_lost_after_receipt", "defense_missing", "defense_seq_gap",
+    "defense_stalled", "defense_takeover", "defense_expired", "defense_bad_food", "defense_lost_while_waiting",
+])
+async def test_lease_short_during_natural_defense_requires_its_own_continuous_reads(tmp_path, waits, fault):
+    assert (await run(tmp_path, fault))["reason"] == "mine_survival_lease_short"
+    journal = tmp_path / "mine.sqlite"
+    prefix = supervisor._journal_records(journal)
+    result = await run(tmp_path, fault, renew=120)
+    rows = supervisor._journal_records(journal)
+    assert rows[:len(prefix)] == prefix
+    renewals = calls(tmp_path, "mine_survival")
+    if fault in {"defense_normal", "defense_food", "defense_lost_after_receipt"}:
+        assert result["status"] == "completed", result
+        (_, renewed), = renewals
+        assert renewed["control_epoch"] == 2
+        intent, = [row["evidence"] for row in rows if row["evidence"].get("reason") == "mine_supervisor_renewal_intent"]
+        active, = intent["defense_observations"]
+        assert active["control_epoch"] == 1 and active["seq"] + 1 == intent["before"]["seq"]
+        anchor, = [row["evidence"] for row in rows if row["evidence"].get("verified_by") == "native_mine_lease_renewal"]
+        assert renewed["operation_id"] == anchor["receipt"]["operation_id"]
+        if fault == "defense_food":
+            assert anchor["before"]["inventory"]["items"][-1]["quantity"] == 2
+        assert (await run(tmp_path, fault, renew=120))["status"] == "completed"
+        assert calls(tmp_path, "mine_survival") == renewals
+    else:
+        assert result["status"] == "paused" and not renewals
+        assert not any(row["evidence"].get("reason") == "mine_supervisor_renewal_intent" for row in rows)
 
 
 @pytest.mark.anyio
