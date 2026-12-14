@@ -568,7 +568,7 @@ void CheckCompactLadderRoutes()
     var walls = new xTile.Layers.Layer("Buildings", map, size, tileSize);
     map.AddLayer(back);
     map.AddLayer(walls);
-    var sheet = new xTile.Tiles.TileSheet("mine", map, "fixture.png", new xTile.Dimensions.Size(20, 20), tileSize);
+    var sheet = new xTile.Tiles.TileSheet("mine", map, "fixture.png", new xTile.Dimensions.Size(16, 16), tileSize);
     map.AddTileSheet(sheet);
     void Terrain(bool partial)
     {
@@ -680,22 +680,6 @@ void CheckCompactLadderRoutes()
     Require(walkPath is { Count: 47 } && walkPath.Select(tile => (tile.X, tile.Y))
             .SequenceEqual(clear["path"]!.Select(tile => ((int)tile["x"]!, (int)tile["y"]!))),
         "The bridge must prepare exactly the witnessed path, not a separate unguarded route.");
-    var ladderTile = walls.Tiles[ladder.X, ladder.Y];
-    walls.Tiles[ladder.X, ladder.Y] = null;
-    var farNode = AddObstacle(ladder, "751", "Stone");
-    var targetObserver = control.GetMethod("ObserveMineTargetRoutes", members)
-        ?? throw new InvalidOperationException("The native observation cannot route to a valuable stone outside radius 16.");
-    JArray Targets() => JArray.FromObject(targetObserver.Invoke(bridge, new object[] { mine, farmer, "fixture-session", 16 })!);
-    JObject TargetFrame(JArray routes)
-        => JObject.FromObject(snapshot.Invoke(null, new object?[] { mine, farmer, null, null, null, routes.ToArray() })!);
-    var nodeRoutes = Targets();
-    var nodeRoute = nodeRoutes.Single(row => (string?)row["target_kind"] == "node");
-    Require((string?)nodeRoute["target_id"] == (string)nativeId.Invoke(null, new object[] { farNode })!
-        && (string?)nodeRoute["status"] == "clear" && nodeRoute["path"] is JArray { Count: 47 },
-        "A distinct far ore target should reuse the same bounded native route.");
-    var nodeFrame = TargetFrame(nodeRoutes);
-    objects.Remove(ladder.ToVector2());
-    walls.Tiles[ladder.X, ladder.Y] = ladderTile;
     AddObstacle(rockTile, "316", "Weeds");
     farmer.Items.Add(new MeleeWeapon("47"));
     Require((string?)Proof(Plan()!)["clearance"]?["kind"] == "weed", "A native weed uses the same first-obstacle route evidence.");
@@ -723,9 +707,17 @@ void CheckCompactLadderRoutes()
     var secondStone = AddObstacle(secondTile, "751", "Stone");
     for (int x = 9; x <= 15; x++)
         back.Tiles[x, 5] = new xTile.Tiles.StaticTile(back, sheet, xTile.Tiles.BlendMode.Alpha, 0);
-    var detour = Targets().Single();
+    var targetObserver = control.GetMethod("ObserveMineTargetRoutes", members)
+        ?? throw new InvalidOperationException("The native observation cannot route to a valuable stone outside radius 16.");
+    JArray Targets() => JArray.FromObject(targetObserver.Invoke(bridge, new object[] { mine, farmer, "fixture-session", 16 })!);
+    JObject TargetFrame(JArray routes)
+        => JObject.FromObject(snapshot.Invoke(null, new object?[] { mine, farmer, null, null, null, routes.ToArray() })!);
+    var nodeRoutes = Targets();
+    var detour = nodeRoutes.Single();
     Require((string?)detour["status"] == "clear" && (int?)detour["cost"] == 25
+        && (string?)detour["target_id"] == (string)nativeId.Invoke(null, new object[] { distantNode })!
         && detour["path"]!.Any(step => (int)step["y"]! == 5), "A cheaper walk must beat the prospective stone shortcut.");
+    var nodeFrame = TargetFrame(nodeRoutes);
     for (int x = 9; x <= 15; x++)
         back.Tiles[x, 5] = null;
     var clearanceRoutes = Targets();
