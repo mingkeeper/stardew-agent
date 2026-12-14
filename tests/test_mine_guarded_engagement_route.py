@@ -198,3 +198,22 @@ async def test_dual_stone_clearance_rechecks_the_stand_then_resumes_mining(tmp_p
         assert first["guarded_approach"] == second["guarded_approach"] == [tile(82, 2, 8)]
         assert args[4]["control_epoch"] == 2 and "engagement_route" not in args[4]
     assert len({action["operation_id"] for action in args}) == len(args)
+
+
+@pytest.mark.parametrize("objective", ["ore", "depth"])
+@pytest.mark.parametrize("distance", [1, 2, 3, 4, 5, 6, 7])
+def test_native_clearance_and_host_apply_one_consistent_distance_rule(objective, distance):
+    world = mine_setup()
+    proof = open_first(world, (2, 8))
+    state = world.state
+    state["mining"]["monsters"][0]["target"] = tile(82, 2, 8 + distance)
+    if distance != 2:
+        del proof["guarded_approach"]
+    if distance == 1 or distance > 6:
+        assert not engagement_node_routes(state)
+        return
+    assert engagement_node_routes(state) == [proof]
+    action = _choose(state, replace(LIMITS, start_floor=82, finish_floor=83, objective=objective), TOOLS,
+                     actions_left=8, hits_left=8, tried=set(), interruption_threats=set(), avoided=set())
+    assert action.tool == "mine_node" and action.arguments["max_hits"] == 1
+    assert action.arguments["target_id"] == "second" and action.arguments["engagement_route"] == proof

@@ -29,7 +29,7 @@ from .season_mine_descent_evidence import (
     COMPACT_NODE_REJECTIONS, compact_clearance_strike_proved, compact_ladder_routes, compact_node_rejection,
     compact_target_routes,
     engagement_blockers, engagement_node_routes, engagement_revocation_proved, engagement_revocation_same_epoch,
-    engagement_strike_proved,
+    engagement_strike_proved, mine_opening,
     initial_isolation_watch, isolated_node_routes,
     scythe_interrupted_native_clearance, scythe_not_invoked, scythe_proved, settled_engagement_interruption,
     stamina_food_threshold, stamina_serving_proved,
@@ -398,13 +398,17 @@ def _choose_engagement_node(state, tools, proofs, *, budget, energy, hits_left, 
     ))[0]
 
 
-def _approach_wave(state: Data) -> PlannedAction | None:
-    """On an empty mine floor, offer one visible step toward native engagement range."""
+def _approach_wave(state: Data, opening=None) -> PlannedAction | None:
+    """Move one visible step toward a wave or a verified mixed obstacle."""
     mine, watch = state["mining"], _mapping(state.get("mine_survival"))
     location = state["map_id"]
     start = _point(state["player"], location)
     actors = _rows(mine.get("monsters"))
     exits = _rows(mine.get("transitions"))
+    opening = opening or mine_opening(state)
+    if opening and opening["kind"] == "walk":
+        return PlannedAction(None, "move_to", {"target": opening["target"]},
+                             metadata={"mine_wave": [opening["monster_id"]]})
     if (not actors or start is None or exits is None or any(row.get("kind") == "ladder_down" for row in exits)
             or mine.get("nodes") != [] or mine.get("rewards") != [] or watch.get("clearance_supported") is not True
             or watch.get("enabled") is not True or watch.get("state") != "watching"):
@@ -452,7 +456,7 @@ def _choose(
     state: Data, limits: MineDescentLimits, tools: frozenset[str],
     *, actions_left: int, hits_left: int, tried: set[tuple[str, str]], interruption_threats: set[Point],
     avoided: set[RouteTarget], defended_ladder: bool = False, settled_interruption: str | None = None,
-    coal_drops: frozenset[str] = frozenset(),
+    coal_drops: frozenset[str] = frozenset(), stage_targets: bool = False,
 ) -> PlannedAction | None:
     floor, visit = _site(state)
     if floor > limits.finish_floor:
@@ -461,13 +465,13 @@ def _choose(
     start, monsters, energy, actions_until_deadline, isolation_required = _safety(state, limits)
     mining = state["mining"]
     engagement_supported = "engagement_node_routes" in mining
-    guarded_start = None
-    if any(_distance(start, point) <= 3 for point in monsters):
-        # A partial strike can leave the farmer two tiles away behind the same rock.
-        guarded_start = [proof for proof in engagement_node_routes(state, settled_interruption)
-                         if proof["start"] in proof.get("guarded_approach", ())]
-        if not guarded_start:
-            raise SeasonPaused("mine_descent_nearby_monster")
+    opening = mine_opening(state, avoided) if isolation_required and engagement_supported else None
+    # The route verifier already checks the stand, every approach tile,
+    # the two-tile guard and other actors. Apply the generic proximity
+    # margin only to actions that lack a native clearance plan.
+    engagement = engagement_node_routes(state, settled_interruption) if isolation_required and engagement_supported else []
+    if not engagement and not opening and any(_distance(start, point) <= 3 for point in monsters):
+        raise SeasonPaused("mine_descent_nearby_monster")
     isolated_routes = isolated_node_routes(state) if isolation_required and not engagement_supported else {}
     if isolation_required and not engagement_supported and not isolated_routes:
         raise SeasonPaused(_THREAT_ROUTE)
@@ -486,13 +490,16 @@ def _choose(
     if isolation_required and engagement_supported:
         if budget <= 0:
             raise SeasonPaused("mine_descent_action_budget" if actions_left <= 0 else "mine_descent_time_limit")
-        engagement = guarded_start or engagement_node_routes(state, settled_interruption)
         if engagement:
             return _choose_engagement_node(state, tools, engagement, budget=budget, energy=energy,
                                            hits_left=hits_left, avoided=avoided)
         isolated_routes = stationary_shell_routes(state)
-        if not isolated_routes:
+        if not isolated_routes and not opening:
             raise SeasonPaused(_THREAT_ROUTE)
+        if opening and opening["kind"] == "walk":
+            if "move_to" not in tools:
+                raise SeasonPaused("mine_descent_tool_unavailable")
+            return _approach_wave(state, opening)
 
     location = state["map_id"]
     tiles = {point: row for row in _rows(state.get("tiles")) or ()
@@ -501,6 +508,8 @@ def _choose(
     passable = {point for point in geometry if all(_distance(point, monster) > 2 for monster in monsters)}
     blocked = {point for point, row in tiles.items() if row.get("route_passable") is False
                and all(_distance(point, monster) > 2 for monster in monsters)}
+    if opening:
+        blocked.add(_point(opening["target"], location))
     weeds = {point for point in blocked if tiles[point].get("obstacle") == "weed"}
     scythe = _mapping(mining.get("scythe"))
     tool_id, slot = scythe.get("item_id"), _number(scythe.get("slot"))
@@ -534,6 +543,20 @@ def _choose(
                 and ("mine_scythe", weed["id"], point) not in avoided):
             action = _target_action("mine_scythe", weed, visit, tool_slot=slot, tool_item_id=tool_id)
             blockers[point] = (replace(action, metadata={"expected_swings": swings}), Clearance(1.2 * swings, 0))
+
+    def opening_action(action):
+        if action.tool == "mine_node":
+            return replace(action, arguments={**action.arguments, "max_hits": 1})
+        return action
+
+    if opening:
+        point = _point(opening["target"], location)
+        if point is None or point not in blockers:
+            raise SeasonPaused(_THREAT_ROUTE)
+        action, _ = blockers[point]
+        if action.arguments["target_id"] != opening["target_id"]:
+            raise SeasonPaused(_THREAT_ROUTE)
+        return opening_action(action)
 
     def route_for(action: PlannedAction, *, diagnostic_weeds: bool = False):
         if avoided and route_target(action.tool, action.arguments) in avoided:
@@ -685,6 +708,50 @@ def _choose(
             viable.append((cost, search_ladder and identity not in ore_ids, identity, selected))
         return min(viable, key=lambda choice: choice[:3])[-1] if viable else None
 
+    def advance(tool, targets):
+        # A destination is not permission to walk an unknown corridor.
+        # Reuse the local collision plane and tool limits for one edge only.
+        if (not stage_targets or isolation_required or threat_persists or budget < 2
+                or tool not in tools or "move_to" not in tools):
+            return None
+        goals = {point for row in targets if row.get("id")
+                 and (point := _point(_mapping(row.get("target")), location)) is not None
+                 and (tool, row["id"], point) not in avoided}
+        if not goals:
+            return None
+
+        def remaining(cell):
+            return min(_distance(cell, target) for target in goals)
+
+        bound = remaining(start)
+        if bound <= 1:
+            return None
+        barriers = {point for point, (action, _) in blockers.items()
+                    if not action_limit(action.tool, actions=2, hits=action.arguments.get("max_hits", 0))}
+        unavailable = goals | {point for name, _, point in avoided if name == "move_to"}
+        # Prefer a walk. Only open a shortcut if the walkable component
+        # offers no closer vantage point. A lateral first step is allowed.
+        for cells in (passable, passable | barriers):
+            seen = unavailable | {start}
+            queue = deque([(start, None)])
+            best = None
+            while queue:
+                point, first = queue.popleft()
+                for step in neighbors(point):
+                    if step in seen or step not in cells:
+                        continue
+                    seen.add(step)
+                    edge = first or step
+                    distance = remaining(step)
+                    if distance < bound:
+                        bound, best = distance, edge
+                    queue.append((step, edge))
+            if best in blockers:
+                return opening_action(blockers[best][0])
+            if best:
+                return PlannedAction(None, "move_to", {"target": {"map_id": location, "x": best[0], "y": best[1]}})
+        return None
+
     no_alternative = "mine_descent_action_budget" if actions_left <= 0 else _NO_ALTERNATIVE
     available_rewards = [row for row in _rows(mining.get("rewards")) or () if row.get("state") == "available"]
     special = _SPECIAL_REWARDS.get(floor)
@@ -702,6 +769,9 @@ def _choose(
         raise SeasonPaused(_REWARD_UNVERIFIED)
     if action := (select(rewards) or select_compact(rewards)):
         return action
+    if candidates and "mine_reward" not in failures:
+        if approach := advance("mine_reward", [row for row in candidates if row.get("kind") in {"chest", "coal_bag"}]):
+            return approach
     if special and not claimed:
         raise SeasonPaused(_THREAT_ROUTE if threat_persists or isolation_required
                            else failures.get("mine_reward", _REWARD_UNVERIFIED))
@@ -799,12 +869,18 @@ def _choose(
                 raise SeasonPaused(reason)
             for ladder, proof in compact:
                 if proof["status"] == "threat_blocked":
-                    # Registration is once per visit. After the first group,
-                    # work toward the next one via an independently safe node.
+                    # Defense is registered once. After it yields, use only
+                    # an independently walkable adjacent tile, never execute
+                    # the diagnostic path through a later group of blockers.
                     previous = _mapping(state["mine_survival"].get("ladder_defense"))
-                    if (previous.get("state") in {"blocked", "cleared"}
-                            and previous.get("reason") in {None, "ladder_engagement_unreachable"}
-                            and all(previous.get(key) == proof[key] for key in ("visit_id", "target_id", "target"))):
+                    bound = all(previous.get(key) == proof[key] for key in ("visit_id", "target_id", "target"))
+                    if (stage_targets and defended_ladder and bound and "move_to" in tools and proof["path"]
+                            and previous.get("state") in {"ended", "blocked", "cleared"}):
+                        step = _point(proof["path"][0], location)
+                        if step in passable and step in neighbors(start) and ("move_to", None, step) not in avoided:
+                            return PlannedAction(None, "move_to", {"target": proof["path"][0]})
+                    if (bound and previous.get("state") in {"blocked", "cleared"}
+                            and previous.get("reason") in {None, "ladder_engagement_unreachable"}):
                         prefix = set()
                         for cell in proof["path"]:
                             point = _point(cell, location)
@@ -829,6 +905,11 @@ def _choose(
                 if not compare_route(start, stands, geometry - {target}, {}, energy_budget=0).around:
                     continue
                 return defend(ladder)
+            if not mining.get("ladder_routes") and "mine_transition" not in failures:
+                candidates = [row for row in transitions if row.get("kind") == "ladder_down"
+                              and row.get("destination_level") == floor + 1]
+                if approach := advance("mine_transition", candidates):
+                    return approach
             if weeds - blockers.keys() and any(route_for(ladder, diagnostic_weeds=True) is not None for ladder in ladders):
                 raise SeasonPaused("mine_descent_weed_clearance_unavailable")
             if avoided:
@@ -1179,7 +1260,7 @@ def _ledger(state: Data, records: list[Data], terms: Data):
                 if origin == site:
                     note_progress(recovered, prior_plane=route_plane(before) or {})
                     failed_routes[route_target(tool, args)] += 1
-            elif _completed_local_phase(sample, recovered) != "calm":
+            elif _completed_local_phase(before if sample["control_epoch"] != before["control_epoch"] else sample, recovered) != "calm":
                 raise SeasonPaused("mine_descent_engagement_strike_unverified")
             else:
                 note_failure(before, recovered, tool, args)
@@ -1416,6 +1497,28 @@ def make_mine_descent_policy(
         planned = (state, list(records), action, None)
         return replace(action, metadata={**action.metadata, _MARKER: terms})
 
+    async def wait_for_artifact(response, args):
+        # A mine pickup can suspend movement for a native animation and a
+        # bound dialogue. The bridge owns that UI. Do not plan through it.
+        previous = None
+        for _ in range(36):
+            payload = response if isinstance(response, dict) else response.structuredContent
+            frame = _mapping(_mapping(payload).get("observation"))
+            watch = _mapping(frame.get("mine_survival"))
+            if previous is not None:
+                if (not _newer(previous, frame) or _site(previous) != _site(frame)
+                        or watch.get("enabled") is not True
+                        or not 0 < (_number(watch.get("remaining_ms")) or 0) <= previous["mine_survival"]["remaining_ms"]):
+                    raise SeasonPaused("mine_descent_control_unverified")
+            if watch.get("artifact_prompt") is not True or watch.get("state") != "watching":
+                return response
+            if watch.get("enabled") is not True or not _number(watch.get("remaining_ms")):
+                break
+            previous = frame
+            await asyncio.sleep(0.2)
+            response = await call_tool("observe", args)
+        raise SeasonPaused("mine_descent_artifact_timeout")
+
     async def call(tool, args):
         nonlocal planned, latest, live, capabilities, shell_frame
         if tool != "observe":
@@ -1428,6 +1531,8 @@ def make_mine_descent_policy(
                 raise SeasonPaused(_PREFLIGHT_CHANGED)
         try:
             response = await call_tool(tool, args)
+            if tool == "observe":
+                response = await wait_for_artifact(response, args)
         except (SeasonPaused, *TRANSPORT_ERRORS):
             planned = None
             raise
@@ -2419,7 +2524,8 @@ class MineDescentLoop(SeasonLoop):
                     raise SeasonPaused(_CLEARANCE_TIMEOUT) from None
                 if recovered is None:
                     raise SeasonPaused(_CLEARANCE_TIMEOUT)
-                if stable is None and _completed_local_phase(sample, recovered) != "calm":
+                anchor = before if sample["control_epoch"] != before["control_epoch"] else sample
+                if stable is None and _completed_local_phase(anchor, recovered) != "calm":
                     raise SeasonPaused(_CLEARANCE_UNVERIFIED)
                 evidence = {"same_epoch_route_sample": stable} if stable is not None else {}
                 self._append(records, recovered, "deferred", intent=intent, after=recovered, tool=tool,

@@ -383,16 +383,23 @@ def retained_interruption_chain(frame: Data, records: Sequence[Data]) -> str | N
         return None
     lifecycle = [(index, row) for index, row in enumerate(records) if row["operation_id"] == marker
                  and row["status"] not in {"paused", "resumed"}]
-    if [row["status"] for _, row in lifecycle] != ["intent", "receipt", "deferred"]:
+    if len(lifecycle) != 3 or [row["status"] for _, row in lifecycle[:2]] != ["intent", "receipt"]:
         return None
     (_, intent), (_, receipt), (index, settled) = lifecycle
     proof = _mapping(receipt["evidence"].get("receipt"))
     after = settled["evidence"].get("after")
     reasons = {"mine_node": {_NO_HIT, _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED},
                "mine_transition": {_NO_DESCENT}, "mine_scythe": {_NO_SWING, _SCYTHE_CLEARED}}
+    tool = intent["evidence"].get("tool")
+    # An arrival at a combat approach cell and an already opened coal bag
+    # settle as observed, even when the native receipt was interrupted.
+    observed = (settled["status"] == "observed" and (tool, settled["evidence"].get("verified_by")) in {
+        ("move_to", "mine_wave_step"), ("mine_reward", "mine_coal_opened"),
+    })
+    deferred = settled["status"] == "deferred" and settled["evidence"].get("reason") in reasons.get(tool, ())
     if (_MARKER not in intent["metadata"] or proof.get("reason") != _INTERRUPTED
-            or settled["evidence"].get("reason") not in reasons.get(intent["evidence"].get("tool"), ())
-            or not isinstance(after, dict) or _site(after) == _site(frame)):
+            or proof.get("operation_id") != marker or not (observed or deferred)
+            or not isinstance(after, dict) or deferred and _site(after) == _site(frame)):
         return None
 
     context = _context(frame)
@@ -457,6 +464,59 @@ def settled_engagement_interruption(frame: Data, records: Sequence[Data]) -> str
             records = records[:index]
             break
     return retained_interruption_chain(frame, records)
+
+
+def mine_opening(frame: Data, avoided=()) -> Data | None:
+    """Accept one adjacent step, skipping spent edges without guessing a new route."""
+    watch = _mapping(frame.get("mine_survival"))
+    probe = _mapping(watch.get("engagement_probe"))
+    primary = _mapping(probe.get("opening"))
+    if not primary:
+        return None
+    for step in (primary, *(_rows(probe.get("alternatives")) or ())[:3]):
+        if checked := _checked_opening(frame, watch, probe, step):
+            tool = {"walk": "move_to", "stone": "mine_node", "weed": "mine_scythe"}[checked["kind"]]
+            key = tool, checked.get("target_id"), _point(checked["target"], frame["map_id"])
+            if key not in avoided:
+                return checked
+    return None
+
+
+def _checked_opening(frame, watch, probe, step):
+    mine = _mapping(frame.get("mining"))
+    actor = _mapping(probe.get("target"))
+    jumping = (probe.get("reason") == "ground_state_unverified" and actor.get("id") == step.get("monster_id")
+               and type(actor.get("ready_to_jump")) is int and actor.get("charging") is False and actor.get("flying") is False)
+    if (not step or mine.get("engagement_node_routes") != [] or watch.get("enabled") is not True
+            or watch.get("clearance_supported") is not True or watch.get("state") != "watching"
+            or watch.get("reason") is not None or _mapping(watch.get("food")).get("pending") is not None
+            or not jumping and probe.get("reason") not in {"no_clearance_route", "no_verified_stone"}
+            or _number(probe.get("control_epoch")) != frame.get("control_epoch")
+            or probe.get("visit_id") != _site(frame)[1]):
+        return None
+    location = frame["map_id"]
+    start = _point(frame["player"], location)
+    target = _point(_mapping(step.get("target")), location)
+    actors = _compact_monsters(mine, location)
+    actor = step.get("monster_id")
+    if (not actors or not isinstance(actor, str) or actor not in actors or start is None
+            or _point(_mapping(step.get("start")), location) != start or target not in neighbors(start)
+            or _monster_point(_mapping(step.get("monster_tile")), location) != actors[actor]
+            or threat_distance_squared(start, actors[actor]) > 36
+            or any(abs(x - start[0]) + abs(y - start[1]) < 2 for x, y in actors.values())):
+        return None
+    cells, _ = _compact_cells(frame, location)
+    kind = step.get("kind")
+    if kind == "walk":
+        if cells.get(target) is not True or step.get("target_id") is not None or target in actors.values():
+            return None
+    elif kind in ("weed", "stone"):
+        if (cells.get(target) is not False or not step.get("target_id")
+                or not _source(frame, "nodes" if kind == "stone" else "weeds", step)):
+            return None
+    else:
+        return None
+    return dict(step)
 
 
 def engagement_blockers(proof: Data) -> Sequence[Data]:
@@ -635,10 +695,10 @@ def mine_interrupt_observations(records: Sequence[Data], operation: str) -> list
     return samples
 
 
-def _bag_gains(before: Data, after: Data, *, pending_serving: bool = False) -> Counter | None:
+def _bag_gains(before: Data, after: Data, *, pending_serving: bool = False, arrival_visit: str | None = None) -> Counter | None:
     first, last = _backpack(before), _backpack(after)
     if (first is None or last is None or first[0] != last[0]
-            or not _apply_food_debits(before, after, *first, pending_serving=pending_serving)):
+            or not _apply_food_debits(before, after, *first, pending_serving=pending_serving, arrival_visit=arrival_visit)):
         return None
     delta = Counter()
     for slot in first[1].keys() | last[1].keys():
@@ -714,7 +774,8 @@ def _unposted_food_debit(event: Data, *, allow_unsampled: bool = False) -> bool:
     return event.get("debit_verified") is False and event.get("quantity") is None and (unchanged or unsampled)
 
 
-def _apply_food_debits(before: Data, after: Data, capacity: int, slots: dict, *, pending_serving: bool) -> bool:
+def _apply_food_debits(before: Data, after: Data, capacity: int, slots: dict, *, pending_serving: bool,
+                       arrival_visit: str | None = None) -> bool:
     old, new = (_mapping(_mapping(frame.get("mine_survival")).get("food")) for frame in (before, after))
     if not old and not new:
         return True
@@ -742,7 +803,16 @@ def _apply_food_debits(before: Data, after: Data, capacity: int, slots: dict, *,
         return False
     if not added and starting is None:
         return True
-    if _context(before)[:-1] != _context(after)[:-1] or _site(before) != _site(after):
+    # A completed ladder can land directly in a local fight. Only its new
+    # visit may account for a serving, never an old or still pending batch.
+    origin, visit = _site(before)
+    if arrival_visit is not None:
+        if starting or ending or arrival_visit == visit or _site(after) != (origin + 1, arrival_visit):
+            return False
+        visit = arrival_visit
+    elif _site(before) != _site(after):
+        return False
+    if _context(before)[:-1] != _context(after)[:-1]:
         return False
     paid_at_start = False
     if starting is not None:
@@ -777,7 +847,7 @@ def _apply_food_debits(before: Data, after: Data, capacity: int, slots: dict, *,
                 or (not new_pending and (event.get("status"), event.get("reason")) not in {
                     ("succeeded", "food_consumed"), ("unknown", "food_effect_unverified"),
                 })
-                or event.get("session_id") != before["session_id"] or event.get("visit_id") != _site(before)[1]
+                or event.get("session_id") != before["session_id"] or event.get("visit_id") != visit
                 or event.get("farmer_id") != before["player"]["farmer_id"]
                 or generation is None or not epoch <= generation <= after["control_epoch"]
                 or not _food_stock_matches(event, slots, reserves[item], posted=posted)):
@@ -900,16 +970,27 @@ def engagement_revocation_proved(intent: Data, receipt: Data, frame: Data, recor
     pickaxe = _pickaxe_identity(before)
     location = before["map_id"]
     stopped = _point(_mapping(result.get("position")), location)
+    acknowledged = settled_engagement_interruption(before, records)
+    if mine_defense_phase(before, frame) == "active":
+        # The first sample may already show a local combat step. Only an
+        # unchanged, unstarted job can bind its original position in that case.
+        energy = native_stamina(before["player"].get("energy"))
+        if (receipt.get("route") != [] or stopped != _point(before["player"], location)
+                or energy is None or any(native_stamina(row.get("stamina")) != energy for row in (incoming, result))
+                or "recovered_epoch" not in watch
+                or watch["recovered_epoch"] != before["mine_survival"].get("recovered_epoch")):
+            return False
+    elif (not _newer(before, frame) or watch.get("state") != "watching" or watch.get("reason") is not None
+          or watch.get("interrupted_operation_id", False) not in (None, acknowledged)
+          or stopped != _point(frame["player"], location)):
+        return False
     if ((receipt.get("status"), receipt.get("reason")) != ("failed", "mine_engagement_route_unverified")
             or result.get("node_strike") != "not_invoked" or not _receipt_identity(args, receipt)
             or args["operation_id"] != intent["operation_id"] or args["visit_id"] != visit
             or args.get("session_id") != before["session_id"] or args.get("control_epoch") != before["control_epoch"]
-            or args.get("engagement_route") not in engagement_node_routes(before, settled_engagement_interruption(before, records))
-            or not _newer(before, frame) or _site(frame) != (floor, visit)
+            or args.get("engagement_route") not in engagement_node_routes(before, acknowledged)
+            or _site(frame) != (floor, visit) or stopped is None
             or watch.get("enabled") is not True or watch.get("clearance_supported") is not True
-            or watch.get("state") != "watching" or watch.get("reason") is not None
-            or watch.get("interrupted_operation_id", False) is not None
-            or stopped is None or stopped != _point(frame["player"], location)
             or _point(_mapping(incoming.get("position")), location) != _point(before["player"], location)
             or not durability or _number(current.get("remaining_durability")) != durability
             or current.get("item_id") != original.get("item_id") or pickaxe is None or pickaxe != _pickaxe_identity(frame)):
@@ -945,7 +1026,7 @@ def engagement_revocation_same_epoch(intent: Data, receipt: Data, sample: Data, 
                 or not engagement_revocation_proved(intent, receipt, observed, records)
                 or _bag_gains(sample, observed) != Counter()):
             return False
-        current = engagement_node_routes(observed)
+        current = engagement_node_routes(observed, settled_engagement_interruption(observed, records))
         if not current:
             # Leaving engagement range can revoke the approach without a swing
             # or a control handoff. Confirm the original actor is still visible.

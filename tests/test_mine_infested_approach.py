@@ -4,6 +4,8 @@ from dataclasses import replace
 
 import pytest
 
+from stardew_agent.season_mine_descent import _retained_clearance_marker
+from stardew_agent.season_mine_descent_evidence import settled_engagement_interruption
 from test_season_mine_descent import GOALS, LIMITS, TOOLS, DescentWorld, host, terrain, tile
 
 
@@ -74,6 +76,17 @@ async def test_entry_step_yields_to_local_combat_then_uses_new_ladder(tmp_path, 
         assert [tool for _, tool, _ in world.writes] == ["move_to", "move_to", "mine_transition"]
         assert (await host(world, path, limits, tools=tools).run(GOALS))["status"] == "completed"
         assert len(world.writes) == 3
+        if case == "clear":
+            rows = loop.records()
+            idx = next(i for i, r in enumerate(rows) if r["status"] == "intent" and r["evidence"]["tool"] == "mine_transition")
+            calm = rows[idx - 1]["evidence"]["after"]
+            original = world.writes[1][2]["operation_id"]
+            assert settled_engagement_interruption(calm, rows[:idx]) == original
+            assert _retained_clearance_marker(state, rows, {"limits": limits.document()}) == original
+            assert settled_engagement_interruption(calm, rows[:idx-1]) is None
+            bad = deepcopy(calm)
+            bad["control_epoch"] += 1
+            assert settled_engagement_interruption(bad, rows[:idx]) is None
     else:
         assert result["status"] == "paused", result
         assert count == (2 if case in {"takeover", "wrong_step", "wrong_visit"} else 1 if case in {"moving", "budget"} else 0)

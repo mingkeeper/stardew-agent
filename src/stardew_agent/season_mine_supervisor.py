@@ -32,6 +32,7 @@ from .season_mine_descent_evidence import (
     mine_ladder_arrived_during_defense, mine_ladder_recovery,
 )
 from .season_mine_materials import _site
+from .season_mine_session import SESSION, MineSession, completed_session
 
 _BACKOFF = (1, 2, 4)
 _CONTROL_OWNER = "STARDEW_MCP_CONTROL_OWNER"
@@ -375,6 +376,13 @@ async def _attempt(server, journal, run_id, mode, limits, goals, records, checkp
                     keep_opening = False
                     try:
                         await _mcp_request(client.initialize())
+                        if records and records[0]["evidence"].get("runtime") == SESSION:
+                            async def invoke(tool, arguments):
+                                return await _mcp_request(client.call_tool(tool, arguments))
+
+                            ready = True
+                            runtime = MineSession(invoke, journal, run_id=run_id, mode=mode, observe_interval=observe_interval)
+                            return await runtime.drive(limits), True, True
                         intent, receipt = _pending(records, checkpoint)
 
                         async def call(tool, arguments):
@@ -484,6 +492,8 @@ async def supervise_mine_descent(
                     _check_task(records, goals, run_id, mode, limits)
                     checkpoint = _checkpoint(records)
                     if checkpoint and checkpoint["status"] == "completed":
+                        if records[0]["evidence"].get("runtime") == SESSION:
+                            return completed_session(records, limits)
                         final = checkpoint["evidence"]["after"]
                         floor, _ = _site(final)
                         if floor != limits.finish_floor:
