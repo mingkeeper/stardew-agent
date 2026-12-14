@@ -46,7 +46,8 @@ def action_request(command: str, arguments: dict[str, Any]) -> ActionRequest:
 async def run_action(
     backend: ActionBackend, command: str, arguments: dict[str, Any]
 ) -> dict[str, Any]:
-    return await run_action_request(backend, action_request(command, arguments))
+    return await run_action_request(backend, action_request(command, arguments),
+                                    poll=command == "travel_to" and arguments.get("receipt_only") is True)
 
 
 async def run_action_request(backend: ActionBackend, request: ActionRequest, *, poll: bool = False) -> dict[str, Any]:
@@ -60,7 +61,7 @@ async def run_action_request(backend: ActionBackend, request: ActionRequest, *, 
                 except BackendError as error:
                     # A submission can have reached the game even if its response was lost.
                     last_reason = error.reason
-                    if request.command == "farm_work":
+                    if request.command in {"farm_work", "travel_to"}:
                         poll = True
                 else:
                     if receipt["status"] != "running":

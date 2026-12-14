@@ -147,6 +147,8 @@ def _action_tool(name: str, description: str) -> types.Tool:
     properties.update(SPECIAL_FIELDS.get(name, {}))
     properties.update(SOCIAL_FIELDS.get(name, QUEST_FIELDS.get(name, {})))
     optional = (ECONOMY_OPTIONAL_FIELDS | PICKUP_OPTIONAL_FIELDS | HOMESTEAD_OPTIONAL_FIELDS | MINING_OPTIONAL_FIELDS).get(name, {})
+    if name == "travel_to":
+        optional = {"receipt_only": {"type": "boolean", "description": "只复查同一趟跨图的原回执，不发起移动。"}}
     if name == "farm_batch":
         properties["action"] = {"enum": list(BATCH_ACTIONS)}
         properties["targets"] = {
