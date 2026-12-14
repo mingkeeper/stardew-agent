@@ -19,7 +19,8 @@ internal sealed partial class Control
     }
 
     private static bool MineFrozen(bool? focused)
-        => Game1.paused || focused == false && Game1.options?.pauseWhenOutOfFocus == true;
+        => Game1.otherFarmers is { Count: > 0 } ? Game1.NetTimePaused
+            : Game1.paused || focused == false && Game1.options?.pauseWhenOutOfFocus == true;
 
     private bool MineReady(Farmer player, bool? focused)
         => active is null && survivalJob is null && !mineSurvival.Intervening && mineSurvival.State == "watching"
@@ -29,10 +30,14 @@ internal sealed partial class Control
             && !Game1.eventUp && Game1.CurrentEvent is null && !Game1.dialogueUp && Game1.currentMinigame is null
             && player.CanMove && !player.UsingTool && !player.isEating && player.controller is null;
 
-    internal object ObserveMineSurvival(GameLocation location, Farmer player, bool? focused)
+    internal object? ObserveMineSurvival(GameLocation location, Farmer player, bool? focused)
     {
+        if (coopMine is not null && MineWorld.Floor(location) is null)
+            return null;
         var snapshot = (JObject)MineSurvivalActivity;
-        snapshot["execution_supported"] = true;
+        if (coopMine is not null)
+            snapshot["coop"] = JObject.FromObject(new { block = coopMine.Block, occupied_floors = coopMine.Occupied });
+        snapshot["execution_supported"] = coopMine?.Block is null;
         if (mineSurvival.Active && mineSurvival.Farmer == player.UniqueMultiplayerID && MineWorld.Floor(location) is > 0)
         {
             bool ready = MineReady(player, focused);

@@ -14,7 +14,7 @@ from ..mine_shell_pickaxe import ShellPickaxeLimits, shell_pickaxe_hits
 from ..season_fishing import _clock_minutes
 from ..season_loop import Data, SeasonPaused
 from ..season_mine_descent import MineDescentLimits
-from ..season_mine_session import MineSession
+from ..season_mine_session import MineSession, check_mine_occupancy
 from ..season_mine_materials import _site
 from ..season_mine_outing import _lobby_visit
 from ..season_mine_supervisor import supervise_mine_descent
@@ -32,6 +32,7 @@ def depth_limits(start: int, finish: int, finish_by: int, renewals: int) -> Mine
 
 
 def _ready(frame: Data, finish_by: int) -> None:
+    check_mine_occupancy(frame)
     if _mapping(frame.get("mine_survival")).get("execution_supported") is not True:
         raise SeasonPaused("mine_execution_bridge_required")
     clock = _clock_minutes(frame.get("game_time"))
@@ -86,6 +87,7 @@ async def prepare_descent(call, log: Path, start: int, finish_by: int) -> Data:
         lifts = [row for row in _rows(mine.get("transitions")) or () if row.get("kind") == "elevator"]
         if len(lifts) != 1 or start not in mine.get("elevator_floors", []):
             raise SeasonPaused("mine_depth_floor_locked")
+        check_mine_occupancy(frame, start)
         lift, = lifts
     elif _site(frame)[0] != start:
         raise SeasonPaused("mine_depth_wrong_floor")
@@ -112,6 +114,7 @@ async def prepare_descent(call, log: Path, start: int, finish_by: int) -> Data:
         receipt = await action(frame, "mine_survival", "mine_survival_enabled", mode="enable", lease_seconds=120,
                                min_health=30, food_allowlist=_CHEESE, food_stamina_threshold=10, shell_pickaxe=shell)
         ready = await observe()
+        check_mine_occupancy(ready)
         watch = _mapping(ready.get("mine_survival"))
         food = _mapping(watch.get("food"))
         if (not _newer(frame, ready) or _site(frame) != _site(ready) or watch.get("enabled") is not True

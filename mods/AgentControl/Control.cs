@@ -20,6 +20,8 @@ internal sealed partial class Control
     internal static readonly string[] MultiplayerActions =
         ["move_to", "stop", "travel_to", "fish_once", "fishing_attach", "fishing_detach", "interact", "menu_close",
          "chest_transfer", "storage_configure", "storage_label", "storage_expand"];
+    private static readonly string[] MultiplayerMineActions = MultiplayerActions.Concat(MineWorld.Commands)
+        .Append(MineSurvival.Command).ToArray();
     internal static readonly string[] StorageActions = ["storage_configure", "storage_label", "storage_expand"];
     private readonly Dictionary<(string Owner, string Id), (Request Request, Receipt Receipt)> receipts = new();
     private Job? active;
@@ -42,6 +44,7 @@ internal sealed partial class Control
     {
         Cancel("save_changed");
         mineSurvival.Reset();
+        coopMine = null;
         survivalCombat.Reset();
         receipts.Clear();
         Menus.Reset();
@@ -123,8 +126,9 @@ internal sealed partial class Control
         if (poll)
             return Result(request, "unknown", "operation_missing");
 
-        if (Context.IsMultiplayer && !MultiplayerActions.Contains(command))
-            return Result(request, "failed", "multiplayer_unsupported");
+        if (Context.IsMultiplayer && !(AllowedActions ?? MultiplayerActions).Contains(command))
+            return Result(request, "failed", MineCommand(command) && coopMine?.Block is { } reason
+                ? reason : "multiplayer_unsupported");
         if (Context.IsMultiplayer && command is "interact" or "chest_transfer" or "menu_close"
             && !StorageInteractionAllowed(request, Game1.currentLocation))
             return Result(request, "failed", "multiplayer_unsupported");
@@ -169,7 +173,7 @@ internal sealed partial class Control
 
     public void Tick(string? session)
     {
-        if (active is { Request.Command: "mine_transition" } && Context.IsWorldReady && !Context.IsMultiplayer)
+        if (active is { Request.Command: "mine_transition" } && Context.IsWorldReady && coopMine?.Block is null)
             SettleMineLadderArrival(session);
         if (TickMineSurvival() || active is not { } job)
             return;
@@ -181,7 +185,7 @@ internal sealed partial class Control
             Cancel("map_changed");
             return;
         }
-        if (Context.IsMultiplayer && !MultiplayerActions.Contains(request.Command))
+        if (Context.IsMultiplayer && !(AllowedActions ?? MultiplayerActions).Contains(request.Command))
         {
             Cancel("multiplayer_unsupported");
             return;

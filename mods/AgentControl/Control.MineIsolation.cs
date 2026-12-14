@@ -85,7 +85,7 @@ internal sealed partial class Control
     }
 
     private bool CanReadIsolation(GameLocation location, Farmer player, string session)
-        => !Context.IsMultiplayer && location is MineShaft && MineWorld.Floor(location) is > 0
+        => coopMine?.Block is null && location is MineShaft && MineWorld.Floor(location) is > 0
             && ReferenceEquals(location, survivalLocation) && ReferenceEquals(player.currentLocation, location)
             && mineSurvival.Active && mineSurvival.State == "watching" && mineSurvival.Session == session
             && mineSurvival.Farmer == player.UniqueMultiplayerID && player.health > mineSurvival.MinHealth

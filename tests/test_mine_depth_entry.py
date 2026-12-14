@@ -11,7 +11,8 @@ from test_season_mine_descent import DescentWorld, stack
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("fault", ["ok", "not_unlocked", "changed_save", "changed_visit", "wrong_receipt",
-                                 "too_much_food", "no_owner", "takeover", "expired", "busy", "old_bridge"])
+                                 "too_much_food", "no_owner", "takeover", "expired", "busy", "old_bridge",
+                                 "occupied_lift", "peer_unknown", "coop"])
 async def test_depth_entry_authorizes_only_the_requested_floor_and_original_player(tmp_path, fault):
     from stardew_agent.season.mine_depth import prepare_descent
 
@@ -26,6 +27,11 @@ async def test_depth_entry_authorizes_only_the_requested_floor_and_original_play
     state["mine_survival"] = {"enabled": fault == "busy", "state": "disabled"}
     if fault != "old_bridge":
         state["mine_survival"]["execution_supported"] = True
+    if fault in {"occupied_lift", "peer_unknown", "coop"}:
+        state["mine_survival"]["coop"] = {
+            "occupied_floors": [80] if fault == "occupied_lift" else [5, 75, 92],
+            "block": "mine_coop_peer_unknown" if fault == "peer_unknown" else None,
+        }
     writes = []
 
     async def call(tool, args):
@@ -68,13 +74,18 @@ async def test_depth_entry_authorizes_only_the_requested_floor_and_original_play
 
     from stardew_agent.season_loop import SeasonPaused
     log = tmp_path / "entry.jsonl"
-    if fault == "ok":
+    if fault in {"ok", "coop"}:
         ready = await prepare_descent(call, log, 80, 2330)
         assert ready["mining"]["floor"] == 80 and ready["mine_survival"]["enabled"]
         assert [tool for tool, _ in writes] == ["mine_transition", "mine_survival"]
         with pytest.raises(FileExistsError):
             await prepare_descent(call, log, 80, 2330)
         assert len(writes) == 2
+    elif fault in {"occupied_lift", "peer_unknown"}:
+        why = "mine_coop_destination_occupied" if fault == "occupied_lift" else "mine_coop_peer_unknown"
+        with pytest.raises(SeasonPaused, match=why):
+            await prepare_descent(call, log, 80, 2330)
+        assert not writes and not log.exists()
     else:
         with pytest.raises(SeasonPaused):
             await prepare_descent(call, log, 80, 2330)
