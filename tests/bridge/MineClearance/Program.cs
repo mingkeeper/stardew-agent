@@ -526,6 +526,139 @@ void CheckEngagementNodeOffer()
     Console.WriteLine($"ENGAGEMENT_NODE_ROUTE {evidence.ToString(Newtonsoft.Json.Formatting.None)}");
     Console.WriteLine($"ENGAGEMENT_NODE_DOUBLE {twoStones.ToString(Newtonsoft.Json.Formatting.None)}");
     Console.WriteLine($"ENGAGEMENT_NODE_ALTERNATE {alternate.ToString(Newtonsoft.Json.Formatting.None)}");
+
+    // Recorded frame 45 geometry near the second stone. The already-mined
+    // first stone is restored for the synthetic preceding and partial frames.
+    string[] frame45 = {
+        ".#.#.....", "##...#...", "##..#.#..", "####.####", "#######.#", "#..####..", "##.####.#",
+    };
+    mine.characters.Clear();
+    objects.Clear();
+    for (int x = 0; x < size.Width; x++)
+    for (int y = 0; y < size.Height; y++)
+    {
+        bool walkable = y is >= 6 and <= 12 && x < 9 && frame45[y - 6][x] == '.'
+            || (x, y) is (2, 9) or (2, 10);
+        walls.Tiles[x, y] = walkable ? null : new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 1);
+    }
+    farmer.Position = new Vector2(4 * 64, 7 * 64 + 32);
+    brute.Position = new Vector2(2, 10) * 64;
+    brute.Name = "Shadow Brute";
+    mine.characters.Add(brute);
+    SObject RestoreWeed(int x, int y, string item)
+    {
+        var tile = new Vector2(x, y);
+        walls.Tiles[x, y] = null;
+        var weed = new SObject { ItemId = item, Name = "Weeds", Category = -999, TileLocation = tile };
+        weed.boundingBox.Value = new Rectangle(x * 64, y * 64, 64, 64);
+        objects.Add(tile, weed);
+        return weed;
+    }
+    var flankWeeds = new[] { RestoreWeed(3, 9, "316"), RestoreWeed(3, 10, "318") };
+    RestoreWeed(3, 11, "316");
+    RestoreWeed(4, 8, "317");
+    var first230 = AddStone(3, 7, 2);
+    var second230 = AddStone(2, 9, 2);
+    var sampling = control.GetMethod("SampleSurvivalThreats", fields)!;
+    long sampleTime = Environment.TickCount64 - 64;
+    void Sample() => sampling.Invoke(bridge, new object[] { mine, sampleTime++ });
+    (JObject? Route, JObject Probe) Floor82()
+    {
+        var route = probeMethod.Invoke(bridge, new object[] { mine, farmer, true });
+        return (route is null ? null : Evidence(route), JObject.FromObject(probeField.GetValue(bridge)!));
+    }
+    Sample();
+    Sample();
+    var both = Floor82();
+    Require(both.Route?["blockers"] is JArray { Count: 2 }
+        && (int?)both.Route?["target"]?["x"] == 3 && both.Route?["guarded_approach"] is null,
+        "The first stone is authorized independently of future close combat after it breaks.");
+    first230.MinutesUntilReady = 1;
+    Sample();
+    Require((int?)Floor82().Route?["required_hits"] == 1, "The first stone's new durability determines its next hit.");
+    objects.Remove(first230.TileLocation);
+    Sample();
+    var next230 = Floor82();
+    Require(next230.Route?["path"] is JArray { Count: 3 }
+        && next230.Route?["guarded_approach"] is JArray { Count: 1 } guarded
+        && (int?)guarded[0]["x"] == 2 && (int?)guarded[0]["y"] == 8
+        && (int?)next230.Route?["target"]?["y"] == 9 && (int?)next230.Route?["required_hits"] == 2,
+        "The second stone protects the one marked stand across the actual three-step approach.");
+    Console.WriteLine($"ENGAGEMENT_GUARDED_APPROACH {new JObject { ["route"] = next230.Route, ["probe"] = next230.Probe }.ToString(Newtonsoft.Json.Formatting.None)}");
+    typeof(GameLocation).GetField("projectiles")!.SetValue(mine, new GameLocation().projectiles);
+    var survival = control.GetField("mineSurvival", fields)!.GetValue(bridge)!;
+    survival.GetType().GetMethod("Enable", fields)!.Invoke(survival,
+        new object?[] { "fixture-owner", "fixture-session", farmer.UniqueMultiplayerID, 10, 60, Environment.TickCount64, null });
+    control.GetField("survivalLocation", fields)!.SetValue(bridge, mine);
+    farmer.health = 100;
+    Sample();
+    var offered = (object[])control.GetMethod("ObserveEngagementNodeRoutes", fields)!
+        .Invoke(bridge, new object[] { mine, farmer, "fixture-session" })!;
+    Require(offered.Length == 1 && JToken.DeepEquals(JObject.FromObject(offered[0]), next230.Route),
+        "The public observe path must emit the exact serialized guarded proof.");
+    var requestType = control.GetNestedType("Request", BindingFlags.NonPublic)!;
+    var jobType = control.GetNestedType("Job", BindingFlags.NonPublic)!;
+    var miningJobType = control.GetNestedType("MiningJob", BindingFlags.NonPublic)!;
+    var request = Activator.CreateInstance(requestType, "fixture-owner", "guarded-230", "fixture-session", 0,
+        "mine_node", mine.NameOrUniqueName, new Point(2, 9), null, null, null, null, null)!;
+    var job = Activator.CreateInstance(jobType, request)!;
+    var miningJob = Activator.CreateInstance(miningJobType, mine, farmer,
+        (string)next230.Route!["visit_id"]!, (string)next230.Route["target_id"]!)!;
+    miningJobType.GetProperty("Node")!.SetValue(miningJob, second230);
+    var verify = control.GetMethod("VerifyEngagementNodeRoute", fields)!;
+    bool Verify(JObject proof) => (bool)verify.Invoke(bridge, new[] { job, miningJob, mine, farmer, proof })!;
+    var oldProof = (JObject)next230.Route.DeepClone();
+    oldProof.Remove("guarded_approach");
+    Require(!Verify(oldProof) && Verify(next230.Route),
+        "Stripping the guarded evidence cannot authorize a new operation.");
+    foreach (var cell in new[] { new Point(3, 7), new Point(3, 8), new Point(2, 8) })
+    {
+        farmer.Position = cell.ToVector2() * 64 + new Vector2(0, 32);
+        Sample();
+        Require(Verify(next230.Route), "The same native monster and stone must certify every step of an accepted route.");
+    }
+    brute.Position -= new Vector2(0, 4);
+    Sample();
+    Require(!Verify(next230.Route), "A live approaching monster must revoke the already-accepted route before the strike.");
+    brute.Position += new Vector2(0, 4);
+    Sample();
+    Sample();
+    farmer.Position = new Vector2(2 * 64, 8 * 64 + 32);
+    second230.MinutesUntilReady = 1;
+    Sample();
+    var partial230 = Floor82();
+    Require(partial230.Route?["path"] is JArray { Count: 0 } && (int?)partial230.Route?["required_hits"] == 1
+        && JToken.DeepEquals(partial230.Route?["guarded_approach"]?[0], partial230.Route?["start"]),
+        "A still-present stone must independently protect the close start on the next one-hit operation.");
+    Console.WriteLine($"ENGAGEMENT_GUARDED_PARTIAL {new JObject { ["route"] = partial230.Route, ["probe"] = partial230.Probe }.ToString(Newtonsoft.Json.Formatting.None)}");
+
+    brute.Position -= new Vector2(0, 4);
+    Sample();
+    Require(Floor82().Route is null, "A live approach after the offer revokes the guarded stand.");
+    brute.Position += new Vector2(0, 4);
+    Sample();
+    Sample();
+    Require(Floor82().Route is not null, "The unchanged stone can be recertified only after a new stable native sample.");
+    brute.isCharging = true;
+    Require(Floor82().Route is null, "A charging monster cannot certify the guarded stand.");
+    brute.isCharging = false;
+    brute.isGlider.Value = true;
+    Require(Floor82().Route is null, "A flying monster cannot certify the guarded stand.");
+    brute.isGlider.Value = false;
+    var other = new ShadowBrute { Name = "Shadow Brute", Health = 160, Position = new Vector2(4, 11) * 64,
+        currentLocation = mine, Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 32 } };
+    mine.characters.Add(other);
+    Sample();
+    Require(Floor82().Route is null, "A second nearby monster vetoes the short approach even behind terrain.");
+    mine.characters.Remove(other);
+    Sample();
+    foreach (var weed in flankWeeds)
+        objects.Remove(weed.TileLocation);
+    Require(Floor82().Route is null, "A short native collision detour invalidates the stone as protection.");
+    foreach (var weed in flankWeeds)
+        objects.Add(weed.TileLocation, weed);
+    objects.Remove(second230.TileLocation);
+    Require(Floor82().Route is null, "A broken protective stone cannot authorize another strike.");
     Console.WriteLine("ENGAGEMENT_NODE_MISSING []");
 }
 

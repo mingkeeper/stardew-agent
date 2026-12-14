@@ -361,7 +361,9 @@ internal sealed partial class Control
         }
         if (FollowRoute(job, player))
             return false;
-        if (adjacent ? Array.IndexOf(Directions, tile - player.TilePoint) >= 0 : tile == player.TilePoint)
+        if (action.EngagementRoute is { } engagementRoute
+            ? player.TilePoint == (engagementRoute.Plan.Path.Length == 0 ? engagementRoute.Start : engagementRoute.Plan.Path[^1])
+            : adjacent ? Array.IndexOf(Directions, tile - player.TilePoint) >= 0 : tile == player.TilePoint)
             return true;
         bool combat = action.Monster is not null;
         if (combat && Environment.TickCount64 < action.NextPathAttempt)
@@ -437,7 +439,8 @@ internal sealed partial class Control
             Finish(job, job.Invoked ? "unknown" : "failed", "mine_isolated_route_unverified");
             return;
         }
-        if (args["engagement_route"] is { } engagement && (limit != 1 || args["isolated_route"] is not null
+        var engagement = args["engagement_route"];
+        if (engagement is not null && (limit != 1 || args["isolated_route"] is not null
                 || !VerifyEngagementNodeRoute(job, action, location, player, engagement)))
         {
             Finish(job, job.Invoked ? "unknown" : "failed", "mine_engagement_route_unverified");
@@ -473,6 +476,13 @@ internal sealed partial class Control
                 Finish(job, "failed", "energy_low");
                 return;
             }
+        }
+        if (action.EngagementRoute is { GuardedApproach.Length: > 0 } guarded
+            && (player.TilePoint != guarded.GuardedApproach[^1] || !ReferenceEquals(player.CurrentTool, pickaxe)
+                || !VerifyEngagementNodeRoute(job, action, location, player, engagement!)))
+        {
+            Finish(job, "failed", "mine_engagement_route_unverified");
+            return;
         }
         player.toolPower.Value = 0;
         var beforeDrops = location.debris.Select(location.debris.GuidOf).ToHashSet();

@@ -24,18 +24,11 @@ internal static class MineEngagementRoute
 
     internal static Plan? Find(Point start, Rectangle body, IReadOnlyList<Point> directions,
         Func<Point, Rectangle?> passable, IReadOnlyDictionary<Point, Stone> stones,
-        Rectangle monster, IReadOnlyList<MineSurvivalSpacing.Threat> threats, int steps, int hitLimit)
-        => FindCore(start, body, directions, passable, stones, monster, threats, steps, hitLimit, shell: null);
-
-    internal static Plan? FindShell(Point start, Rectangle body, IReadOnlyList<Point> directions,
-        Func<Point, Rectangle?> passable, IReadOnlyDictionary<Point, Stone> stones,
-        Point shell, IReadOnlyList<MineSurvivalSpacing.Threat> threats, int steps, int hitLimit)
-        => FindCore(start, body, directions, passable, stones, Rectangle.Empty, threats, steps, hitLimit, shell);
-
-    private static Plan? FindCore(Point start, Rectangle body, IReadOnlyList<Point> directions,
-        Func<Point, Rectangle?> passable, IReadOnlyDictionary<Point, Stone> stones,
-        Rectangle monster, IReadOnlyList<MineSurvivalSpacing.Threat> threats, int steps, int hitLimit, Point? shell)
+        Rectangle monster, IReadOnlyList<MineSurvivalSpacing.Threat> threats, int steps, int hitLimit,
+        Point? shell, Func<Point, bool>? allowedStep, Func<Point, Point?, bool>? allowedPrefix)
     {
+        if (allowedStep?.Invoke(start) == false)
+            return null;
         var frontier = new PriorityQueue<Route, (int Cost, int Order)>();
         var bestSteps = new Dictionary<(Point Tile, Point? First, Point? Second), int>();
         int order = 0;
@@ -73,16 +66,18 @@ internal static class MineEngagementRoute
             foreach (var direction in directions)
             {
                 var next = current.Tile + direction;
-                if (next == start || next == shell || current.Path.Contains(next))
+                if (next == start || next == shell || current.Path.Contains(next) || allowedStep?.Invoke(next) == false)
                     continue;
                 if (stones.TryGetValue(next, out var stone))
                 {
                     if (current.Blockers.Length < 2 && current.Hits + stone.Hits <= hitLimit
+                        && (current.Blockers.Length > 0 || allowedPrefix?.Invoke(current.Tile, next) != false)
                         && Safe(stone.Bounds, tile => tile == next ? stone.Bounds : WithClearing(tile)))
                         Enqueue(new(next, stone.Bounds, [.. current.Path, next], [.. current.Blockers, new(next, stone.Hits)],
                             current.Hits + stone.Hits));
                 }
-                else if (passable(next) is { } bounds && Safe(bounds, WithClearing))
+                else if ((current.Blockers.Length > 0 || allowedPrefix?.Invoke(current.Tile, null) != false)
+                    && passable(next) is { } bounds && Safe(bounds, WithClearing))
                     Enqueue(new(next, bounds, [.. current.Path, next], current.Blockers, current.Hits));
             }
         }
