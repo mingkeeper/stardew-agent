@@ -297,6 +297,27 @@ void Check(JsonElement receipt, string status, string reason, int collected, int
             && row.GetProperty("quantity").GetInt32() == collected), $"Wrong batch or quantity: {receipt}");
 }
 
+// A protected mining run can yield the next plan when there is nothing
+// left to collect. Another nearby batch must not prolong this action.
+var settle = Activator.CreateInstance(miningJob, mine, farmer, Visit(), "rock")!;
+miningJob.GetProperty("NextAction")!.SetValue(settle, 300L);
+var waiting = miningJob.GetMethod("WaitingForNodeDrops")
+    ?? throw new InvalidOperationException("Missing native drop settlement boundary.");
+bool Waiting(long now, bool guarded = true) => (bool)waiting.Invoke(settle, new object[] { now, guarded })!;
+var outside = Batch(382, 1);
+Require(Waiting(0) && Waiting(299) && !Waiting(300) && Waiting(300, false),
+    "Keep the strike cooldown and standard single-action delay without waiting on unrelated drops.");
+var pendingBatch = Batch(378, 2);
+var tracked = (Dictionary<Debris, Guid>)miningJob.GetProperty("NodeDrops")!.GetValue(settle)!;
+tracked.Add(pendingBatch, mine.debris.GuidOf(pendingBatch));
+Require(Waiting(310), "Do not finish ahead of a native pickup.");
+Collect(pendingBatch);
+Require(Waiting(750) && !Waiting(1200), "A partial batch must retain its bounded wait.");
+Collect(pendingBatch);
+Require(!Waiting(850), "A fully collected batch should release immediately after cooldown.");
+mine.debris.Remove(outside);
+farmer.Items[0].Stack = 5;
+
 var copper = Batch(378, 3);
 var id = mine.debris.GuidOf(copper).ToString("N");
 var (mineJob, mining, request) = Start("copper-all", copper);

@@ -196,6 +196,52 @@ foreach (var scenario in new[] { "valid", "unrelated", "wrong-item", "wrong-quan
     CheckPrompt(scenario);
 Console.WriteLine("Production chest prompt wait, exact binding, one continuation, and rejection cases passed");
 
+void ArtifactPrompt(string scenario)
+{
+    control = Activator.CreateInstance(controlType)!;
+    var watch = controlType.GetField("mineSurvival", instanceFields)!.GetValue(control)!;
+    watch.GetType().GetMethod("Enable", instanceFields)!.Invoke(watch,
+        new object?[] { "lab", "isolated", 1L, 30, 120, Environment.TickCount64, null });
+    var advance = controlType.GetMethod("ContinueMineArtifact", instanceFields)
+        ?? throw new InvalidOperationException("No local artifact prompt handler");
+    bool Tick() => (bool)advance.Invoke(control, new object[] { shaft, farmer })!;
+    activeMenu.SetValue(null, null);
+    Game1.dialogueUp = false;
+    farmer.Items.Clear();
+    var artifact = new StardewValley.Object { ItemId = "98", Type = "Arch" };
+    farmer.Items.Add(artifact);
+    farmer.mostRecentlyGrabbedItem = artifact;
+    farmer.CanMove = false;
+    farmer.freezePause = 4000;
+    Assert(Tick(), "Wait for a discovered artifact during the native hold-up animation");
+    var prompt = (FixtureDialogue)FormatterServices.GetUninitializedObject(typeof(FixtureDialogue));
+    prompt.dialogues = new() { "Artifact" };
+    prompt.isQuestion = scenario == "question";
+    prompt.safetyTimer = 200;
+    activeMenu.SetValue(null, prompt);
+    if (scenario != "unrelated")
+        rewards.GetMethod("AfterPickupPrompt", flags)!.Invoke(null, new object[] { farmer, artifact, 1, shaft });
+    Game1.dialogueUp = true;
+    if (scenario == "takeover")
+        controlType.GetProperty("Epoch")!.SetValue(control, 1);
+    if (scenario == "event")
+        Game1.eventUp = true;
+    Tick();
+    Assert(prompt.Clicks == 0, "Observed a premature click");
+    prompt.safetyTimer = 0;
+    Tick();
+    Tick();
+    Assert(prompt.Clicks == (scenario == "valid" ? 1 : 0), $"Unexpected artifact handling for {scenario}");
+    activeMenu.SetValue(null, null);
+    farmer.CanMove = true;
+    Game1.dialogueUp = Game1.eventUp = false;
+    Assert(!Tick(), "The discovery must release the original action");
+}
+
+foreach (var scenario in new[] { "valid", "unrelated", "event", "question", "takeover" })
+    ArtifactPrompt(scenario);
+Console.WriteLine("Bound artifact continuation and guard cases passed");
+
 sealed class FixtureDialogue : DialogueBox
 {
     public FixtureDialogue() : base("unused") { }

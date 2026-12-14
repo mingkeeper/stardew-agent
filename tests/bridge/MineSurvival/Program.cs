@@ -35,8 +35,14 @@ Call("MarkRepositioned");
 Check(!Track(2501), "A committed reposition may not repeat without progress.");
 Check(!Track(6000, progressed: true) && !Track(8499) && Track(8500),
     "Verified progress postpones repositioning.");
-Check(!Track(14000) && Select(100, false, clear: true, now: 14000) == "Retreat",
-    "A stalled encounter must retreat even when the selected monster steps out of range.");
+Check(!Track(14000) && Select(100, true, now: 14000) == "Retreat",
+    "A stalled encounter still withdraws from an active threat.");
+Call("Interrupt", null as string);
+Check(Select(77, false, clear: true, now: 14000) == "Hold" && Select(77, false, clear: true, now: 14450) == "Watch",
+    "An expired chase after clearing the immediate threats must allow a fresh plan, not a forced exit.");
+Check(Select(30, false, clear: true, now: 14500) == "Retreat", "The hard health floor always wins.");
+Call("Calm", 1);
+Call("Enable", "owner", "session", 42L, 30, 40, 0L, null);
 Call("ResetEngagement");
 Check(!Track(0) && !Track(6000, true) && !Track(12000, true) && !Track(18000, true)
     && !Track(22000, true) && Select(100, true, now: 22000) == "Retreat",

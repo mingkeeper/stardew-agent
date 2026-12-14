@@ -49,6 +49,8 @@ internal sealed partial class Control
                 evidence["food"] = JToken.FromObject(food);
             evidence["shell_pickaxe"] = JToken.FromObject(survivalShellPickaxe.Snapshot());
             evidence["ladder_defense_supported"] = true;
+            if (artifactHold is not null)
+                evidence["artifact_prompt"] = true;
             if (engagementProbe is not null)
                 evidence["engagement_probe"] = JToken.FromObject(engagementProbe);
             if (survivalStrikeProbe is not null)
@@ -119,19 +121,38 @@ internal sealed partial class Control
                     foodStaminaThreshold);
                 survivalRetryAt = 0;
                 survivalCombat.Reset(player.health);
+                mineCommandSerial = 0;
+                lastMineCommand = null;
             }
         }
         string reason = mode switch { "enable" => "mine_survival_enabled", "renew" => "mine_survival_renewed", _ => "mine_survival_disabled" };
         var receipt = Result(request, "succeeded", reason, after: MineSurvivalActivity)
             with { control_epoch = request.Epoch };
         receipts.Add(request.Key, (request, receipt));
+        if (mode == "renew")
+            RecordMineCommand(request, receipt, true);
         return receipt;
+    }
+
+    // Only a local handoff can carry an unfinished route across an epoch.
+    // A takeover, warp or lost lease still invalidates it in the usual way.
+    private void AdvanceSurvivalEpoch()
+    {
+        if (ladderDefense is { Pending: true } defense && defense.Epoch == Epoch)
+        {
+            defense.Epoch++;
+            defense.Approach = null;
+            defense.CheckAt = 0;
+        }
+        Epoch++;
     }
 
     private void StopMineSurvival(string reason)
     {
         if (ladderDefense is { Pending: true } pending)
             pending.Set("ended", reason);
+        artifactHold = null;
+        lastMineCommand = null;
         survivalShellAuthorized = false;
         survivalShellPickaxe.Disable();
         CancelMineSurvivalFood(Game1.player, reason);
@@ -266,7 +287,7 @@ internal sealed partial class Control
             && Game1.options?.pauseWhenOutOfFocus == true;
         var elapsed = Game1.currentGameTime?.ElapsedGameTime ?? TimeSpan.Zero;
         long combatNow = mineSurvival.AdvanceCombatTime(elapsed, frozen);
-        if (frozen)
+        if (frozen || ContinueMineArtifact(location, player))
             return true;
 
         survivalStrikeProbe = null;
@@ -384,7 +405,8 @@ internal sealed partial class Control
         bool needsApproach = plan && (currentStrike.Facing is null || urgentPursuit) && !waitForInvulnerability;
         bool newImminent = pursuitReady.Any(row => row.Urgency == 0)
             && !pursuitReady.Any(row => row.Urgency == 0 && ReferenceEquals(row.Target, survivalApproach?.Target));
-        bool replan = needsApproach && (now >= survivalPlanAt || survivalPlanFrom != player.TilePoint
+        bool progressed = survivalPursuit.Target is Monster tracked && survivalPursuit.ObserveHealth(tracked.Health);
+        bool replan = needsApproach && (progressed || now >= survivalPlanAt || survivalPlanFrom != player.TilePoint
             || newImminent
             || survivalApproach is { } cached && !pursuitReady.Any(row => ReferenceEquals(row.Target, cached.Target)));
         if (replan)
@@ -412,7 +434,6 @@ internal sealed partial class Control
                 survivalApproach = (row.Target, route.Count > 0 ? route.Peek() : null, route.Count);
             }
         }
-        bool progressed = survivalPursuit.Target is Monster tracked && survivalPursuit.ObserveHealth(tracked.Health);
         if (plan && currentStrike.Facing is not null && Retain(currentStrike.Target))
             progressed |= survivalPursuit.ObserveStep(currentStrike.Target, player.TilePoint, 0);
         else if (plan && survivalPlanFrom == player.TilePoint && survivalJob is not { IsShellApproach: true })
@@ -449,7 +470,8 @@ internal sealed partial class Control
             && (exposed || shellAction || survivalApproach is { Next: not null } || survivalPursuit.Target is not null)
             && mineSurvival.TrackEngagement(combatNow, progressed);
         if (ladderDefense is { Pending: true, Blockers.Length: > 0 } guarded && !shellAction
-            && (slot < 0 || replan && survivalApproach is null && guarded.Approach is null && survivalJob?.IsLadderApproach != true))
+            && (slot < 0 || replan && !exposed && survivalWeapon is null && survivalJob is null
+                && survivalApproach is null && guarded.Approach is null && guarded.Blockers.All(actor => !actor.isInvincible())))
             guarded.Set("blocked", slot < 0 ? "ladder_weapon_missing" : "ladder_engagement_unreachable");
         bool nearby = exposed || approach || shellAction || currentStrike.Facing is not null || waitForInvulnerability;
         bool clear = !nearby && !survivalThreats.Any(threat => threat.Flying
@@ -558,7 +580,7 @@ internal sealed partial class Control
         if (foodHandling)
         {
             if (mineSurvival.Interrupt(null))
-                Epoch++;
+                AdvanceSurvivalEpoch();
             mineSurvival.Set("recovering", "mine_survival_food");
             return true;
         }
@@ -580,7 +602,7 @@ internal sealed partial class Control
             survivalWeapon = null;
             if (mineSurvival.Calm(Epoch + 1))
             {
-                Epoch++;
+                AdvanceSurvivalEpoch();
                 survivalRejectedExit = null;
                 ResetSurvivalEngagement();
             }
@@ -607,13 +629,7 @@ internal sealed partial class Control
                 Finish(interrupted, MayHaveEffect(interrupted) || interrupted.RouteAttempts != 0
                     ? "unknown" : "cancelled", "mine_survival_interrupted");
             }
-            Epoch++;
-            if (ladderDefense is { Pending: true } engaging
-                && (strike.Target is { } striking && OnLadderRoute(striking)
-                    || approach && survivalApproach is { } planned && OnLadderRoute(planned.Target)
-                    || shellAtHand is not null && OnLadderRoute(shellAtHand)
-                    || shellApproach.Path is not null && OnLadderRoute(shellApproach.Target)))
-                engaging.Epoch = Epoch;
+            AdvanceSurvivalEpoch();
         }
         if (response == MineSurvival.Response.Fight && survivalPursuit.Target is null)
             mineSurvival.TrackEngagement(combatNow, progressed: false);

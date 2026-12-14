@@ -68,6 +68,7 @@ internal sealed partial class Control
         var receipt = Result(request, "succeeded", "mine_ladder_defense_armed", after: MineSurvivalActivity)
             with { control_epoch = request.Epoch };
         receipts.Add(request.Key, (request, receipt));
+        RecordMineCommand(request, receipt, true);
         return receipt;
     }
 

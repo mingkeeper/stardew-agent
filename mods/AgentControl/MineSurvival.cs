@@ -7,6 +7,7 @@ internal sealed class MineSurvival
     internal enum Response { Watch, Hold, Fight, Retreat, Dodge }
 
     internal string? Owner { get; private set; }
+    internal string? AuthorizationId { get; private set; }
     internal string? Session { get; private set; }
     internal long Farmer { get; private set; }
     internal int MinHealth { get; private set; }
@@ -34,6 +35,7 @@ internal sealed class MineSurvival
     internal void Enable(string owner, string session, long farmer, int minHealth, int seconds, long now, int? foodStaminaThreshold)
     {
         Owner = owner;
+        AuthorizationId = Guid.NewGuid().ToString("N");
         Session = session;
         Farmer = farmer;
         MinHealth = minHealth;
@@ -52,7 +54,7 @@ internal sealed class MineSurvival
 
     internal void Disable(string reason)
     {
-        Owner = Session = null;
+        Owner = Session = AuthorizationId = null;
         ExpiresAt = 0;
         Intervening = false;
         recoveredEpoch = null;
@@ -71,7 +73,7 @@ internal sealed class MineSurvival
     {
         if (!Active || health <= 0)
             return Response.Watch;
-        if (health <= MinHealth || EngagementExhausted)
+        if (health <= MinHealth || EngagementExhausted && !clear)
         {
             clearSince = null;
             return Response.Retreat;

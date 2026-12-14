@@ -415,7 +415,15 @@ void CheckPursuitBudget()
         && Call("EngagementRoute", current, Body(current.X, current.Y), directions, (Func<Point, Rectangle?>)Corridor,
             beyond, Pack(Threat(beyond)), Read<int>("Remaining"), Read<IReadOnlySet<Point>>("Visited"), false) is null,
         "Changing targets cannot restore the episode's movement budget.");
-    Console.WriteLine("Pursuit replay: twelve-step episode cap, no extension for an empty swing, unrelated target or backtrack.");
+    Require(Act("ObserveHealth", 10) is false && Read<int>("Remaining") == 0,
+        "An unsuccessful swing cannot extend the movement allowance.");
+    Require(Act("ObserveHealth", 3) is true && Read<int>("Remaining") == 12
+        && Read<IReadOnlySet<Point>>("Visited").Count == 0,
+        "A confirmed hit opens a fresh approach to finish a wounded actor, within the same combat deadline.");
+    Act("StartStep", current, next, 1);
+    Require(Act("ObserveHealth", 3) is false && Read<int>("Remaining") == 11,
+        "Repeated samples must not replenish the approach.");
+    Console.WriteLine("Pursuit replay: twelve steps between hits, no extension for an empty swing, unrelated target or backtrack.");
 }
 
 void CheckCrossingCombatTargets()

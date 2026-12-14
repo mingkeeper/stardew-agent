@@ -4,7 +4,7 @@ namespace AgentControl;
 
 internal sealed class MineSurvivalPursuit
 {
-    // Shared by all targets until the intervention ends, including failed movement attempts.
+    // Shared by all targets between confirmed hits, including failed movement attempts.
     internal const int StepLimit = 12;
     private readonly HashSet<Point> visited = [];
     private (object Target, Point Destination, int Distance)? step;
@@ -77,6 +77,10 @@ internal sealed class MineSurvivalPursuit
         if (Target is null || currentHealth >= health)
             return false;
         health = currentHealth;
+        // Knockback changes the route. The old stand may again be the only
+        // way forward. Neither changing targets nor walking resets this.
+        spent = 0;
+        visited.Clear();
         return true;
     }
 

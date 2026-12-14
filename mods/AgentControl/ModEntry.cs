@@ -216,7 +216,7 @@ public sealed class ModEntry : Mod
                     this.control.Menus,
                     this.control.FishingActivity,
                     this.control.Special,
-                    this.control.MineSurvivalActivity,
+                    this.control.ObserveMineSurvival(Game1.currentLocation, Game1.player),
                     this.control.ObserveIsolatedNodeRoutes(Game1.currentLocation, Game1.player, this.sessionId),
                     engagementRoutes,
                     this.control.ObserveLadderRoutes(Game1.currentLocation, Game1.player, this.sessionId, radius),

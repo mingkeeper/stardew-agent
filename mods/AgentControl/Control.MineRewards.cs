@@ -172,6 +172,57 @@ internal sealed partial class Control
         }
     }
 
+    private sealed record ArtifactHold(Item Item, string Visit, int Epoch, long Until)
+    {
+        public bool Continued { get; set; }
+    }
+
+    private ArtifactHold? artifactHold;
+
+    // foundArtifact starts a hold-up animation. Only its native item callback
+    // can identify the eventual dialogue; arbitrary menus never get a click.
+    private bool ContinueMineArtifact(GameLocation location, Farmer player)
+    {
+        if (!mineSurvival.Active || mineSurvival.Farmer != player.UniqueMultiplayerID
+            || location is not MineShaft mine || MineWorld.Visit(mine) is not { } visit
+            || Game1.eventUp || Game1.CurrentEvent is not null || Game1.currentMinigame is not null
+            || Game1.afterDialogues is not null || Game1.currentObjectDialogue is { Count: > 0 }
+            || player.controller is not null || active?.Mining?.Reward is { NeedsPickupPrompt: true })
+        {
+            artifactHold = null;
+            return false;
+        }
+        if (artifactHold is null && Game1.activeClickableMenu is null && !player.CanMove && player.freezePause > 0
+            && player.mostRecentlyGrabbedItem is StardewValley.Object { Type: "Arch" } artifact
+            && player.Items.Any(item => item?.QualifiedItemId == artifact.QualifiedItemId))
+            artifactHold = new(artifact, visit, Epoch, Environment.TickCount64 + 8000);
+        if (artifactHold is not { } held)
+            return false;
+        if (held.Visit != visit || held.Epoch != Epoch || Environment.TickCount64 >= held.Until)
+        {
+            artifactHold = null;
+            return false;
+        }
+        if (Game1.activeClickableMenu is null)
+        {
+            if (!player.CanMove || Game1.dialogueUp)
+                return true;
+            artifactHold = null;
+            return false;
+        }
+        var prompt = MineRewards.RewardDialogue(held.Item, player, visit, 1);
+        if (!ReferenceEquals(Game1.activeClickableMenu, prompt)
+            || prompt is not { isQuestion: false, characterDialogue: null }
+            || !held.Continued && prompt.dialogues?.Count != 1 || prompt.responses is { Length: > 0 })
+        {
+            artifactHold = null;
+            return false;
+        }
+        if (!held.Continued && Menus.Read() is { closable: true, options: [{ id: "continue", available: true }] })
+            held.Continued = Menus.Choose("continue");
+        return true;
+    }
+
     private void CompleteChestReward(Job job, RewardClaim claim, Farmer player)
     {
         if (job.Request.Epoch != Epoch || Game1.eventUp || Game1.CurrentEvent is not null
