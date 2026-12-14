@@ -238,12 +238,19 @@ internal sealed partial class Control
         }
         if (FollowRoute(job, player))
             return false;
-        if (destination && MineLadderRoutes.Distance(tile, job.Request.Target) == 1)
-            return true;
-        if (job.RouteAttempts++ == 0 && path.Length > 0 && tile == start)
-            StartRoute(job, location, player, new Stack<Point>(path.AsEnumerable().Reverse()));
-        else
-            Finish(job, job.Invoked ? "unknown" : "failed", reason);
-        return false;
+        bool atStand = destination && MineLadderRoutes.Distance(tile, job.Request.Target) == 1;
+        if (!atStand)
+        {
+            if (job.RouteAttempts++ == 0 && path.Length > 0 && tile == start)
+                StartRoute(job, location, player, new Stack<Point>(path.AsEnumerable().Reverse()));
+            else
+            {
+                Finish(job, job.Invoked ? "unknown" : "failed", reason);
+                return false;
+            }
+        }
+        if (job.Request.Command == "mine_node" && job.Mining is { } mine)
+            mine.NodeApproachVerified = true;
+        return atStand;
     }
 }

@@ -44,6 +44,7 @@ internal sealed partial class Control
         public EngagementNodeRoute? EngagementRoute { get; set; }
         public LadderRoute? LadderRoute { get; set; }
         public MineTargetRoute? TargetRoute { get; set; }
+        public bool NodeApproachVerified { get; set; }
         public int? DestinationLevel { get; set; }
         public IClickableMenu? TransitionMenu { get; set; }
         public RewardClaim? Reward { get; set; }
@@ -160,8 +161,9 @@ internal sealed partial class Control
     private string? UninvokedMiningField(Job job, string status, string reason)
     {
         // Walking may affect inventory even if this job never invoked its native tool.
-        bool rejectedEngagement = reason == "mine_engagement_route_unverified" && status == "failed" && job.Request.Command == "mine_node";
-        if ((!rejectedEngagement && reason != "mine_survival_interrupted")
+        bool rejectedNodeRoute = status == "failed" && job.Request.Command == "mine_node"
+            && reason is "mine_engagement_route_unverified" or "mine_ladder_route_unverified" or "mine_target_route_unverified";
+        if ((!rejectedNodeRoute && reason != "mine_survival_interrupted")
             || job.Request.Command is not ("mine_node" or "mine_scythe" or "mine_transition")
             || job.Invoked || job.NavigationInvoked || job.Mining is not { } mine
             || Game1.isWarping || Game1.currentLocation is not { } location
@@ -173,7 +175,9 @@ internal sealed partial class Control
         {
             "mine_node" when mine is { Hits: 0, Node: { } node }
                 && ReferenceEquals(node, MineWorld.Node(location, job.Request.Target))
-                && (!rejectedEngagement || SameUnstruckEngagement(job, mine, location, farmer, node)) => "node_strike",
+                && (!rejectedNodeRoute || (reason == "mine_engagement_route_unverified"
+                    ? SameUnstruckEngagement(job, mine, location, farmer, node)
+                    : SameUnstruckCertifiedApproach(job, mine, location, farmer, node, reason))) => "node_strike",
             "mine_scythe" when SameUnswungWeed(job, location, farmer) => "scythe_swing",
             "mine_transition" when status == "unknown"
                 && SameUnenteredDownLadder(job, mine, location, farmer) => "ladder_transition",
@@ -190,6 +194,38 @@ internal sealed partial class Control
             && route.Stones is [{ } first, ..] && ReferenceEquals(first.Node, node) && first.Durability == node.MinutesUntilReady
             && mine.TargetId == MineWorld.Id(node)
             && MineWorld.FirstPickaxe(farmer) is { } current && ReferenceEquals(current.Tool, route.Tool);
+
+    private bool SameUnstruckCertifiedApproach(Job job, MiningJob mine, GameLocation location, Farmer farmer,
+        StardewValley.Object node, string reason)
+    {
+        var target = job.Request.Target;
+        if (!ReferenceEquals(active, job) || job.Request.Epoch != Epoch || job.Request.Map != location.NameOrUniqueName
+            || job.Scythe is not null || Game1.locationRequest is not null || SpecialWorld.Transitioning
+            || Game1.globalFade || Game1.afterFade is not null
+            || farmer.controller is not null || farmer.isEating || Game1.eventUp || Game1.dialogueUp
+            || Game1.activeClickableMenu is not null || Game1.overlayMenu is not null || Game1.nextClickableMenu is { Count: > 0 }
+            || mine is not { NodeApproachVerified: true, ActiveWeapon: null, NodeBroken: false, NextAction: 0, SettlingUntil: null,
+                DestinationLevel: null, TransitionMenu: null, LadderWarp: null }
+            || mine.EffectTile != target || mine.TargetId != MineWorld.Id(node)
+            || MineWorld.FirstPickaxe(farmer) is not { } current)
+            return false;
+
+        bool SameBinding(GameLocation routeLocation, string visit, int epoch, Point tile, StardewValley.Object? stone, int? durability, Item? tool)
+            => ReferenceEquals(routeLocation, location) && visit == mine.Visit && epoch == Epoch && tile == target
+                && ReferenceEquals(stone, node) && durability == node.MinutesUntilReady && ReferenceEquals(tool, current.Tool);
+
+        return reason switch
+        {
+            "mine_ladder_route_unverified" when mine.LadderRoute is { Clearance: { Kind: "stone" } first } ladder
+                => SameBinding(ladder.Location, ladder.Visit, ladder.Epoch, first.Target, first.Obstacle, first.Durability, first.Tool),
+            "mine_target_route_unverified" when mine.TargetRoute is { Clearance: { Kind: "stone" } first } route
+                => SameBinding(route.Location, route.Visit, route.Epoch, first.Target, first.Obstacle, first.Durability, first.Tool),
+            "mine_target_route_unverified" when mine.TargetRoute is { Clearance: null } route
+                => SameBinding(route.Location, route.Visit, route.Epoch, route.Target.Tile, route.Target.Node, route.Target.Durability, route.Tool)
+                    && route.Target.ItemId == node.QualifiedItemId,
+            _ => false,
+        };
+    }
 
     private static bool SameUnenteredDownLadder(Job job, MiningJob mine, GameLocation location, Farmer farmer)
         => mine is { ApproachedDownLadder: { Kind: "ladder_down" } ladder, DestinationLevel: null, TransitionMenu: null }
