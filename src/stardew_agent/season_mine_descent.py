@@ -303,8 +303,6 @@ def _safety(state: Data, limits: MineDescentLimits) -> tuple[Point, set[Point], 
             raise SeasonPaused("mine_descent_risk_unverified")
         if row["health"] > 0:
             points.add(point)
-    if any(_distance(start, point) <= 3 for point in points):
-        raise SeasonPaused("mine_descent_nearby_monster")
     isolation_required = survival.get("clearance_supported") is True and any(_near_threat(start, point) for point in points)
     clock = _clock_minutes(state.get("game_time"))
     if clock is None:
@@ -402,6 +400,13 @@ def _choose(
     start, monsters, energy, actions_until_deadline, isolation_required = _safety(state, limits)
     mining = state["mining"]
     engagement_supported = "engagement_node_routes" in mining
+    guarded_start = None
+    if any(_distance(start, point) <= 3 for point in monsters):
+        # A partial strike can leave the farmer two tiles away behind the same rock.
+        guarded_start = [proof for proof in engagement_node_routes(state, settled_interruption)
+                         if proof["start"] in proof.get("guarded_approach", ())]
+        if not guarded_start:
+            raise SeasonPaused("mine_descent_nearby_monster")
     isolated_routes = isolated_node_routes(state) if isolation_required and not engagement_supported else {}
     if isolation_required and not engagement_supported and not isolated_routes:
         raise SeasonPaused(_THREAT_ROUTE)
@@ -418,7 +423,7 @@ def _choose(
     if isolation_required and engagement_supported:
         if budget <= 0:
             raise SeasonPaused("mine_descent_action_budget" if actions_left <= 0 else "mine_descent_time_limit")
-        engagement = engagement_node_routes(state, settled_interruption)
+        engagement = guarded_start or engagement_node_routes(state, settled_interruption)
         if engagement:
             return _choose_engagement_node(state, tools, engagement, budget=budget, energy=energy,
                                            hits_left=hits_left, avoided=avoided)

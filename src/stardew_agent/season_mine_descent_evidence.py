@@ -432,11 +432,28 @@ def engagement_node_routes(frame: Data, settled_interruption: str | None = None)
                 or len(set([start, *steps])) != len(steps) + 1 or monster in steps
                 or any(step is None or (step not in blocked and tiles.get(step) is not True)
                        or step not in neighbors(previous) for previous, step in zip([start, *steps], steps))
-                or any(abs(point[0] - monster[0]) + abs(point[1] - monster[1]) <= 2 for point in [start, *approach])
                 or any(threat_distance_squared(step, point) <= 36 for identity, point in actors.items()
                        if identity != monster_id for step in (start, *steps))):
             continue
-        verified.append(dict(proof))
+        guarded_tiles = []
+        for tile, (x, y) in zip([proof["start"], *walk], [start, *approach]):
+            distance = abs(x - monster[0]) + abs(y - monster[1])
+            if distance < 2 or (distance == 2 and (x + monster[0], y + monster[1]) != (2 * target[0], 2 * target[1])):
+                break
+            if distance == 2:
+                guarded_tiles.append(tile)
+        else:
+            if proof.get("guarded_approach", []) != guarded_tiles:
+                continue
+            if guarded_tiles:
+                probe = _mapping(watch.get("engagement_probe"))
+                actor = _mapping(probe.get("target"))
+                if (probe.get("reason") != "clearance_route" or probe.get("visit_id") != visit
+                        or _number(probe.get("control_epoch")) != epoch or actor.get("id") != monster_id
+                        or actor.get("ground_eligible") is not True or actor.get("flying") is not False
+                        or actor.get("charging") is not False):
+                    continue
+            verified.append(dict(proof))
     return verified
 
 
