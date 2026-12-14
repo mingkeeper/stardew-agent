@@ -146,7 +146,7 @@ internal static partial class MineRewards
         return observedChests.GetValueOrDefault(id) is { } chest && chest.Tile == tile ? chest : null;
     }
 
-    private static IEnumerable<Target> Targets(MineShaft mine, string visitId)
+    internal static IEnumerable<Target> Targets(MineShaft mine, string visitId)
     {
         RefreshChests(mine, visitId);
         foreach (var chest in observedChests.Values)

@@ -208,9 +208,14 @@ internal sealed partial class Control
             return false;
         }
 
+        return FollowCertifiedMineApproach(job, location, player, route.Start, route.Walk, "mine_ladder_route_unverified");
+    }
+
+    private bool FollowCertifiedMineApproach(Job job, GameLocation location, Farmer player, Point start, Point[] path,
+        string reason)
+    {
         var tile = player.TilePoint;
-        var path = route.Walk;
-        int index = tile == route.Start ? -1 : Array.IndexOf(path, tile);
+        int index = tile == start ? -1 : Array.IndexOf(path, tile);
         var next = index + 1 < path.Length ? path[index + 1] : job.Request.Target;
         // A path controller may still be centering the farmer in the already
         // entered waypoint. Safeguard the actual next movement, not its index.
@@ -223,22 +228,22 @@ internal sealed partial class Control
         var actors = LadderThreats(location);
         var body = player.GetBoundingBox();
         bool destination = next == job.Request.Target && index + 1 == path.Length;
-        if (tile != route.Start && index < 0 || wrongWaypoint
+        if (tile != start && index < 0 || wrongWaypoint
             || !destination && (!EngagementTerrainKnown(location, next) || !RoutePassable(location, player, next))
             || actors.Any(row => BlocksLadderStep(row.Actor, row.Threat, tile, body, body)
                 || BlocksLadderStep(row.Actor, row.Threat, next, body, RouteBounds(player, next))))
         {
-            Finish(job, job.Invoked ? "unknown" : "failed", "mine_ladder_route_unverified");
+            Finish(job, job.Invoked ? "unknown" : "failed", reason);
             return false;
         }
         if (FollowRoute(job, player))
             return false;
         if (destination && MineLadderRoutes.Distance(tile, job.Request.Target) == 1)
             return true;
-        if (job.RouteAttempts++ == 0 && path.Length > 0 && tile == route.Start)
+        if (job.RouteAttempts++ == 0 && path.Length > 0 && tile == start)
             StartRoute(job, location, player, new Stack<Point>(path.AsEnumerable().Reverse()));
         else
-            Finish(job, job.Invoked ? "unknown" : "failed", "mine_ladder_route_unverified");
+            Finish(job, job.Invoked ? "unknown" : "failed", reason);
         return false;
     }
 }

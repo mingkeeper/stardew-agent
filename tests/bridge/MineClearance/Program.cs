@@ -88,7 +88,7 @@ farmer.Items.Add(copper);
 var world = Assembly.LoadFrom(Path.GetFullPath(args[1])).GetType("AgentControl.MineWorld", throwOnError: true)!;
 var snapshot = world.GetMethod("Snapshot", BindingFlags.Static | BindingFlags.NonPublic)!;
 var selected = world.GetMethod("FirstPickaxe", BindingFlags.Static | BindingFlags.NonPublic)!;
-JsonElement Frame() => JsonSerializer.SerializeToElement(snapshot.Invoke(null, new object?[] { mine, farmer, null, null, null }));
+JsonElement Frame() => JsonSerializer.SerializeToElement(snapshot.Invoke(null, new object?[] { mine, farmer, null, null, null, null }));
 void Tool(JsonElement frame, int slot, Pickaxe pickaxe, int? hit, int? stamina)
 {
     var row = frame.GetProperty("pickaxe");
@@ -687,6 +687,149 @@ void CheckCompactLadderRoutes()
     Require(sameDownLadder.Invoke(null, new[] { mine, bound }) is true, "The native ladder ID is bound to the planned tile.");
     BindLadder();
     Require(sameDownLadder.Invoke(null, new[] { mine, bound }) is false, "A replacement ladder at the same coordinates invalidates the proof.");
+
+    // A single synthetic native map at each assertion. The short bypass around
+    // two stones costs less than striking them. Removing that bypass yields a
+    // prospect for both stones while authorizing only the first action.
+    for (int y = 0; y < size.Height; y++)
+    for (int x = 0; x < size.Width; x++)
+    {
+        back.Tiles[x, y] = y == 6 && x is >= 4 and <= 30
+            ? new xTile.Tiles.StaticTile(back, sheet, xTile.Tiles.BlendMode.Alpha, 0) : null;
+        walls.Tiles[x, y] = null;
+    }
+    objects.Clear();
+    var distant = new Point(28, 6);
+    var firstTile = new Point(10, 6);
+    var secondTile = new Point(14, 6);
+    var distantNode = AddObstacle(distant, "751", "Stone");
+    var firstStone = AddObstacle(firstTile, "751", "Stone");
+    var secondStone = AddObstacle(secondTile, "751", "Stone");
+    for (int x = 9; x <= 15; x++)
+        back.Tiles[x, 5] = new xTile.Tiles.StaticTile(back, sheet, xTile.Tiles.BlendMode.Alpha, 0);
+    var targetObserver = control.GetMethod("ObserveMineTargetRoutes", members)
+        ?? throw new InvalidOperationException("The native observation cannot route to a valuable stone outside radius 16.");
+    JArray Targets() => JArray.FromObject(targetObserver.Invoke(bridge, new object[] { mine, farmer, "fixture-session", 16 })!);
+    JObject TargetFrame(JArray routes)
+        => JObject.FromObject(snapshot.Invoke(null, new object?[] { mine, farmer, null, null, null, routes.ToArray() })!);
+    var nodeRoutes = Targets();
+    var detour = nodeRoutes.Single();
+    Require((string?)detour["status"] == "clear" && (int?)detour["cost"] == 25
+        && (string?)detour["target_id"] == (string)nativeId.Invoke(null, new object[] { distantNode })!
+        && detour["path"]!.Any(step => (int)step["y"]! == 5), "A cheaper walk must beat the prospective stone shortcut.");
+    var nodeFrame = TargetFrame(nodeRoutes);
+    for (int x = 9; x <= 15; x++)
+        back.Tiles[x, 5] = null;
+    var clearanceRoutes = Targets();
+    var targetClearance = clearanceRoutes.Single();
+    var clearanceFrame = TargetFrame(clearanceRoutes);
+    var obstacle = targetClearance["clearance"]!;
+    Require((string?)targetClearance["status"] == "clearance"
+        && (string?)obstacle["kind"] == "stone" && (int?)obstacle["target"]?["x"] == 10
+        && obstacle["path"] is JArray { Count: 5 } && targetClearance["path"] is JArray { Count: 23 }
+        && (int?)targetClearance["cost"] > 23 + 5 && (int?)obstacle["remaining_durability"] == 4,
+        "The cost covers the route but the action ends at the first stone.");
+    objects.Remove(firstTile.ToVector2());
+    var targetWeed = AddObstacle(firstTile, "316", "Weeds");
+    var weedRoute = Targets().Single();
+    Require((string?)weedRoute["clearance"]?["kind"] == "weed"
+        && (int?)weedRoute["clearance"]?["target"]?["x"] == 10 && targetWeed.MinutesUntilReady == 4,
+        "A native weed is a bounded prospective route obstacle.");
+    objects.Remove(firstTile.ToVector2());
+    objects.Add(firstTile.ToVector2(), firstStone);
+
+    var routeMethod = control.GetMethod("ApproachTargetRoute", members)!;
+    var routeProperty = jobType.GetProperty("Route")!;
+    var heldPickaxe = farmer.Items.OfType<Pickaxe>().First();
+    (object Job, object Mining) BindTarget(string operation, string command, Point aim, JToken proof, string id, Item? tool, int hits = 1)
+    {
+        var request = Activator.CreateInstance(requestType, "fixture-owner", operation, "fixture-session", 0,
+            command, mine.NameOrUniqueName, aim, null, null, null, null, null)!;
+        var job = Activator.CreateInstance(jobType, request)!;
+        var mining = Activator.CreateInstance(miningType, mine, farmer, (string)proof["visit_id"]!, id)!;
+        jobType.GetProperty("Mining")!.SetValue(job, mining);
+        Require(routeMethod.Invoke(bridge, new[] { job, mining, mine, farmer, proof, tool, hits }) is false,
+            "No native action on the first frame of a distant route.");
+        return (job, mining);
+    }
+    string firstId = (string)obstacle["target_id"]!;
+    string distantId = (string)targetClearance["target_id"]!;
+    var staleTarget = (JObject)targetClearance.DeepClone();
+    staleTarget["control_epoch"] = 1;
+    Require(routeProperty.GetValue(BindTarget("target-epoch", "mine_node", firstTile, staleTarget, firstId, heldPickaxe).Job) is null
+        && routeProperty.GetValue(BindTarget("wrong-root", "mine_node", distant, targetClearance, distantId, heldPickaxe).Job) is null
+        && routeProperty.GetValue(BindTarget("two-strikes", "mine_node", firstTile, targetClearance, firstId, heldPickaxe, 2).Job) is null,
+        "Reject a stale epoch, the root past a blocker, and more than one strike.");
+    var accepted = BindTarget("first-target-obstacle", "mine_node", firstTile, targetClearance, firstId, heldPickaxe);
+    var acceptedPath = (Stack<Point>)routeProperty.GetValue(accepted.Job)!.GetType()
+        .GetField("pathToEndPoint", members)!.GetValue(routeProperty.GetValue(accepted.Job))!;
+    Require(acceptedPath.Count == 5 && acceptedPath.Last() == new Point(9, 6),
+        "The bound route ends one tile before the first obstacle, not at the far target.");
+    var ambush = new GreenSlime { Name = "Sludge", Health = 205, Position = acceptedPath.Peek().ToVector2() * 64,
+        currentLocation = mine, Sprite = new AnimatedSprite { SpriteWidth = 16, SpriteHeight = 32 } };
+    mine.characters.Add(ambush);
+    farmer.movementDirections = new List<int>();
+    farmer.isSitting = new NetBool();
+    Require(routeMethod.Invoke(bridge, new[] { accepted.Job, accepted.Mining, mine, farmer, targetClearance, heldPickaxe, 1 }) is false
+        && routeProperty.GetValue(accepted.Job) is null && firstStone.MinutesUntilReady == 4,
+        "A monster crossing into the next step must cancel before moving or striking.");
+    mine.characters.Remove(ambush);
+    objects.Remove(firstTile.ToVector2());
+    Require(routeProperty.GetValue(BindTarget("old-target-obstacle", "mine_node", firstTile, targetClearance, firstId, heldPickaxe).Job) is null
+        && (int?)Targets().Single()["clearance"]?["target"]?["x"] == 14,
+        "Clearing the first obstacle requires a new frame before acting on the next.");
+    objects.Remove(secondTile.ToVector2());
+    objects.Remove(distant.ToVector2());
+
+    var front = new xTile.Layers.Layer("Front", map, size, tileSize);
+    map.AddLayer(front);
+    walls.Tiles[28, 6] = new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 194);
+    front.Tiles[28, 5] = new xTile.Tiles.StaticTile(front, sheet, xTile.Tiles.BlendMode.Alpha, 178);
+    typeof(GameLocation).GetField(nameof(GameLocation.overlayObjects))!.SetValue(mine, new GameLocation().overlayObjects);
+    typeof(Farmer).GetField(nameof(Farmer.chestConsumedMineLevels))!.SetValue(farmer, new NetIntDictionary<bool, NetBool>());
+    var rewardChest = new StardewValley.Objects.Chest();
+    rewardChest.Items.Add(new SObject { ItemId = "382", Stack = 1 });
+    var chestTile = new Point(29, 6);
+    mine.overlayObjects[chestTile.ToVector2()] = rewardChest;
+    // The coal bag itself may not be prospectively traversed to reach the chest.
+    for (int x = 27; x <= 29; x++)
+        back.Tiles[x, 5] = new xTile.Tiles.StaticTile(back, sheet, xTile.Tiles.BlendMode.Alpha, 0);
+    var rewardRoutes = Targets();
+    var coalRoute = rewardRoutes.Single(row => (string?)row["target_kind"] == "coal_bag");
+    var chestRoute = rewardRoutes.Single(row => (string?)row["target_kind"] == "chest");
+    Require((string?)coalRoute["status"] == "clear" && (string?)chestRoute["status"] == "clear"
+        && (string?)coalRoute["target_id"] == "coal_bag:28:6"
+        && (string?)chestRoute["target_id"] == $"chest:{nativeId.Invoke(null, new object[] { rewardChest })}",
+        "Same-frame native chest and coal pairs get separate actionable far routes.");
+    string visit = (string)coalRoute["visit_id"]!;
+    var wireFrame = TargetFrame(rewardRoutes);
+    Require((string?)wireFrame["visit_id"] == visit && JToken.DeepEquals(wireFrame["target_routes"], rewardRoutes),
+        "MineWorld publishes each witness in the same mine snapshot.");
+    string coalId = (string)coalRoute["target_id"]!;
+    var coalWalk = BindTarget("distant-coal", "mine_reward", distant, coalRoute, coalId, null);
+    Require(routeProperty.GetValue(coalWalk.Job) is not null, "Route proof must bind the existing reward action.");
+    walls.Tiles[28, 6] = new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 194);
+    Require(routeMethod.Invoke(bridge, new[] { coalWalk.Job, coalWalk.Mining, mine, farmer, coalRoute, null, 1 }) is false
+        && routeProperty.GetValue(coalWalk.Job) is null, "Replacing an active coal pair must invalidate its movement.");
+
+    Console.WriteLine($"FAR_TARGET_REWARDS {wireFrame.ToString(Newtonsoft.Json.Formatting.None)}");
+    front.Tiles[28, 5] = null;
+    walls.Tiles[28, 6] = null;
+    mine.overlayObjects.Clear();
+    Game1.objectData["32"] = Game1.objectData["751"];
+    var plain = AddObstacle(distant, "32", "Stone");
+    Require((string?)Targets().Single()["target_id"] == (string)nativeId.Invoke(null, new object[] { plain })!,
+        "Use a far exploratory stone only without a ladder or local targets.");
+    walls.Tiles[29, 6] = new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, 173);
+    Require(Targets().Count == 0, "A known far ladder suppresses the exploratory stone fallback.");
+    walls.Tiles[29, 6] = null;
+    var near = AddObstacle(new Point(6, 6), "32", "Stone");
+    Require(Targets().Count == 0, "A local node suppresses the exploratory far-stone fallback.");
+    objects.Remove(near.TileLocation);
+    back.Tiles[20, 6] = null;
+    Require(Targets().Count == 0, "A missing native terrain cell must not authorize a far route.");
+    Console.WriteLine($"FAR_TARGET_NODE {nodeFrame.ToString(Newtonsoft.Json.Formatting.None)}");
+    Console.WriteLine($"FAR_TARGET_CLEARANCE {clearanceFrame.ToString(Newtonsoft.Json.Formatting.None)}");
     Console.WriteLine($"FAR_LADDER_CLEARANCE {clearance.ToString(Newtonsoft.Json.Formatting.None)}");
     Console.WriteLine($"FAR_LADDER_THREAT {blocked.ToString(Newtonsoft.Json.Formatting.None)}");
     Console.WriteLine($"FAR_LADDER_CLEAR {clear.ToString(Newtonsoft.Json.Formatting.None)}");

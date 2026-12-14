@@ -43,6 +43,7 @@ internal sealed partial class Control
         public IsolationRoute? IsolatedRoute { get; set; }
         public EngagementNodeRoute? EngagementRoute { get; set; }
         public LadderRoute? LadderRoute { get; set; }
+        public MineTargetRoute? TargetRoute { get; set; }
         public int? DestinationLevel { get; set; }
         public IClickableMenu? TransitionMenu { get; set; }
         public RewardClaim? Reward { get; set; }
@@ -206,6 +207,12 @@ internal sealed partial class Control
     {
         var request = job.Request;
         var args = JObject.Parse(request.ActionArgs!);
+        if (args["target_route"] is not null && (request.Command is not ("mine_node" or "mine_scythe" or "mine_reward")
+            || args["ladder_route"] is not null || args["engagement_route"] is not null || args["isolated_route"] is not null))
+        {
+            Finish(job, "failed", "mine_target_route_unverified");
+            return;
+        }
         int minHealth = 0, timeout = 25;
         if (request.Command == "mine_engage" && (!ReadInt(args["min_health"], out minHealth) || minHealth is < 1 or > 999
             || !ReadInt(args["timeout_seconds"], out timeout) || timeout is < 1 or > 25))
@@ -280,7 +287,7 @@ internal sealed partial class Control
         }
         if (request.Command == "mine_reward")
         {
-            ClaimMineReward(job, action, location, player);
+            ClaimMineReward(job, action, location, player, args);
             return;
         }
         if (Game1.activeClickableMenu is not null || Game1.eventUp || player.controller is not null)
@@ -415,10 +422,22 @@ internal sealed partial class Control
             if (!ApproachLadderRoute(job, action, location, player, ladderProof, null, pickaxe))
                 return;
         }
-        else if (!ApproachMine(job, action, location, player, tile, adjacent: true))
+        else if (args["target_route"] is { } targetProof
+                ? !ApproachTargetRoute(job, action, location, player, targetProof, pickaxe, limit)
+                : !ApproachMine(job, action, location, player, tile, adjacent: true))
             return;
         FaceTile(player, tile);
         player.CurrentToolIndex = slot;
+        if (args["target_route"] is { } finalProof)
+        {
+            if (!ApproachTargetRoute(job, action, location, player, finalProof, player.CurrentTool, limit))
+                return;
+            if (!pickaxe.isEfficient.Value && player.Stamina < Math.Max(0, 2 - player.MiningLevel * 0.1f))
+            {
+                Finish(job, "failed", "energy_low");
+                return;
+            }
+        }
         player.toolPower.Value = 0;
         var beforeDrops = location.debris.Select(location.debris.GuidOf).ToHashSet();
         int durabilityBefore = node.MinutesUntilReady;
@@ -436,14 +455,24 @@ internal sealed partial class Control
             if (!beforeDrops.Contains(dropId))
                 action.NodeDrops[drop] = dropId;
         }
-        if (action.EngagementRoute is not null || action.LadderRoute is not null)
+        if (action.TargetRoute is { Clearance: null } direct && !action.NodeBroken)
+        {
+            if (!ReferenceEquals(MineWorld.Node(location, tile), node) || node.MinutesUntilReady >= durabilityBefore)
+            {
+                Finish(job, "unknown", "mine_target_strike_unverified");
+                return;
+            }
+            direct.Target.Durability = node.MinutesUntilReady;
+        }
+        if (action.EngagementRoute is not null || action.LadderRoute is not null || action.TargetRoute?.Clearance is not null)
         {
             if (action.NodeBroken)
                 Finish(job, "succeeded", "node_broken");
             else if (ReferenceEquals(MineWorld.Node(location, tile), node) && node.MinutesUntilReady < durabilityBefore)
                 Finish(job, "partial", "hit_limit");
             else
-                Finish(job, "unknown", action.LadderRoute is null ? "mine_engagement_strike_unverified" : "mine_ladder_strike_unverified");
+                Finish(job, "unknown", action.TargetRoute is not null ? "mine_target_strike_unverified"
+                    : action.LadderRoute is null ? "mine_engagement_strike_unverified" : "mine_ladder_strike_unverified");
         }
     }
 

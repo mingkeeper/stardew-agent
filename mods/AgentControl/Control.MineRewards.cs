@@ -1,4 +1,5 @@
 using Microsoft.Xna.Framework;
+using Newtonsoft.Json.Linq;
 using StardewValley;
 using StardewValley.Locations;
 using StardewValley.Menus;
@@ -73,7 +74,7 @@ internal sealed partial class Control
         }
     }
 
-    private void ClaimMineReward(Job job, MiningJob action, GameLocation location, Farmer player)
+    private void ClaimMineReward(Job job, MiningJob action, GameLocation location, Farmer player, JObject args)
     {
         if (location is not MineShaft mine)
         {
@@ -135,7 +136,9 @@ internal sealed partial class Control
             Finish(job, "failed", "inventory_full");
             return;
         }
-        if (!ApproachMine(job, action, mine, player, tile, adjacent: true))
+        if (args["target_route"] is { } proof
+                ? !ApproachTargetRoute(job, action, mine, player, proof, null)
+                : !ApproachMine(job, action, mine, player, tile, adjacent: true))
             return;
         if (reward.Special == "skull_key" && reward.KeyBefore || reward.Special == "stardrop" && reward.FruitBefore)
         {

@@ -75,7 +75,7 @@ internal static class Sampler
         return tiles;
     }
 
-    public static object Sample(GameLocation location, Farmer player, JObject request, string bridgeBuild, string sessionId, int seq, int controlEpoch, MenuState menus, object? fishing, SpecialWorld special, object mineSurvival, object[] isolatedNodeRoutes, object[] engagementNodeRoutes, object[] ladderRoutes)
+    public static object Sample(GameLocation location, Farmer player, JObject request, string bridgeBuild, string sessionId, int seq, int controlEpoch, MenuState menus, object? fishing, SpecialWorld special, object mineSurvival, object[] isolatedNodeRoutes, object[] engagementNodeRoutes, object[] ladderRoutes, object[] targetRoutes)
     {
         Point origin = player.TilePoint;
         var tiles = SampleTiles(location, player, origin, request);
@@ -150,7 +150,7 @@ internal static class Sampler
             social = SocialWorld.Snapshot(location, player, menus.Read(eventOptions: true)),
             fishing,
             storage = Storage.Observe(location, player),
-            mining = MineWorld.Snapshot(location, player, isolatedNodeRoutes, engagementNodeRoutes, ladderRoutes),
+            mining = MineWorld.Snapshot(location, player, isolatedNodeRoutes, engagementNodeRoutes, ladderRoutes, targetRoutes),
             pickups = BackpackPickup.Observe(location, player.StandingPixel, includeWoodSource: !Context.IsMultiplayer).ToArray(),
             wood_pickups = Context.IsMultiplayer ? null : WoodProvenance.Observation(),
             exits = Navigation.Exits(location).Select(exit => exit.Snapshot()).ToArray(),
