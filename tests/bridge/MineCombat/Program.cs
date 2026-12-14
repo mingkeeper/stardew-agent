@@ -92,7 +92,53 @@ CheckFloor82Brute();
 CheckFloor82EngagementStone();
 CheckFloor85Sludge();
 CheckCloseApproach();
+CheckFloor83ShellApproach();
 Console.WriteLine($"Floor 81 replay: {oldContactFrames} old / {holdContactFrames} hold overlaps at 515 ms. Floor 84 preserves the 80 px synthetic gap at 548 ms. Flight, crowd, and blocked steps passed.");
+
+void CheckFloor83ShellApproach()
+{
+    // Floor 83, frame 192. Recorded walkability, x=1..18 and y=17..24.
+    // Later movement and moving threats are synthetic.
+    string[] rows =
+    {
+        "..####........####",
+        "..####..#...S....S",
+        "..####S........S..",
+        "..####.S..S##.S...",
+        ".##...S..........#",
+        ".##...............",
+        ".##......S######..",
+        ".##....##.#....#..",
+    };
+    var origin = new Point(6, 22);
+    var shell = new Point(9, 18);
+    var player = new Rectangle(393, 1392, 48, 32);
+    var crab = new Rectangle(575, 1168, 48, 32);
+    Point[] directions = { new(0, -1), new(1, 0), new(0, 1), new(-1, 0) };
+    Rectangle? Passable(Point tile)
+    {
+        if (tile.X < 1 || tile.X > 18 || tile.Y < 17 || tile.Y > 24
+            || rows[tile.Y - 17][tile.X - 1] != '.' || tile == shell)
+            return null;
+        return Body(tile.X, tile.Y);
+    }
+    Stack<Point>? Approach(Func<Point, Rectangle?> cells, int steps, params object[] threats)
+        => (Stack<Point>?)Call("ShellApproach", origin, player, directions, cells, shell, Pack(threats), steps, null);
+    var others = new[] { Threat(crab), Threat(Body(13, 20)) };
+    var route = Approach(Passable, 12, others)?.ToArray();
+    Console.WriteLine($"Floor 83 shell layout: {string.Join(" > ", route?.Select(tile => $"({tile.X},{tile.Y})") ?? Array.Empty<string>())}.");
+    Require(route is { Length: 6 } && directions.Contains(shell - route[^1])
+        && route.All(tile => Passable(tile) is not null),
+        "A nearby guarded crab must have a bounded approach even when the player could walk away.");
+    Require(Approach(Passable, 5, others) is null
+        && Approach(tile => directions.Contains(shell - tile) ? null : Passable(tile), 12, others) is null,
+        "Do not extend the step budget or invent a stand when all neighbors are blocked.");
+    var flying = Threat(Body(8, 22), Body(9, 22), 80, flying: true);
+    var threatened = others.Append(flying).ToArray();
+    Require(!Safe(player, Passable(route![0])!.Value, flying)
+        && Approach(tile => route.Contains(tile) ? Passable(tile) : null, 12, threatened) is null,
+        "An incoming flyer must veto the otherwise valid next step, even when the target crab is the same.");
+}
 
 void CheckFloor82Standoff()
 {
@@ -664,6 +710,17 @@ void CheckFloor82EngagementStone()
     Require(Plan(threats, 3) is null && Plan(Pack(Threat(brute), Threat(Body(4, 10), flying: true)
         , Threat(Body(3, 8), flying: true)), 12) is null,
         "Out-of-budget routes and routes swept by another threat cannot authorize a stone.");
+    // A synthetic sealed corridor uses the same first-stone contract for an armored target.
+    Rectangle? Corridor(Point point) => point.X == 4 && point.Y is >= 6 and <= 11 && point.Y != 8
+        ? Body(point.X, point.Y) : null;
+    object? ShellPlan(Array actors, int hits) => engagement.GetMethod("FindShell", BindingFlags.Static | BindingFlags.NonPublic)!
+        .Invoke(null, new object[] { start, Body(4, 6), directions, (Func<Point, Rectangle?>)Corridor,
+            stones, new Point(4, 12), actors, 12, hits });
+    route = ShellPlan(threats, 2);
+    Require(route is not null && Read<Point>("Target") == new Point(4, 8)
+        && Read<Point[]>("EngagementPath")[^1] == new Point(4, 11)
+        && ShellPlan(threats, 1) is null && ShellPlan(Pack(Threat(brute), Threat(Body(4, 10), flying: true)), 2) is null,
+        "A guarded-shell clearance path needs a safe orthogonal stand, sufficient hit budget, and no intersecting threat.");
     Console.WriteLine("Floor 82 frame 64 replay: stone (4,8), stand (4,7), proved approach to the brute after removal.");
 }
 

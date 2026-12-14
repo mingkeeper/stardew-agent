@@ -953,6 +953,7 @@ internal sealed partial class Control
         public bool IsSurvival { get; init; }
         public bool IsSurvivalClearance { get; init; }
         public bool IsSurvivalApproach { get; init; }
+        public bool IsShellApproach { get; init; }
         public bool IsLadderApproach { get; init; }
         public BackpackPickup? Pickup { get; set; }
         public SocialJob? Social { get; set; }

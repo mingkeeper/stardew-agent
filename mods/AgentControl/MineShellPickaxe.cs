@@ -64,15 +64,23 @@ internal sealed class MineShellPickaxe
         => NativeLavaCrab(target) is { Sprite: { } sprite, IsInvisible: false } crab
             && (crab.shellGone.Value || crab.shellHealth.Value > 0 && sprite.currentFrame % 4 != 0);
 
-    // routeBlocked carries the scheduler's current route, defense and control evidence.
-    // True means the native action was invoked and the scheduler must own the input frame.
-    internal bool TryStrike(GameLocation location, Farmer player, Monster target, bool routeBlocked, int controlEpoch)
+    internal bool CanApproach(GameLocation location, Farmer player, Monster target)
+        => enabled && authorization is { } permission && !effectUnknown && strikes.Count < permission.MaxHits
+            && IsShelledLavaCrab(target) && !target.isGlider.Value && !target.isCharging
+            && MineSurvivalPursuit.WithinRange(player.TilePoint, target.TilePoint)
+            && CanTarget(location, player, target) && MineWorld.Visit(location) is { } visit
+            && (attemptedVisit != visit || !attemptedTargets.Contains(MineWorld.Id(target)))
+            && MineWorld.FirstPickaxe(player) is { Tool: { } tool } && tool.GetType() == typeof(Pickaxe)
+            && tool.UpgradeLevel is >= 0 and <= 4 && HasStamina(player, tool, permission, out _);
+
+    internal static bool Adjacent(Farmer player, Monster target)
+        => Math.Abs(player.TilePoint.X - target.TilePoint.X) + Math.Abs(player.TilePoint.Y - target.TilePoint.Y) == 1;
+
+    // True means the native action was invoked and the scheduler owns the input frame.
+    internal bool TryNearbyStrike(GameLocation location, Farmer player, Monster target, int controlEpoch)
     {
-        if (!routeBlocked || !enabled || authorization is not { } permission || effectUnknown
-            || strikes.Count >= permission.MaxHits || !IsShelledLavaCrab(target)
-            || !CanReach(location, player, target) || MineWorld.Visit(location) is not { } visit
-            || MineWorld.FirstPickaxe(player) is not { } selected || selected.Tool.GetType() != typeof(Pickaxe)
-            || selected.Tool.UpgradeLevel is < 0 or > 4 || !HasStamina(player, selected.Tool, permission, out _))
+        if (!Adjacent(player, target) || !CanApproach(location, player, target) || authorization is not { } permission
+            || MineWorld.Visit(location) is not { } visit || MineWorld.FirstPickaxe(player) is not { } selected)
             return false;
 
         if (attemptedVisit != visit)
@@ -95,7 +103,7 @@ internal sealed class MineShellPickaxe
             // Slot changes run held-item callbacks. Revalidate before making any native call.
             if (!enabled || authorization != permission || !ReferenceEquals(player.CurrentTool, pickaxe)
                 || !IsShelledLavaCrab(crab) || crab.TilePoint != tile || player.TilePoint != origin
-                || !CanReach(location, player, crab)
+                || !Adjacent(player, crab) || !CanApproach(location, player, crab)
                 || MineWorld.Visit(location) != visit || !HasStamina(player, pickaxe, permission, out float cost))
                 return false;
 
@@ -141,7 +149,7 @@ internal sealed class MineShellPickaxe
             && player.Stamina - cost >= permission.StaminaReserve;
     }
 
-    private static bool CanReach(GameLocation location, Farmer player, Monster target)
+    private static bool CanTarget(GameLocation location, Farmer player, Monster target)
     {
         if (location.GetType() != typeof(MineShaft) || MineWorld.Floor(location) is not > 0
             || !ReferenceEquals(location, player.currentLocation) || !ReferenceEquals(location, target.currentLocation)
@@ -154,9 +162,7 @@ internal sealed class MineShellPickaxe
             return false;
 
         var tile = target.TilePoint;
-        var origin = player.TilePoint;
-        if (Math.Abs(tile.X - origin.X) + Math.Abs(tile.Y - origin.Y) != 1
-            || location.Map.GetLayer("Back") is not { } back || tile.X < 0 || tile.Y < 0
+        if (location.Map.GetLayer("Back") is not { } back || tile.X < 0 || tile.Y < 0
             || tile.X >= back.LayerWidth || tile.Y >= back.LayerHeight || location.BlocksDamageLOS(tile.X, tile.Y))
             return false;
 

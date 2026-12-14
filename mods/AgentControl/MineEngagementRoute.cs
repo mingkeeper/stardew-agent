@@ -25,6 +25,16 @@ internal static class MineEngagementRoute
     internal static Plan? Find(Point start, Rectangle body, IReadOnlyList<Point> directions,
         Func<Point, Rectangle?> passable, IReadOnlyDictionary<Point, Stone> stones,
         Rectangle monster, IReadOnlyList<MineSurvivalSpacing.Threat> threats, int steps, int hitLimit)
+        => FindCore(start, body, directions, passable, stones, monster, threats, steps, hitLimit, shell: null);
+
+    internal static Plan? FindShell(Point start, Rectangle body, IReadOnlyList<Point> directions,
+        Func<Point, Rectangle?> passable, IReadOnlyDictionary<Point, Stone> stones,
+        Point shell, IReadOnlyList<MineSurvivalSpacing.Threat> threats, int steps, int hitLimit)
+        => FindCore(start, body, directions, passable, stones, Rectangle.Empty, threats, steps, hitLimit, shell);
+
+    private static Plan? FindCore(Point start, Rectangle body, IReadOnlyList<Point> directions,
+        Func<Point, Rectangle?> passable, IReadOnlyDictionary<Point, Stone> stones,
+        Rectangle monster, IReadOnlyList<MineSurvivalSpacing.Threat> threats, int steps, int hitLimit, Point? shell)
     {
         var frontier = new PriorityQueue<Route, (int Cost, int Order)>();
         var bestSteps = new Dictionary<(Point Tile, Point? First, Point? Second), int>();
@@ -47,9 +57,13 @@ internal static class MineEngagementRoute
                 return null;
             Rectangle? WithClearing(Point tile)
                 => current.Blockers.Any(blocker => blocker.Target == tile) ? stones[tile].Bounds : passable(tile);
+            bool Safe(Rectangle next, Func<Point, Rectangle?> route)
+                => shell is not null ? MineSurvivalSpacing.SafeStep(current.Bounds, next, threats)
+                    : MineSurvivalSpacing.SafeEngagementStep(current.Bounds, next, monster, threats, route, allowCloseStep: true);
             // A zero-blocker label is not clearance evidence. The shared
             // direct-route check owns free approaches and their lookahead.
-            if (current.Blockers.Length > 0 && MineSurvivalSpacing.CanStrike(current.Bounds, monster, WithClearing))
+            if (current.Blockers.Length > 0 && (shell is Point target ? directions.Contains(target - current.Tile)
+                    : MineSurvivalSpacing.CanStrike(current.Bounds, monster, WithClearing)))
             {
                 int first = Array.IndexOf(current.Path, current.Blockers[0].Target);
                 return new(current.Path[..first], current.Path, current.Blockers);
@@ -59,18 +73,16 @@ internal static class MineEngagementRoute
             foreach (var direction in directions)
             {
                 var next = current.Tile + direction;
-                if (next == start || current.Path.Contains(next))
+                if (next == start || next == shell || current.Path.Contains(next))
                     continue;
                 if (stones.TryGetValue(next, out var stone))
                 {
                     if (current.Blockers.Length < 2 && current.Hits + stone.Hits <= hitLimit
-                        && MineSurvivalSpacing.SafeEngagementStep(current.Bounds, stone.Bounds, monster, threats,
-                            tile => tile == next ? stone.Bounds : WithClearing(tile), allowCloseStep: true))
+                        && Safe(stone.Bounds, tile => tile == next ? stone.Bounds : WithClearing(tile)))
                         Enqueue(new(next, stone.Bounds, [.. current.Path, next], [.. current.Blockers, new(next, stone.Hits)],
                             current.Hits + stone.Hits));
                 }
-                else if (passable(next) is { } bounds
-                    && MineSurvivalSpacing.SafeEngagementStep(current.Bounds, bounds, monster, threats, WithClearing, allowCloseStep: true))
+                else if (passable(next) is { } bounds && Safe(bounds, WithClearing))
                     Enqueue(new(next, bounds, [.. current.Path, next], current.Blockers, current.Hits));
             }
         }
