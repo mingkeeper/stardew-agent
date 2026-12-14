@@ -33,7 +33,7 @@ from .season_mine_descent_evidence import (
     threat_distance_squared, _bag_gains, _monster_point,
 )
 from .season_mine_materials import _ACTION_MINUTES, _COAL_NODES, _COPPER_NODES, _MINE_STONES, _guid, _reconcile, _site, _stock, _totals
-from .season_mine_recovery import ROUTE_REJECTED, ROUTE_TOOLS, RouteTarget, progress_signature, route_origin, route_target, unreachable_proved
+from .season_mine_recovery import ROUTE_REJECTED, ROUTE_TOOLS, RouteTarget, progress_signature, route_plane, route_target, unreachable_proved
 from .season_mine_route import _point
 
 _VALUABLE_NODES = _COPPER_NODES | _COAL_NODES | {
@@ -850,8 +850,47 @@ def _ledger(state: Data, records: list[Data], terms: Data):
     tried = set()
     actions = hits = 0
     defended_ladder = False
-    unreachable = Counter()
-    current_origin = None
+    failed_routes: Counter[RouteTarget] = Counter()
+    open_tiles: set[Point] = set()
+    lowest: dict[tuple[str, str], int] = {}
+    latest_seq = -1
+    scope = _context(state)[:-1]
+
+    # Replay only this visit. Coordinates can oscillate without changing the
+    # lowest observed HP/durability or opening any new ground.
+    def note_progress(frame, *, strike=False):
+        nonlocal latest_seq
+        seq = _number(frame.get("seq"))
+        if (_site(frame) != site or _context(frame)[:-1] != scope or seq is None or seq <= latest_seq):
+            return False
+        latest_seq = seq
+        plane = route_plane(frame) or {}
+        newly_open = {point for point, (walkable, _) in plane.items() if walkable is True} - open_tiles
+        open_tiles.update(newly_open)
+        progressed = bool(newly_open)
+        mining = _mapping(frame.get("mining"))
+        for collection, field in (("monsters", "health"), ("nodes", "remaining_durability"), ("weeds", "remaining_durability")):
+            for row in _rows(mining.get(collection)) or ():
+                identity, value = row.get("id"), _number(row.get(field))
+                if not isinstance(identity, str) or not identity or value is None or value < 0:
+                    continue
+                key = collection, identity
+                previous = lowest.get(key, value)
+                progressed |= value < previous
+                lowest[key] = min(previous, value)
+        if progressed:
+            failed_routes.clear()
+        elif strike:
+            # Strikes can change clearance even when the sampled plane has no
+            # corresponding tile. Preserve avoidance of unrelated loose drops.
+            for target in list(failed_routes):
+                if target[0] != "mine_pickup":
+                    del failed_routes[target]
+        return progressed
+
+    def note_failure(before, after, tool, args):
+        if _site(before) == site and not note_progress(after):
+            failed_routes[route_target(tool, args)] += 1
     interruption_threats: set[Point] = set()
     receipts = {row["operation_id"]: row["evidence"].get("receipt") for row in records if row["status"] == "receipt"}
     settled = {row["operation_id"]: row["evidence"] for row in records if row["status"] in COMPLETED_ACTION_STATUSES}
@@ -860,7 +899,6 @@ def _ledger(state: Data, records: list[Data], terms: Data):
                          _NO_HIT, _NO_SWING, _NO_DESCENT, _INTERRUPTED_BROKEN, _INTERRUPTED_DAMAGED, _STALE_REJECTED,
                          ROUTE_REJECTED,
                      }}
-    revoked_targets = set()
     for intent in records:
         if intent["status"] != "intent" or _MARKER not in intent["metadata"]:
             continue
@@ -874,10 +912,13 @@ def _ledger(state: Data, records: list[Data], terms: Data):
         origin = _site(before)
         if (origin != expected if expected is not None else origin[0] != terms["limits"]["start_floor"]):
             raise SeasonPaused("mine_descent_evidence_mismatch")
+        if origin == site:
+            note_progress(before)
         if tool == "mine_survival" and args.get("mode") == "defend_ladder":
             if (after is None or not _ladder_defense_receipt(args, proof)
                     or _ladder_defense_phase(before, after, args) != "cleared" or _bag_gains(before, after) is None):
                 raise SeasonPaused(_LADDER_DEFENSE)
+            note_progress(after)
             defended_ladder |= origin == site
             actions += 1
             expected = origin
@@ -890,25 +931,22 @@ def _ledger(state: Data, records: list[Data], terms: Data):
                     or not engagement_revocation_proved(intent, proof, sample, records)
                     or _completed_local_phase(sample, recovered) != "calm"):
                 raise SeasonPaused("mine_descent_engagement_strike_unverified")
+            note_failure(before, recovered, tool, args)
             if origin == site:
                 stopped = _point(sample["player"], state["map_id"])
                 actor = args["engagement_route"]["monster_id"]
                 if any(row.get("id") == actor and _number(row.get("health"))
                        and ((point := _monster_point(_mapping(row.get("target")), state["map_id"])) is None
                             or _near_threat(stopped, point))
-                       for row in _rows(state["mining"].get("monsters")) or ()):
-                    revoked_targets.add(route_target(tool, args))
+                       for row in _rows(recovered["mining"].get("monsters")) or ()):
+                    failed_routes[route_target(tool, args)] = 2
             actions += 1
             expected = origin
             continue
         if resolution.get("reason") == ROUTE_REJECTED:
             if not unreachable_proved(intent, proof, resolution["after"]):
                 raise SeasonPaused("effect_unverified")
-            if origin == site:
-                if current_origin is None:
-                    current_origin = route_origin(state)
-                if current_origin is not None and route_origin(before) == current_origin:
-                    unreachable[route_target(tool, args)] += 1
+            note_failure(before, resolution["after"], tool, args)
             actions += 1
             expected = origin
             continue
@@ -927,6 +965,7 @@ def _ledger(state: Data, records: list[Data], terms: Data):
                 if (resolution is None or resolution.get("reason") != _NO_DESCENT
                         or mine_ladder_recovery(intent, proof, resolution["after"], samples) != "recovered"):
                     raise SeasonPaused(_TRANSITION_UNVERIFIED)
+                note_failure(before, resolution["after"], tool, args)
                 interruption_threats |= _interruption_threat_positions(state, proof, resolution["after"], args["target"],
                                                                        approach_from=before)
                 actions += 1
@@ -937,6 +976,7 @@ def _ledger(state: Data, records: list[Data], terms: Data):
                 if (resolution is None or resolution.get("reason") != _NO_SWING
                         or not mine_scythe_cancelled(intent, proof, resolution["after"], samples)):
                     raise SeasonPaused(_SCYTHE_UNVERIFIED)
+                note_failure(before, resolution["after"], tool, args)
                 interruption_threats |= _interruption_threat_positions(state, proof, resolution["after"], args["target"],
                                                                        approach_from=before)
                 actions += 1
@@ -950,6 +990,10 @@ def _ledger(state: Data, records: list[Data], terms: Data):
             if any(resolution.get(key, [] if key == "pickup_batches" else None) != value for key, value in verified.items()):
                 raise SeasonPaused(_INTERRUPTED_UNVERIFIED)
             hits += verified.get("hits", 0)
+            if verified["reason"] == _NO_HIT:
+                note_failure(before, resumed, tool, args)
+            elif origin == site:
+                note_progress(resumed, strike=True)
             if verified["reason"] == _INTERRUPTED_BROKEN:
                 tried.add((origin[1], args["target_id"]))
             else:
@@ -1008,13 +1052,16 @@ def _ledger(state: Data, records: list[Data], terms: Data):
                 raise SeasonPaused("mine_descent_clearance_unverified")
         elif tool != "mine_reward" or not _prove_reward(before, after, args, proof):
             raise SeasonPaused("mine_descent_reward_unverified")
+        if origin == site and destination == site:
+            note_progress(after, strike=tool in {"mine_node", "mine_scythe"})
         actions += 1
         expected = destination
     if (site != expected if expected is not None else site[0] != terms["limits"]["start_floor"]):
         raise SeasonPaused("mine_descent_visit_changed")
     if shell is not None and hits > settings["max_hits"] - shell["max_hits"]:
         raise SeasonPaused(SHELL_PICKAXE_UNVERIFIED)
-    avoided = {target for target, failures in unreachable.items() if failures >= 2} | revoked_targets
+    note_progress(state)
+    avoided = {target for target, failures in failed_routes.items() if failures >= 2}
     return actions, hits + used_shell_hits, tried, interruption_threats, avoided, defended_ladder
 
 

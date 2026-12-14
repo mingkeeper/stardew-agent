@@ -33,14 +33,21 @@ def progress_signature(state: Data):
     )
 
 
-def route_origin(state: Data):
+def route_plane(state: Data):
     location = state["map_id"]
     tiles = _rows(state.get("tiles"))
     if tiles is None:
         return None
-    plane = {point: (tile.get("route_passable"), tile.get("obstacle"))
-             for tile in tiles if tile.get("same_frame") is True and tile.get("in_bounds") is True
-             and (point := _point(tile, location)) is not None}
+    return {point: (tile.get("route_passable"), tile.get("obstacle"))
+            for tile in tiles if tile.get("same_frame") is True and tile.get("in_bounds") is True
+            and (point := _point(tile, location)) is not None}
+
+
+def route_origin(state: Data):
+    plane = route_plane(state)
+    if plane is None:
+        return None
+    location = state["map_id"]
     threats = _rows(_mapping(state.get("mining")).get("monsters")) or ()
     monsters = _targets(state, [row for row in threats if _number(row.get("health"))], (), point=_monster_point)
     return _context(state)[:-1], _site(state), _point(_mapping(state.get("player")), location), plane, monsters
