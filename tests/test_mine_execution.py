@@ -2,6 +2,8 @@
 
 from copy import deepcopy
 from dataclasses import replace
+from random import Random
+from types import SimpleNamespace
 
 import pytest
 
@@ -95,7 +97,6 @@ class SessionWorld(LadderFloors):
         if self.fault in {"disconnect", "missing"} and len(self.calls) == 1:
             raise ConnectionError("link dropped after the native command")
         if self.fault == "empty_reply" and len(self.calls) == 1:
-            from types import SimpleNamespace
             return SimpleNamespace(structuredContent=None)
         return {"backend": "live", **receipt}
 
@@ -125,6 +126,40 @@ async def test_single_command_runs_forty_floors_across_fades_rejections_and_unsa
     before = len(world.calls)
     assert (await drive(tmp_path, world))["status"] == "completed"
     assert len(world.calls) == before
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("seed", range(4))
+async def test_mixed_faults_converge_without_repeating_a_landed_transition(tmp_path, seed):
+    rng = Random(seed)
+    refused, arrivals = set(), []
+
+    class MixedWorld(SessionWorld):
+        missed = False
+
+        async def call(self, name, args):
+            if name == "observe":
+                self.missed = not self.missed and rng.random() < 0.16
+                if self.missed:
+                    return {"ok": False, "reason": "future_read_fault"}
+                return await super().call(name, args)
+            floor = self.state["mining"]["floor"]
+            if name == "mine_transition" and floor not in refused and rng.random() < 0.22:
+                self.fault = "stalled"
+                refused.add(floor)
+            else:
+                self.fault = "mixed" if rng.random() < 0.6 else ""
+            reply = await super().call(name, args)
+            if reply["reason"] == "mine_arrived":
+                arrivals.append(self.state["mining"]["floor"])
+                self.delay = rng.randrange(6)
+            # Drop responses only after committing the effect on the game side.
+            return SimpleNamespace(structuredContent=None) if rng.random() < 0.18 else reply
+
+    world = MixedWorld()
+    assert (await drive(tmp_path, world))["status"] == "completed"
+    assert arrivals == list(range(81, 121))
+    assert len({args["operation_id"] for _, args in world.calls}) == len(world.calls)
 
 
 @pytest.mark.anyio
