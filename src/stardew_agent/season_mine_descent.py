@@ -25,6 +25,7 @@ from .season_mine_descent_evidence import (
     mine_defense_phase, mine_food_same_serving, mine_interrupt_observations, mine_ladder_arrived_during_defense,
     mine_ladder_recovery, mine_node_after_defense,
     mine_interrupted_node, mine_interrupted_work_phase, mine_node_before_defense, mine_node_stale_rejected, mine_scythe_cancelled,
+    compact_ladder_routes, compact_ladder_strike_proved,
     engagement_blockers, engagement_node_routes, engagement_revocation_proved, engagement_strike_proved,
     initial_isolation_watch, isolated_node_routes,
     scythe_not_invoked, scythe_proved, settled_engagement_interruption, stamina_food_threshold, stamina_serving_proved,
@@ -59,6 +60,7 @@ _IDLE_EVENT_SAMPLE = "mine_descent_local_event_sample"
 _ARRIVAL_BEFORE_DEFENSE = "mine_arrival_before_defense"
 _COMPLETED_BEFORE_DEFENSE = "mine_completed_before_defense"
 _ENGAGEMENT_STRIKE = "mine_engagement_strike"
+_LADDER_CLEARANCE_STRIKE = "mine_ladder_clearance_strike"
 _ENGAGEMENT_REVOKED = "mine_engagement_route_unverified"
 _ENGAGEMENT_REVOCATION_SAMPLE = "mine_engagement_revocation_sample"
 _COMBAT_WAVE_SAMPLE = "mine_descent_combat_wave_sample"
@@ -68,6 +70,7 @@ _CLEARANCE_INITIAL_SECONDS = 12
 # at 22 seconds. Allow two seconds for its final clearance observation.
 _COMBAT_IDLE_SECONDS = 8
 _COMBAT_CLEARANCE_SECONDS = 24
+_FAR_LADDER_APPROACH_SECONDS = 20
 _DESCENT_ROUNDS = 192
 # This is the explicit total for one descent journal. SeasonLoop still bounds
 # each invocation independently, and the original total remains in the intents.
@@ -579,17 +582,7 @@ def _choose(
         if action := select(ladders):
             return action
         if not threat_persists and not isolation_required:
-            for ladder in ladders:
-                if route_target(ladder.tool, ladder.arguments) in avoided:
-                    continue
-                target = _point(ladder.arguments["target"], location)
-                if target is None:
-                    continue
-                # A walkable route with just the threat margin removed proves
-                # what stopped the host. It is never an executable route.
-                stands = set(neighbors(target)) & (geometry | {start})
-                if not compare_route(start, stands, geometry - {target}, {}, energy_budget=0).around:
-                    continue
+            def defend(ladder):
                 if budget <= 0:
                     raise SeasonPaused("mine_descent_action_budget" if actions_left <= 0 else "mine_descent_time_limit")
                 protection = _mapping(state.get("mine_survival"))
@@ -601,6 +594,53 @@ def _choose(
                         and (previous_defense is None or isinstance(previous_visit, str) and previous_visit and previous_visit != visit)):
                     return PlannedAction(None, "mine_survival", {**ladder.arguments, "mode": "defend_ladder"})
                 raise SeasonPaused(_LADDER_THREAT)
+
+            proofs = compact_ladder_routes(state)
+            compact = [(ladder, proof) for ladder in ladders
+                       if route_target(ladder.tool, ladder.arguments) not in avoided
+                       and (proof := proofs.get(ladder.arguments["target_id"])) is not None]
+            for ladder, proof in sorted(compact, key=lambda pair: (len(pair[1]["path"]), pair[1]["target_id"])):
+                if proof["status"] == "clear":
+                    if budget <= 0:
+                        raise SeasonPaused("mine_descent_action_budget" if actions_left <= 0 else "mine_descent_time_limit")
+                    if "mine_transition" not in tools:
+                        raise SeasonPaused("mine_descent_tool_unavailable")
+                    return replace(ladder, arguments={**ladder.arguments, "ladder_route": proof})
+            for ladder, proof in compact:
+                if proof["status"] == "threat_blocked":
+                    return defend(ladder)
+            for _, proof in compact:
+                if proof["status"] != "clearance" or budget <= 1:
+                    continue
+                source = proof["clearance"]
+                point = _point(source["target"], location)
+                if source["kind"] == "stone":
+                    count, cost = strikes.get(source["target_id"], (0, 0))
+                    if ("mine_node", source["target_id"], point) in avoided:
+                        continue
+                    if "mine_node" in tools and 0 < count <= hits_left and cost <= energy and count < budget:
+                        return PlannedAction(None, "mine_node", {
+                            "visit_id": visit, "target_id": source["target_id"], "target": source["target"],
+                            "max_hits": 1, "ladder_route": proof,
+                        })
+                elif can_clear_weed and ("mine_scythe", source["target_id"], point) not in avoided:
+                    weed = next(row for row in _rows(mining["weeds"]) if row.get("id") == source["target_id"])
+                    durability = weed["remaining_durability"]
+                    if (durability + damage - 1) // damage < budget:
+                        return _target_action("mine_scythe", weed, visit, tool_slot=slot, tool_item_id=tool_id,
+                                              ladder_route=proof)
+            for ladder in ladders:
+                if route_target(ladder.tool, ladder.arguments) in avoided:
+                    continue
+                target = _point(ladder.arguments["target"], location)
+                if target is None:
+                    continue
+                # A walkable route with just the threat margin removed proves
+                # what stopped the host. It is never an executable route.
+                stands = set(neighbors(target)) & (geometry | {start})
+                if not compare_route(start, stands, geometry - {target}, {}, energy_budget=0).around:
+                    continue
+                return defend(ladder)
             if weeds - blockers.keys() and any(route_for(ladder, diagnostic_weeds=True) is not None for ladder in ladders):
                 raise SeasonPaused("mine_descent_weed_clearance_unavailable")
             if avoided:
@@ -928,6 +968,12 @@ def _ledger(state: Data, records: list[Data], terms: Data):
             hits += engagement_strike_proved(intent, proof, after, records)
             if proof.get("status") == "succeeded":
                 tried.add((origin[1], args["target_id"]))
+        elif tool == "mine_node" and "ladder_route" in args:
+            if outcome.get("verified_by") != _LADDER_CLEARANCE_STRIKE:
+                raise SeasonPaused("mine_descent_ladder_clearance_unverified")
+            hits += compact_ladder_strike_proved(intent, proof, after)
+            if proof.get("status") == "succeeded":
+                tried.add((origin[1], args["target_id"]))
         elif defense is not None or outcome.get("verified_by") == "native_stamina_food":
             if tool != "mine_node" or defense is not None and not isinstance(defense, dict):
                 raise SeasonPaused(_DEFENSE_UNVERIFIED)
@@ -1217,7 +1263,7 @@ class MineDescentLoop(SeasonLoop):
         checkpoint = next((row for row in reversed(records) if row["status"] != "paused"), {})
         evidence = _mapping(checkpoint.get("evidence"))
         if (checkpoint.get("status") in COMPLETED_ACTION_STATUSES and evidence.get("verified_by") in {
-            _ARRIVAL_BEFORE_DEFENSE, _COMPLETED_BEFORE_DEFENSE, _ENGAGEMENT_STRIKE,
+            _ARRIVAL_BEFORE_DEFENSE, _COMPLETED_BEFORE_DEFENSE, _ENGAGEMENT_STRIKE, _LADDER_CLEARANCE_STRIKE,
         }):
             frame = evidence.get("after")
             if _mapping(_mapping(frame).get("mine_survival")).get("state") in _DEFENSE_STATES:
@@ -1563,9 +1609,23 @@ class MineDescentLoop(SeasonLoop):
         if tool == "mine_survival" and args.get("mode") == "defend_ladder":
             if not receipt or not _ladder_defense_receipt(args, receipt):
                 raise SeasonPaused(_LADDER_DEFENSE)
+            compact = compact_ladder_routes(before).get(args["target_id"])
+            seconds = _COMBAT_CLEARANCE_SECONDS
+            interval = self.observe_interval
+            polls = 2 * seconds
+            if compact is not None and compact["status"] == "threat_blocked":
+                # The native defense can first walk a verified prefix without
+                # changing control generation, then run its ordinary combat.
+                seconds += _FAR_LADDER_APPROACH_SECONDS
+                interval = max(interval, 0.05)
+                polls = int(seconds / interval) + 1
+                remaining = _number(_mapping(state.get("mine_survival")).get("remaining_ms"))
+                if not remaining:
+                    raise SeasonPaused(_LADDER_DEFENSE)
+                seconds = min(seconds, remaining / 1000)
             try:
-                async with asyncio.timeout(_COMBAT_CLEARANCE_SECONDS):
-                    for _ in range(2 * _COMBAT_CLEARANCE_SECONDS):
+                async with asyncio.timeout(seconds):
+                    for _ in range(polls):
                         self._guard(before, state, resume=True)
                         phase = _ladder_defense_phase(before, state, args)
                         if phase == "cleared" and _bag_gains(before, state) is not None:
@@ -1577,7 +1637,7 @@ class MineDescentLoop(SeasonLoop):
                             raise SeasonPaused(reason if phase == "blocked" and reason in {
                                 "ladder_route_unknown", "ladder_engagement_unreachable", "ladder_weapon_missing",
                             } else _LADDER_DEFENSE)
-                        await asyncio.sleep(self.observe_interval)
+                        await asyncio.sleep(interval)
                         observed = await self._observe()
                         self._guard(state, observed, resume=True)
                         if (observed["control_epoch"] < state["control_epoch"]
@@ -1729,6 +1789,11 @@ class MineDescentLoop(SeasonLoop):
                 return recovered
             engagement_strike_proved(intent, receipt, state, records)
             self._append(records, state, "observed", intent=intent, after=state, tool=tool, verified_by=_ENGAGEMENT_STRIKE)
+            return state
+        if tool == "mine_node" and "ladder_route" in args and receipt:
+            self._guard(before, state, resume=True)
+            compact_ladder_strike_proved(intent, receipt, state)
+            self._append(records, state, "observed", intent=intent, after=state, tool=tool, verified_by=_LADDER_CLEARANCE_STRIKE)
             return state
         if (tool == "mine_node" and receipt and (receipt.get("status"), receipt.get("reason")) == ("succeeded", "node_broken")
                 and before["control_epoch"] != state["control_epoch"]):
