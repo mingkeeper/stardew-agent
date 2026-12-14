@@ -42,6 +42,7 @@ internal sealed partial class Control
         public NativeLadderWarp? LadderWarp { get; set; }
         public IsolationRoute? IsolatedRoute { get; set; }
         public EngagementNodeRoute? EngagementRoute { get; set; }
+        public LadderRoute? LadderRoute { get; set; }
         public int? DestinationLevel { get; set; }
         public IClickableMenu? TransitionMenu { get; set; }
         public RewardClaim? Reward { get; set; }
@@ -404,7 +405,17 @@ internal sealed partial class Control
             Finish(job, "failed", "energy_low");
             return;
         }
-        if (!ApproachMine(job, action, location, player, tile, adjacent: true))
+        if (args["ladder_route"] is { } ladderProof)
+        {
+            if (limit != 1 || args["engagement_route"] is not null || args["isolated_route"] is not null)
+            {
+                Finish(job, "failed", "mine_ladder_route_unverified");
+                return;
+            }
+            if (!ApproachLadderRoute(job, action, location, player, ladderProof, null, pickaxe))
+                return;
+        }
+        else if (!ApproachMine(job, action, location, player, tile, adjacent: true))
             return;
         FaceTile(player, tile);
         player.CurrentToolIndex = slot;
@@ -425,14 +436,14 @@ internal sealed partial class Control
             if (!beforeDrops.Contains(dropId))
                 action.NodeDrops[drop] = dropId;
         }
-        if (action.EngagementRoute is not null)
+        if (action.EngagementRoute is not null || action.LadderRoute is not null)
         {
             if (action.NodeBroken)
                 Finish(job, "succeeded", "node_broken");
             else if (ReferenceEquals(MineWorld.Node(location, tile), node) && node.MinutesUntilReady < durabilityBefore)
                 Finish(job, "partial", "hit_limit");
             else
-                Finish(job, "unknown", "mine_engagement_strike_unverified");
+                Finish(job, "unknown", action.LadderRoute is null ? "mine_engagement_strike_unverified" : "mine_ladder_strike_unverified");
         }
     }
 
@@ -679,7 +690,9 @@ internal sealed partial class Control
         }
         if (entry.Kind == "ladder_down")
             action.ApproachedDownLadder ??= entry;
-        if (!ApproachMine(job, action, location, player, entry.Tile, adjacent: true))
+        if (args["ladder_route"] is { } proof
+                ? !ApproachLadderRoute(job, action, location, player, proof, entry)
+                : !ApproachMine(job, action, location, player, entry.Tile, adjacent: true))
             return;
         if (entry.Kind == "ladder_down" && Game1.locationRequest is not null)
             return;

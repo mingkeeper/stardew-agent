@@ -26,7 +26,9 @@ internal sealed partial class Control
             return;
         }
         job.MineWeed ??= new MineWeedSwing(weed, slot, toolId);
-        if (!ApproachMine(job, action, location, player, target, adjacent: true))
+        if (args["ladder_route"] is { } proof
+                ? !ApproachLadderRoute(job, action, location, player, proof, null, scythe)
+                : !ApproachMine(job, action, location, player, target, adjacent: true))
             return;
         if (weed.shakeTimer > 0 && weed.MinutesUntilReady > 0)
         {

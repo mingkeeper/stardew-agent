@@ -217,7 +217,8 @@ public sealed class ModEntry : Mod
                     this.control.Special,
                     this.control.MineSurvivalActivity,
                     this.control.ObserveIsolatedNodeRoutes(Game1.currentLocation, Game1.player, this.sessionId),
-                    engagementRoutes
+                    engagementRoutes,
+                    this.control.ObserveLadderRoutes(Game1.currentLocation, Game1.player, this.sessionId, request.Request.Value<int?>("radius") ?? 2)
                 );
                 request.Completion.TrySetResult(payload);
             }
