@@ -1686,19 +1686,19 @@ void CheckShamanFollowUp()
             && space.GetMethod("StrikeFacing", members)!.Invoke(null, new object[] { player, target }) is null
             && actor.TakesDamageFromHitbox(NativeFrame(2, 3)),
             "The old 48 px check can reject an adjacent target that the normal sword's actual downstroke reaches.");
-        int? Facing(Rectangle bounds, bool previousHit)
+        int? Facing(Rectangle bounds, bool ordinarySword)
             => (int?)space.GetMethod("CurrentStrikeFacing", members)!.Invoke(null,
-                new object[] { player, bounds, (Func<Point, Rectangle?>)(_ => null), previousHit });
-        Require(Facing(target, previousHit: true) == 2 && Facing(target, previousHit: false) is null,
+                new object[] { player, bounds, (Func<Point, Rectangle?>)(_ => null), ordinarySword });
+        Require(Facing(target, ordinarySword: true) == 2 && Facing(target, ordinarySword: false) is null,
             "A verified current downstroke should work with no traversable adjacent route.");
         actor.setInvincibleCountdown(Monster.defaultInvincibleCountdown);
-        Require(Facing(target, previousHit: true) == 2 && !NativeReady(actor),
+        Require(Facing(target, ordinarySword: true) == 2 && !NativeReady(actor),
             "A geometrically valid pose still waits through native invulnerability.");
         actor.invincibleCountdown = 0; // Model the original update decrementing the native countdown.
-        Require(NativeReady(actor) && Facing(target, previousHit: true) == 2,
+        Require(NativeReady(actor) && Facing(target, ordinarySword: true) == 2,
             "The same pose should become actionable once the native countdown ends.");
         target.Offset(0, 40);
-        Require(Facing(target, previousHit: true) is null, "A second cell does not gain follow-up reach.");
+        Require(Facing(target, ordinarySword: true) is null, "A second cell does not gain follow-up reach.");
         int[] sampledFrames = { 2, 2, 3, 2 };
         Point[] adjacent = { new(8, 9), new(9, 10), new(8, 11), new(7, 10) };
         for (int direction = 0; direction < adjacent.Length; direction++)
@@ -1709,12 +1709,21 @@ void CheckShamanFollowUp()
             {
                 var cell = adjacent[direction];
                 var sample = new Rectangle(cell.X * 64 + x - 8, cell.Y * 64 + y - 8, 16, 16);
-                if (Facing(sample, previousHit: false) is null)
-                    Require((Facing(sample, previousHit: true) == direction) == native.Intersects(sample),
+                if (Facing(sample, ordinarySword: false) is null)
+                    Require((Facing(sample, ordinarySword: true) == direction) == native.Intersects(sample),
                         $"Follow-up reach diverged from native frame {sampledFrames[direction]} in direction {direction}.");
             }
         }
-        Console.WriteLine("Floor 82 shaman follow-up: old 48 px refusal, native downstroke and short invulnerability reproduced.");
+        // Verify the actual rectangles rather than inferring reach from
+        // floor number, health or the previous swing's result.
+        player = new Rectangle(708, 1345, 48, 32);
+        var recorded = new Rectangle(720, 1437, 48, 32);
+        Act("Start", mine, farmer, weapon, actor, Environment.TickCount64);
+        Act("End", "finished");
+        Require(Act("LastHitOn", actor, visit) is false && NativeFrame(2, 3).Intersects(recorded)
+            && Facing(recorded, ordinarySword: true) == 2 && Facing(recorded, ordinarySword: false) is null,
+            "Floor 83: a miss cannot remove the next native strike from a reachable stance.");
+        Console.WriteLine("Floor 82/83 shaman: native reach, missed swing and short invulnerability reproduced.");
     }
     finally
     {

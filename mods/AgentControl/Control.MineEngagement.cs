@@ -160,11 +160,12 @@ internal sealed partial class Control
             Record("threat_has_priority", priority.Monster);
             return null;
         }
+        bool ordinarySword = OrdinaryMineSword(player.Items.OfType<MeleeWeapon>().FirstOrDefault(item => !item.isScythe()));
         foreach (var row in nearby)
         {
             if (survivalCombat.CanStrikeAt(row.Monster, start)
                 && MineSurvivalSpacing.EngagementRoute(start, body, Directions, Passable, row.Threat.Body, threats,
-                    EngagementLookahead(start, row.Monster, steps), survivalPursuit.Visited, EngagementGround(row.Monster)) is { } direct)
+                    EngagementLookahead(start, row.Monster, steps), survivalPursuit.Visited, EngagementGround(row.Monster), ordinarySword) is { } direct)
             {
                 Record("free_route", row.Monster, freeSteps: direct.Count);
                 return null;
