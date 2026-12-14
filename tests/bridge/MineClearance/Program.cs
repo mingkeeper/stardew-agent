@@ -206,7 +206,137 @@ CheckEngagementNodeOffer();
 CheckCrabIsolation();
 CheckCompactLadderRoutes();
 CheckEngagementRangeDetour();
+CheckExecutableCompactCandidates();
 Console.WriteLine("Native mine rock and weed classification, tools, durability, visits and observed sweep effects passed.");
+
+void CheckExecutableCompactCandidates()
+{
+    const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+    var type = world.Assembly.GetType("AgentControl.Control", true)!;
+    var bridge = Activator.CreateInstance(type, nonPublic: true)!;
+    var map = new xTile.Map();
+    var size = new xTile.Dimensions.Size(70, 8);
+    var cell = new xTile.Dimensions.Size(64, 64);
+    var back = new xTile.Layers.Layer("Back", map, size, cell);
+    var walls = new xTile.Layers.Layer("Buildings", map, size, cell);
+    var sheet = new xTile.Tiles.TileSheet("mine", map, "fixture.png", size, cell);
+    map.AddLayer(back);
+    map.AddLayer(walls);
+    map.AddTileSheet(sheet);
+    void Wall(int x, int y, int index = 1)
+        => walls.Tiles[x, y] = new xTile.Tiles.StaticTile(walls, sheet, xTile.Tiles.BlendMode.Alpha, index);
+    void Reset()
+    {
+        objects.Clear();
+        mine.characters.Clear();
+        for (int x = 0; x < size.Width; x++)
+        for (int y = 0; y < size.Height; y++)
+        {
+            back.Tiles[x, y] = new xTile.Tiles.StaticTile(back, sheet, xTile.Tiles.BlendMode.Alpha, 0);
+            if (y == 3 && x is >= 4 and <= 63 || y == 1 && x is 6 or 22 or 25)
+                walls.Tiles[x, y] = null;
+            else
+                Wall(x, y);
+        }
+    }
+    mine.Map = map;
+    mine.mineLevel = 81;
+    ((NetString)typeof(GameLocation).GetField("name")!.GetValue(mine)!).Value = "UndergroundMine81";
+    Game1.game1.instanceGameLocation = mine;
+    farmer.currentLocation = mine;
+    farmer.Position = new Vector2(4 * 64, 3 * 64 + 32);
+    farmer.health = 100;
+    ((NetFloat)typeof(Farmer).GetField("netStamina", flags)!.GetValue(farmer)!).Value = 40;
+    farmer.Items.Clear();
+    farmer.Items.Add(new Pickaxe { ItemId = "Pickaxe" });
+    var survival = type.GetField("mineSurvival", flags)!.GetValue(bridge)!;
+    survival.GetType().GetMethod("Enable", flags)!.Invoke(survival,
+        new object?[] { "fixture-owner", "fixture-session", farmer.UniqueMultiplayerID, 10, 60, Environment.TickCount64, null });
+    type.GetField("survivalLocation", flags)!.SetValue(bridge, mine);
+    type.GetField("isolationEpoch", flags)!.SetValue(bridge, 0);
+    JArray Observe(string method) => JArray.FromObject(type.GetMethod(method, flags)!
+        .Invoke(bridge, new object[] { mine, farmer, "fixture-session", 16 })!);
+    void Stone(int x, int y, string id = "751")
+    {
+        var obj = new SObject { ItemId = id, Name = "Stone", Category = -999, MinutesUntilReady = 2,
+            TileLocation = new Vector2(x, y) };
+        obj.boundingBox.Value = new Rectangle(x * 64, y * 64, 64, 64);
+        objects.Add(obj.TileLocation, obj);
+    }
+    Reset();
+    Wall(22, 1, 173);
+    Wall(25, 1, 173);
+    Wall(63, 3, 173);
+    var ladders = Observe("ObserveLadderRoutes");
+    Reset();
+    Stone(22, 1);
+    Stone(25, 1);
+    Stone(57, 3);
+    var nodes = Observe("ObserveMineTargetRoutes");
+    Reset();
+    Stone(22, 3);
+    Stone(30, 3);
+    Stone(57, 3);
+    var cheapest = Observe("ObserveMineTargetRoutes");
+    Reset();
+    Stone(6, 1, "32");
+    Stone(57, 3, "32");
+    var exploration = Observe("ObserveMineTargetRoutes");
+    Stone(8, 3, "32");
+    var easyLocal = Observe("ObserveMineTargetRoutes");
+    Reset();
+    Wall(63, 3, 173);
+    Stone(49, 3);
+    Stone(6, 5);
+    for (int x = 4; x <= 54; x++)
+        walls.Tiles[x, 5] = null;
+    walls.Tiles[4, 4] = null;
+    walls.Tiles[54, 4] = null;
+    var earlier = Observe("ObserveLadderRoutes");
+    walls.Tiles[63, 3] = null;
+    Stone(63, 3);
+    var earlierNode = Observe("ObserveMineTargetRoutes").SingleOrDefault(route => (int?)route["target"]?["x"] == 63);
+    objects.Remove(new Vector2(63, 3));
+    Wall(63, 3, 173);
+    objects.Remove(new Vector2(6, 5));
+    Wall(6, 5);
+    var noAction = Observe("ObserveLadderRoutes");
+    Console.WriteLine($"Compact candidates: ladders={ladders.Count}, nodes={nodes.Count}, exploration={exploration.Count}, earlier={earlier.Count}.");
+    Require(ladders.Count == 1 && (int?)ladders[0]["target"]?["x"] == 63,
+        "Two geometrically nearer sealed ladders must not hide the reachable third ladder.");
+    Require(nodes.Count == 1 && (int?)nodes[0]["target"]?["x"] == 57,
+        "Two geometrically nearer sealed ore nodes must not hide the reachable third node.");
+    Require(cheapest.Select(route => (int)route["target"]!["x"]!).SequenceEqual(new[] { 22, 30 })
+        && (int?)cheapest[0]["cost"] < (int?)cheapest[1]["cost"],
+        "Candidate discovery must retain only the two lowest-cost reachable ore targets.");
+    Require(exploration.Count == 1 && (int?)exploration[0]["target"]?["x"] == 57 && easyLocal.Count == 0,
+        "Only a proved local route may suppress the reachable exploratory stone.");
+    Require(earlier.Count == 1 && (int?)earlier[0]["clearance"]?["target"]?["x"] == 6 && noAction.Count == 0,
+        "A cheaper route with a late obstacle must not hide an actionable first stone on a safe alternative.");
+    Require((int?)earlierNode?["clearance"]?["target"]?["x"] == 6 && earlierNode?["path"] is JArray trace
+        && trace.Select(tile => ((int)tile["x"]!, (int)tile["y"]!)).Distinct().Count() == trace.Count,
+        "Compact node planning must use the same actionable prefix and never cycle through an irrelevant early obstacle.");
+
+    const BindingFlags methods = BindingFlags.Static | BindingFlags.NonPublic;
+    var planner = world.Assembly.GetType("AgentControl.MineLadderRoutes", true)!;
+    var budgetType = planner.GetNestedType("ExpansionBudget", BindingFlags.NonPublic)!;
+    var budget = Activator.CreateInstance(budgetType, 32)!;
+    int probes = 0;
+    bool Safe(Point _, Point __) { probes++; return true; }
+    Func<Point, int> walk = _ => 1;
+    var bound = new Point(200, 200);
+    var unreachable = planner.GetMethod("Find", methods)!.Invoke(null,
+        new object[] { Point.Zero, bound, walk, (Func<Point, Point, bool>)Safe, true, budget });
+    Require(unreachable is null && (int)budgetType.GetProperty("Remaining", flags)!.GetValue(budget)! == 0
+        && probes == 32 * 4, "Shared ladder searches must stop at their exact expansion allowance.");
+    probes = 0;
+    var batch = (System.Collections.IEnumerable)planner.GetMethod("FindTargets", methods)!.Invoke(null,
+        new object[] { Point.Zero, new[] { bound, bound + new Point(1, 0) }, walk, (Func<Point, Point, bool>)Safe })!;
+    Require(!batch.Cast<object>().Any() && probes <= 4096 * 4,
+        "An unreachable compact target batch must share one finite expansion ceiling.");
+    Console.WriteLine($"No-route budget: exhausted 32 shared ladder expansions and made {probes} edge probes in one target batch.");
+
+}
 
 void CheckEngagementRangeDetour()
 {

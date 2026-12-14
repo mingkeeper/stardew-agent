@@ -6,48 +6,108 @@ internal static class MineLadderRoutes
 {
     internal const int MaxSteps = 96;
     internal const int MaxPrefix = 40;
-    private const int MaxCells = 4096;
+    internal const int MaxCells = 4096;
 
-    private sealed record Step(Point Tile, Step? Previous, int Distance, int Cost);
+    internal sealed class ExpansionBudget(int remaining)
+    {
+        internal int Remaining { get; private set; } = remaining;
+        internal bool TryExpand()
+        {
+            if (Remaining <= 0)
+                return false;
+            Remaining--;
+            return true;
+        }
+    }
+
+    private sealed record Step(Point Tile, Step? Previous, int Distance, int Cost, bool HasObstacle)
+    {
+        internal (Point Tile, bool HasObstacle) Key => (Tile, HasObstacle);
+
+        internal Point[] Path()
+        {
+            var path = new Point[Distance];
+            for (Step? step = this; step?.Previous is not null; step = step.Previous)
+                path[step.Distance - 1] = step.Tile;
+            return path;
+        }
+    }
 
     // A zero-cost cell is unverified or blocked. Walking costs one;
     // a larger cost represents prospective removal of a known obstacle.
-    internal static Point[]? Find(Point start, Point ladder, Func<Point, int> cellCost, Func<Point, Point, bool> safeStep)
+    internal static Point[]? Find(Point start, Point target, Func<Point, int> cellCost, Func<Point, Point, bool> safeStep,
+        bool actionable = false, ExpansionBudget? budget = null)
+        => Search(start, cellCost, (from, to) => to != target && safeStep(from, to), actionable, budget)
+            .FirstOrDefault(step => Distance(step.Tile, target) == 1)?.Path();
+
+    internal static IEnumerable<(Point Target, Point[] Path, int Cost)> FindTargets(Point start,
+        IEnumerable<Point> targets, Func<Point, int> cellCost, Func<Point, Point, bool> safeStep)
     {
-        var first = new Step(start, null, 0, 0);
-        var frontier = new PriorityQueue<Step, (int Cost, int Order)>();
-        var best = new Dictionary<Point, int> { [start] = 0 };
-        int order = 0;
-        frontier.Enqueue(first, (0, order++));
-        while (frontier.TryDequeue(out var current, out _) && best.Count <= MaxCells)
+        var pending = targets.ToHashSet();
+        if (pending.Count == 0)
+            yield break;
+        foreach (var step in Search(start, cellCost, safeStep, actionable: true, budget: null))
         {
-            if (best[current.Tile] != current.Cost)
-                continue;
-            if (Distance(current.Tile, ladder) == 1)
+            foreach (var offset in Navigation.Directions)
             {
-                var path = new Point[current.Distance];
-                for (Step? step = current; step?.Previous is not null; step = step.Previous)
-                    path[step.Distance - 1] = step.Tile;
-                return path;
+                var target = step.Tile + offset;
+                if (pending.Remove(target))
+                    yield return (target, step.Path(), step.Cost);
             }
+            if (pending.Count == 0)
+                yield break;
+        }
+    }
+
+    private static IEnumerable<Step> Search(Point start, Func<Point, int> cellCost,
+        Func<Point, Point, bool> safeStep, bool actionable, ExpansionBudget? budget)
+    {
+        var first = new Step(start, null, 0, 0, false);
+        var frontier = new PriorityQueue<Step, (int Cost, int Order)>();
+        var best = new Dictionary<(Point Tile, bool HasObstacle), int> { [first.Key] = 0 };
+        int order = 0;
+        int expanded = 0;
+        frontier.Enqueue(first, (0, order++));
+        while (frontier.TryDequeue(out var current, out _))
+        {
+            if (best[current.Key] != current.Cost)
+                continue;
+            if (expanded++ >= MaxCells || budget?.TryExpand() == false)
+                yield break;
+            yield return current;
             if (current.Distance >= MaxSteps)
                 continue;
             foreach (var offset in Navigation.Directions)
             {
                 var next = current.Tile + offset;
-                if (next == ladder || !safeStep(current.Tile, next))
+                if (!safeStep(current.Tile, next))
                     continue;
                 int entering = cellCost(next);
-                if (entering <= 0)
+                if (entering <= 0 || actionable && entering > 1 && !current.HasObstacle && current.Distance > MaxPrefix)
                     continue;
                 int cost = current.Cost + entering;
-                if (best.TryGetValue(next, out int previous) && previous <= cost)
+                // A cheaper walk to the same cell may already be too late to
+                // clear its first obstacle. Keep the actionable approach too.
+                bool hasObstacle = current.HasObstacle || actionable && entering > 1;
+                var key = (next, hasObstacle);
+                if (best.TryGetValue(key, out int previous) ? previous <= cost : best.Count >= MaxCells)
                     continue;
-                best[next] = cost;
-                frontier.Enqueue(new Step(next, current, current.Distance + 1, cost), (cost, order++));
+                if (current.HasObstacle && best.ContainsKey((next, false)) && ReusesWalkPrefix(current, next))
+                    continue;
+                best[key] = cost;
+                frontier.Enqueue(new(next, current, current.Distance + 1, cost, hasObstacle), (cost, order++));
             }
         }
-        return null;
+    }
+
+    // Do not buy an irrelevant early clearance and then double back over the
+    // same walking prefix merely to pass the first-obstacle limit.
+    private static bool ReusesWalkPrefix(Step current, Point tile)
+    {
+        for (Step? step = current; step is not null; step = step.Previous)
+            if (!step.HasObstacle && step.Tile == tile)
+                return true;
+        return false;
     }
 
     internal static int Distance(Point a, Point b) => Math.Abs(a.X - b.X) + Math.Abs(a.Y - b.Y);
