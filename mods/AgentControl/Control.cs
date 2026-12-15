@@ -19,7 +19,7 @@ internal sealed partial class Control
     private static readonly Point[] Directions = Navigation.Directions;
     internal static readonly string[] MultiplayerActions =
         ["move_to", "stop", "travel_to", "fish_once", "fishing_attach", "fishing_detach", "interact", "menu_close",
-         "chest_transfer", "storage_configure", "storage_label", "storage_expand"];
+         "chest_transfer", "storage_configure", "storage_label", "storage_expand", FarmOperations.Command];
     private static readonly string[] MultiplayerMineActions = MultiplayerActions.Concat(MineWorld.Commands)
         .Append(MineSurvival.Command).ToArray();
     internal static readonly string[] StorageActions = ["storage_configure", "storage_label", "storage_expand"];
@@ -35,7 +35,7 @@ internal sealed partial class Control
     internal bool HasReceipt(string owner, string id) => receipts.ContainsKey((owner, id));
 
     internal static bool Supports(string? command)
-        => command is not null && (command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water"
+        => command is not null && (command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water" or FarmOperations.Command
             || Navigation.Commands.Contains(command) || Economy.Commands.Contains(command) || Homestead.Commands.Contains(command)
             || FishingController.Commands.Contains(command) || StorageActions.Contains(command) || MineWorld.Commands.Contains(command)
             || SocialWorld.Commands.Contains(command) || SpecialWorld.Commands.Contains(command) || command == MineSurvival.Command);
@@ -109,6 +109,13 @@ internal sealed partial class Control
         if ((Economy.Commands.Contains(command) || Homestead.Commands.Contains(command) || FishingController.Commands.Contains(command) || StorageActions.Contains(command) || MineWorld.Commands.Contains(command) || SocialWorld.Commands.Contains(command) || SpecialWorld.Commands.Contains(command)) && actionArgs is null)
             return new SampleFailure("invalid_request", "缺少物品操作参数");
         var request = new Request(owner, id, session, epoch, command, map, target, seed, objectId, menuId, optionId, actionArgs);
+        if (command == FarmOperations.Command)
+        {
+            if (raw["action_args"] is not JObject work || ReadId(work["task"]) is not { } task
+                || !FarmOperations.Tasks.Contains(task) || !ReadInt(work["day"], out _))
+                return new SampleFailure("invalid_request", "缺少有效的农场作业或日期");
+            request = request with { Command = task, Seed = ReadId(work["seed_id"]), FarmWork = true };
+        }
         bool poll = (bool)raw["poll"]!;
         if (requestedSession != session)
             return Result(request, "failed", "stale_session");
@@ -154,6 +161,8 @@ internal sealed partial class Control
         if (request.Map is not null && command != "travel_to" && request.Map != Game1.currentLocation.NameOrUniqueName && command != "farm_build_order"
             && !MineWorld.Commands.Contains(command))
             return Result(request, "failed", "wrong_map");
+        if (request.FarmWork && FarmWorkBlock(request, Game1.currentLocation, Game1.player) is { } block)
+            return Result(request, "failed", block);
         active = new Job(request);
         if (SocialWorld.NeedsTarget(command))
             active.SocialOrigin = Game1.currentLocation;
@@ -161,6 +170,13 @@ internal sealed partial class Control
             active.Pickup = new BackpackPickup(Game1.player, Game1.currentLocation, (raw["action_args"] as JObject)?["pickup"] as JObject);
         return Result(request, "running", "in_progress");
     }
+
+    internal bool AwaitingBuildingMap()
+        => Game1.IsClient && Game1.currentLocation is null && Game1.locationRequest is { } warp
+            && (active is { Request.Command: "travel_to", NavigationInvoked: true, Exit: { } exit }
+                && warp.Name == exit.Destination && (exit.Location is Farm || exit.Destination == "Farm")
+                || active is { Request.Command: "obelisk_use", Invoked: true, Request.FarmWork: true } travel
+                && warp.Name == (string?)JObject.Parse(travel.Request.ActionArgs!)["destination"]);
 
     public void ExpireLease()
     {
@@ -185,9 +201,29 @@ internal sealed partial class Control
             Cancel("map_changed");
             return;
         }
-        if (Context.IsMultiplayer && !(AllowedActions ?? MultiplayerActions).Contains(request.Command))
+        if (Context.IsMultiplayer && !(AllowedActions ?? MultiplayerActions).Contains(request.FarmWork ? FarmOperations.Command : request.Command))
         {
             Cancel("multiplayer_unsupported");
+            return;
+        }
+        if (request.FarmWork)
+        {
+            if (job.VerifySpecial is not null || request.Command == "horse_dismount")
+                TickSpecial(job, location, player);
+            else if (job.FarmLockPending)
+            {
+                if (Environment.TickCount64 >= job.WaitUntil)
+                    Finish(job, "failed", "container_locked");
+            }
+            else if (job.Invoked && request.Command is "farm_till" or "farm_water" or "farm_plant")
+            {
+                if (location.NameOrUniqueName != request.Map)
+                    Cancel("map_changed");
+                else
+                    VerifyFarming(job, location, player);
+            }
+            else
+                TickHomestead(job, location, player);
             return;
         }
         if (StorageActions.Contains(request.Command))
@@ -701,7 +737,7 @@ internal sealed partial class Control
     }
 
     private static Stack<Point>? FindRoute(GameLocation location, Farmer player, Point target, bool adjacent, Point? blocked = null,
-        Func<Point, bool>? blockedByThreat = null)
+        Func<Point, bool>? blockedByThreat = null, bool preferRoads = false)
     {
         var start = player.TilePoint;
         var visited = new Dictionary<Point, Point> { [start] = start };
@@ -716,7 +752,9 @@ internal sealed partial class Control
                     path.Push(step);
                 return path;
             }
-            foreach (Point offset in Directions)
+            IEnumerable<Point> directions = preferRoads && location is Farm
+                ? Directions.OrderByDescending(offset => FarmLayout.Roads.Contains(point + offset)) : Directions;
+            foreach (Point offset in directions)
             {
                 Point next = point + offset;
                 if (visited.ContainsKey(next) || next == blocked || adjacent && next == target || !InBounds(location, next))
@@ -823,6 +861,8 @@ internal sealed partial class Control
     {
         if (!CheckFarming(job, location, player, out int slot))
             return;
+        if (job.Request.FarmWork && job.Request.Command == "farm_plant")
+            slot = (int)JObject.Parse(job.Request.ActionArgs!)["source_slot"]!;
         var target = job.Request.Target;
         player.faceDirection(Array.IndexOf(Directions, target - player.TilePoint));
         player.CurrentToolIndex = slot;
@@ -848,7 +888,8 @@ internal sealed partial class Control
         {
             "farm_till" => after.has_hoe_dirt,
             "farm_plant" => FarmDetails.SeedKey(after.crop_id) == FarmDetails.SeedKey(job.Request.Seed) && before.seeds - after.seeds == 1,
-            _ => after.watered == true && before.water - after.water == 1,
+            _ => after.watered == true && before.water - after.water ==
+                (job.Request.FarmWork && player.CurrentTool is WateringCan { IsBottomless: true } ? 0 : 1),
         };
         Finish(job, success ? "succeeded" : job.NativeAccepted ? "unknown" : "failed",
             success ? "completed" : job.NativeAccepted ? "effect_unverified" : "placement_rejected", after);
@@ -950,6 +991,7 @@ internal sealed partial class Control
 
     private sealed record Request(string Owner, string Id, string Session, int Epoch, string Command, string? Map, Point Target, string? Seed, string? ObjectId, string? MenuId, string? OptionId, string? ActionArgs)
     {
+        public bool FarmWork { get; init; }
         public (string, string) Key => (Owner, Id);
     }
 
@@ -979,6 +1021,7 @@ internal sealed partial class Control
         public long LastProgress { get; set; }
         public FarmingState? Before { get; set; }
         public bool Invoked { get; set; }
+        public bool FarmLockPending { get; set; }
         public Queue<Navigation.Exit>? Itinerary { get; set; }
         public List<object> Traversed { get; } = new();
         public Navigation.Exit? Exit { get; set; }

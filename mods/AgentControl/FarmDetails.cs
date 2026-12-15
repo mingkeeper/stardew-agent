@@ -152,7 +152,7 @@ internal static class FarmDetails
         };
     }
 
-    private static object[] Troughs(GameLocation location)
+    internal static object[] Troughs(GameLocation location)
     {
         if (location is not AnimalHouse)
             return [];

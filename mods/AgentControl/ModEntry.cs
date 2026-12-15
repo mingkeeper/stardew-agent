@@ -153,7 +153,7 @@ public sealed class ModEntry : Mod
         PickupCoordination.Expire();
         ExpansionCoordination.Tick();
         this.control.ExpireLease();
-        if (this.control.AwaitingMineMap())
+        if (this.control.AwaitingMineMap() || this.control.AwaitingBuildingMap())
             return;
         if (Context.IsWorldReady && Game1.currentLocation is { } current)
             this.control.ApplyMineAccess(Context.IsMultiplayer ? CoopMineAccess.Read(current) : null);
@@ -191,6 +191,12 @@ public sealed class ModEntry : Mod
                 if (op == "npc_info")
                 {
                     request.Completion.TrySetResult(SocialWorld.NpcInfo(request.Request));
+                    continue;
+                }
+                if (op == "farm_details" && (string?)request.Request["section"] is "layout" or "operations")
+                {
+                    request.Completion.TrySetResult(FarmOperations.Sample(Game1.currentLocation, Game1.player,
+                        (string)request.Request["section"]!, this.sessionId, this.control.Epoch, ++this.seq));
                     continue;
                 }
                 if (op is "farm_details" or "crop_info")

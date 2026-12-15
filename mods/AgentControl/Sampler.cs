@@ -111,7 +111,7 @@ internal static class Sampler
             control_epoch = controlEpoch,
             action_protocol = 1,
             allowed_actions = allowedActions,
-            extra_actions = Context.IsMultiplayer ? Array.Empty<string>() : Navigation.Commands.Concat(Economy.Commands).Concat(Homestead.Commands).Concat(FishingController.Commands).Concat(Control.StorageActions).Concat(MineWorld.Commands).Concat(SocialWorld.Commands).Concat(SpecialWorld.Commands).Append(MineSurvival.Command).ToArray(),
+            extra_actions = Context.IsMultiplayer ? Array.Empty<string>() : Navigation.Commands.Concat(Economy.Commands).Concat(Homestead.Commands).Concat(FishingController.Commands).Concat(Control.StorageActions).Concat(MineWorld.Commands).Concat(SocialWorld.Commands).Concat(SpecialWorld.Commands).Append(MineSurvival.Command).Append(FarmOperations.Command).ToArray(),
             mine_survival = mineSurvival,
             special = Context.IsMultiplayer ? null : special.Snapshot(location, player, menus),
             seq,

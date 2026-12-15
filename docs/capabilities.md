@@ -44,6 +44,7 @@
 | `mine_engage`、`mine_transition` | 原版挥剑、生命值下限、超时、F8、入口与梯子、电梯解锁及旧层请求 | macOS 单人普通矿井实机通过，见 [P9 验收](validation/p9-mining.md) |
 | `mine_survival` 和矿井动作组合 | 宿主命令 `stardew-season mine-depth` 每趟从大厅独立执行，遇敌后核实原动作、重新选路并继续 | macOS 单人普通矿井 [80 至 120 层分日实测](validation/mine-unattended.md)，矿外行程另行处理 |
 | AgentControl 0.11.0 合作矿井 | AI 帮手在本机独自下矿。检查其他玩家所在楼层，处理远端加载、接敌及同层停控 | macOS 双客户端 [合作矿井实测](validation/mine-coop.md)。更多玩家的位置组合仅做离线验证 |
+| AgentControl 0.12.0 标准农场 | [`farm_details`、`farm_work` 和 `stardew-farm`](farm-operations.md) 支持指定分区的受管仓储、种植、畜牧与加工，按日志恢复 | [原版数据夹具、离线宿主及 MCP 子进程](validation/farm-operations.md)已验证。单人及 LAN 实机待验 |
 | `observe.social`、`npc_info` | 同帧 NPC 位置和关系记录、1.6.15 资料、到达前切图拒绝 | macOS 单人实机通过，见 [P7 验收](validation/p7-social.md) |
 | `talk_to`、`give_gift` | 对话、限额、睡眠与骑马拒绝、同名品质堆叠、特殊订单精确拦截、回执重放 | macOS 单人实机通过，见 [P7 验收](validation/p7-social.md) |
 | `quest_accept`、`quest_deliver`、`quest_claim` | 公告和信件接受、交付两件、金币仅领取一次 | macOS 单人实机通过，见 [P7 验收](validation/p7-social.md) |

@@ -37,6 +37,8 @@ $serverPath = (Resolve-Path '.venv/Scripts/stardew-mcp.exe').Path
 
 **多人联机、单人下矿需要 AgentControl 0.11.0 或以上。** 真人房主正常开房即可。AI 帮手在自己的客户端加入房间，到矿井大厅后启动[自主冲层](docs/mine-supervisor.md)。其他玩家可以在农场或不同矿层活动。同层出现队友时，帮手停止自动操作。见[联机实测和限制](docs/validation/mine-coop.md)。
 
+**按图经营标准农场** 使用 AgentControl 0.12.0 和 [`stardew-farm`](docs/farm-operations.md)。帮手本机自动识别右侧池塘上方的仓储候选格，按明确额度整理备货、耕作、照料动物、续产和出货。可先运行 `uv run --locked stardew-farm docs/examples/farm-shift.json` 只读预览。[隔离验收](docs/validation/farm-operations.md)列出已通过的离线检查和待验实机场景。
+
 ## 当前工具
 
 | 工具 | 输入 | 输出 |
@@ -59,14 +61,15 @@ $serverPath = (Resolve-Path '.venv/Scripts/stardew-mcp.exe').Path
 | `shop_buy`、`shop_sell` | 当前菜单 ID、交易数量、观测单价，另传报价 ID 或背包物品信息 | 在原版菜单按报价交易，核对金额、背包与有限库存。 |
 | `shop_buy_receipt` | AgentControl 原 `shop_buy` 请求的完整参数 | 查询原购种回执。stdio 重启须由宿主恢复原控制标识。[恢复约定](docs/validation/m4-spring13-recovery.md#mcp-stdio-重启) |
 | `farm_snapshot`、`crop_info` | 分页游标或种子 ID | 查询农场区域和作物资料。修改农场后从首页重读。 |
-| `farm_details` | `production`、`animals`、`recipes`、`orders` 或 `shipping` | 读取加工机、动物、配方、订单、床铺和出货。 |
+| `farm_details` | `production`、`animals`、`recipes`、`orders`、`shipping`、`layout` 或 `operations` | 读取加工机、动物、配方、订单、床铺和出货，或核对图纸与当前作业现场。 |
+| `farm_work` | 当天日序、目标、`work` | 按图纸边界执行一次操作。结果不明时仅以原参数加 `receipt_only: true` 复查，`travel_to` 同样支持只查回执。 |
 | `farm_clear`、`farm_fill`、`farm_fertilize`、`farm_harvest`、`farm_batch` | 同图目标格或明确地块清单 | 清理、装水、施肥、收获或有界批量照料。 |
 | `farm_craft`、`machine_load`、`machine_collect` | 已学配方或设备与物品标识 | 按原版规则制作、烹饪、加工与取货。 |
 | `animal_pet`、`animal_feed`、`animal_collect` | 当前日序、个体或饲槽 | 核对抚摸、饲槽和所得产物。 |
 | `farm_build_order`、`tool_upgrade_order`、`tool_upgrade_collect` | 当前菜单、报价与目标项目 | 核对建造和工具升级订单。 |
 | `farm_ship`、`farm_sleep`、`farm_settle` | 当前日序、物品与预期出货量，或床铺和结算菜单 | 出货、进入夜间和确认次日结算。 |
 
-写操作还需传入最近一次 `observe` 返回的 `session_id`、`control_epoch`，以及宿主为这次动作生成的 `operation_id`。结果不明时用同一个编号和原参数重试。下一格或下一种动作使用新编号。游戏中按 **F8** 可接管，接管键可在模组的 `config.json` 中通过 `TakeoverButton` 修改。停止、接管或控制权过期后重新观测。
+写操作还需传入最近一次 `observe` 返回的 `session_id`、`control_epoch`，以及宿主为这次动作生成的 `operation_id`。结果不明时保持同一个编号和原参数，`farm_work` 和 `travel_to` 只加 `receipt_only: true` 复查。下一格或下一种动作使用新编号。游戏中按 **F8** 可接管，接管键可在模组的 `config.json` 中通过 `TakeoverButton` 修改。停止、接管或控制权过期后重新观测。
 
 `fake` 在同一个 MCP 进程内保留农场状态。实机写操作需要 AgentControl。跨图与菜单工具需要 AgentControl 0.3.0，物品和交易工具需要 **AgentControl 0.4.0**，跨日农场工具需要 **AgentControl 0.5.0**。连接旧版时可通过 `observe` 返回的能力表确认缺口。StarDojo 提供只读观测。可从以下提示开始。
 
