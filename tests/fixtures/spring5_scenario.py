@@ -21,6 +21,8 @@ BACKWOODS = {"map_id": "Backwoods", "x": 20, "y": 20}
 EXIT = {"id": "exit:0", "kind": "exit", "destination_level": 0, "target": FLOOR1}
 DAY5 = "Spring 5, Year 1"
 OFFERS = {"potato": ("(O)475", 60), "cauliflower": ("(O)474", 80), "bean": ("(O)473", 60)}
+COAL_NODE = {"id": "d" * 32, "item_id": "(O)668", "target": {**FLOOR1, "x": FLOOR1["x"] + 1},
+             "remaining_durability": 1}
 
 
 class Spring5:
@@ -30,14 +32,18 @@ class Spring5:
         "BusStop": [TOWN, FARM], "Town": [SHOP, BEACH, BUS, MOUNTAIN], "SeedShop": [TOWN], "Beach": [TOWN],
     }
 
-    def __init__(self, world, path, *, daily=False):
+    def __init__(self, world, path, *, daily=False, optional=None):
         self.world = world
         self.path = path
         self.daily = daily
+        self.optional = optional
         self.last_day = 12
         self.maturity = {"(O)473": {6, 9, 12}, "(O)474": {12}, "(O)475": {8}}
         if "elapsed" not in world:
             world.update(elapsed=0, story_seen=False, mine_seen=False, event=None)
+            if optional is not None:
+                world["pack"]["(T)Pickaxe"] = 1
+                world["pack"]["(O)382"] = 7
             world["fields"].extend({**FARM, "x": x, "y": y, "in_bounds": True, "same_frame": True,
                                     "walkable": True, "tillable": True, "has_hoe_dirt": False,
                                     "crop": None, "watered": None}
@@ -53,7 +59,7 @@ class Spring5:
         town = state["social"]["progression"]
         town.update(community_center_town_raining=False, community_center_intro_seen=world["story_seen"],
                     community_center_available=world["story_seen"],
-                    mine_entrance_open=state["game_date"] == DAY5, mine_intro_seen=world["mine_seen"])
+                    mine_entrance_open=state["game_date"] == DAY5 and self.optional != "closed", mine_intro_seen=world["mine_seen"])
         state["storage"] = {"is_host": True}
         if self.daily:
             state["pickups"] = world.get("wood_drops", [])
@@ -96,6 +102,12 @@ class Spring5:
             in_lobby = location == "Mine"
             state["mining"] = {"floor": 0 if in_lobby else 1,
                                "visit_id": world["mine_visit"], "transitions": [ENTRANCE if in_lobby else EXIT]}
+            if self.optional is not None and not in_lobby:
+                pickaxe = next(row for row in state["inventory"]["items"] if row["item_id"] == "(T)Pickaxe")
+                nodes = [COAL_NODE] if self.optional == "collected" and not world.get("coal_mined") else []
+                state["mining"].update(nodes=nodes, pickaxe={"item_id": pickaxe["item_id"], "slot": pickaxe["slot"],
+                                                           "hit_damage": 1, "stamina_per_hit_upper_bound": 2})
+                state["pickups"] = []
         return state
 
     def effect(self, tool, args, **values):
@@ -139,6 +151,8 @@ class Spring5:
             assert world["menu"] is None and day < self.last_day
             world["writes"].append([tool, world["date"]])
             world.update(date=f"Spring {day + 1}, Year 1", menu="ShippingMenu", water=40)
+            if self.optional is not None and day == 5:
+                world["disconnect_next_observe"] = True
             for tile in world["fields"]:
                 if tile["crop"]:
                     tile["watered"] = False
@@ -221,6 +235,17 @@ class Spring5:
             world.update(position=FLOOR1 if first else LOBBY, mine_visit="first:2" if first else "lobby:3")
             if first:
                 world["disconnect_next_observe"] = True
-            return self.effect(tool, args, reason="mine_arrived",
+            return self.effect(tool, args, reason="mine_arrived", target=target,
                                after={"floor": 1 if first else 0, "visit_id": world["mine_visit"]})
+        if tool == "mine_node" and self.optional == "collected":
+            assert args["target_id"] == COAL_NODE["id"] and target == COAL_NODE["target"] and args["max_hits"] == 1
+            world["coal_mined"] = True
+            world["disconnect_next_observe"] = True
+            pack["(O)382"] += 1
+            proof = {"visit_id": world["mine_visit"], "floor": 1, "target_id": COAL_NODE["id"]}
+            material = {"item_id": "(O)382", "quality": 0, "quantity": 1}
+            return self.effect(tool, args, reason="node_broken", target=target, before=proof, after={
+                **proof, "hits": 1, "node_present": False, "picked_up": [material], "inventory_gains": [material],
+                "pickup_batches": [{**material, "drop_id": "b" * 32}],
+            })
         return None

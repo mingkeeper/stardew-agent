@@ -30,6 +30,9 @@ MINE_METRIC = "mine_first_floor_entered"
 MINE_COPPER_METRIC = "mine_copper_ore_collected"
 MINE_COAL_METRIC = "mine_coal_collected"
 MINE_MATERIAL_METRICS = {MINE_COPPER_METRIC, MINE_COAL_METRIC}
+OPTIONAL_MINE_METRICS = {"unsupported_conditional_copper_coal", "unsupported_mine_copper_and_coal"}
+_MINE_CLAUSE = re.compile(r"(?:春(?P<day>[1-9][0-9]?)[：:]?\s*)?有条件时下矿[收采]铜和煤")
+_CLAUSE_SEPARATOR = re.compile(r"[。；;！？\n]")
 
 _SEASONS = ("Spring", "Summer", "Fall", "Winter")
 _DATE = re.compile(r"(Spring|Summer|Fall|Winter) ([1-9][0-9]?), Year ([1-9][0-9]*)")
@@ -56,6 +59,28 @@ def date_order(value: str) -> tuple[int, int, int]:
     if match is None or int(match[2]) > 28:
         raise ValueError(f"游戏日期格式或范围无效：{value!r}")
     return int(match[3]), _SEASONS.index(match[1]), int(match[2])
+
+
+def optional_mine_clause(source: str, clause: str) -> re.Match[str] | None:
+    clauses = [part.strip() for part in _CLAUSE_SEPARATOR.split(source) if any(char in part for char in "矿铜煤")]
+    return _MINE_CLAUSE.fullmatch(clause) if clauses == [clause] else None
+
+
+def _optional_mine_day(source: str, clause: str) -> int | None:
+    permission = optional_mine_clause(source, clause)
+    if permission is None:
+        return None
+    if permission["day"] is not None:
+        return int(permission["day"])
+    for line in source.splitlines():
+        day = None
+        for phrase in map(str.strip, _CLAUSE_SEPARATOR.split(line)):
+            if phrase == clause:
+                return day
+            if phrase.startswith("春"):
+                heading = re.match(r"春([1-9][0-9]?)[：:]", phrase)
+                day = int(heading[1]) if heading else None
+    return None
 
 
 class GoalCheck(BaseModel):
@@ -173,6 +198,33 @@ class MiningOuting(BaseModel):
         return value
 
 
+class OptionalMining(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    goal_id: Identifier
+    game_date: str
+    source_clause: Nonempty
+    opens_at: Annotated[int, Field(ge=600, le=2600)] | None = None
+    return_by: Annotated[int, Field(ge=640, le=2600)] | None = None
+    max_hits: Annotated[int, Field(ge=0)] | None = None
+    stamina_reserve: Annotated[int, Field(ge=0)] | None = None
+
+    @field_validator("game_date")
+    @classmethod
+    def validate_date(cls, value: str) -> str:
+        date_order(value)
+        return value
+
+    @field_validator("opens_at", "return_by")
+    @classmethod
+    def validate_clocks(cls, value: int | None) -> int | None:
+        return MiningOuting.validate_clock(value) if value is not None else None
+
+    @model_serializer(mode="wrap")
+    def serialize_limits(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return {key: value for key, value in handler(self).items() if value is not None}
+
+
 class SpringShopping(BaseModel):
     """一轮春种采购的背包目标与消费上限。"""
 
@@ -230,6 +282,7 @@ class InferredSeasonPlan(BaseModel):
     fishing_itinerary: Annotated[list[MountainFishing], Field(min_length=2, max_length=3)] | None = None
     fishing_income: Annotated[list[MountainFishingIncome], Field(min_length=1, max_length=3)] | None = None
     mining: MiningOuting | None = None
+    optional_mining: OptionalMining | None = None
     spring_daily_until: str | None = None
     spring13_festival: Spring13Festival | None = None
     late_spring_until: str | None = None
@@ -243,6 +296,23 @@ class InferredSeasonPlan(BaseModel):
                 and goals[0].success[0].value is True):
             return goals[0]
         return None
+
+    @property
+    def authorized_optional_mining(self) -> OptionalMining | None:
+        booking = self.optional_mining
+        if (booking is None or self.mining is not None or booking.game_date != SPRING_5
+                or _optional_mine_day(self.source_text, booking.source_clause) != 5
+                or any(check.metric in MINE_MATERIAL_METRICS | {MINE_METRIC}
+                       for goal in self.goals for check in goal.success)):
+            return None
+        goals = [goal for goal in self.goals if any(check.metric in OPTIONAL_MINE_METRICS for check in goal.success)]
+        if (len(goals) != 1 or goals[0].id != booking.goal_id
+                or not all(check.metric in OPTIONAL_MINE_METRICS and check.matches(True) for check in goals[0].success)
+                or any(date_order(limit) < (1, 0, 5) for limit in (goals[0].deadline, self.end_date) if limit is not None)
+                or self.start_date is not None and date_order(self.start_date) > (1, 0, 5)
+                or booking.opens_at is not None and booking.return_by is not None and booking.opens_at >= booking.return_by):
+            return None
+        return booking
 
     @property
     def mining_targets(self) -> dict[str, int]:
@@ -293,6 +363,8 @@ class InferredSeasonPlan(BaseModel):
             document.pop("fishing_income", None)
         if self.mining is None:
             document.pop("mining", None)
+        if self.optional_mining is None:
+            document.pop("optional_mining", None)
         if self.spring_daily_until is None:
             document.pop("spring_daily_until", None)
         if self.spring13_festival is None:

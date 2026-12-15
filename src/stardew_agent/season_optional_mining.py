@@ -3,10 +3,9 @@
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from math import isfinite
-from re import fullmatch, split
 
 from .host_economy import _mapping, _newer, _number, _rows
-from .season.contracts import SeasonPlan, date_order
+from .season.contracts import OPTIONAL_MINE_METRICS, SeasonPlan, date_order, optional_mine_clause
 from .season.mine_host import _return_from_mine
 from .season.mine_progress import first_mine_evidence
 from .season.shopping_progress import journal_snapshot
@@ -18,7 +17,6 @@ from .season_loop import (
 from .season_mine_materials import _ACTION_MINUTES, _MARKER, _MATERIALS
 from .season_mine_outing import make_mine_outing_policy
 
-OPTIONAL_MINE_METRICS = {"unsupported_conditional_copper_coal", "unsupported_mine_copper_and_coal"}
 _WINDOW = "optional_mine_window"
 _NIGHT_PROOF = "optional_mine_night"
 _DAILY_NIGHT = "spring_daily_night"
@@ -48,15 +46,12 @@ class OptionalMineNight:
 def _check_source_binding(plan: SeasonPlan, window: OptionalMineWindow) -> None:
     # An exact, standalone permission is supported. Other mining clauses or raw
     # goals require a source-to-goal mapping that the current plan cannot prove.
-    mining_clauses = [clause.strip() for clause in split(r"[。；;！？\n]", plan.source_text)
-                      if any(character in clause for character in "矿铜煤")]
     raw_goals = [goal.id for goal in plan.goals
                  if any(check.metric in OPTIONAL_MINE_METRICS for check in goal.success)]
-    if raw_goals != [window.goal_id] or mining_clauses != [window.source_clause]:
+    permission = optional_mine_clause(plan.source_text, window.source_clause)
+    if raw_goals != [window.goal_id] or permission is None:
         raise ValueError("可选采矿目标须唯一绑定原文中的完整采矿条款")
-    permission = fullmatch(r"(?:春(?P<day>[1-9][0-9]?)[：:]?\s*)?有条件时下矿[收采]铜和煤", window.source_clause)
-    if (permission is None or permission["day"] is not None
-            and date_order(window.game_date)[1:] != (0, int(permission["day"]))):
+    if permission["day"] is not None and date_order(window.game_date)[1:] != (0, int(permission["day"])):
         raise ValueError("可选采矿目标须唯一绑定原文中完整且明确允许的采矿条款")
 
 
@@ -161,7 +156,7 @@ def _closed_night(
 
 def make_optional_mine_handoff(
     call_tool: CallTool, plan: SeasonPlan, *, run_id: str, window: OptionalMineWindow, single_day_only: bool = False,
-) -> tuple[Decide, CallTool, Callable[[Data, list[Data]], Data], OptionalMineNight]:
+) -> tuple[Decide, CallTool, Callable[..., Data], OptionalMineNight]:
     """Return decision, fenced tools, and window report for the same SeasonLoop log.
 
     The host explicitly selects a source goal and a single date/window after reserving
@@ -246,7 +241,7 @@ def make_optional_mine_handoff(
                or (_mapping(row["metadata"][_NIGHT_PROOF]).get("single_day_only") is True) != (single_day_only is True)
                for row in departures):
             raise SeasonPaused("mine_optional_night_context_changed")
-        progress = summarize({"status": "paused"}, relevant)
+        progress = summarize({"status": "paused"}, relevant, observed=state)
         if progress.get("returned_on_time") and not progress.get("reason"):
             return {**night_binding, "return_ref": progress["return_ref"],
                     **({"collected": progress["collected"]} if single_day_only is True else {})}
@@ -366,17 +361,17 @@ def make_optional_mine_handoff(
             latest = payload.get("observation") if isinstance(payload, dict) and payload.get("ok") is True else None
         return response
 
-    def report_outing(result, records):
+    def report_outing(result, records, observed):
         base = {"window": binding, "status": "unknown", "reason": result.get("reason"),
                 "collected": {item: 0 for item in _MATERIALS}, "hits_confirmed": 0,
                 "attempted": None, "returned_to_lobby": False}
-        if latest is None or result.get("reason") in {"run_mismatch", "mode_mismatch", "save_mismatch", "goals_mismatch"}:
+        if observed is None or result.get("reason") in {"run_mismatch", "mode_mismatch", "save_mismatch", "goals_mismatch"}:
             return base
         try:
-            relevant = scope(latest, records)
+            relevant = scope(observed, records)
         except SeasonPaused as error:
             return {**base, "reason": str(error)}
-        progress = summarize({**result, "status": "paused", "reason": None}, relevant)
+        progress = summarize({**result, "status": "paused", "reason": None}, relevant, observed=observed)
         proof = first_mine_evidence(relevant, {window.goal_id})
         entry_pending = any(row["status"] == "intent" and row["goal_id"] == window.goal_id
                             and row["evidence"].get("arguments", {}).get("destination_level") == 1 for row in relevant)
@@ -405,12 +400,16 @@ def make_optional_mine_handoff(
         return {**phase, "reason": progress.get("return_reason") or progress.get("reason") or base["reason"]
                 or "mine_optional_result_unknown"}
 
-    def report(result, records):
-        phase = report_outing(result, records)
-        if latest is not None and result.get("reason") not in {"run_mismatch", "mode_mismatch", "goals_mismatch", "save_mismatch"}:
-            closure = closed_window(latest, plan, records)
+    def report(result, records, *, state=None):
+        observed = state if state is not None else latest
+        phase = report_outing(result, records, observed)
+        if observed is not None and result.get("reason") not in {"run_mismatch", "mode_mismatch", "goals_mismatch", "save_mismatch"}:
+            closure = closed_window(observed, plan, records)
             if closure is not None:
                 phase["closure"] = closure
+                phase.update(status=closure["attempt_status"], collected=closure["collected"])
+                if closure["attempt_status"] == "conditions_not_met":
+                    phase.update(reason=closure["mine_evidence"]["condition"], attempted=False)
         return phase
 
     return decide, call, report, OptionalMineNight(window, night_evidence, protect_night, closed_window)
