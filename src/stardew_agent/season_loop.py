@@ -16,7 +16,7 @@ from mcp import McpError
 from mcp.types import CallToolResult
 
 from .contracts import Inventory, InventoryItem, TileRef
-from .host_economy import reconcile_wood, verify_purchase
+from .host_economy import _bin_quantity, reconcile_wood, verify_purchase
 from .season.contracts import SeasonPlan, date_order
 
 
@@ -97,6 +97,40 @@ def _mature_parsnip(tile: Data) -> bool:
             and crop.get("fully_grown") is True)
 
 
+def _generic_mature_crop(tile: Data) -> Data | None:
+    crop = tile.get("crop")
+    if (isinstance(crop, dict) and crop.get("forage") is not True
+            and crop.get("dead") is not True and crop.get("fully_grown") is True):
+        return crop
+    return None
+
+
+def _ship_proved(intent: Data, after: Data, receipt: Data | None,
+                 shipping_details: Data | None = None) -> bool:
+    before, args = intent["evidence"]["before"], intent["evidence"]["arguments"]
+    item_id, quality, count = args.get("item_id"), args.get("quality"), args.get("quantity")
+    expected_shipped = args.get("expected_shipped")
+    if (not isinstance(item_id, str) or type(quality) is not int or type(count) is not int or count <= 0
+            or type(expected_shipped) is not int or before["map_id"] != after["map_id"]
+            or not _inventory_change(before, after, item_id, -count, quality)):
+        return False
+    if shipping_details is not None:
+        return (shipping_details.get("day") == args.get("day")
+                and _bin_quantity(shipping_details, item_id, quality) == expected_shipped + count)
+    if not receipt or receipt.get("status") != "succeeded":
+        return False
+    if any(receipt.get(key) != args.get(key) for key in ("operation_id", "session_id", "control_epoch")):
+        return False
+    reported_before = receipt.get("before") or {}
+    reported_after = receipt.get("after") or {}
+    bag_before = reported_before.get("inventory")
+    bag_after = reported_after.get("inventory")
+    return (reported_before.get("shipped") == expected_shipped
+            and reported_after.get("shipped") == expected_shipped + count
+            and reported_after.get("quantity") == count
+            and type(bag_before) is int and type(bag_after) is int and bag_before - bag_after == count)
+
+
 def _observed_effect(intent: Data, after: Data, records: list[Data] | None = None) -> bool:
     tool, args, before = (intent["evidence"][key] for key in ("tool", "arguments", "before"))
     target = args.get("target")
@@ -144,6 +178,44 @@ def _observed_effect(intent: Data, after: Data, records: list[Data] | None = Non
         return (before["map_id"] == after["map_id"] == target["map_id"] and _mature_parsnip(old)
                 and "crop" in new and new["crop"] is None
                 and old_count is not None and new_count is not None and new_count > old_count)
+    if tool == "farm_harvest" and target is not None:
+        old_crop = _generic_mature_crop(tile_at(before, target))
+        new = tile_at(after, target)
+        if old_crop is None or before["map_id"] != after["map_id"] or after["map_id"] != target["map_id"] or "crop" not in new:
+            return False
+        new_crop = new["crop"]
+        harvested = new_crop is None or (isinstance(new_crop, dict) and new_crop.get("fully_grown") is False)
+        if not harvested:
+            return False
+        harvest_id = intent.get("metadata", {}).get("harvest_item_id") or old_crop.get("harvest_id")
+        if not isinstance(harvest_id, str) or not harvest_id:
+            return False
+        if not harvest_id.startswith("("):
+            harvest_id = f"(O){harvest_id}"
+        old_count, new_count = (quantity(frame["inventory"]["items"], harvest_id) for frame in (before, after))
+        return old_count is not None and new_count is not None and new_count > old_count
+    if tool == "farm_fertilize":
+        item_id = args.get("item_id")
+        quality = args.get("quality", 0)
+        return isinstance(item_id, str) and _inventory_change(before, after, item_id, -1, quality)
+    if tool == "inventory_use":
+        item_id = args.get("item_id")
+        quality = args.get("quality")
+        count = args.get("quantity", 1)
+        return (isinstance(item_id, str) and type(count) is int and count > 0
+                and _inventory_change(before, after, item_id, -count, quality))
+    if tool == "shop_sell":
+        menu = before.get("menu_state") or {}
+        if menu.get("id") != args.get("menu_id"):
+            return False
+        item_id, quality = args.get("item_id"), args.get("quality")
+        count, price = args.get("quantity"), args.get("expected_unit_price")
+        old_wallet, new_wallet = before.get("wallet"), after.get("wallet")
+        return (isinstance(item_id, str) and type(count) is int and count > 0
+                and type(price) is int and price >= 0
+                and type(old_wallet) is int and type(new_wallet) is int
+                and new_wallet - old_wallet == count * price
+                and _inventory_change(before, after, item_id, -count, quality))
     if tool in {"farm_till", "farm_plant", "farm_water", "farm_fill"}:
         old, new = tile_at(before, target), tile_at(after, target)
         if tool == "farm_till":
@@ -201,7 +273,7 @@ def _source_matches(action: PlannedAction, state: Data) -> bool:
         from .season_spring_onion import spring_onion_search_source_matches
 
         return spring_onion_search_source_matches(action, state)
-    night = action.metadata.get("spring_daily_night")
+    night = action.metadata.get("spring_daily_night") or action.metadata.get("season_runner_night")
     if night is not None and action.tool in {"farm_sleep", "farm_settle"}:
         if state["map_id"] != "FarmHouse":
             return False
@@ -217,9 +289,11 @@ def _source_matches(action: PlannedAction, state: Data) -> bool:
         from .season_spring_harvest import spring_crop_harvest_source_matches
 
         return spring_crop_harvest_source_matches(action, state)
-    if action.tool not in {"chest_place", "chest_transfer"}:
+    if action.tool not in {"chest_place", "chest_transfer", "farm_ship", "shop_sell", "inventory_use", "farm_fertilize"}:
         return True
     args = action.arguments
+    if "source_slot" not in args:
+        return True
     items = state["inventory"]["items"]
     if action.tool == "chest_transfer":
         menu = state.get("menu_state") or {}
@@ -228,8 +302,11 @@ def _source_matches(action: PlannedAction, state: Data) -> bool:
             return False
         if args["direction"] == "withdraw":
             items = container["items"]
+    if action.tool == "shop_sell" and (state.get("menu_state") or {}).get("id") != args.get("menu_id"):
+        return False
     return any(item["slot"] == args["source_slot"] and item["item_id"] == args["item_id"]
-               and item["quality"] == args["quality"] and type(item.get("quantity")) is int
+               and (args.get("quality") is None or item.get("quality") == args["quality"])
+               and type(item.get("quantity")) is int
                and item["quantity"] >= args.get("quantity", 1)
                for item in items)
 
@@ -570,10 +647,15 @@ class SeasonLoop:
 
     def __init__(self, call_tool: CallTool, journal_path: Path, *, run_id: str,
                  mode: Literal["live", "synthetic"] = "synthetic",
-                 decide: Decide | None = None, observe_interval: float = 0.5):
+                 decide: Decide | None = None, observe_interval: float = 0.5,
+                 max_actions: int | None = None, max_actions_per_day: int | None = None):
         if decide is None:
             from .season_m1 import decide_m1
             decide = decide_m1
+        if max_actions is not None and (type(max_actions) is not int or max_actions <= 0):
+            raise ValueError("max_actions must be a positive integer")
+        if max_actions_per_day is not None and (type(max_actions_per_day) is not int or max_actions_per_day <= 0):
+            raise ValueError("max_actions_per_day must be a positive integer")
         self.call_tool = call_tool
         self.path = journal_path.resolve()
         self.run_id = run_id
@@ -582,6 +664,9 @@ class SeasonLoop:
         self.mode = mode
         self.decide = decide
         self.observe_interval = observe_interval
+        self.max_actions = max_actions
+        self.max_actions_per_day = max_actions_per_day
+        self._shipping_recovery: Data | None = None
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS journal (seq INTEGER PRIMARY KEY, record TEXT NOT NULL)")
 
@@ -701,6 +786,24 @@ class SeasonLoop:
             raise SeasonPaused("effect_unverified")
         return receipt, observed
 
+    async def _recover_shipping(self, intent: Data, state: Data, *, resume: bool) -> tuple[Data | None, Data]:
+        before = intent["evidence"]["before"]
+        args = intent["evidence"]["arguments"]
+        self._guard(before, state, resume=resume)
+        item_id, quality, count = args.get("item_id"), args.get("quality"), args.get("quantity")
+        expected_shipped = args.get("expected_shipped")
+        if (not isinstance(item_id, str) or type(quality) is not int or type(count) is not int or count <= 0
+                or type(expected_shipped) is not int):
+            return None, state
+        details = await self._read("farm_details", {"section": "shipping"})
+        observed = await self._observe()
+        self._guard(state, observed)
+        if (details.get("day") == args.get("day")
+                and _bin_quantity(details, item_id, quality) == expected_shipped + count
+                and _inventory_change(before, observed, item_id, -count, quality)):
+            return details, observed
+        return None, observed
+
     async def _targeted(self, state: Data, targets: list[Data], *, overnight: bool = False) -> Data:
         missing = list({ref(target): target for target in targets
                         if target["map_id"] == state["map_id"] and not tile_at(state, target)}.values())
@@ -747,6 +850,8 @@ class SeasonLoop:
 
     async def _finish_intent(self, records: list[Data], intent: Data, state: Data, receipt: Data | None,
                              *, resume: bool) -> Data:
+        shipping_details = self._shipping_recovery
+        self._shipping_recovery = None
         details = intent["evidence"]
         before = details["before"]
         tool = details["tool"]
@@ -795,6 +900,9 @@ class SeasonLoop:
 
                 effect_evidence = spring_crop_harvest_evidence(intent, state)
                 proved = effect_evidence is not None
+            elif tool == "farm_ship":
+                effect_evidence = {"shipping_recovery": shipping_details} if shipping_details is not None else None
+                proved = _ship_proved(intent, state, receipt, shipping_details)
             else:
                 effect_evidence = _wood_move_evidence(records, intent, state) if pickup else None
                 proved = effect_evidence is not None if pickup else _observed_effect(intent, state)
@@ -802,7 +910,9 @@ class SeasonLoop:
         reason = receipt.get("reason") if receipt else None
         temporarily_blocked = (
             reason == "player_busy" and tool in {"travel_to", "farm_till", "farm_plant", "farm_water",
-                                                  "farm_clear", "farm_fill", "move_to", "farm_sleep", "farm_harvest"}
+                                                  "farm_clear", "farm_fill", "move_to", "farm_sleep",
+                                                  "farm_harvest", "farm_ship"}
+            or reason == "settlement_not_ready" and tool == "farm_settle"
             or reason in {"source_changed", "slot_changed", "stale_menu"}
             and tool in {"chest_place", "chest_transfer"}
         )
@@ -829,8 +939,10 @@ class SeasonLoop:
                 return state
         requires_postcondition = (gift or parsnip_harvest or spring_harvest or tracked_wood_move or mine_shortcut
                                   or bool(details["arguments"].get("pickup"))
+                                  or (tool == "farm_ship" and "fishing_shipping" not in intent.get("metadata", {}))
                                   or tool in {"farm_till", "farm_plant", "farm_water", "farm_sleep",
-                                              "farm_craft", "chest_place", "chest_transfer", "shop_buy"})
+                                              "farm_craft", "chest_place", "chest_transfer", "shop_buy",
+                                              "shop_sell", "inventory_use", "farm_fertilize"})
         progressed = proved or _game_progress(before) != _game_progress(state)
         if not proved and (not same_control or requires_postcondition or (not receipted and not partial_clear)):
             if receipted and not progressed and not (overnight or gift or tracked_wood_move or parsnip_harvest or spring_harvest
@@ -881,10 +993,17 @@ class SeasonLoop:
                                    if row["status"] == "intent" and row["operation_id"] == last["operation_id"])
                     anchor = pending["evidence"]["before"]
                     receipt = last["evidence"].get("receipt")
+                    self._shipping_recovery = None
                     if pending["evidence"]["tool"] == "shop_buy":
                         receipt, state = await self._recover_purchase(pending, state)
                         self._append(records, state, "receipt", intent=pending, receipt=receipt, source="shop_buy_receipt")
-                    state = await self._finish_intent(records, pending, state, receipt, resume=resume_control)
+                    elif (pending["evidence"]["tool"] == "farm_ship" and receipt is None
+                          and "fishing_shipping" not in pending.get("metadata", {})):
+                        self._shipping_recovery, state = await self._recover_shipping(pending, state, resume=resume_control)
+                    try:
+                        state = await self._finish_intent(records, pending, state, receipt, resume=resume_control)
+                    finally:
+                        self._shipping_recovery = None
                     verified = state
                     state = await self._observe()
                     self._guard(verified, state)
@@ -900,7 +1019,19 @@ class SeasonLoop:
                         await self._recover_mine_shortcut(records, last, state)
                     self._append(records, state, "resumed", before=previous, after=state)
             anchor = state
-            for _ in range(192):
+            day_date = state["game_date"]
+            day_actions = 0
+            if self.max_actions_per_day is not None:
+                total_limit = self.max_actions if self.max_actions is not None else self.max_actions_per_day * 32
+            else:
+                total_limit = self.max_actions if self.max_actions is not None else 192
+            for _ in range(total_limit):
+                if state["game_date"] != day_date:
+                    day_date = state["game_date"]
+                    day_actions = 0
+                if self.max_actions_per_day is not None and day_actions >= self.max_actions_per_day:
+                    raise SeasonPaused("action_limit")
+                day_actions += 1
                 state = await self._targeted(state, crop_targets(records))
                 # The final attempt lets the policy handle a menu revealed by the last preflight.
                 for attempt in range(13):
@@ -948,6 +1079,8 @@ class SeasonLoop:
                         raise SeasonPaused("spring_onion_search_source_changed")
                     if action.metadata.get("spring_daily_night") and action.tool in {"farm_sleep", "farm_settle"}:
                         raise SeasonPaused("spring_daily_night_source_changed")
+                    if action.metadata.get("season_runner_night") and action.tool in {"farm_sleep", "farm_settle"}:
+                        raise SeasonPaused("season_night_source_changed")
                     if action.tool == "farm_harvest" and "spring_crop_harvest" in action.metadata:
                         raise SeasonPaused("spring_crop_harvest_source_changed")
                     continue
