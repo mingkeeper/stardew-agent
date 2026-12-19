@@ -24,7 +24,6 @@ from uuid import uuid4
 import json
 import os
 import re
-import socket
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -51,6 +50,7 @@ from ..contracts import (
     TileRef,
 )
 from .diagnostics import observation_ready, observation_report, probe_bridge
+from .wire import _as_bool, _as_int, _as_str, request_text
 from .stardojo import detect_game_version, game_process_running
 
 BACKEND_NAME = "live"
@@ -161,99 +161,18 @@ class SocketTransport(AgentControlTransport):
 
     def request(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n"
+        line = request_text(self.config, body)
         try:
-            sock = socket.create_connection(
-                (self.config.host, self.config.port), timeout=self.config.connect_timeout
-            )
-        except ConnectionRefusedError as error:
-            raise BackendError(
-                DoctorStatus.BRIDGE_UNAVAILABLE,
-                "connect_refused",
-                f"{self.config.host}:{self.config.port} 拒绝连接：{error}",
-            ) from error
-        except TimeoutError as error:
-            raise BackendError(
-                DoctorStatus.BRIDGE_UNAVAILABLE,
-                "connect_timeout",
-                f"连接 {self.config.host}:{self.config.port} 超时：{error}",
-            ) from error
-        except OSError as error:
-            raise BackendError(
-                DoctorStatus.BRIDGE_UNAVAILABLE,
-                "connect_failed",
-                f"无法连接 {self.config.host}:{self.config.port}：{error}",
-            ) from error
-
-        try:
-            sock.settimeout(self.config.read_timeout)
-            sock.sendall(body)
-            chunks: list[bytes] = []
-            while True:
-                try:
-                    data = sock.recv(65536)
-                except TimeoutError as error:
-                    raise BackendError(
-                        DoctorStatus.BRIDGE_ERROR,
-                        "read_timeout",
-                        f"等待桥响应超过 {self.config.read_timeout:g} 秒：{error}",
-                    ) from error
-                if not data:
-                    raise BackendError(
-                        DoctorStatus.BRIDGE_ERROR,
-                        "disconnected",
-                        "桥在返回完整响应前关闭了连接",
-                    )
-                chunks.append(data)
-                joined = b"".join(chunks)
-                if b"\n" in joined:
-                    line, _, _ = joined.partition(b"\n")
-                    try:
-                        decoded = json.loads(line.decode("utf-8", errors="replace"))
-                    except json.JSONDecodeError as error:
-                        raise BackendError(
-                            DoctorStatus.BRIDGE_ERROR,
-                            "invalid_payload",
-                            f"桥返回的不是合法 JSON：{error}",
-                        ) from error
-                    if not isinstance(decoded, dict):
-                        raise BackendError(
-                            DoctorStatus.BRIDGE_ERROR,
-                            "invalid_payload",
-                            "桥返回的 JSON 不是对象",
-                        )
-                    return decoded
-                if len(joined) > 64 * 1024 * 1024:
-                    raise BackendError(
-                        DoctorStatus.BRIDGE_ERROR,
-                        "response_too_large",
-                        "响应超过 64 MiB，疑似协议不匹配",
-                    )
-        except OSError as error:
-            raise BackendError(
-                DoctorStatus.BRIDGE_ERROR,
-                "socket_error",
-                f"与桥通信失败：{error}",
-            ) from error
-        finally:
-            sock.close()
+            decoded = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise BackendError(DoctorStatus.BRIDGE_ERROR, "invalid_payload", f"桥返回的不是合法 JSON：{error}") from error
+        if not isinstance(decoded, dict):
+            raise BackendError(DoctorStatus.BRIDGE_ERROR, "invalid_payload", "桥返回的 JSON 不是对象")
+        return decoded
 
 
 # ---------------------------------------------------------------------------
 # 解析
-
-
-def _as_int(value: Any) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    return None
-
-
-def _as_bool(value: Any) -> bool | None:
-    return value if isinstance(value, bool) else None
 
 
 def _as_float(value: Any) -> float | None:
@@ -261,12 +180,6 @@ def _as_float(value: Any) -> float | None:
         return None
     if isinstance(value, (int, float)):
         return float(value)
-    return None
-
-
-def _as_str(value: Any) -> str | None:
-    if isinstance(value, str) and value.strip() and value.strip().lower() != "none":
-        return value
     return None
 
 

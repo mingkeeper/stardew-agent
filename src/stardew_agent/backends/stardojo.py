@@ -44,7 +44,6 @@ import ctypes
 import json
 import os
 import re
-import socket
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -68,6 +67,7 @@ from ..contracts import (
     TileRef,
 )
 from .diagnostics import observation_ready, observation_report, probe_bridge
+from .wire import EOF_MARKER, _as_bool, _as_int, _as_str, request_text
 
 BACKEND_NAME = "live"
 DEFAULT_HOST = "127.0.0.1"
@@ -75,7 +75,6 @@ DEFAULT_PORT = 10783
 DEFAULT_RADIUS = 3
 DEFAULT_CONNECT_TIMEOUT = 1.5
 DEFAULT_READ_TIMEOUT = 15.0
-EOF_MARKER = "<EOF>"
 # 模组在方法抛异常（例如标题画面里没有世界数据）时返回的兜底字符串。
 EMPTY_PAYLOAD = "Message received"
 # 上游把 ``observe_v2`` 的异常也归到这个兜底值，二者无法从传输层区分。
@@ -157,67 +156,7 @@ class SocketTransport(StarDojoTransport):
         self.config = config
 
     def request(self, command: str) -> str:
-        try:
-            sock = socket.create_connection(
-                (self.config.host, self.config.port), timeout=self.config.connect_timeout
-            )
-        except ConnectionRefusedError as error:
-            raise BackendError(
-                DoctorStatus.BRIDGE_UNAVAILABLE,
-                "connect_refused",
-                f"{self.config.host}:{self.config.port} 拒绝连接：{error}",
-            ) from error
-        except TimeoutError as error:
-            raise BackendError(
-                DoctorStatus.BRIDGE_UNAVAILABLE,
-                "connect_timeout",
-                f"连接 {self.config.host}:{self.config.port} 超时：{error}",
-            ) from error
-        except OSError as error:
-            raise BackendError(
-                DoctorStatus.BRIDGE_UNAVAILABLE,
-                "connect_failed",
-                f"无法连接 {self.config.host}:{self.config.port}：{error}",
-            ) from error
-
-        try:
-            sock.settimeout(self.config.read_timeout)
-            sock.sendall(command.encode("utf-8"))
-            chunks: list[bytes] = []
-            while True:
-                try:
-                    data = sock.recv(4096)
-                except TimeoutError as error:
-                    raise BackendError(
-                        DoctorStatus.BRIDGE_ERROR,
-                        "read_timeout",
-                        f"{command.split('%', 1)[0]} 等待响应超过 "
-                        f"{self.config.read_timeout:g} 秒：{error}",
-                    ) from error
-                if not data:
-                    raise BackendError(
-                        DoctorStatus.BRIDGE_ERROR,
-                        "disconnected",
-                        f"{command.split('%', 1)[0]} 响应未以 {EOF_MARKER} 结束即断开",
-                    )
-                chunks.append(data)
-                joined = b"".join(chunks)
-                if joined.endswith(EOF_MARKER.encode("utf-8")):
-                    return joined[: -len(EOF_MARKER)].decode("utf-8", errors="replace")
-                if len(joined) > 64 * 1024 * 1024:
-                    raise BackendError(
-                        DoctorStatus.BRIDGE_ERROR,
-                        "response_too_large",
-                        "响应超过 64 MiB，疑似协议不匹配",
-                    )
-        except OSError as error:
-            raise BackendError(
-                DoctorStatus.BRIDGE_ERROR,
-                "socket_error",
-                f"{command.split('%', 1)[0]} 传输失败：{error}",
-            ) from error
-        finally:
-            sock.close()
+        return request_text(self.config, command.encode("utf-8"), command=command.split("%", 1)[0])
 
 
 # ---------------------------------------------------------------------------
@@ -296,31 +235,6 @@ def detect_game_version(game_dir: Path | None) -> str | None:
 
 # ---------------------------------------------------------------------------
 # 解析（严格按已验证字段，未知保持 None）
-
-
-def _as_int(value: Any) -> int | None:
-    """接受整数与整值浮点。
-
-    上游 ``Crops[].position`` 是 ``Vector2``，Newtonsoft 会把它写成 ``64.0``；
-    只接受 ``int`` 会把整张地图的作物读数静默丢掉。
-    """
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    return None
-
-
-def _as_bool(value: Any) -> bool | None:
-    return value if isinstance(value, bool) else None
-
-
-def _as_str(value: Any) -> str | None:
-    if isinstance(value, str) and value.strip() and value.strip().lower() != "none":
-        return value
-    return None
 
 
 def _point(value: Any) -> tuple[int, int] | None:
