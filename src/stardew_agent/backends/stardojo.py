@@ -67,6 +67,7 @@ from ..contracts import (
     TileKind,
     TileRef,
 )
+from .diagnostics import observation_ready, observation_report, probe_bridge
 
 BACKEND_NAME = "live"
 DEFAULT_HOST = "127.0.0.1"
@@ -662,16 +663,6 @@ def field_report(observation: Observation) -> tuple[tuple[str, ...], tuple[str, 
     return tuple(available), tuple(missing), tuple(dict.fromkeys(gaps))
 
 
-def observation_ready(observation: Observation) -> bool:
-    """只有同时具备农夫、地图、日期时间和玩家格时才算可验收的观测。"""
-    return (
-        observation.player.farmer_id is not None
-        and bool(observation.player.ref.map_id)
-        and bool(observation.game_date)
-        and observation.game_time is not None
-    )
-
-
 # ---------------------------------------------------------------------------
 # 后端
 
@@ -860,123 +851,11 @@ class StarDojoBackend:
     # -- 诊断 ---------------------------------------------------------
 
     def doctor(self) -> DoctorReport:
-        capabilities = self.capabilities()
-        game_dir = self.config.game_dir
-        game_version = capabilities.game_version
-        process_running = game_process_running(self.process_probe)
-
-        def report(
-            status: DoctorStatus,
-            message: str,
-            *,
-            connected: bool,
-            save_loaded: bool | None,
-            observation: Observation | None = None,
-            available: Sequence[str] = (),
-            missing: Sequence[str] = (),
-            gaps: Sequence[str] = (),
-        ) -> DoctorReport:
-            return DoctorReport(
-                backend=self.name,
-                status=status,
-                game_dir=game_dir,
-                game_version=game_version,
-                process_running=process_running,
-                bridge_host=self.config.host,
-                bridge_port=self.config.port,
-                bridge_connected=connected,
-                save_loaded=save_loaded,
-                message=message,
-                capabilities=capabilities,
-                available_fields=tuple(available),
-                missing_fields=tuple(missing),
-                gaps=(*PROTOCOL_GAPS, *gaps),
-                observation=observation,
-            )
-
-        game_dir_path = self.config.game_dir_path()
-        gaps: list[str] = []
-        if game_dir_path is None:
-            gaps.append(
-                "STARDEW_GAME_DIR: 未配置，无法核对游戏版本与安装目录"
-            )
-        elif not game_dir_path.is_dir():
-            gaps.append(f"STARDEW_GAME_DIR: {game_dir_path} 不是可读目录")
-        if game_version is None:
-            gaps.append("game_version: 游戏目录里没有可解析的 Stardew Valley.deps.json")
-
-        if process_running is False:
-            return report(
-                DoctorStatus.PROCESS_NOT_RUNNING,
-                "游戏与 SMAPI 进程都没有运行",
-                connected=False,
-                save_loaded=None,
-                gaps=tuple(gaps),
-            )
-
-        try:
-            observation = self.observe()
-        except BackendError as error:
-            if error.status is DoctorStatus.BRIDGE_UNAVAILABLE:
-                process_note = (
-                    "游戏进程状态未知"
-                    if process_running is None
-                    else "游戏进程在运行"
-                )
-                return report(
-                    DoctorStatus.BRIDGE_UNAVAILABLE,
-                    f"{process_note}但桥不可用：{error.message}",
-                    connected=False,
-                    save_loaded=None,
-                    gaps=(*gaps, f"bridge: {error.reason}"),
-                )
-            if error.status is DoctorStatus.SAVE_NOT_LOADED:
-                return report(
-                    DoctorStatus.SAVE_NOT_LOADED,
-                    error.message,
-                    connected=True,
-                    save_loaded=False,
-                    gaps=(*gaps, f"save: {error.reason}"),
-                )
-            # 剩余情况：桥层错误（断线/超时/协议不符）或响应缺少验收字段。
-            return report(
-                error.status,
-                error.message,
-                connected=True,
-                save_loaded=None,
-                gaps=(*gaps, f"bridge: {error.reason}"),
-            )
-        except ValueError as error:
-            return report(
-                DoctorStatus.OBSERVATION_INCOMPLETE,
-                str(error),
-                connected=True,
-                save_loaded=None,
-                gaps=tuple(gaps),
-            )
-
-        available, missing, field_gaps = field_report(observation)
-        if not observation_ready(observation):
-            return report(
-                DoctorStatus.OBSERVATION_INCOMPLETE,
-                "已连上桥，但缺少农夫标识、地图、日期、时间或玩家格，不能确认存档已载入",
-                connected=True,
-                save_loaded=False,
-                observation=observation,
-                available=available,
-                missing=missing,
-                gaps=(*gaps, *field_gaps),
-            )
-        return report(
-            DoctorStatus.READY,
-            "观测就绪：已连上桥并读到当前农夫、地图、日期和玩家格",
-            connected=True,
-            save_loaded=True,
-            observation=observation,
-            available=available,
-            missing=missing,
-            gaps=(*gaps, *field_gaps),
-        )
+        report, observation = probe_bridge(self, game_process_running(self.process_probe), PROTOCOL_GAPS, self.observe)
+        if observation is None:
+            return report
+        return observation_report(report, observation, field_report(observation),
+                                  "观测就绪：已连上桥并读到当前农夫、地图、日期和玩家格")
 
 
 __all__ = [
