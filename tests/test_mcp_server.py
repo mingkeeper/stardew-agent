@@ -1200,3 +1200,14 @@ async def test_p7_stardojo_rejects_writes_as_unavailable():
             "session_id": "test", "control_epoch": 0, "operation_id": "test", "quest_id": "quest:1",
         })
         assert reply.isError and reply.structuredContent["detail"] == "read_only_bridge"
+
+
+async def test_validation_survives_tool_refresh_and_checks_every_request():
+    async with connect("--backend", "fake") as client:
+        invalid = {"targets": [{"map_id": "Farm", "x": True, "y": 16}]}
+        first = await client.call_tool("observe", invalid)
+        assert first.isError and first.content[0].text.startswith("Input validation error:")
+        assert not (await client.call_tool("observe", {})).isError
+        await client.list_tools()
+        repeated = await client.call_tool("observe", invalid)
+        assert repeated.isError and repeated.content == first.content

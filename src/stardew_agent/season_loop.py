@@ -4,7 +4,7 @@ import asyncio
 import json
 import sqlite3
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from itertools import accumulate
 from pathlib import Path
@@ -585,6 +585,11 @@ class SeasonLoop:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS journal (seq INTEGER PRIMARY KEY, record TEXT NOT NULL)")
 
+    _journal_db: sqlite3.Connection | None = None
+
+    def _connection(self):
+        return nullcontext(self._journal_db) if self._journal_db is not None else closing(sqlite3.connect(self.path))
+
     def records(self) -> list[Data]:
         with closing(sqlite3.connect(self.path)) as db:
             return [json.loads(row[0]) for row in db.execute("SELECT record FROM journal ORDER BY seq")]
@@ -605,7 +610,7 @@ class SeasonLoop:
             additions.append({**record, "status": companion_status, "operation_id": None, "goal_id": None,
                               "metadata": {}, "evidence": {**details, "ref": f"{self.path}#journal:{len(records) + 2}"}})
         raw = [json.dumps(row, ensure_ascii=False) for row in additions]
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with self._connection() as db, db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT COALESCE(MAX(seq), 0) FROM journal").fetchone()[0] != len(records):
                 raise _JournalChanged

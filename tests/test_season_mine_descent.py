@@ -1596,3 +1596,25 @@ async def test_consumed_reward_without_backpack_gain_cannot_close_or_replay(tmp_
         result = await host(world, journal).run(GOALS)
         assert result["reason"] == "mine_descent_reward_unverified"
     assert [tool for _, tool, _ in world.writes] == ["mine_reward"]
+
+
+@pytest.mark.anyio
+async def test_mine_intent_is_visible_to_another_writer_and_conflict_stops_run(tmp_path):
+    journal = tmp_path / "concurrent.sqlite"
+    other = host(DescentWorld(), journal)
+
+    class ConcurrentWorld(DescentWorld):
+        async def call(self, tool, args):
+            if tool != "observe":
+                rows = other.records()
+                assert rows[-1]["status"] == "intent"
+                assert rows[-1]["operation_id"] == args["operation_id"]
+                other._append(rows, self.state, "paused", reason="other_writer")
+            return await super().call(tool, args)
+
+    world = ConcurrentWorld()
+    loop = host(world, journal)
+    result = await loop.run(GOALS)
+    assert result["reason"] == "journal_changed"
+    assert len(world.writes) == 1
+    assert loop.records()[-1]["evidence"]["reason"] == "other_writer"

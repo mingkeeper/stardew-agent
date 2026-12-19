@@ -53,11 +53,8 @@ internal sealed partial class Control
         int amount = result.Stack;
         string id = result.QualifiedItemId;
         int countBefore = Total(player.Items, id, result.Quality);
-        if (AvailableSpace(player.Items, player.maxItems.Value, result) < amount)
-        {
-            Finish(job, "failed", "inventory_full");
+        if (FailIf(job, "inventory_full", AvailableSpace(player.Items, player.maxItems.Value, result) < amount))
             return;
-        }
         job.Invoked = true;
         recipe.consumeIngredients(fridge is IInventory items ? [items] : []);
         var remaining = ReadIngredients();
@@ -167,18 +164,14 @@ internal sealed partial class Control
             return;
         }
         Item exemplar = ItemRegistry.Create(animal.currentProduce.Value, 1, animal.produceQuality.Value);
-        if (AvailableSpace(player.Items, player.maxItems.Value, exemplar) < (animal.hasEatenAnimalCracker.Value ? 2 : 1))
-        {
-            Finish(job, "failed", "inventory_full");
+        if (FailIf(job, "inventory_full",
+                AvailableSpace(player.Items, player.maxItems.Value, exemplar) < (animal.hasEatenAnimalCracker.Value ? 2 : 1)))
             return;
-        }
         var toolPoint = player.GetToolLocation(false);
         var hit = new Rectangle((int)toolPoint.X - 32, (int)toolPoint.Y - 32, 64, 64);
-        if (Utility.GetBestHarvestableFarmAnimal(location.Animals.Values, selected, hit) != animal)
-        {
-            Finish(job, "failed", "animal_out_of_reach");
+        if (FailIf(job, "animal_out_of_reach",
+                Utility.GetBestHarvestableFarmAnimal(location.Animals.Values, selected, hit) != animal))
             return;
-        }
         player.CurrentToolIndex = slot;
         job.TargetAnimal = animal;
         job.HarvestOutput = exemplar.QualifiedItemId;
@@ -285,18 +278,13 @@ internal sealed partial class Control
             Finish(job, "failed", "invalid_blueprint");
             return;
         }
-        if (blueprint.Data.BuildingToUpgrade is not null || blueprint.MagicalConstruction)
-        {
-            Finish(job, "failed", "unsupported_blueprint");
+        if (FailIf(job, "unsupported_blueprint",
+                blueprint.Data.BuildingToUpgrade is not null || blueprint.MagicalConstruction))
             return;
-        }
         if (!job.NavigationInvoked && Game1.currentLocation != farm)
             menu.SetNewActiveBlueprint(blueprint);
-        if (menu.Blueprint != blueprint)
-        {
-            Finish(job, "failed", "blueprint_changed");
+        if (FailIf(job, "blueprint_changed", menu.Blueprint != blueprint))
             return;
-        }
         var materials = (blueprint.BuildMaterials ?? []).GroupBy(item => ItemRegistry.QualifyItemId(item.ItemId))
             .ToDictionary(group => group.Key, group => group.Sum(item => item.Amount));
         var counts = materials.Keys.ToDictionary(key => key, key => CountItem(player.Items, key));
@@ -307,18 +295,12 @@ internal sealed partial class Control
             Finish(job, "failed", "missing_build_resources", new { missing, gold = Math.Max(0, blueprint.BuildCost - player.Money) });
             return;
         }
-        if (!menu.CanBuildCurrentBlueprint())
-        {
-            Finish(job, "failed", "construction_unavailable");
+        if (FailIf(job, "construction_unavailable", !menu.CanBuildCurrentBlueprint()))
             return;
-        }
         if (Game1.currentLocation != farm)
         {
-            if (job.Elapsed.ElapsedMilliseconds >= 12000)
-            {
-                Finish(job, "failed", "placement_menu_not_ready");
+            if (FailIf(job, "placement_menu_not_ready", job.Elapsed.ElapsedMilliseconds >= 12000))
                 return;
-            }
             if (!job.NavigationInvoked && menu.okButton is { } ok)
             {
                 Point center = ok.bounds.Center;
@@ -328,11 +310,8 @@ internal sealed partial class Control
             return;
         }
         Point point = job.Request.Target;
-        if (!InBounds(farm, point) || farm.getBuildingAt(point.ToVector2()) is not null)
-        {
-            Finish(job, "failed", "placement_blocked");
+        if (FailIf(job, "placement_blocked", !InBounds(farm, point) || farm.getBuildingAt(point.ToVector2()) is not null))
             return;
-        }
         int wallet = player.Money;
         int expected = blueprint.BuildCost;
         job.NavigationBefore = new { wallet, blueprint_id = id, game_day = Game1.Date.TotalDays, materials = counts };
@@ -362,11 +341,8 @@ internal sealed partial class Control
             Finish(job, "failed", "wrong_upgrade_menu");
             return;
         }
-        if (player.toolBeingUpgraded.Value is not null)
-        {
-            Finish(job, "failed", "upgrade_in_progress");
+        if (FailIf(job, "upgrade_in_progress", player.toolBeingUpgraded.Value is not null))
             return;
-        }
         var offer = Economy.Listings(shop).FirstOrDefault(row => row.Id == ReadId(args["offer_id"]));
         if (offer.Item is not Tool tool || offer.Stock.Stock <= 0)
         {
@@ -380,16 +356,11 @@ internal sealed partial class Control
         }
 
         int money = ShopMenu.getPlayerCurrencyAmount(player, shop.currency);
-        if (money < quote)
-        {
-            Finish(job, "failed", "insufficient_funds");
+        if (FailIf(job, "insufficient_funds", money < quote))
             return;
-        }
-        if (!tool.CanBuyItem(player) || shop.canPurchaseCheck?.Invoke(shop.forSale.IndexOf(tool)) == false)
-        {
-            Finish(job, "failed", "offer_unavailable");
+        if (FailIf(job, "offer_unavailable",
+                !tool.CanBuyItem(player) || shop.canPurchaseCheck?.Invoke(shop.forSale.IndexOf(tool)) == false))
             return;
-        }
         string id = tool.QualifiedItemId;
         string? material = offer.Stock.TradeItem is { } tradeId ? ItemRegistry.QualifyItemId(tradeId) : null;
         int required = offer.Stock.TradeItemCount ?? 0;
@@ -419,33 +390,23 @@ internal sealed partial class Control
 
     private void CollectToolUpgrade(Job job, GameLocation location, Farmer player, JObject args)
     {
-        if (location.Name != "Blacksmith" || Game1.activeClickableMenu is not null || Game1.eventUp)
-        {
-            Finish(job, "failed", "blacksmith_required");
+        if (FailIf(job, "blacksmith_required",
+                location.Name != "Blacksmith" || Game1.activeClickableMenu is not null || Game1.eventUp))
             return;
-        }
         string? id = ReadId(args["item_id"]);
         if (id is null || player.toolBeingUpgraded.Value is not Tool tool || tool.QualifiedItemId != id)
         {
             Finish(job, "failed", "upgrade_mismatch");
             return;
         }
-        if (player.daysLeftForToolUpgrade.Value > 0)
-        {
-            Finish(job, "failed", "upgrade_not_ready");
+        if (FailIf(job, "upgrade_not_ready", player.daysLeftForToolUpgrade.Value > 0))
             return;
-        }
-        if (AvailableSpace(player.Items, player.maxItems.Value, tool) < 1)
-        {
-            Finish(job, "failed", "inventory_full");
+        if (FailIf(job, "inventory_full", AvailableSpace(player.Items, player.maxItems.Value, tool) < 1))
             return;
-        }
         var front = player.TilePoint + Directions[0];
-        if (!InBounds(location, front) || location.doesTileHaveProperty(front.X, front.Y, "Action", "Buildings", false) != "Blacksmith")
-        {
-            Finish(job, "failed", "counter_required");
+        if (FailIf(job, "counter_required",
+                !InBounds(location, front) || location.doesTileHaveProperty(front.X, front.Y, "Action", "Buildings", false) != "Blacksmith"))
             return;
-        }
         int before = CountItem(player.Items, id);
         job.NavigationBefore = new { item_id = id, quantity = before, remaining_days = 0 };
         job.Invoked = true;

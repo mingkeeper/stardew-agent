@@ -15,10 +15,14 @@ from .special import SPECIAL_FIELDS
 from .quests import QUEST_FIELDS
 from .social import SOCIAL_FIELDS
 
+ACTION_FIELDS = (FISHING_FIELDS | ECONOMY_FIELDS | HOMESTEAD_FIELDS | STORAGE_FIELDS
+                 | MINING_FIELDS | SOCIAL_FIELDS | QUEST_FIELDS | SPECIAL_FIELDS)
+OPTIONAL_FIELDS = (ECONOMY_OPTIONAL_FIELDS | PICKUP_OPTIONAL_FIELDS | HOMESTEAD_OPTIONAL_FIELDS | MINING_OPTIONAL_FIELDS)
+
 
 def action_request(command: str, arguments: dict[str, Any]) -> ActionRequest:
     raw = arguments.get("target")
-    fields = (FISHING_FIELDS | ECONOMY_FIELDS | HOMESTEAD_FIELDS | STORAGE_FIELDS | MINING_FIELDS | SOCIAL_FIELDS | QUEST_FIELDS | SPECIAL_FIELDS).get(command)
+    fields = ACTION_FIELDS.get(command)
     normalized_fields = SOCIAL_FIELDS.get(command, QUEST_FIELDS.get(command, {}))
     if fields is not None and (command in MINING_FIELDS or command in {"fish_once", "crab_pot_bait", "chest_place"}):
         # JSON Schema accepts integral floats as integers, while the bridge requires integer tokens.
@@ -26,7 +30,7 @@ def action_request(command: str, arguments: dict[str, Any]) -> ActionRequest:
             key: schema for key, schema in fields.items()
             if isinstance(value := arguments.get(key), float) and value.is_integer()
         }
-    optional = (ECONOMY_OPTIONAL_FIELDS | PICKUP_OPTIONAL_FIELDS | HOMESTEAD_OPTIONAL_FIELDS | MINING_OPTIONAL_FIELDS).get(command, {})
+    optional = OPTIONAL_FIELDS.get(command, {})
     return ActionRequest(
         command,
         arguments["session_id"],
@@ -55,9 +59,18 @@ async def run_action_request(backend: ActionBackend, request: ActionRequest, *, 
     last_reason = "action_timeout"
     try:
         async with asyncio.timeout(125 if long_action else 35):
-            for _ in range(600 if long_action else 150):
+            for attempt in range(600 if long_action else 150):
+                delay = 0.2
                 try:
                     receipt = await asyncio.to_thread(backend.action, request, poll=poll)
+                    # One early receipt check for short actions within the first 200 ms.
+                    if attempt == 0 and receipt["status"] == "running" and request.command in {
+                        "interact", "menu_close", "chest_transfer", "storage_label", "farm_work",
+                    }:
+                        poll = True
+                        await asyncio.sleep(0.03)
+                        receipt = await asyncio.to_thread(backend.action, request, poll=True)
+                        delay = 0.17
                 except BackendError as error:
                     # A submission can have reached the game even if its response was lost.
                     last_reason = error.reason
@@ -67,7 +80,7 @@ async def run_action_request(backend: ActionBackend, request: ActionRequest, *, 
                     if receipt["status"] != "running":
                         return receipt
                     poll = True
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(delay)
     except TimeoutError:
         pass
     return {"status": "unknown", "reason": last_reason, "operation_id": request.operation_id}

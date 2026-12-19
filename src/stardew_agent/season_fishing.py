@@ -1,12 +1,12 @@
 """Observed Mountain Lake fishing and return to the farm with the original Bamboo Pole."""
 
-from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import replace
 from math import isfinite
 
 from .contracts import TileRef
 from .host_economy import _inventory, _mapping, _newer, _number, _rows
+from .route_cost import walking_distances
 from .season_loop import COMPLETED_ACTION_STATUSES, Data, PlannedAction, ReadTool, SeasonPaused
 
 _BAMBOO_POLE = "(T)BambooPole"
@@ -83,15 +83,7 @@ def _mountain_tiles(state: Data) -> dict[_Point, Data]:
 def _reachable_stands(origin: _Point, tiles: dict[_Point, Data]) -> dict[_Point, int]:
     if tiles.get(origin, {}).get("walkable") is not True:
         return {}
-    pending, distances = deque([origin]), {origin: 0}
-    while pending:
-        x, y = pending.popleft()
-        for dx, dy in _DIRECTIONS:
-            neighbor = (x + dx, y + dy)
-            if neighbor not in distances and tiles.get(neighbor, {}).get("walkable") is True:
-                distances[neighbor] = distances[x, y] + 1
-                pending.append(neighbor)
-    return distances
+    return walking_distances(origin, {p for p, tile in tiles.items() if tile.get("walkable") is True})
 
 
 def _full_casts(state: Data, rod_slot: int, tiles: dict[_Point, Data]) -> Iterator[tuple[_Point, _Point]]:

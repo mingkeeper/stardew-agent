@@ -278,12 +278,10 @@ internal sealed partial class Control
         }
         bool festivalMovement = request.Command == "move_to" && SpecialWorld.CanMoveAtFestival(location)
             && Game1.currentMinigame is null && !Game1.dialogueUp;
-        if (Game1.activeClickableMenu is not null || Game1.eventUp && !festivalMovement
-            || !Context.IsPlayerFree && !player.UsingTool && !festivalMovement)
-        {
-            Finish(job, "failed", "player_busy");
+        if (FailIf(job, "player_busy",
+                Game1.activeClickableMenu is not null || Game1.eventUp && !festivalMovement
+                || !Context.IsPlayerFree && !player.UsingTool && !festivalMovement))
             return;
-        }
         if (job.Elapsed.ElapsedMilliseconds >= 25000)
         {
             Finish(job, "failed", player.UsingTool ? "tool_busy" : "movement_timeout");
@@ -291,16 +289,10 @@ internal sealed partial class Control
         }
         if (player.UsingTool || !player.CanMove)
             return;
-        if (player.controller is not null)
-        {
-            Finish(job, "failed", "player_busy");
+        if (FailIf(job, "player_busy", player.controller is not null))
             return;
-        }
-        if (!InBounds(location, request.Target))
-        {
-            Finish(job, "failed", "out_of_bounds");
+        if (FailIf(job, "out_of_bounds", !InBounds(location, request.Target)))
             return;
-        }
         bool farming = request.Command != "move_to";
         if (farming && !CheckFarming(job, location, player, out _))
             return;
@@ -372,11 +364,9 @@ internal sealed partial class Control
         if (request.Command == "travel_to" && job.Exit is { } previous
             && location.NameOrUniqueName != previous.Location.NameOrUniqueName)
         {
-            if (!job.NavigationInvoked || location.NameOrUniqueName != previous.Destination)
-            {
-                Finish(job, "failed", "unexpected_destination");
+            if (FailIf(job, "unexpected_destination",
+                    !job.NavigationInvoked || location.NameOrUniqueName != previous.Destination))
                 return;
-            }
             LogExit(job, previous, location, player, "destination_observed");
             ReleaseRoute(job);
             job.Traversed.Add(previous.Snapshot());
@@ -454,11 +444,8 @@ internal sealed partial class Control
                 Finish(job, "failed", "route_unavailable");
                 return;
             }
-            if (!InBounds(destination, request.Target))
-            {
-                Finish(job, "failed", "out_of_bounds");
+            if (FailIf(job, "out_of_bounds", !InBounds(destination, request.Target)))
                 return;
-            }
             var route = Navigation.Route(location, request.Map!, onlyAvailable: true)
                 ?? Navigation.Route(location, request.Map!, onlyAvailable: false);
             if (route is null)
@@ -610,11 +597,8 @@ internal sealed partial class Control
             Finish(job, "failed", "interaction_changed");
             return;
         }
-        if (!interaction.Available)
-        {
-            Finish(job, "failed", "interaction_unavailable");
+        if (FailIf(job, "interaction_unavailable", !interaction.Available))
             return;
-        }
 
         job.NavigationInvoked = true;
         if (interaction.Chest is { } chest)
@@ -637,11 +621,8 @@ internal sealed partial class Control
                 Finish(job, "failed", "container_locked");
             return;
         }
-        if (!Navigation.Interact(location, player, interaction))
-        {
-            Finish(job, "failed", "interaction_rejected");
+        if (FailIf(job, "interaction_rejected", !Navigation.Interact(location, player, interaction)))
             return;
-        }
         var menu = Menus.Read(interaction.Id);
         if (menu is not null)
             Finish(job, "succeeded", "menu_opened", menu);
@@ -658,11 +639,8 @@ internal sealed partial class Control
             Finish(job, "failed", "starter_gift_contents_changed");
             return;
         }
-        if (AvailableSpace(player.Items, player.maxItems.Value, seeds) < amount)
-        {
-            Finish(job, "failed", "inventory_full");
+        if (FailIf(job, "inventory_full", AvailableSpace(player.Items, player.maxItems.Value, seeds) < amount))
             return;
-        }
 
         int before = Total(player.Items, seedId, quality: 0);
         job.NavigationBefore = new { item_id = seedId, quantity = before, gift_present = true };
@@ -689,11 +667,8 @@ internal sealed partial class Control
                 Finish(job, "unknown", "menu_effect_unverified", current);
             return;
         }
-        if (Game1.eventUp)
-        {
-            Finish(job, "failed", "player_busy");
+        if (FailIf(job, "player_busy", Game1.eventUp))
             return;
-        }
         if (current is null || current.id != request.MenuId)
         {
             Finish(job, "failed", "stale_menu");
@@ -707,18 +682,12 @@ internal sealed partial class Control
                 Finish(job, "failed", "invalid_option");
                 return;
             }
-            if (!option.available)
-            {
-                Finish(job, "failed", "menu_not_ready");
+            if (FailIf(job, "menu_not_ready", !option.available))
                 return;
-            }
             job.NavigationBefore = current;
             job.NavigationInvoked = true;
-            if (!Menus.Choose(option.id))
-            {
-                Finish(job, "failed", "menu_not_ready");
+            if (FailIf(job, "menu_not_ready", !Menus.Choose(option.id)))
                 return;
-            }
             Menus.Read(current.object_id);
         }
         else if (!current.closable)
@@ -897,6 +866,13 @@ internal sealed partial class Control
 
     private static bool MayHaveEffect(Job job) => job.Invoked || job.NavigationInvoked
         || job.Fishing?.HasSubmittedCatch == true || job.Pickup?.Unknown == true;
+
+    private bool FailIf(Job job, string reason, bool failed)
+    {
+        if (failed)
+            Finish(job, "failed", reason);
+        return failed;
+    }
 
     private void Finish(Job job, string status, string reason, object? after = null, int? receiptEpoch = null)
     {

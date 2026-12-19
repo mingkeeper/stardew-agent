@@ -156,6 +156,16 @@ class FarmShift:
             return await self.call("travel_to", {**args, "receipt_only": resume})
         return await self.call("farm_work", {**args, "work": action.work, "receipt_only": resume})
 
+    async def _record_receipt(self, *, resume):
+        try:
+            receipt = await self.dispatch(resume)
+        except (TimeoutError, OSError):
+            return self.result("unknown", "transport_error")
+        if receipt.get("status") not in {"succeeded", "failed", "partial"}:
+            return self.result("unknown", receipt.get("reason", "effect_unverified"))
+        self.progress["pending"]["receipt"] = receipt
+        self.save(self.progress)
+
     def settle(self, frame):
         p = self.progress
         pending = p["pending"]
@@ -230,14 +240,8 @@ class FarmShift:
                 if "receipt" not in pending:
                     if preview:
                         return self.result("paused", "pending_receipt")
-                    try:
-                        receipt = await self.dispatch(True)
-                    except (TimeoutError, OSError):
-                        return self.result("unknown", "transport_error")
-                    if receipt.get("status") not in {"succeeded", "failed", "partial"}:
-                        return self.result("unknown", receipt.get("reason", "effect_unverified"))
-                    pending["receipt"] = receipt
-                    self.save(p)
+                    if result := await self._record_receipt(resume=True):
+                        return result
                     continue
                 # Scythe and slime-ball products first enter the world. Give native magnetism a bounded
                 # chance to deliver them, then distinguish a confirmed drop from an inventory gain.
@@ -276,14 +280,8 @@ class FarmShift:
             if p["steps"] - start >= self.plan.max_actions:
                 return self.result("paused", "action_limit", [action.token])
             self.submit(schedule, action)
-            try:
-                receipt = await self.dispatch(False)
-            except (TimeoutError, OSError):
-                return self.result("unknown", "transport_error")
-            if receipt.get("status") not in {"succeeded", "failed", "partial"}:
-                return self.result("unknown", receipt.get("reason", "effect_unverified"))
-            p["pending"]["receipt"] = receipt
-            self.save(p)
+            if result := await self._record_receipt(resume=False):
+                return result
 
 
 async def run_cli(plan: FarmPlan, journal: Path | None):

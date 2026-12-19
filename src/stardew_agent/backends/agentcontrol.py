@@ -24,9 +24,8 @@ from uuid import uuid4
 import json
 import os
 import re
-import socket
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +49,8 @@ from ..contracts import (
     TileKind,
     TileRef,
 )
+from .diagnostics import observation_fields, observation_ready, observation_report, probe_bridge
+from .wire import _as_bool, _as_int, _as_str, env_int, request_text
 from .stardojo import detect_game_version, game_process_running
 
 BACKEND_NAME = "live"
@@ -118,22 +119,8 @@ class AgentControlConfig:
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "AgentControlConfig":
         env = os.environ if environ is None else environ
-        raw_port = (env.get("STARDEW_BRIDGE_PORT") or "").strip()
-        if raw_port:
-            try:
-                port = int(raw_port)
-            except ValueError:
-                raise ValueError(f"STARDEW_BRIDGE_PORT 不是整数：{raw_port!r}") from None
-        else:
-            port = DEFAULT_PORT
-        raw_radius = (env.get("STARDEW_BRIDGE_RADIUS") or "").strip()
-        if raw_radius:
-            try:
-                radius = int(raw_radius)
-            except ValueError:
-                raise ValueError(f"STARDEW_BRIDGE_RADIUS 不是整数：{raw_radius!r}") from None
-        else:
-            radius = DEFAULT_RADIUS
+        port = env_int(env, "STARDEW_BRIDGE_PORT", DEFAULT_PORT)
+        radius = env_int(env, "STARDEW_BRIDGE_RADIUS", DEFAULT_RADIUS)
         raw_dir = (env.get("STARDEW_GAME_DIR") or "").strip()
         return cls(port=port, game_dir=raw_dir or None, radius=radius)
 
@@ -160,99 +147,18 @@ class SocketTransport(AgentControlTransport):
 
     def request(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n"
+        line = request_text(self.config, body)
         try:
-            sock = socket.create_connection(
-                (self.config.host, self.config.port), timeout=self.config.connect_timeout
-            )
-        except ConnectionRefusedError as error:
-            raise BackendError(
-                DoctorStatus.BRIDGE_UNAVAILABLE,
-                "connect_refused",
-                f"{self.config.host}:{self.config.port} 拒绝连接：{error}",
-            ) from error
-        except TimeoutError as error:
-            raise BackendError(
-                DoctorStatus.BRIDGE_UNAVAILABLE,
-                "connect_timeout",
-                f"连接 {self.config.host}:{self.config.port} 超时：{error}",
-            ) from error
-        except OSError as error:
-            raise BackendError(
-                DoctorStatus.BRIDGE_UNAVAILABLE,
-                "connect_failed",
-                f"无法连接 {self.config.host}:{self.config.port}：{error}",
-            ) from error
-
-        try:
-            sock.settimeout(self.config.read_timeout)
-            sock.sendall(body)
-            chunks: list[bytes] = []
-            while True:
-                try:
-                    data = sock.recv(65536)
-                except TimeoutError as error:
-                    raise BackendError(
-                        DoctorStatus.BRIDGE_ERROR,
-                        "read_timeout",
-                        f"等待桥响应超过 {self.config.read_timeout:g} 秒：{error}",
-                    ) from error
-                if not data:
-                    raise BackendError(
-                        DoctorStatus.BRIDGE_ERROR,
-                        "disconnected",
-                        "桥在返回完整响应前关闭了连接",
-                    )
-                chunks.append(data)
-                joined = b"".join(chunks)
-                if b"\n" in joined:
-                    line, _, _ = joined.partition(b"\n")
-                    try:
-                        decoded = json.loads(line.decode("utf-8", errors="replace"))
-                    except json.JSONDecodeError as error:
-                        raise BackendError(
-                            DoctorStatus.BRIDGE_ERROR,
-                            "invalid_payload",
-                            f"桥返回的不是合法 JSON：{error}",
-                        ) from error
-                    if not isinstance(decoded, dict):
-                        raise BackendError(
-                            DoctorStatus.BRIDGE_ERROR,
-                            "invalid_payload",
-                            "桥返回的 JSON 不是对象",
-                        )
-                    return decoded
-                if len(joined) > 64 * 1024 * 1024:
-                    raise BackendError(
-                        DoctorStatus.BRIDGE_ERROR,
-                        "response_too_large",
-                        "响应超过 64 MiB，疑似协议不匹配",
-                    )
-        except OSError as error:
-            raise BackendError(
-                DoctorStatus.BRIDGE_ERROR,
-                "socket_error",
-                f"与桥通信失败：{error}",
-            ) from error
-        finally:
-            sock.close()
+            decoded = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise BackendError(DoctorStatus.BRIDGE_ERROR, "invalid_payload", f"桥返回的不是合法 JSON：{error}") from error
+        if not isinstance(decoded, dict):
+            raise BackendError(DoctorStatus.BRIDGE_ERROR, "invalid_payload", "桥返回的 JSON 不是对象")
+        return decoded
 
 
 # ---------------------------------------------------------------------------
 # 解析
-
-
-def _as_int(value: Any) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    return None
-
-
-def _as_bool(value: Any) -> bool | None:
-    return value if isinstance(value, bool) else None
 
 
 def _as_float(value: Any) -> float | None:
@@ -260,12 +166,6 @@ def _as_float(value: Any) -> float | None:
         return None
     if isinstance(value, (int, float)):
         return float(value)
-    return None
-
-
-def _as_str(value: Any) -> str | None:
-    if isinstance(value, str) and value.strip() and value.strip().lower() != "none":
-        return value
     return None
 
 
@@ -419,47 +319,7 @@ def _build_observation(payload: Mapping[str, Any]) -> Observation:
 
 
 def field_report(observation: Observation) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    """把一份快照拆成“可用字段 / 缺失字段 / 缺口说明”。"""
-    probes: tuple[tuple[str, Callable[[Observation], bool]], ...] = (
-        ("player.farmer_id", lambda obs: obs.player.farmer_id is not None),
-        ("player.tile", lambda obs: bool(obs.player.ref.map_id)),
-        ("player.facing", lambda obs: obs.player.facing is not None),
-        ("player.energy", lambda obs: obs.player.energy is not None),
-        ("game_date", lambda obs: bool(obs.game_date)),
-        ("game_time", lambda obs: obs.game_time is not None),
-        ("menu", lambda obs: obs.menu is not None),
-        ("inventory.name", lambda obs: bool(obs.inventory.items) and all(item.name for item in obs.inventory.items)),
-        ("inventory.item_id", lambda obs: bool(obs.inventory.items) and all(item.item_id for item in obs.inventory.items)),
-        ("inventory.quantity", lambda obs: bool(obs.inventory.items) and all(item.quantity is not None for item in obs.inventory.items)),
-        ("tiles", lambda obs: bool(obs.tiles)),
-        ("tiles.crop_id", lambda obs: any(tile.crop and tile.crop.crop_id for tile in obs.tiles)),
-        ("tiles.watered", lambda obs: any(tile.watered is not None for tile in obs.tiles)),
-        ("tiles.tillable", lambda obs: any(tile.tillable is not None for tile in obs.tiles)),
-        ("tiles.walkable", lambda obs: any(tile.walkable is not None for tile in obs.tiles)),
-        ("save_key", lambda obs: obs.save_key is not None),
-        ("session_id", lambda obs: obs.session_id is not None),
-        ("seq", lambda obs: obs.seq is not None),
-    )
-    available: list[str] = []
-    missing: list[str] = []
-    gaps: list[str] = []
-    for name, probe in probes:
-        if probe(observation):
-            available.append(name)
-        else:
-            missing.append(name)
-            gaps.append(f"{name}: {FIELD_GAPS.get(name, '桥未提供')}")
-    return tuple(available), tuple(missing), tuple(dict.fromkeys(gaps))
-
-
-def observation_ready(observation: Observation) -> bool:
-    """就绪必须同时有农夫、地图、日期时间与玩家绝对坐标。"""
-    return (
-        observation.player.farmer_id is not None
-        and bool(observation.player.ref.map_id)
-        and bool(observation.game_date)
-        and observation.game_time is not None
-    )
+    return observation_fields(observation, FIELD_GAPS, stardojo=False)
 
 
 # ---------------------------------------------------------------------------
@@ -502,19 +362,22 @@ class AgentControlBackend:
 
     # -- 能力 ---------------------------------------------------------
 
-    def capabilities(self) -> CapabilitySet:
+    def _commands(self) -> dict[str, CapabilityStatus]:
         available_actions = self.allowed_actions
         if available_actions is None:
             available_actions = self.extra_actions.union(FARM_COMMANDS)
+        return {
+            "observe": CapabilityStatus.AVAILABLE,
+            "acquire": CapabilityStatus.MISSING,
+            "submit": CapabilityStatus.AVAILABLE if self.control_supported else CapabilityStatus.MISSING,
+            **{name: CapabilityStatus.AVAILABLE if self.control_supported and (name in available_actions)
+               else CapabilityStatus.MISSING for name in WRITE_COMMANDS},
+        }
+
+    def capabilities(self) -> CapabilitySet:
         return CapabilitySet(
             backend=self.name,
-            commands={
-                "observe": CapabilityStatus.AVAILABLE,
-                "acquire": CapabilityStatus.MISSING,
-                "submit": CapabilityStatus.AVAILABLE if self.control_supported else CapabilityStatus.MISSING,
-                **{name: CapabilityStatus.AVAILABLE if self.control_supported and (name in available_actions)
-                   else CapabilityStatus.MISSING for name in WRITE_COMMANDS},
-            },
+            commands=self._commands(),
             schema_version=SCHEMA_VERSION,
             game_version=detect_game_version(self.config.game_dir_path()),
             bridge_build=self.bridge_build,
@@ -633,143 +496,23 @@ class AgentControlBackend:
 
     # -- 诊断 ---------------------------------------------------------
     def doctor(self) -> DoctorReport:
-        capabilities = self.capabilities()
-        game_dir = self.config.game_dir
-        game_version = capabilities.game_version
-        process_running = game_process_running(self.process_probe)
-
-        def report(
-            status: DoctorStatus,
-            message: str,
-            *,
-            connected: bool,
-            save_loaded: bool | None,
-            observation: Observation | None = None,
-            available: Sequence[str] = (),
-            missing: Sequence[str] = (),
-            gaps: Sequence[str] = (),
-            bridge_build: str | None = None,
-        ) -> DoctorReport:
-            caps = capabilities
-            if bridge_build is not None:
-                caps = CapabilitySet(
-                    backend=caps.backend,
-                    commands=self.capabilities().commands,
-                    schema_version=caps.schema_version,
-                    game_version=caps.game_version,
-                    bridge_build=bridge_build,
-                )
-            return DoctorReport(
-                backend=self.name,
-                status=status,
-                game_dir=game_dir,
-                game_version=game_version,
-                process_running=process_running,
-                bridge_host=self.config.host,
-                bridge_port=self.config.port,
-                bridge_connected=connected,
-                save_loaded=save_loaded,
-                message=message,
-                capabilities=caps,
-                available_fields=tuple(available),
-                missing_fields=tuple(missing),
-                gaps=(*PROTOCOL_NOTES, *gaps),
-                observation=observation,
-            )
-
-        game_dir_path = self.config.game_dir_path()
-        gaps: list[str] = []
-        if game_dir_path is None:
-            gaps.append("STARDEW_GAME_DIR: 未配置，无法核对游戏版本与安装目录")
-        elif not game_dir_path.is_dir():
-            gaps.append(f"STARDEW_GAME_DIR: {game_dir_path} 不是可读目录")
-        if game_version is None:
-            gaps.append("game_version: 游戏目录里没有可解析的 Stardew Valley.deps.json")
-
-        if process_running is False:
-            return report(
-                DoctorStatus.PROCESS_NOT_RUNNING,
-                "游戏与 SMAPI 进程都没有运行",
-                connected=False,
-                save_loaded=None,
-                gaps=tuple(gaps),
-            )
-
-        try:
-            response = self._observe_payload()
-        except BackendError as error:
-            if error.status is DoctorStatus.BRIDGE_UNAVAILABLE:
-                process_note = "游戏进程状态未知" if process_running is None else "游戏进程在运行"
-                return report(
-                    DoctorStatus.BRIDGE_UNAVAILABLE,
-                    f"{process_note}但桥不可用：{error.message}",
-                    connected=False,
-                    save_loaded=None,
-                    gaps=(*gaps, f"bridge: {error.reason}"),
-                )
-            if error.status is DoctorStatus.SAVE_NOT_LOADED:
-                return report(
-                    DoctorStatus.SAVE_NOT_LOADED,
-                    error.message,
-                    connected=True,
-                    save_loaded=False,
-                    gaps=(*gaps, f"save: {error.reason}"),
-                )
-            return report(
-                error.status,
-                error.message,
-                connected=True,
-                save_loaded=None,
-                gaps=(*gaps, f"bridge: {error.reason}"),
-            )
-        except ValueError as error:
-            return report(
-                DoctorStatus.OBSERVATION_INCOMPLETE,
-                str(error),
-                connected=True,
-                save_loaded=None,
-                gaps=tuple(gaps),
-            )
-
-        bridge_build = _as_str(response.get("bridge"))
-        if bridge_build is not None and BUILD_PATTERN.match(bridge_build) is None:
-            gaps.append(f"bridge: 未识别的构建标识 {bridge_build!r}")
+        report, response = probe_bridge(self, game_process_running(self.process_probe), PROTOCOL_NOTES,
+                                        self._observe_payload)
+        if response is None:
+            return report
+        build = _as_str(response.get("bridge"))
+        if build is not None:
+            if BUILD_PATTERN.match(build) is None:
+                report = replace(report, gaps=(*report.gaps, f"bridge: 未识别的构建标识 {build!r}"))
+            caps = replace(report.capabilities, commands=self._commands(), bridge_build=build)
+            report = replace(report, capabilities=caps)
         try:
             observation = _build_observation(response)
         except BackendError as error:
-            return report(
-                error.status,
-                error.message,
-                connected=True,
-                save_loaded=None,
-                bridge_build=bridge_build,
-                gaps=(*gaps, f"bridge: {error.reason}"),
-            )
-
-        available, missing, field_gaps = field_report(observation)
-        if not observation_ready(observation):
-            return report(
-                DoctorStatus.OBSERVATION_INCOMPLETE,
-                "已连上桥，但缺少农夫标识、地图、日期、时间或玩家格，不能确认存档已载入",
-                connected=True,
-                save_loaded=False,
-                observation=observation,
-                available=available,
-                missing=missing,
-                gaps=(*gaps, *field_gaps),
-                bridge_build=bridge_build,
-            )
-        return report(
-            DoctorStatus.READY,
-            "观测就绪：已连上桥并读到当前农夫、地图、日期和玩家绝对坐标",
-            connected=True,
-            save_loaded=True,
-            observation=observation,
-            available=available,
-            missing=missing,
-            gaps=(*gaps, *field_gaps),
-            bridge_build=bridge_build,
-        )
+            return replace(report, status=error.status, message=error.message,
+                           gaps=(*report.gaps, f"bridge: {error.reason}"))
+        return observation_report(report, observation, field_report(observation),
+                                  "观测就绪：已连上桥并读到当前农夫、地图、日期和玩家绝对坐标")
 
 
 __all__ = [

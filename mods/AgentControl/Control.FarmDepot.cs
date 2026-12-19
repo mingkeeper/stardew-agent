@@ -18,11 +18,8 @@ internal sealed partial class Control
         }
         WithFarmLock(job, farm, player, box.Chest.GetMutex(), () =>
         {
-            if (FarmDepot.Read(farm, tile) != box)
-            {
-                Finish(job, "failed", "container_changed");
+            if (FailIf(job, "container_changed", FarmDepot.Read(farm, tile) != box))
                 return;
-            }
             var items = box.Chest.GetItemsForPlayer(player.UniqueMultiplayerID);
             bool deposit = job.Request.Command == "depot_deposit";
             if (!MatchFarmStack(deposit ? player.Items : items, args, out var source))
@@ -30,11 +27,8 @@ internal sealed partial class Control
                 Finish(job, "failed", "slot_changed");
                 return;
             }
-            if (FarmDepot.Protected(source, Storage.Keep(player)))
-            {
-                Finish(job, "failed", "protected_item");
+            if (FailIf(job, "protected_item", FarmDepot.Protected(source, Storage.Keep(player))))
                 return;
-            }
             if (deposit)
             {
                 int room = FarmDepot.MergeRoom(items, source);
@@ -85,22 +79,14 @@ internal sealed partial class Control
         var siblings = FarmDepot.Boxes(farm).Where(box => box.Category == category).ToArray();
         foreach (var box in siblings)
         {
-            if (box.Chest.GetMutex().IsLocked())
-            {
-                Finish(job, "failed", "container_locked");
+            if (FailIf(job, "container_locked", box.Chest.GetMutex().IsLocked()))
                 return;
-            }
-            if (AvailableSpace(box.Chest.GetItemsForPlayer(player.UniqueMultiplayerID), box.Chest.GetActualCapacity(), pending) > 0)
-            {
-                Finish(job, "failed", "existing_capacity");
+            if (FailIf(job, "existing_capacity",
+                    AvailableSpace(box.Chest.GetItemsForPlayer(player.UniqueMultiplayerID), box.Chest.GetActualCapacity(), pending) > 0))
                 return;
-            }
         }
-        if (!FarmDepot.Candidates(category, siblings.Select(box => box.Tile), [tile]).Any())
-        {
-            Finish(job, "failed", "no_placement_tile");
+        if (FailIf(job, "no_placement_tile", !FarmDepot.Candidates(category, siblings.Select(box => box.Tile), [tile]).Any()))
             return;
-        }
         string[] keep = Storage.Keep(player);
         if (ReadInt(args["chest_slot"], out int slot))
         {
@@ -130,11 +116,8 @@ internal sealed partial class Control
             Finish(job, "failed", "invalid_chest_recipe");
             return;
         }
-        if (!DepotPlaceable(farm, player, tile, candidate))
-        {
-            Finish(job, "failed", "placement_blocked");
+        if (FailIf(job, "placement_blocked", !DepotPlaceable(farm, player, tile, candidate)))
             return;
-        }
         Craft(job, farm, player, new JObject { ["recipe"] = "Chest", ["cooking"] = false }, evidence =>
         {
             var crafted = player.Items.OfType<SObject>().FirstOrDefault(item => item.QualifiedItemId == "(BC)130");

@@ -398,6 +398,10 @@ class BackendError(Exception):
         self.reason = reason
         self.message = message
 
+    def to_dict(self, backend: str) -> dict[str, Any]:
+        return {"backend": backend, "ok": False, "status": self.status.value,
+                "reason": self.reason, "message": self.message}
+
 
 @dataclass(frozen=True, slots=True)
 class DoctorReport:

@@ -1,9 +1,10 @@
 """Read-only Farm plot preview for purchased spring seeds."""
 
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Collection, Container, Iterable, Iterator, Mapping
 from typing import Any
 
 from .contracts import TileRef
+from .route_cost import walking_distances
 from .season.contracts import SPRING_SHOPPING_SEEDS
 
 _BEAN = "(O)473"
@@ -29,18 +30,7 @@ def _neighbors(point: _Point) -> Iterator[_Point]:
     yield x, y + 1
 
 
-def _connected(origin: _Point, walkable: set[_Point]) -> set[_Point]:
-    reached = {origin}
-    pending = [origin]
-    while pending:
-        for neighbor in _neighbors(pending.pop()):
-            if neighbor in walkable and neighbor not in reached:
-                reached.add(neighbor)
-                pending.append(neighbor)
-    return reached
-
-
-def _workable(target: _Point, reachable: set[_Point]) -> bool:
+def _workable(target: _Point, reachable: Container[_Point]) -> bool:
     return any(neighbor in reachable for neighbor in _neighbors(target))
 
 
@@ -54,7 +44,7 @@ def _access_blockers(observation: _Row) -> set[_Point]:
     )
 
 
-def _farm_reachability(observation: _Row) -> tuple[dict[_Point, _Row], set[_Point]]:
+def _farm_reachability(observation: _Row) -> tuple[dict[_Point, _Row], dict[_Point, int]]:
     origin = _point(observation.get("player"))
     tiles = {
         point: row
@@ -68,8 +58,8 @@ def _farm_reachability(observation: _Row) -> tuple[dict[_Point, _Row], set[_Poin
         and (row.get("crop") or {}).get("crop_id") not in {"473", _BEAN}
     } - _access_blockers(observation)
     if observation.get("map_id") != _FARM or origin is None or origin not in walkable:
-        return tiles, set()
-    return tiles, _connected(origin, walkable)
+        return tiles, {}
+    return tiles, walking_distances(origin, walkable)
 
 
 def _validate_quantities(quantities: Mapping[str, int]) -> None:
@@ -92,7 +82,8 @@ def allocate_spring_seed_plots(
     _validate_quantities(quantities)
     plots: dict[str, list[dict[str, Any]]] = {seed: [] for seed in quantities}
     origin = _point(observation.get("player"))
-    tiles, reachable = _farm_reachability(observation)
+    tiles, distances = _farm_reachability(observation)
+    reachable = set(distances)
     if origin is None or not reachable:
         return {
             "plots": plots, "shortfall": {seed: count for seed, count in quantities.items() if count},
@@ -132,11 +123,15 @@ def allocate_spring_seed_plots(
             break
         if any(x >= 0 and y >= 0 and (x, y) not in known for x, y in _neighbors(point)):
             continue
-        remaining = reachable - {point}
-        if (_connected(origin, remaining) != remaining
-                or not all(_workable(target, remaining) for target in access.union(beans, {point}))):
+        # Removing one tile preserves connectivity iff its remaining neighbors still connect.
+        reachable.remove(point)
+        adjacent = set(_neighbors(point))
+        stands = adjacent & reachable
+        if (not stands or not all(_workable(target, reachable) for target in adjacent & access)
+                or not stands <= walking_distances(min(stands), reachable, until=stands).keys()):
+            reachable.add(point)
             continue
-        reachable = remaining
+        access.add(point)
         beans.append(point)
 
     def assignments(points: list[_Point]) -> list[dict[str, Any]]:

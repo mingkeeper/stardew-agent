@@ -1,11 +1,12 @@
 """One explicitly authorized Spring 1 spring onion outing."""
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from math import isfinite
 
 from .contracts import TileRef
 from .host_economy import _inventory, _mapping, _newer, _number, _quantity, _rows
+from .route_cost import neighbors
 from .season.shopping_progress import journal_snapshot
 from .season_fishing import _DIRECTIONS, _OUTING_ACTION_MINUTES, _clock_minutes, _observed_route, _reachable_stands
 from .season_loop import COMPLETED_ACTION_STATUSES, Data, Decide, PlannedAction, ReadTool, SeasonPaused, tile_at
@@ -105,11 +106,6 @@ def _point(row: Data) -> _Point:
     return row["x"], row["y"]
 
 
-def _neighbors(point: _Point) -> Iterator[_Point]:
-    x, y = point
-    return ((x + dx, y + dy) for dx, dy in _DIRECTIONS)
-
-
 def _walkable(tile: Data) -> bool:
     return (tile.get("map_id") == "Forest" and tile.get("same_frame") is True and tile.get("in_bounds") is True
             and tile.get("walkable") is True and tile.get("kind") != "obstacle")
@@ -126,7 +122,7 @@ def spring_onion_search_source_matches(action: PlannedAction, state: Data) -> bo
     target = action.arguments["target"]
     tile = tile_at(state, target)
     if action.tool == "farm_harvest":
-        return _is_onion(tile) and _point(target) in _neighbors(_point(state["player"]))
+        return _is_onion(tile) and _point(target) in neighbors(_point(state["player"]))
     return _walkable(tile)
 
 
@@ -141,7 +137,7 @@ def _search_step(state: Data, visited: set[_Point]) -> tuple[str, _Point] | None
     tiles = _forest_tiles(state)
     reachable = _reachable_stands(origin, {point: tile for point, tile in tiles.items() if _walkable(tile)})
     stands = [(reachable[stand], onion, stand) for onion, tile in tiles.items() if _is_onion(tile)
-              for stand in _neighbors(onion) if stand in reachable and (stand == origin or stand not in visited)]
+              for stand in neighbors(onion) if stand in reachable and (stand == origin or stand not in visited)]
     if stands:
         _, onion, stand = min(stands)
         return ("farm_harvest", onion) if stand == origin else ("move_to", stand)
@@ -155,7 +151,7 @@ def _search_step(state: Data, visited: set[_Point]) -> tuple[str, _Point] | None
         return gap, abs(x - _SPAWN_MIN_X), -reachable[point], point
 
     frontier = (point for point in reachable.keys() - visited
-                if any(min(neighbor) >= 0 and neighbor not in tiles for neighbor in _neighbors(point)))
+                if any(min(neighbor) >= 0 and neighbor not in tiles for neighbor in neighbors(point)))
     target = min(frontier, key=rank, default=None)
     return ("move_to", target) if target is not None else None
 

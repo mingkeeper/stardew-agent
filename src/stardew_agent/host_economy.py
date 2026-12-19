@@ -18,11 +18,11 @@ def _number(value: Any) -> int | None:
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
-    return value if isinstance(value, Mapping) else {}
+    return value if type(value) is dict or isinstance(value, Mapping) else {}
 
 
 def _rows(value: Any) -> Sequence[Mapping[str, Any]] | None:
-    if isinstance(value, (list, tuple)) and all(isinstance(row, Mapping) for row in value):
+    if isinstance(value, (list, tuple)) and all(type(row) is dict or isinstance(row, Mapping) for row in value):
         return value
     return None
 

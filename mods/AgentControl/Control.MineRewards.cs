@@ -99,11 +99,9 @@ internal sealed partial class Control
             return;
         }
 
-        if (Game1.activeClickableMenu is not null || Game1.eventUp || player.controller is not null)
-        {
-            Finish(job, "failed", "player_busy");
+        if (FailIf(job, "player_busy",
+                Game1.activeClickableMenu is not null || Game1.eventUp || player.controller is not null))
             return;
-        }
         if (!player.CanMove || player.UsingTool)
             return;
 
@@ -140,11 +138,9 @@ internal sealed partial class Control
                 ? !ApproachTargetRoute(job, action, mine, player, proof, null)
                 : !ApproachMine(job, action, mine, player, tile, adjacent: true))
             return;
-        if (reward.Special == "skull_key" && reward.KeyBefore || reward.Special == "stardrop" && reward.FruitBefore)
-        {
-            Finish(job, "failed", "mine_reward_already_consumed");
+        if (FailIf(job, "mine_reward_already_consumed",
+                reward.Special == "skull_key" && reward.KeyBefore || reward.Special == "stardrop" && reward.FruitBefore))
             return;
-        }
 
         action.Reward = reward;
         job.NavigationBefore = reward.Evidence(mine, player);

@@ -152,11 +152,9 @@ internal sealed partial class Control
                 WithFarmLock(job, location, player, horse.mutex, () =>
                 {
                     int slot = Enumerable.Range(0, player.maxItems.Value).FirstOrDefault(i => At(player.Items, i) is null or Tool, -1);
-                    if (slot < 0 || !ReferenceEquals(horse, HorseAt((Farm)location, player, tile, args)))
-                    {
-                        Finish(job, "failed", "horse_changed");
+                    if (FailIf(job, "horse_changed",
+                            slot < 0 || !ReferenceEquals(horse, HorseAt((Farm)location, player, tile, args))))
                         return;
-                    }
                     player.CurrentToolIndex = slot;
                     job.Invoked = true;
                     if (!horse.checkAction(player, location))
@@ -217,11 +215,8 @@ internal sealed partial class Control
 
     private void WithFarmLock(Job job, GameLocation location, Farmer player, NetMutex mutex, Action perform)
     {
-        if (mutex.IsLocked())
-        {
-            Finish(job, "failed", "container_locked");
+        if (FailIf(job, "container_locked", mutex.IsLocked()))
             return;
-        }
         job.FarmLockPending = true;
         job.WaitUntil = Environment.TickCount64 + 2500;
         mutex.RequestLock(() =>

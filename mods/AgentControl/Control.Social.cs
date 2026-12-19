@@ -62,16 +62,10 @@ internal sealed partial class Control
                     PurchaseJoja(job, location, player, args);
                 return;
         }
-        if (command != "quest_claim" && player.isRidingHorse())
-        {
-            Finish(job, "failed", "player_mounted");
+        if (FailIf(job, "player_mounted", command != "quest_claim" && player.isRidingHorse()))
             return;
-        }
-        if (!SocialWorld.PlayerFree(player) || player.controller is not null)
-        {
-            Finish(job, "failed", "player_busy");
+        if (FailIf(job, "player_busy", !SocialWorld.PlayerFree(player) || player.controller is not null))
             return;
-        }
         if (command == "quest_claim")
         {
             ClaimQuest(job, player, args);
@@ -101,11 +95,8 @@ internal sealed partial class Control
         if (command == "talk_to")
         {
             job.NavigationBefore = before;
-            if (player.TemporaryItem is not null)
-            {
-                Finish(job, "failed", "player_busy");
+            if (FailIf(job, "player_busy", player.TemporaryItem is not null))
                 return;
-            }
             job.Invoked = true;
             bool stowed = player.netItemStowed.Value;
             try
@@ -335,11 +326,9 @@ internal sealed partial class Control
             Finish(job, "failed", "stale_event_page");
             return;
         }
-        if (!page.options.Any(option => option.id == ReadId(args["choice_id"]) && option.available))
-        {
-            Finish(job, "failed", "invalid_event_choice");
+        if (FailIf(job, "invalid_event_choice",
+                !page.options.Any(option => option.id == ReadId(args["choice_id"]) && option.available)))
             return;
-        }
         job.Social = new SocialJob { Event = current };
         job.NavigationBefore = SocialWorld.EventState(player, page);
         job.Invoked = true;
@@ -426,11 +415,8 @@ internal sealed partial class Control
             Finish(job, "failed", "project_quote_changed");
             return;
         }
-        if (before < price)
-        {
-            Finish(job, "failed", "insufficient_funds");
+        if (FailIf(job, "insufficient_funds", before < price))
             return;
-        }
         job.NavigationBefore = new { project_id = id, purchased = false, wallet = before, price };
         job.Invoked = true;
         Click(menu, button);

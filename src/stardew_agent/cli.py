@@ -21,7 +21,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from .backends import BRIDGES, create_backend, create_live_backend
-from .contracts import BackendError, DoctorStatus, build_observation_envelope
+from .contracts import BackendError, DoctorStatus, ObservationEnvelope, build_observation_envelope
 
 PROGRAM = "stardew-agent"
 
@@ -99,127 +99,44 @@ def _parse_targets(raw: Sequence[str]) -> list[tuple[int, int]]:
     return parsed
 
 
-def _observe_fake() -> int:
-    _print_json(build_observation_envelope(create_backend("fake")).to_dict())
-    return 0
-
-
-def _observe_live(args: argparse.Namespace) -> int:
-    try:
-        pairs = _parse_targets(args.target)
-    except ValueError as error:
-        _print_json(
-            {
-                "backend": "live",
-                "ok": False,
-                "status": DoctorStatus.CONFIG_INVALID.value,
-                "message": str(error),
-            }
-        )
-        return 2
-
-    try:
-        backend = create_live_backend(bridge=args.bridge)
-    except ValueError as error:
-        _print_json(
-            {
-                "backend": "live",
-                "ok": False,
-                "status": DoctorStatus.CONFIG_INVALID.value,
-                "message": str(error),
-            }
-        )
-        return 2
-
-    try:
-        observation = backend.observe_at(pairs) if pairs else backend.observe()
-        payload = {
-            "schema_version": observation.schema_version,
-            "backend": backend.name,
-            "ok": True,
-            "capabilities": backend.capabilities().to_dict(),
-            "observation": observation.to_dict(),
-        }
-    except BackendError as error:
-        _print_json(
-            {
-                "backend": backend.name,
-                "ok": False,
-                "status": error.status.value,
-                "reason": error.reason,
-                "message": error.message,
-            }
-        )
-        return 2
-    except ValueError as error:
-        _print_json(
-            {
-                "backend": backend.name,
-                "ok": False,
-                "status": DoctorStatus.OBSERVATION_INCOMPLETE.value,
-                "message": str(error),
-            }
-        )
-        return 2
-
-    _print_json(payload)
-    return 0
-
-
-def _doctor(bridge: str | None) -> int:
-    try:
-        backend = create_live_backend(bridge=bridge)
-    except ValueError as error:
-        _print_json(
-            {
-                "backend": "live",
-                "ok": False,
-                "status": DoctorStatus.CONFIG_INVALID.value,
-                "message": str(error),
-            }
-        )
-        return 2
-    report = backend.doctor()
-    _print_json(report.to_dict())
-    return report.exit_code
+def _error(backend: str, message: str, status: DoctorStatus = DoctorStatus.CONFIG_INVALID) -> int:
+    _print_json({"backend": backend, "ok": False, "status": status.value, "message": message})
+    return 2
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """解析参数并执行；返回进程退出码。"""
     _use_utf8_stdout()
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
-    if args.command == "observe":
-        if args.backend == "live":
-            return _observe_live(args)
+    args = build_parser().parse_args(argv)
+    if args.backend == "fake":
+        if args.command == "doctor":
+            return _error("fake", "doctor 只适用于真实后端；请加 --backend live")
         if args.target:
-            # 静默忽略会让调用方误以为读到了指定格。
-            _print_json(
-                {
-                    "backend": "fake",
-                    "ok": False,
-                    "status": DoctorStatus.CONFIG_INVALID.value,
-                    "message": "--target 只适用于 --backend live",
-                }
-            )
-            return 2
-        return _observe_fake()
-    if args.command == "doctor":
-        if args.backend == "fake":
-            _print_json(
-                {
-                    "backend": "fake",
-                    "ok": False,
-                    "status": DoctorStatus.CONFIG_INVALID.value,
-                    "message": "doctor 只适用于真实后端；请加 --backend live",
-                }
-            )
-            return 2
-        return _doctor(args.bridge)
+            return _error("fake", "--target 只适用于 --backend live")
+        _print_json(build_observation_envelope(create_backend("fake")).to_dict())
+        return 0
 
-    parser.error(f"未实现的命令：{args.command}")
-    return 2
+    try:
+        pairs = _parse_targets(args.target) if args.command == "observe" else []
+        backend = create_live_backend(bridge=args.bridge)
+    except ValueError as error:
+        return _error("live", str(error))
+
+    if args.command == "doctor":
+        report = backend.doctor()
+        _print_json(report.to_dict())
+        return report.exit_code
+
+    try:
+        observation = backend.observe_at(pairs) if pairs else backend.observe()
+        snapshot = ObservationEnvelope(backend.name, backend.capabilities(), observation).to_dict()
+    except BackendError as error:
+        _print_json(error.to_dict(backend.name))
+        return 2
+    except ValueError as error:
+        return _error(backend.name, str(error), DoctorStatus.OBSERVATION_INCOMPLETE)
+    _print_json({"ok": True, **snapshot})
+    return 0
 
 
 if __name__ == "__main__":  # pragma: no cover - 由 python -m 调用

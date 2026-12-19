@@ -225,14 +225,14 @@ class Schedule:
     def organize(self):
         if not self.plan.organize or self.full:
             return
+        destinations = {c["category"] for c in self.depot["chests"] if c["free"] and not c["locked"]}
         for box in self.depot["chests"]:
             if box["locked"]:
                 self.missing.add("container_locked/organize")
                 continue
             for item in box["items"]:
                 if self.usable(item) and item["category"] != box["category"]:
-                    if not any(c["category"] == item["category"] and c["free"] and not c["locked"]
-                               for c in self.depot["chests"]) and not (
+                    if item["category"] not in destinations and not (
                             self.depot["candidates"].get(item["category"]) and
                             (self.spent["crafted"] < self.plan.craft_chests or self.spent["placed"] < self.plan.place_chests)):
                         self.missing.add(f"organize_no_destination/{item['category']}")

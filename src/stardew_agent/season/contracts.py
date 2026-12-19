@@ -283,26 +283,11 @@ class InferredSeasonPlan(BaseModel):
     @model_serializer(mode="wrap")
     def serialize_plan(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         document = handler(self)
-        if self.shopping is None:
-            document.pop("shopping", None)  # 旧 SQLite 日志按完整计划比对。
-        if self.fishing is None:
-            document.pop("fishing", None)
-        if self.fishing_itinerary is None:
-            document.pop("fishing_itinerary", None)
-        if self.fishing_income is None:
-            document.pop("fishing_income", None)
-        if self.mining is None:
-            document.pop("mining", None)
-        if self.spring_daily_until is None:
-            document.pop("spring_daily_until", None)
-        if self.spring13_festival is None:
-            document.pop("spring13_festival", None)
-        if self.late_spring_until is None:
-            document.pop("late_spring_until", None)
-        if self.summer_seed_reserve_gold is None:
-            document.pop("summer_seed_reserve_gold", None)
-        if self.summer1_reload_goal_id is None:
-            document.pop("summer1_reload_goal_id", None)
+        # 旧日志按完整计划比对。起止日期允许为 null，未授权的可选行程则省略。
+        for key in ("shopping", "fishing", "fishing_itinerary", "fishing_income", "mining", "spring_daily_until",
+                    "spring13_festival", "late_spring_until", "summer_seed_reserve_gold", "summer1_reload_goal_id"):
+            if getattr(self, key) is None:
+                document.pop(key, None)
         return document
 
     @model_validator(mode="after")

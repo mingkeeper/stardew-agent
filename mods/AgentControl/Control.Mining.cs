@@ -281,12 +281,10 @@ internal sealed partial class Control
     {
         var request = job.Request;
         var args = JObject.Parse(request.ActionArgs!);
-        if (args["target_route"] is not null && (request.Command is not ("mine_node" or "mine_scythe" or "mine_reward")
-            || args["ladder_route"] is not null || args["engagement_route"] is not null || args["isolated_route"] is not null))
-        {
-            Finish(job, "failed", "mine_target_route_unverified");
+        if (FailIf(job, "mine_target_route_unverified",
+                args["target_route"] is not null && (request.Command is not ("mine_node" or "mine_scythe" or "mine_reward")
+                || args["ladder_route"] is not null || args["engagement_route"] is not null || args["isolated_route"] is not null)))
             return;
-        }
         int minHealth = 0, timeout = 25;
         if (request.Command == "mine_engage" && (!ReadInt(args["min_health"], out minHealth) || minHealth is < 1 or > 999
             || !ReadInt(args["timeout_seconds"], out timeout) || timeout is < 1 or > 25))
@@ -364,11 +362,9 @@ internal sealed partial class Control
             ClaimMineReward(job, action, location, player, args);
             return;
         }
-        if (Game1.activeClickableMenu is not null || Game1.eventUp || player.controller is not null)
-        {
-            Finish(job, "failed", "player_busy");
+        if (FailIf(job, "player_busy",
+                Game1.activeClickableMenu is not null || Game1.eventUp || player.controller is not null))
             return;
-        }
         if (!player.CanMove || player.UsingTool || Game1.isWarping)
             return;
 
@@ -483,18 +479,14 @@ internal sealed partial class Control
             Finish(job, job.Invoked ? "unknown" : "failed", "mine_engagement_route_unverified");
             return;
         }
-        if (!pickaxe.isEfficient.Value && player.Stamina < Math.Max(0, 2 - player.MiningLevel * 0.1f))
-        {
-            Finish(job, "failed", "energy_low");
+        if (FailIf(job, "energy_low",
+                !pickaxe.isEfficient.Value && player.Stamina < Math.Max(0, 2 - player.MiningLevel * 0.1f)))
             return;
-        }
         if (args["ladder_route"] is { } ladderProof)
         {
-            if (limit != 1 || args["engagement_route"] is not null || args["isolated_route"] is not null)
-            {
-                Finish(job, "failed", "mine_ladder_route_unverified");
+            if (FailIf(job, "mine_ladder_route_unverified",
+                    limit != 1 || args["engagement_route"] is not null || args["isolated_route"] is not null))
                 return;
-            }
             if (!ApproachLadderRoute(job, action, location, player, ladderProof, null, pickaxe))
                 return;
         }
@@ -508,11 +500,9 @@ internal sealed partial class Control
         {
             if (!ApproachTargetRoute(job, action, location, player, finalProof, player.CurrentTool, limit))
                 return;
-            if (!pickaxe.isEfficient.Value && player.Stamina < Math.Max(0, 2 - player.MiningLevel * 0.1f))
-            {
-                Finish(job, "failed", "energy_low");
+            if (FailIf(job, "energy_low",
+                    !pickaxe.isEfficient.Value && player.Stamina < Math.Max(0, 2 - player.MiningLevel * 0.1f)))
                 return;
-            }
         }
         if (action.EngagementRoute is { } bound && (bound.GuardedApproach.Length > 0 || bound.UsesRangeDetour)
             && (player.TilePoint != (bound.Plan.Path.Length == 0 ? bound.Start : bound.Plan.Path[^1])
@@ -712,11 +702,8 @@ internal sealed partial class Control
 
     private void EngageMineMonster(Job job, MiningJob action, GameLocation location, Farmer player, int minHealth, int timeout)
     {
-        if (player.health <= minHealth)
-        {
-            Finish(job, "failed", "health_limit");
+        if (FailIf(job, "health_limit", player.health <= minHealth))
             return;
-        }
         if (action.Monster is null)
         {
             action.Monster = location.characters.OfType<Monster>().FirstOrDefault(monster => MineWorld.Id(monster) == action.TargetId && monster.Health > 0);
@@ -730,11 +717,8 @@ internal sealed partial class Control
         var monster = action.Monster;
         if (monster.Health <= 0)
         {
-            if (action.Hits == 0)
-            {
-                Finish(job, "failed", "monster_gone");
+            if (FailIf(job, "monster_gone", action.Hits == 0))
                 return;
-            }
             action.SettlingUntil ??= Environment.TickCount64 + 850;
             if (Environment.TickCount64 >= action.SettlingUntil || job.Elapsed.Elapsed.TotalSeconds >= timeout)
                 Finish(job, "succeeded", "monster_defeated");
@@ -745,16 +729,11 @@ internal sealed partial class Control
             Finish(job, job.Invoked ? "unknown" : "failed", "monster_gone");
             return;
         }
-        if (job.Elapsed.Elapsed.TotalSeconds >= timeout)
-        {
-            Finish(job, "failed", "combat_timeout");
+        if (FailIf(job, "combat_timeout", job.Elapsed.Elapsed.TotalSeconds >= timeout))
             return;
-        }
-        if (Game1.activeClickableMenu is not null || Game1.eventUp || player.controller is not null)
-        {
-            Finish(job, "failed", "player_busy");
+        if (FailIf(job, "player_busy",
+                Game1.activeClickableMenu is not null || Game1.eventUp || player.controller is not null))
             return;
-        }
         if (!player.CanMove || player.UsingTool)
             return;
         action.ActiveWeapon = null;
@@ -812,16 +791,11 @@ internal sealed partial class Control
             Finish(job, "failed", "invalid_destination_level");
             return;
         }
-        if (coopMine?.Occupied.Contains(destination) == true)
-        {
-            Finish(job, "failed", "mine_coop_destination_occupied");
+        if (FailIf(job, "mine_coop_destination_occupied", coopMine?.Occupied.Contains(destination) == true))
             return;
-        }
-        if (entry.Kind == "elevator" && (destination % 5 != 0 || destination > MineShaft.lowestLevelReached))
-        {
-            Finish(job, "failed", "elevator_locked");
+        if (FailIf(job, "elevator_locked",
+                entry.Kind == "elevator" && (destination % 5 != 0 || destination > MineShaft.lowestLevelReached)))
             return;
-        }
         if (MineWorld.Floor(location) == destination)
         {
             Finish(job, "succeeded", "already_on_floor");
@@ -852,11 +826,9 @@ internal sealed partial class Control
         var menu = action.TransitionMenu;
         if (menu is MineElevatorMenu elevator && ReferenceEquals(Game1.activeClickableMenu, menu))
         {
-            if (coopMine?.Occupied.Contains(action.DestinationLevel!.Value) == true)
-            {
-                Finish(job, "failed", "mine_coop_destination_occupied");
+            if (FailIf(job, "mine_coop_destination_occupied",
+                    coopMine?.Occupied.Contains(action.DestinationLevel!.Value) == true))
                 return;
-            }
             string level = action.DestinationLevel!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
             var button = elevator.elevators.FirstOrDefault(entry => entry.name == level);
             if (button is null)

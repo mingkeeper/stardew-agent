@@ -1,5 +1,6 @@
 """Compare observed walking with an estimated route through removable blockers."""
 
+from collections import deque
 from collections.abc import Mapping, Set
 from dataclasses import dataclass
 from heapq import heappop, heappush
@@ -32,9 +33,32 @@ def neighbors(point: Point) -> tuple[Point, ...]:
     return (x, y - 1), (x + 1, y), (x, y + 1), (x - 1, y)
 
 
+def walking_distances(start: Point, passable: Set[Point], *, until: Set[Point] | None = None) -> dict[Point, int]:
+    """Breadth-first distances, optionally stopping once all requested points are reached."""
+    remaining = set(until) if until is not None else None
+    distances = {start: 0}
+    pending = deque([start])
+    while pending:
+        point = pending.popleft()
+        if remaining is not None:
+            remaining.discard(point)
+            if not remaining:
+                break
+        for step in neighbors(point):
+            if step not in distances and step in passable:
+                distances[step] = distances[point] + 1
+                pending.append(step)
+    return distances
+
+
+def walking_route(distances: Mapping[Point, int], stands: Set[Point]) -> Route | None:
+    steps = min((distances[p] for p in stands if p in distances), default=None)
+    return Route(steps, (), steps * STEP_SECONDS) if steps is not None else None
+
+
 def compare_route(start: Point, stands: Set[Point], passable: Set[Point],
                   clearances: Mapping[Point, Clearance], *, energy_budget: float,
-                  allow_blocked_route: bool = False) -> RouteComparison:
+                  allow_blocked_route: bool = False, distances: Mapping[Point, int] | None = None) -> RouteComparison:
     """Compare observed paths, optionally permitting a route through known blockers only."""
     def search(options: Mapping[Point, Clearance], limit: float = float("inf")) -> Route | None:
         queue = [(0.0, 0.0, start, 0, ())]
@@ -59,7 +83,7 @@ def compare_route(start: Point, stands: Set[Point], passable: Set[Point],
                     heappush(queue, (seconds + cost, energy + clearance.energy, step, steps + 1, (*clears, step)))
         return None
 
-    around = search({})
+    around = search({}) if distances is None else walking_route(distances, stands)
     shortcut = (search(clearances, around.seconds if around else float("inf"))
                 if clearances and (around is not None or allow_blocked_route) else None)
     return RouteComparison(around, shortcut)
