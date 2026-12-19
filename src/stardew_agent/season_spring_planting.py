@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from .contracts import TileRef
 from .host_economy import _inventory
 from .season.contracts import date_order
+from .season.layout import FIELDS
 from .season_farm_plots import (
     _access_blockers, _farm_reachability, _validate_quantities, _workable, allocate_spring_seed_plots,
 )
@@ -55,7 +56,7 @@ def _planting_journal(
 
 def decide_spring_planting(
     state: Data, records: Sequence[Data], *, batch_id: str, quantities: Mapping[str, int],
-    goal_id: str | None = None, water: bool = True,
+    goal_id: str | None = None, water: bool = True, standard_layout: bool = False,
 ) -> PlannedAction | None:
     """Return one Farm action, or None once every requested crop is planted and wet.
 
@@ -132,9 +133,10 @@ def decide_spring_planting(
                 available[seed] = min(stock, needed)
         if not available:
             raise SeasonPaused("spring_seeds_unavailable")
-        preview = allocate_spring_seed_plots(
-            state, available, excluded={target for tool, target in blocked if tool == "farm_till"},
-        )
+        excluded = {target for tool, target in blocked if tool == "farm_till"}
+        if standard_layout:
+            excluded.update({TileRef("Farm", *point) for point in tiles} - FIELDS)
+        preview = allocate_spring_seed_plots(state, available, excluded=excluded)
         next_plot = next(((seed, group[0]) for seed, group in preview["plots"].items() if group), None)
         if next_plot is None:
             raise SeasonPaused("insufficient_safe_plots")

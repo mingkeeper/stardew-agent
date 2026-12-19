@@ -6,6 +6,7 @@ from typing import Any
 from .contracts import TileRef
 from .season_wood_route import wood_route
 from .season.contracts import M1_METRICS, SeasonPlan
+from .season.layout import CHEST_SLOTS, FIELDS, STANDARD_LAYOUT
 from .season_loop import (
     COMPLETED_ACTION_STATUSES, WOOD_PICKUP_MISSED, Data, PlannedAction, ReadTool, SeasonLoop, SeasonPaused,
     crop_targets, day_index, quantity, ref, spring2_watered_targets,
@@ -54,7 +55,7 @@ async def _find_tile(read: ReadTool, targets: list[Data], condition) -> Data | N
     return None
 
 
-async def _farm_ground(read: ReadTool, state: Data, blocked: set) -> Data | None:
+async def _farm_ground(read: ReadTool, state: Data, blocked: set, standard: bool) -> Data | None:
     candidates = []
     cursor = None
     for _ in range(32):
@@ -62,6 +63,7 @@ async def _farm_ground(read: ReadTool, state: Data, blocked: set) -> Data | None
         page = await read("farm_snapshot", args)
         candidates.extend(ref(tile).to_dict() for tile in page["tiles"]
                           if tile.get("map_id") == state["map_id"] and tile.get("tillable") is True
+                          and (not standard or ref(tile) in FIELDS)
                           and ("farm_till", ref(tile)) not in blocked)
         cursor = page.get("next_cursor")
         if not cursor:
@@ -177,7 +179,9 @@ async def decide_m1(state: Data, plan: SeasonPlan, records: list[Data],
         items, menu, player = state["inventory"]["items"], state.get("menu_state") or {}, state["player"]
     tiles = sorted((tile for tile in state["tiles"] if tile.get("in_bounds") is True and tile.get("same_frame") is True),
                    key=lambda tile: (_distance(tile, player), tile["y"], tile["x"]))
-    crops = [tile for tile in tiles if _parsnip(tile)]
+    standard = STANDARD_LAYOUT in plan.constraints
+    field_tiles = [tile for tile in tiles if ref(tile) in FIELDS] if standard else tiles
+    crops = [tile for tile in field_tiles if _parsnip(tile)]
     dry_crops = [tile for tile in crops if tile.get("watered") is False]
     if not first_day:
         planted_targets = {ref(target) for target in crop_targets(records, planted_only=True)}
@@ -208,12 +212,12 @@ async def decide_m1(state: Data, plan: SeasonPlan, records: list[Data],
             return tile_action(water_metric, "farm_water", dry_crops[0])
         if need_plant and not menu:
             count = max(goals.get(PLANT, (None, 0))[1], goals.get(WATER, (None, 0))[1])
-            empty = [tile for tile in tiles if not tile.get("crop") and tile.get("has_hoe_dirt") is True]
+            empty = [tile for tile in field_tiles if not tile.get("crop") and tile.get("has_hoe_dirt") is True]
             if len(crops) + len(empty) < count:
-                ground = next((tile for tile in tiles if _tillable(tile)
+                ground = next((tile for tile in field_tiles if _tillable(tile)
                                and ("farm_till", ref(tile)) not in blocked), None)
                 if ground is None:
-                    ground = await _farm_ground(read, state, blocked)
+                    ground = await _farm_ground(read, state, blocked, standard)
                 if ground:
                     return tile_action(PLANT, "farm_till", ground)
                 return _explore(state, records, tiles, goal_id(PLANT))
@@ -222,6 +226,17 @@ async def decide_m1(state: Data, plan: SeasonPlan, records: list[Data],
                     raise SeasonPaused("parsnip_seeds_unavailable")
                 return tile_action(PLANT, "farm_plant", empty[0], seed_id=SEED)
         if need_chest:
+            if standard and CRAFT in evidence and PLACE not in evidence and (PLACE in goals or TRANSFER in goals):
+                slots = [target.to_dict() for target in CHEST_SLOTS
+                         if target != ref(player) and ("chest_place", target) not in blocked]
+                site = await _find_tile(read, slots, lambda tile: (
+                    tile.get("in_bounds") is True and tile.get("walkable") is True
+                    and tile.get("has_hoe_dirt") is False and not tile.get("obstacle")
+                    and not tile.get("crop") and not tile.get("water_source")
+                ))
+                if site is None:
+                    raise SeasonPaused("standard_chest_slots_unavailable")
+                tiles = [site]
             action = _chest_action(state, records, tiles, blocked, evidence, goals)
             if action is not None:
                 return action

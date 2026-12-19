@@ -9,6 +9,7 @@ from .season.contracts import SeasonPlan, date_order, purchased_crops_check
 from .season.shopping_progress import journal_snapshot, shopping_evidence
 from .season_loop import COMPLETED_ACTION_STATUSES, Data, PlannedAction, SeasonPaused, _equivalent_item, ref
 from .season_purchase import _checkpoint
+from .season.layout import STANDARD_LAYOUT
 from .season_spring_planting import _planting_journal, decide_spring_planting
 
 _RETURN = {"Town": "BusStop", "BusStop": "Farm"}
@@ -154,7 +155,10 @@ def decide_purchased_spring_crops(
             raise SeasonPaused("spring_purchase_return_unavailable")
         return PlannedAction(None, "travel_to", {"target": target}, metadata={"spring_purchase_return": round_id})
 
-    action = decide_spring_planting(state, scoped, batch_id=batch_id, quantities=quantities, goal_id=goal_id, water=water)
+    action = decide_spring_planting(
+        state, scoped, batch_id=batch_id, quantities=quantities, goal_id=goal_id, water=water,
+        standard_layout=STANDARD_LAYOUT in plan.constraints,
+    )
     if action is not None and action.tool == "farm_plant":
         seed = action.arguments["seed_id"]
         inventory = _inventory(state["inventory"])
