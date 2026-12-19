@@ -1,3 +1,4 @@
+using System.Reflection;
 using Microsoft.Xna.Framework;
 using Newtonsoft.Json;
 using StardewModdingAPI;
@@ -306,6 +307,7 @@ internal sealed class MenuState
         var options = current switch
         {
             DialogueBox dialogue => ReadOptions(dialogue, eventOptions),
+            LevelUpMenu levelUp => ReadLevelUpOptions(levelUp),
             LetterViewerMenu letter when letter.page < letter.mailMessage.Count - 1
                 => [new Option("continue", "下一页", !Game1.eventUp && letter.scale >= 1f)],
             _ => [],
@@ -342,11 +344,21 @@ internal sealed class MenuState
             Economy.ContainerState(current, Game1.player));
     }
 
+    private static readonly FieldInfo? LevelUpTimer = typeof(LevelUpMenu).GetField(
+        "timerBeforeStart", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+    private static readonly FieldInfo? LevelUpProfessions = typeof(LevelUpMenu).GetField(
+        "professionsToChoose", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+    private static bool LevelUpReady(LevelUpMenu levelUp)
+        => !Game1.eventUp && levelUp.informationUp && levelUp.isActive
+            && (LevelUpTimer?.GetValue(levelUp) is not int timer || timer <= 0);
+
     private static bool CanClose(IClickableMenu current)
         => !Game1.eventUp && current switch
         {
             DialogueBox dialogue => !dialogue.isQuestion && !dialogue.transitioning
                 && dialogue.safetyTimer <= 0 && Game1.afterDialogues is null,
+            LevelUpMenu levelUp => !levelUp.isProfessionChooser && LevelUpReady(levelUp) && levelUp.okButton is not null,
             LetterViewerMenu letter => !letter.HasQuestOrSpecialOrder && current.readyToClose(),
             JunimoNoteMenu note => note.isReadyToCloseMenuOrBundle(),
             ShopMenu or ItemGrabMenu or GameMenu or Billboard or JojaCDMenu => current.readyToClose(),
@@ -363,8 +375,44 @@ internal sealed class MenuState
         return [new Option("continue", "继续", ready)];
     }
 
+    private static Option[] ReadLevelUpOptions(LevelUpMenu levelUp)
+    {
+        bool ready = LevelUpReady(levelUp);
+        if (levelUp.isProfessionChooser)
+        {
+            if (LevelUpProfessions?.GetValue(levelUp) is not List<int> { Count: >= 2 } choices)
+                return [];
+            return
+            [
+                new Option("profession:0", LevelUpMenu.getProfessionTitleFromNumber(choices[0]),
+                    ready && levelUp.getComponentWithID(LevelUpMenu.region_leftProfession) is not null),
+                new Option("profession:1", LevelUpMenu.getProfessionTitleFromNumber(choices[1]),
+                    ready && levelUp.getComponentWithID(LevelUpMenu.region_rightProfession) is not null),
+            ];
+        }
+        return [new Option("continue", "OK", ready && levelUp.okButton is not null)];
+    }
+
     public bool Choose(string optionId, bool useSelectedResponse = false)
     {
+        if (menu is LevelUpMenu levelUp)
+        {
+            if (optionId == "continue" && !levelUp.isProfessionChooser && LevelUpReady(levelUp))
+            {
+                levelUp.okButtonClicked();
+                return true;
+            }
+            if (optionId is "profession:0" or "profession:1" && levelUp.isProfessionChooser && LevelUpReady(levelUp))
+            {
+                int region = optionId == "profession:0" ? LevelUpMenu.region_leftProfession : LevelUpMenu.region_rightProfession;
+                if (levelUp.getComponentWithID(region) is not { } choice)
+                    return false;
+                var center = choice.bounds.Center;
+                levelUp.receiveLeftClick(center.X, center.Y);
+                return true;
+            }
+            return false;
+        }
         if (menu is LetterViewerMenu letter && optionId == "continue")
         {
             var next = letter.forwardButton.bounds.Center;
@@ -401,6 +449,8 @@ internal sealed class MenuState
     {
         if (menu is DialogueBox dialogue)
             dialogue.closeDialogue();
+        else if (menu is LevelUpMenu { isProfessionChooser: false } levelUp)
+            levelUp.okButtonClicked();
         else if (menu is JunimoNoteMenu note && note.specificBundlePage)
             note.takeDownBundleSpecificPage();
         else
