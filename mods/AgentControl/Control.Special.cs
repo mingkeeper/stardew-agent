@@ -25,11 +25,8 @@ internal sealed partial class Control
                 Finish(job, "unknown", "effect_unverified", SpecialEvidence(location, player));
             return;
         }
-        if (job.Elapsed.ElapsedMilliseconds >= 25000)
-        {
-            Finish(job, "failed", "movement_timeout");
+        if (FailIf(job, "movement_timeout", job.Elapsed.ElapsedMilliseconds >= 25000))
             return;
-        }
 
         var args = JObject.Parse(request.ActionArgs!);
         if (request.Command is "special_choose" or "special_close" or "museum_donate" or "museum_move" or "forge_apply" or "letter_page")
@@ -67,11 +64,9 @@ internal sealed partial class Control
             Finish(job, "failed", "player_busy");
             return;
         }
-        if (festival?.playerControlSequenceID == "eggHunt" && request.Command != "special_open")
-        {
-            Finish(job, "failed", "festival_activity_active");
+        if (FailIf(job, "festival_activity_active",
+                festival?.playerControlSequenceID == "eggHunt" && request.Command != "special_open"))
             return;
-        }
         if (request.Command == "horse_dismount")
         {
             var horse = player.mount;
@@ -91,11 +86,8 @@ internal sealed partial class Control
             OpenSpecial(job, location, player, args, festival is not null);
             return;
         }
-        if (player.mount is not null)
-        {
-            Finish(job, "failed", "already_mounted");
+        if (FailIf(job, "already_mounted", player.mount is not null))
             return;
-        }
         Furnish(job, location, player, args);
     }
 
@@ -137,11 +129,9 @@ internal sealed partial class Control
             Finish(job, "failed", failure);
             return;
         }
-        if (SpecialWorld.Festival(location)?.playerControlSequenceID == "eggHunt" && entry.Kind != "festival_egg")
-        {
-            Finish(job, "failed", "festival_activity_active");
+        if (FailIf(job, "festival_activity_active",
+                SpecialWorld.Festival(location)?.playerControlSequenceID == "eggHunt" && entry.Kind != "festival_egg"))
             return;
-        }
         if (FollowRoute(job, player))
             return;
         var offset = entry.Tile - player.TilePoint;
@@ -194,11 +184,9 @@ internal sealed partial class Control
     {
         var request = job.Request;
         Point target = request.Target;
-        if (!location.CanFreePlaceFurniture() && !Utility.withinRadiusOfPlayer(target.X * 64 + 32, target.Y * 64 + 32, 1, player))
-        {
-            Finish(job, "failed", "not_adjacent");
+        if (FailIf(job, "not_adjacent",
+                !location.CanFreePlaceFurniture() && !Utility.withinRadiusOfPlayer(target.X * 64 + 32, target.Y * 64 + 32, 1, player)))
             return;
-        }
         if (request.Command == "furniture_place")
         {
             PlaceFurniture(job, location, player, args);
@@ -213,49 +201,34 @@ internal sealed partial class Control
             return;
         }
         job.NavigationBefore = SpecialWorld.FurnitureState(location, item);
-        if (!item.canBeRemoved(player) || item.heldObject.Value is not null || item.HasSittingFarmers())
-        {
-            Finish(job, "failed", "furniture_in_use");
+        if (FailIf(job, "furniture_in_use",
+                !item.canBeRemoved(player) || item.heldObject.Value is not null || item.HasSittingFarmers()))
             return;
-        }
         if (request.Command == "furniture_rotate")
         {
-            if (item.rotations.Value <= 1)
-            {
-                Finish(job, "failed", "not_rotatable");
+            if (FailIf(job, "not_rotatable", item.rotations.Value <= 1))
                 return;
-            }
             var preview = (Furniture)item.getOne();
             preview.rotate();
-            if (preview.currentRotation.Value == item.currentRotation.Value
-                || !FurnitureFits(location, preview, target, item))
-            {
-                Finish(job, "failed", "placement_blocked");
+            if (FailIf(job, "placement_blocked",
+                    preview.currentRotation.Value == item.currentRotation.Value
+                    || !FurnitureFits(location, preview, target, item)))
                 return;
-            }
             item.rotate();
             Finish(job, "succeeded", "furniture_rotated", SpecialWorld.FurnitureState(location, item));
             return;
         }
-        if (!player.couldInventoryAcceptThisItem(item))
-        {
-            Finish(job, "failed", "inventory_full");
+        if (FailIf(job, "inventory_full", !player.couldInventoryAcceptThisItem(item)))
             return;
-        }
         int x = target.X * 64 + 32;
         int y = target.Y * 64 + 32;
         // Native left click removes the topmost eligible furniture on this tile.
-        if (location.furniture.Any(value => !ReferenceEquals(value, item) && value.GetBoundingBox().Contains(x, y)))
-        {
-            Finish(job, "failed", "furniture_overlapped");
+        if (FailIf(job, "furniture_overlapped",
+                location.furniture.Any(value => !ReferenceEquals(value, item) && value.GetBoundingBox().Contains(x, y))))
             return;
-        }
         job.Invoked = true;
-        if (!location.LowPriorityLeftClick(x, y, player))
-        {
-            Finish(job, "failed", "pickup_rejected");
+        if (FailIf(job, "pickup_rejected", !location.LowPriorityLeftClick(x, y, player)))
             return;
-        }
         WaitForSpecial(job, 1800, (_, farmer) =>
         {
             if (location.furniture.Contains(item) || !farmer.Items.Contains(item))
@@ -306,16 +279,11 @@ internal sealed partial class Control
                 target.Y = furniture.GetModifiedWallTilePosition(location, target.X, target.Y);
             for (int i = 0; i < 4 && furniture.currentRotation.Value != rotation; i++)
                 furniture.rotate();
-            if (furniture.currentRotation.Value != rotation)
-            {
-                Finish(job, "failed", "invalid_rotation");
+            if (FailIf(job, "invalid_rotation", furniture.currentRotation.Value != rotation))
                 return;
-            }
-            if (!FurnitureFits(location, furniture, target) || !furniture.canBePlacedHere(location, target.ToVector2()))
-            {
-                Finish(job, "failed", "placement_blocked");
+            if (FailIf(job, "placement_blocked",
+                    !FurnitureFits(location, furniture, target) || !furniture.canBePlacedHere(location, target.ToVector2())))
                 return;
-            }
         }
         var wallpaper = candidate as Wallpaper;
         var decor = location as DecoratableLocation;
@@ -336,11 +304,8 @@ internal sealed partial class Control
             return;
         }
         job.Invoked = true;
-        if (!candidate.placementAction(location, x, y, player))
-        {
-            Finish(job, "failed", "placement_rejected");
+        if (FailIf(job, "placement_rejected", !candidate.placementAction(location, x, y, player)))
             return;
-        }
         bool verified = candidate is Furniture placed ? location.furniture.Contains(placed) && placed.TileLocation.ToPoint() == target
             : Applied() == wallpaper!.ItemId;
         // The native placement transaction was accepted. Debit even if the readback can't prove the intended tile.
@@ -368,11 +333,8 @@ internal sealed partial class Control
         job.NavigationBefore = SpecialEvidence(location, player);
         if (action is "release" or "pause" or "resume" or "exit" || action == "start" && current is AbigailGame)
         {
-            if (duration != 0)
-            {
-                Finish(job, "failed", "invalid_arcade_input");
+            if (FailIf(job, "invalid_arcade_input", duration != 0))
                 return;
-            }
             switch (action)
             {
                 case "release":
@@ -387,22 +349,16 @@ internal sealed partial class Control
                         Finish(job, "failed", "pause_unavailable");
                     return;
                 case "exit":
-                    if (!current.forceQuit())
-                    {
-                        Finish(job, "failed", "exit_unavailable");
+                    if (FailIf(job, "exit_unavailable", !current.forceQuit()))
                         return;
-                    }
                     ArcadeInput.Release();
                     Game1.currentMinigame = null;
                     WaitForSpecial(job, 2000, (map, farmer) => Context.IsPlayerFree && farmer.CanMove
                         && CompleteSpecial(job, "arcade_exited", map, farmer));
                     return;
                 default:
-                    if (!AbigailGame.onStartMenu || ArcadeInput.Paused(current))
-                    {
-                        Finish(job, "failed", "start_unavailable");
+                    if (FailIf(job, "start_unavailable", !AbigailGame.onStartMenu || ArcadeInput.Paused(current)))
                         return;
-                    }
                     current.receiveKeyPress(Keys.Enter);
                     WaitForSpecial(job, 3000, (map, farmer) => !AbigailGame.onStartMenu
                         && CompleteSpecial(job, "arcade_started", map, farmer));
@@ -415,11 +371,8 @@ internal sealed partial class Control
             Finish(job, "failed", "arcade_not_ready", SpecialEvidence(location, player));
             return;
         }
-        if (duration == 0 || key == Keys.None || ArcadeInput.Paused(current))
-        {
-            Finish(job, "failed", "invalid_arcade_input");
+        if (FailIf(job, "invalid_arcade_input", duration == 0 || key == Keys.None || ArcadeInput.Paused(current)))
             return;
-        }
         long end = Environment.TickCount64 + duration;
         job.SpecialArcade = current;
         ArcadeInput.Hold(current, key, end);
@@ -470,11 +423,8 @@ internal sealed partial class Control
         Keys key = game is TargetGame
             ? Game1.options.menuButton.Select(button => button.key).FirstOrDefault(value => value != Keys.None)
             : Keys.Escape;
-        if (key == Keys.None)
-        {
-            Finish(job, "failed", "input_not_bound");
+        if (FailIf(job, "input_not_bound", key == Keys.None))
             return;
-        }
         game.receiveKeyPress(key);
         WaitForSpecial(job, 18000, (map, farmer) =>
         {

@@ -23,11 +23,8 @@ internal sealed partial class Control
         }
         bool festivalTrade = request.Command is "shop_buy" or "shop_sell"
             && SpecialWorld.Festival(location) is not null && Game1.activeClickableMenu is ShopMenu;
-        if (Game1.eventUp && !festivalTrade || player.UsingTool || player.isEating)
-        {
-            Finish(job, "failed", "player_busy");
+        if (FailIf(job, "player_busy", Game1.eventUp && !festivalTrade || player.UsingTool || player.isEating))
             return;
-        }
         if (request.Command is "shop_buy" or "shop_sell" or "chest_transfer")
         {
             if (request.MenuId is null || Menus.Read()?.id != request.MenuId)
@@ -43,11 +40,8 @@ internal sealed partial class Control
                 Finish(job, "failed", "wrong_shop");
             return;
         }
-        if (!Context.IsPlayerFree || player.controller is not null)
-        {
-            Finish(job, "failed", "player_busy");
+        if (FailIf(job, "player_busy", !Context.IsPlayerFree || player.controller is not null))
             return;
-        }
 
         if (!MatchSlot(player.Items, args, out int slot, out var item))
         {
@@ -73,11 +67,8 @@ internal sealed partial class Control
                 serving.Stack = 1;
                 job.Invoked = true;
                 player.eatObject(serving);
-                if (!player.isEating)
-                {
-                    Finish(job, "failed", "consumption_rejected");
+                if (FailIf(job, "consumption_rejected", !player.isEating))
                     return;
-                }
                 DeductPlayer(player, slot, item, 1);
                 break;
         }
@@ -97,11 +88,8 @@ internal sealed partial class Control
             return;
         }
         var target = At(player.Items, destination);
-        if (Space(target, item) < amount)
-        {
-            Finish(job, "failed", "slot_blocked");
+        if (FailIf(job, "slot_blocked", Space(target, item) < amount))
             return;
-        }
         job.NavigationBefore = new { source = Economy.ItemState(item), destination = Economy.ItemState(target) };
         job.Invoked = true;
         if (target is null && item.Stack == amount)
@@ -128,11 +116,8 @@ internal sealed partial class Control
             ("pants", Clothing clothes) => clothes.clothesType.Value == Clothing.ClothesType.PANTS,
             _ => false,
         };
-        if (!compatible)
-        {
-            Finish(job, "failed", "equipment_mismatch");
+        if (FailIf(job, "equipment_mismatch", !compatible))
             return;
-        }
         job.NavigationBefore = new { source = Economy.ItemState(item), equipment = Economy.Equipment(player) };
         job.Invoked = true;
         player.Items[slot] = destination switch
@@ -168,11 +153,8 @@ internal sealed partial class Control
     private void TransferStacks(Job job, Farmer player, JObject args, IList<Item> chest, int chestCapacity)
     {
         string? direction = ReadId(args["direction"]);
-        if (direction is not ("deposit" or "withdraw"))
-        {
-            Finish(job, "failed", "invalid_direction");
+        if (FailIf(job, "invalid_direction", direction is not ("deposit" or "withdraw")))
             return;
-        }
         bool deposit = direction == "deposit";
         IList<Item> source = deposit ? player.Items : chest;
         IList<Item> destination = deposit ? chest : player.Items;
@@ -202,11 +184,8 @@ internal sealed partial class Control
                 .Sum(index => Space(At(destination, index), item)) + allowedEmpty * item.maximumStackSize();
         }
         int amount = Math.Min(requested, available);
-        if (amount == 0)
-        {
-            Finish(job, "failed", "inventory_full");
+        if (FailIf(job, "inventory_full", amount == 0))
             return;
-        }
         string itemId = item.QualifiedItemId;
         int quality = item.Quality;
         int fromBefore = Total(source, itemId, quality);
@@ -246,11 +225,8 @@ internal sealed partial class Control
 
     private void Trade(Job job, Farmer player, ShopMenu shop, JObject args)
     {
-        if (shop.readOnly || shop.heldItem is not null)
-        {
-            Finish(job, "failed", "shop_busy");
+        if (FailIf(job, "shop_busy", shop.readOnly || shop.heldItem is not null))
             return;
-        }
         if (!ReadInt(args["expected_unit_price"], out int quote) || quote < 0)
         {
             Finish(job, "failed", "invalid_price");
@@ -271,11 +247,8 @@ internal sealed partial class Control
             Finish(job, "failed", Economy.KnowsOffer(shop, offerId) ? "sold_out" : "invalid_offer");
             return;
         }
-        if (offer.Stock.Price != quote)
-        {
-            Finish(job, "failed", "price_changed");
+        if (FailIf(job, "price_changed", offer.Stock.Price != quote))
             return;
-        }
         if (!Economy.CanPurchaseToInventory(shop, item, offer.Stock)
             || !Quantity(args, Math.Min(999, Math.Max(1, item.maximumStackSize())), out int amount))
         {
@@ -283,29 +256,18 @@ internal sealed partial class Control
             return;
         }
         int stockBefore = offer.Stock.Stock;
-        if (stockBefore < amount)
-        {
-            Finish(job, "failed", "sold_out");
+        if (FailIf(job, "sold_out", stockBefore < amount))
             return;
-        }
-        if (!item.CanBuyItem(player) || shop.canPurchaseCheck?.Invoke(shop.forSale.IndexOf(item)) == false)
-        {
-            Finish(job, "failed", "offer_unavailable");
+        if (FailIf(job, "offer_unavailable",
+                !item.CanBuyItem(player) || shop.canPurchaseCheck?.Invoke(shop.forSale.IndexOf(item)) == false))
             return;
-        }
         int money = ShopMenu.getPlayerCurrencyAmount(player, shop.currency);
         int wallet = player.Money;
         long cost = (long)quote * amount;
-        if (cost > money)
-        {
-            Finish(job, "failed", "insufficient_funds");
+        if (FailIf(job, "insufficient_funds", cost > money))
             return;
-        }
-        if (AvailableSpace(player.Items, player.maxItems.Value, item) < amount)
-        {
-            Finish(job, "failed", "inventory_full");
+        if (FailIf(job, "inventory_full", AvailableSpace(player.Items, player.maxItems.Value, item) < amount))
             return;
-        }
         string itemId = item.QualifiedItemId;
         int quality = item.Quality;
         int beforeCount = Total(player.Items, itemId, quality);
@@ -346,24 +308,16 @@ internal sealed partial class Control
             Finish(job, "failed", "quantity_unavailable");
             return;
         }
-        if (shop.onSell is not null || !shop.highlightItemToSell(item) || slot >= shop.inventory.inventory.Count)
-        {
-            Finish(job, "failed", "item_not_sellable");
+        if (FailIf(job, "item_not_sellable",
+                shop.onSell is not null || !shop.highlightItemToSell(item) || slot >= shop.inventory.inventory.Count))
             return;
-        }
-        if (Economy.SellPrice(shop, item) != quote)
-        {
-            Finish(job, "failed", "price_changed");
+        if (FailIf(job, "price_changed", Economy.SellPrice(shop, item) != quote))
             return;
-        }
         int wallet = player.Money;
         int money = ShopMenu.getPlayerCurrencyAmount(player, shop.currency);
         long total = (long)quote * amount;
-        if (total > int.MaxValue - money)
-        {
-            Finish(job, "failed", "amount_overflow");
+        if (FailIf(job, "amount_overflow", total > int.MaxValue - money))
             return;
-        }
         int beforeCount = Total(player.Items, item.QualifiedItemId, item.Quality);
         int original = item.Stack;
         job.NavigationBefore = new { wallet, balance = money, inventory = beforeCount };

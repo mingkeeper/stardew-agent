@@ -12,11 +12,8 @@ internal sealed partial class Control
 {
     private void OpenAnimalDoor(Job job, Farm farm, Farmer player, Building building)
     {
-        if (!FarmOperations.CanGraze(farm))
-        {
-            Finish(job, "failed", "grazing_unavailable");
+        if (FailIf(job, "grazing_unavailable", !FarmOperations.CanGraze(farm)))
             return;
-        }
         if (building.animalDoorOpen.Value)
         {
             Finish(job, "succeeded", "already_satisfied", new { door_open = true });
@@ -54,11 +51,8 @@ internal sealed partial class Control
             Finish(job, "failed", "hay_unavailable");
             return;
         }
-        if (player.freeSpotsInInventory() < 1 || !EmptyHands(player))
-        {
-            Finish(job, "failed", "inventory_full");
+        if (FailIf(job, "inventory_full", player.freeSpotsInInventory() < 1 || !EmptyHands(player)))
             return;
-        }
         int held = CountItem(player.Items, "(O)178");
         job.NavigationBefore = new { silo = before, inventory = held };
         job.Invoked = true;
@@ -88,11 +82,8 @@ internal sealed partial class Control
             bool product = hut ? FarmCatalog.Category(item.QualifiedItemId) == "produce"
                 : id == "grabber" ? item.Category is -5 or -6 or -18 || item.QualifiedItemId == "(O)107"
                 : item.QualifiedItemId is "(O)245" or "(O)246" or "(O)423";
-            if (!product || FarmDepot.Protected(item, Storage.Keep(player)))
-            {
-                Finish(job, "failed", "protected_item");
+            if (FailIf(job, "protected_item", !product || FarmDepot.Protected(item, Storage.Keep(player))))
                 return;
-            }
             args["direction"] = "withdraw";
             TransferStacks(job, player, args, chest.Items, chest.GetActualCapacity());
             if (job.Invoked && id == "grabber" && location.Objects.TryGetValue(tile.ToVector2(), out var grabber))
@@ -190,11 +181,9 @@ internal sealed partial class Control
             Finish(job, "failed", "output_changed");
             return;
         }
-        if (AvailableSpace(player.Items, player.maxItems.Value, output) < output.Stack || !EmptyHands(player))
-        {
-            Finish(job, "failed", "inventory_full");
+        if (FailIf(job, "inventory_full",
+                AvailableSpace(player.Items, player.maxItems.Value, output) < output.Stack || !EmptyHands(player)))
             return;
-        }
         string itemId = output.QualifiedItemId;
         int count = CountItem(player.Items, itemId);
         int stack = output.Stack;

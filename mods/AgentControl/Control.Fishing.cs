@@ -25,11 +25,9 @@ internal sealed partial class Control
                 Finish(job, result.Status, result.Reason);
             return;
         }
-        if (!Context.IsPlayerFree || !player.CanMove || player.UsingTool || player.controller is not null)
-        {
-            Finish(job, "failed", "player_busy");
+        if (FailIf(job, "player_busy",
+                !Context.IsPlayerFree || !player.CanMove || player.UsingTool || player.controller is not null))
             return;
-        }
 
         var args = JObject.Parse(request.ActionArgs!);
         if (request.Command.StartsWith("crab_pot_", StringComparison.Ordinal))
@@ -57,28 +55,19 @@ internal sealed partial class Control
             Finish(job, "failed", "invalid_stand");
             return;
         }
-        if (!InBounds(location, target) || !location.isTileFishable(target.X, target.Y))
-        {
-            Finish(job, "failed", "not_fishable");
+        if (FailIf(job, "not_fishable", !InBounds(location, target) || !location.isTileFishable(target.X, target.Y)))
             return;
-        }
         Point delta = target - stand;
-        if (delta == Point.Zero || delta.X != 0 && delta.Y != 0)
-        {
-            Finish(job, "failed", "invalid_cast_direction");
+        if (FailIf(job, "invalid_cast_direction", delta == Point.Zero || delta.X != 0 && delta.Y != 0))
             return;
-        }
         if (!ReadInt(args["cast_power"], out int power) || power is < 10 or > 100
             || !ReadInt(args["bite_timeout_seconds"], out int timeout) || timeout is < 1 or > 60)
         {
             Finish(job, "failed", "invalid_request");
             return;
         }
-        if (Game1.eventUp || Game1.isFestival())
-        {
-            Finish(job, "failed", "player_busy");
+        if (FailIf(job, "player_busy", Game1.eventUp || Game1.isFestival()))
             return;
-        }
 
         job.NavigationBefore = new { rod_slot = rodSlot, rod = FishingController.DescribeRod(rod), energy = player.Stamina };
         player.CurrentToolIndex = rodSlot;
@@ -102,11 +91,8 @@ internal sealed partial class Control
                 Finish(job, "failed", "attachment_changed");
                 return;
             }
-            if (AvailableSpace(player.Items, player.maxItems.Value, stored) < stored.Stack)
-            {
-                Finish(job, "failed", "inventory_full");
+            if (FailIf(job, "inventory_full", AvailableSpace(player.Items, player.maxItems.Value, stored) < stored.Stack))
                 return;
-            }
             int quantity = stored.Stack;
             int before = Total(player.Items, stored.QualifiedItemId, stored.Quality);
             // Transfer the actual attachment so that tackle uses and bait metadata survive.
@@ -118,11 +104,8 @@ internal sealed partial class Control
                 new { rod = FishingController.DescribeRod(rod), quantity });
             return;
         }
-        if (stored is not null)
-        {
-            Finish(job, "failed", "attachment_slot_occupied");
+        if (FailIf(job, "attachment_slot_occupied", stored is not null))
             return;
-        }
         if (!MatchSlot(player.Items, args, out int sourceSlot, out var item))
         {
             Finish(job, "failed", "source_changed");
@@ -149,11 +132,9 @@ internal sealed partial class Control
     private void TickCrabPot(Job job, GameLocation location, Farmer player, JObject args)
     {
         var target = job.Request.Target;
-        if (!InBounds(location, target) || Array.IndexOf(Directions, target - player.TilePoint) < 0)
-        {
-            Finish(job, "failed", "crab_pot_out_of_reach");
+        if (FailIf(job, "crab_pot_out_of_reach",
+                !InBounds(location, target) || Array.IndexOf(Directions, target - player.TilePoint) < 0))
             return;
-        }
         Vector2 tile = target.ToVector2();
         location.Objects.TryGetValue(tile, out var occupant);
         var pot = occupant as CrabPot;
@@ -166,11 +147,8 @@ internal sealed partial class Control
                 Finish(job, "failed", pot is null ? "crab_pot_missing" : "crab_pot_not_ready");
                 return;
             }
-            if (AvailableSpace(player.Items, player.maxItems.Value, held) < held.Stack)
-            {
-                Finish(job, "failed", "inventory_full");
+            if (FailIf(job, "inventory_full", AvailableSpace(player.Items, player.maxItems.Value, held) < held.Stack))
                 return;
-            }
             int expected = held.Stack;
             int before = Total(player.Items, held.QualifiedItemId, held.Quality);
             job.Invoked = true;
@@ -198,11 +176,9 @@ internal sealed partial class Control
             // Vanilla turns the inventory object into a placed CrabPot. Give it a single-item copy.
             var placed = (StardewValley.Object)source.getOne();
             job.Invoked = true;
-            if (!placed.placementAction(location, target.X * 64, target.Y * 64, player))
-            {
-                Finish(job, "failed", "invalid_crab_pot_placement");
+            if (FailIf(job, "invalid_crab_pot_placement",
+                    !placed.placementAction(location, target.X * 64, target.Y * 64, player)))
                 return;
-            }
             DeductPlayer(player, slot, item, 1);
             location.Objects.TryGetValue(tile, out occupant);
             pot = occupant as CrabPot;

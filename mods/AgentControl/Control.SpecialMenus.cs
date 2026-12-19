@@ -90,11 +90,8 @@ internal sealed partial class Control
             Finish(job, "failed", "insufficient_funds", new { price, money = player.Money });
             return;
         }
-        if (destination is not null && player.mount is not null)
-        {
-            Finish(job, "failed", "already_mounted");
+        if (FailIf(job, "already_mounted", destination is not null && player.mount is not null))
             return;
-        }
         int money = player.Money;
         string? activity = festival?.playerControlSequenceID;
         int score = player.festivalScore;
@@ -198,11 +195,8 @@ internal sealed partial class Control
             return;
         }
         int after = letter.page + (direction == "next" ? 1 : -1);
-        if (after < 0 || after >= letter.mailMessage.Count)
-        {
-            Finish(job, "failed", "no_more_pages");
+        if (FailIf(job, "no_more_pages", after < 0 || after >= letter.mailMessage.Count))
             return;
-        }
         job.NavigationBefore = SpecialWorld.LetterState(letter, player);
         Click(letter, direction == "next" ? letter.forwardButton : letter.backButton);
         bool verified = letter.page == after;
@@ -220,12 +214,10 @@ internal sealed partial class Control
         }
         var request = job.Request;
         var target = request.Target;
-        if (request.Map != location.NameOrUniqueName || !InBounds(location, target)
-            || !library.isTileSuitableForMuseumPiece(target.X, target.Y))
-        {
-            Finish(job, "failed", "display_blocked");
+        if (FailIf(job, "display_blocked",
+                request.Map != location.NameOrUniqueName || !InBounds(location, target)
+                || !library.isTileSuitableForMuseumPiece(target.X, target.Y)))
             return;
-        }
         if (!SpecialWorld.TryMuseumPixel(museum, target, out var pixel))
         {
             Finish(job, "failed", "display_not_visible");

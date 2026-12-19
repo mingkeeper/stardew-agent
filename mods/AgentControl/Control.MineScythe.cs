@@ -32,11 +32,8 @@ internal sealed partial class Control
                 ? !ApproachTargetRoute(job, action, location, player, targetProof, scythe)
                 : !ApproachMine(job, action, location, player, target, adjacent: true))
             return;
-        if (weed.shakeTimer > 0 && weed.MinutesUntilReady > 0)
-        {
-            Finish(job, "failed", "weed_not_ready");
+        if (FailIf(job, "weed_not_ready", weed.shakeTimer > 0 && weed.MinutesUntilReady > 0))
             return;
-        }
 
         job.NavigationBefore = new
         {

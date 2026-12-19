@@ -31,11 +31,8 @@ internal sealed partial class Control
             return;
         }
         string? category = ReadId(args["category"]);
-        if (!Storage.ValidCategory(category))
-        {
-            Finish(job, "failed", "invalid_category");
+        if (FailIf(job, "invalid_category", !Storage.ValidCategory(category)))
             return;
-        }
         if (Storage.CurrentArea is not { } area || area.map_id != location.NameOrUniqueName)
         {
             Finish(job, "failed", "outside_storage");
@@ -79,11 +76,8 @@ internal sealed partial class Control
         }
         if (areaValue.Type != JTokenType.Null)
         {
-            if (!Context.IsMainPlayer)
-            {
-                Finish(job, "failed", "host_required");
+            if (FailIf(job, "host_required", !Context.IsMainPlayer))
                 return;
-            }
             if (areaValue is not JObject area || ReadId(area["map_id"]) is not { } map
                 || Game1.getLocationFromName(map) is not { } location || location.NameOrUniqueName != map
                 || !ReadInt(area["x1"], out int x1) || !ReadInt(area["y1"], out int y1)
@@ -105,11 +99,9 @@ internal sealed partial class Control
 
     private void ExpandStorage(Job job, GameLocation location, Farmer player, Storage.Area area, string category, JObject args)
     {
-        if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || player.controller is not null)
-        {
-            Finish(job, "failed", "player_busy");
+        if (FailIf(job, "player_busy",
+                Game1.activeClickableMenu is not null || !Context.IsPlayerFree || player.controller is not null))
             return;
-        }
         if (ReadId(args["item_id"]) is not { } id || !ReadInt(args["quality"], out int quality)
             || !ReadInt(args["quantity"], out int quantity) || quantity <= 0 || quantity > 999
             || Total(player.Items, id, quality) < quantity

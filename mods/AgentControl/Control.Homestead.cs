@@ -128,16 +128,11 @@ internal sealed partial class Control
                 swing.HasCoverage ? "completed" : "swing_not_started");
             return;
         }
-        if (job.Elapsed.ElapsedMilliseconds > 25000)
-        {
-            Finish(job, "failed", "movement_timeout");
+        if (FailIf(job, "movement_timeout", job.Elapsed.ElapsedMilliseconds > 25000))
             return;
-        }
-        if (Game1.activeClickableMenu is not null || Game1.eventUp || !Context.IsPlayerFree && !player.UsingTool)
-        {
-            Finish(job, "failed", "player_busy");
+        if (FailIf(job, "player_busy",
+                Game1.activeClickableMenu is not null || Game1.eventUp || !Context.IsPlayerFree && !player.UsingTool))
             return;
-        }
         if (player.UsingTool || !player.CanMove)
             return;
         if (request.Command == "farm_craft")
@@ -145,11 +140,8 @@ internal sealed partial class Control
             Craft(job, location, player, JObject.Parse(request.ActionArgs!));
             return;
         }
-        if (!InBounds(location, request.Target))
-        {
-            Finish(job, "failed", "out_of_bounds");
+        if (FailIf(job, "out_of_bounds", !InBounds(location, request.Target)))
             return;
-        }
         if (FollowRoute(job, player))
             return;
         var delta = request.Target - player.TilePoint;
@@ -160,11 +152,8 @@ internal sealed partial class Control
             InvokeHomestead(job, location, player, JObject.Parse(request.ActionArgs!));
             return;
         }
-        if (player.controller is not null)
-        {
-            Finish(job, "failed", "player_busy");
+        if (FailIf(job, "player_busy", player.controller is not null))
             return;
-        }
         if (++job.RouteAttempts > 3 || FindRoute(location, player, request.Target, adjacent: true, preferRoads: request.FarmWork) is not { } path)
         {
             Finish(job, "failed", "unreachable");
@@ -224,11 +213,8 @@ internal sealed partial class Control
     private void FillCan(Job job, GameLocation location, Farmer player)
     {
         Point target = job.Request.Target;
-        if (!location.CanRefillWateringCanOnTile(target.X, target.Y))
-        {
-            Finish(job, "failed", "not_water_source");
+        if (FailIf(job, "not_water_source", !location.CanRefillWateringCanOnTile(target.X, target.Y)))
             return;
-        }
         int slot = player.CurrentToolIndex;
         if (At(player.Items, slot) is not WateringCan)
             slot = Enumerable.Range(0, player.Items.Count).FirstOrDefault(i => At(player.Items, i) is WateringCan, -1);
@@ -309,11 +295,8 @@ internal sealed partial class Control
         {
             int slot = Enumerable.Range(0, player.Items.Count)
                 .FirstOrDefault(i => At(player.Items, i) is MeleeWeapon weapon && weapon.isScythe(), -1);
-            if (slot < 0)
-            {
-                Finish(job, "failed", "harvest_tool_required");
+            if (FailIf(job, "harvest_tool_required", slot < 0))
                 return;
-            }
             player.CurrentToolIndex = slot;
         }
 
@@ -359,11 +342,8 @@ internal sealed partial class Control
             return;
         }
 
-        if (clearance is not null && player.Stamina < clearance.energy)
-        {
-            Finish(job, "failed", "energy_low");
+        if (FailIf(job, "energy_low", clearance is not null && player.Stamina < clearance.energy))
             return;
-        }
 
         var grass = actual == "weed" && obj?.IsWeeds() != true ? terrain as Grass : null;
         var before = InventoryAmounts(player);
@@ -391,11 +371,8 @@ internal sealed partial class Control
                 Finish(job, "failed", "energy_low");
                 return;
             }
-            if (clump is not null && tool.UpgradeLevel < ClumpToolLevel(clump))
-            {
-                Finish(job, "failed", "tool_level_low");
+            if (FailIf(job, "tool_level_low", clump is not null && tool.UpgradeLevel < ClumpToolLevel(clump)))
                 return;
-            }
             player.CurrentToolIndex = slot;
             player.toolPower.Value = 0;
             job.Invoked = true;
@@ -500,11 +477,8 @@ internal sealed partial class Control
     private void PlaceWoodenChest(Job job, GameLocation location, Farmer player, SObject? occupant, JObject args)
     {
         const string chestId = "(BC)130";
-        if (occupant is not null)
-        {
-            Finish(job, "failed", "placement_blocked");
+        if (FailIf(job, "placement_blocked", occupant is not null))
             return;
-        }
         if (!MatchSlot(player.Items, args, out int slot, out var item) || item is not SObject chest || chest.QualifiedItemId != chestId)
         {
             Finish(job, "failed", "source_changed");
@@ -513,11 +487,8 @@ internal sealed partial class Control
         var tile = job.Request.Target;
         int x = tile.X * Game1.tileSize + Game1.tileSize / 2;
         int y = tile.Y * Game1.tileSize + Game1.tileSize / 2;
-        if (!Utility.playerCanPlaceItemHere(location, chest, x, y, player))
-        {
-            Finish(job, "failed", "placement_blocked");
+        if (FailIf(job, "placement_blocked", !Utility.playerCanPlaceItemHere(location, chest, x, y, player)))
             return;
-        }
 
         int before = chest.Stack;
         job.NavigationBefore = new { item_id = chestId, source_slot = slot, quantity = before };
