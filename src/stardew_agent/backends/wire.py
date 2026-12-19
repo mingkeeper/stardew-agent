@@ -1,12 +1,23 @@
 """Local bridge framing and shared scalar conversions."""
 
 import socket
+from collections.abc import Mapping
 from typing import Any
 
 from ..contracts import BackendError, DoctorStatus
 
 EOF_MARKER = "<EOF>"
 _EOF = EOF_MARKER.encode()
+
+
+def env_int(env: Mapping[str, str], key: str, default: int) -> int:
+    raw = (env.get(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{key} 不是整数：{raw!r}") from None
 
 
 def request_text(config, body: bytes, *, command: str | None = None) -> str:

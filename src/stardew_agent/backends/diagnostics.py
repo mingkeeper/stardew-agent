@@ -9,6 +9,43 @@ from ..contracts import BackendError, DoctorReport, DoctorStatus, Observation
 _Response = TypeVar("_Response")
 
 
+def observation_fields(obs: Observation, descriptions: dict[str, str], *, stardojo: bool):
+    """Keep each bridge's field order and its coverage rule for inventory IDs."""
+    items = obs.inventory.items
+    tiles = obs.tiles
+    fields = {
+        "player.farmer_id": obs.player.farmer_id is not None,
+        "player.tile": bool(obs.player.ref.map_id),
+        "player.facing": obs.player.facing is not None,
+        "player.energy": obs.player.energy is not None,
+        **({"map_id": bool(obs.map_id)} if stardojo else {}),
+        "game_date": bool(obs.game_date),
+        "game_time": obs.game_time is not None,
+        "menu": obs.menu is not None,
+        "inventory.name": bool(items) and all(item.name for item in items),
+        "inventory.item_id": bool(items) and (any if stardojo else all)(item.item_id for item in items),
+        "inventory.quantity": bool(items) and all(item.quantity is not None for item in items),
+        "tiles": bool(tiles),
+        "tiles.crop_id": any(tile.crop and tile.crop.crop_id for tile in tiles),
+        "tiles.watered": any(tile.watered is not None for tile in tiles),
+    }
+    flags = ("placeable", "walkable", "tillable") if stardojo else ("tillable", "walkable")
+    for flag in flags:
+        fields[f"tiles.{flag}"] = any(getattr(tile, flag) is not None for tile in tiles)
+    for key in ("save_key", "session_id", "seq"):
+        fields[key] = getattr(obs, key) is not None
+
+    available = tuple(key for key, present in fields.items() if present)
+    missing = tuple(key for key, present in fields.items() if not present)
+    fallback = "上游未提供" if stardojo else "桥未提供"
+    gaps = [f"{key}: {descriptions.get(key, fallback)}" for key in missing]
+    if stardojo and not fields["tiles.watered"]:
+        gaps.append("tiles.watered: 无作物的已耕格无法判断是否浇水")
+    if stardojo and any(not tile.same_frame for tile in tiles):
+        gaps.append("tiles.same_frame: 定点补读的格来自另一次请求，不能与本次背包合并")
+    return available, missing, tuple(dict.fromkeys(gaps))
+
+
 def observation_ready(observation: Observation) -> bool:
     return (
         observation.player.farmer_id is not None

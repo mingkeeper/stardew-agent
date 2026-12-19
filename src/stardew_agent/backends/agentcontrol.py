@@ -49,8 +49,8 @@ from ..contracts import (
     TileKind,
     TileRef,
 )
-from .diagnostics import observation_ready, observation_report, probe_bridge
-from .wire import _as_bool, _as_int, _as_str, request_text
+from .diagnostics import observation_fields, observation_ready, observation_report, probe_bridge
+from .wire import _as_bool, _as_int, _as_str, env_int, request_text
 from .stardojo import detect_game_version, game_process_running
 
 BACKEND_NAME = "live"
@@ -119,22 +119,8 @@ class AgentControlConfig:
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "AgentControlConfig":
         env = os.environ if environ is None else environ
-        raw_port = (env.get("STARDEW_BRIDGE_PORT") or "").strip()
-        if raw_port:
-            try:
-                port = int(raw_port)
-            except ValueError:
-                raise ValueError(f"STARDEW_BRIDGE_PORT 不是整数：{raw_port!r}") from None
-        else:
-            port = DEFAULT_PORT
-        raw_radius = (env.get("STARDEW_BRIDGE_RADIUS") or "").strip()
-        if raw_radius:
-            try:
-                radius = int(raw_radius)
-            except ValueError:
-                raise ValueError(f"STARDEW_BRIDGE_RADIUS 不是整数：{raw_radius!r}") from None
-        else:
-            radius = DEFAULT_RADIUS
+        port = env_int(env, "STARDEW_BRIDGE_PORT", DEFAULT_PORT)
+        radius = env_int(env, "STARDEW_BRIDGE_RADIUS", DEFAULT_RADIUS)
         raw_dir = (env.get("STARDEW_GAME_DIR") or "").strip()
         return cls(port=port, game_dir=raw_dir or None, radius=radius)
 
@@ -333,37 +319,7 @@ def _build_observation(payload: Mapping[str, Any]) -> Observation:
 
 
 def field_report(observation: Observation) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    """把一份快照拆成“可用字段 / 缺失字段 / 缺口说明”。"""
-    probes: tuple[tuple[str, Callable[[Observation], bool]], ...] = (
-        ("player.farmer_id", lambda obs: obs.player.farmer_id is not None),
-        ("player.tile", lambda obs: bool(obs.player.ref.map_id)),
-        ("player.facing", lambda obs: obs.player.facing is not None),
-        ("player.energy", lambda obs: obs.player.energy is not None),
-        ("game_date", lambda obs: bool(obs.game_date)),
-        ("game_time", lambda obs: obs.game_time is not None),
-        ("menu", lambda obs: obs.menu is not None),
-        ("inventory.name", lambda obs: bool(obs.inventory.items) and all(item.name for item in obs.inventory.items)),
-        ("inventory.item_id", lambda obs: bool(obs.inventory.items) and all(item.item_id for item in obs.inventory.items)),
-        ("inventory.quantity", lambda obs: bool(obs.inventory.items) and all(item.quantity is not None for item in obs.inventory.items)),
-        ("tiles", lambda obs: bool(obs.tiles)),
-        ("tiles.crop_id", lambda obs: any(tile.crop and tile.crop.crop_id for tile in obs.tiles)),
-        ("tiles.watered", lambda obs: any(tile.watered is not None for tile in obs.tiles)),
-        ("tiles.tillable", lambda obs: any(tile.tillable is not None for tile in obs.tiles)),
-        ("tiles.walkable", lambda obs: any(tile.walkable is not None for tile in obs.tiles)),
-        ("save_key", lambda obs: obs.save_key is not None),
-        ("session_id", lambda obs: obs.session_id is not None),
-        ("seq", lambda obs: obs.seq is not None),
-    )
-    available: list[str] = []
-    missing: list[str] = []
-    gaps: list[str] = []
-    for name, probe in probes:
-        if probe(observation):
-            available.append(name)
-        else:
-            missing.append(name)
-            gaps.append(f"{name}: {FIELD_GAPS.get(name, '桥未提供')}")
-    return tuple(available), tuple(missing), tuple(dict.fromkeys(gaps))
+    return observation_fields(observation, FIELD_GAPS, stardojo=False)
 
 
 # ---------------------------------------------------------------------------
