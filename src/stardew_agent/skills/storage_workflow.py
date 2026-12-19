@@ -107,15 +107,13 @@ class StorageWorkflow:
             if chest["category"] is None and category is not None:
                 await self.label(chest, category)
 
-    async def transfer(self, chest, item, quantity, direction):
-        await self.action("chest_transfer", target=chest["target"], menu_id=self.opened["id"],
-                          source_slot=item["slot"], item_id=item["item_id"], quality=item["quality"],
-                          quantity=quantity, direction=direction,
-                          failures=("slot_changed", "quantity_unavailable", "inventory_full"))
-        result = self.receipts[-1]
-        if result["status"] == "succeeded":
-            return result["after"]["quantity"]
-        return 0
+    async def transfer(self, chest, item, quantity, direction, *, reserve_empty=None):
+        fields = {} if reserve_empty is None else {"reserve_empty": reserve_empty}
+        result = await self.action("chest_transfer", target=chest["target"], menu_id=self.opened["id"],
+                                   source_slot=item["slot"], item_id=item["item_id"], quality=item["quality"],
+                                   quantity=quantity, direction=direction, **fields,
+                                   failures=("slot_changed", "quantity_unavailable", "inventory_full"))
+        return result["after"]["quantity"] if result["status"] == "succeeded" else 0
 
     async def deposit(self, key, quantity, category, *, exclude=None, expand=True):
         choices = [chest for chest in self.chests if chest is not exclude and chest["category"] == category]
@@ -243,23 +241,26 @@ class StorageWorkflow:
         await self.put_away(reserved, keep)
         for chest in self.chests:
             state = await self.open(chest)
+            carried = [item.to_dict() for item in state.inventory.items]
             missing = Counter()
-            for item in backpack_difference([item.to_dict() for item in state.inventory.items], wanted):
+            for item in backpack_difference(carried, wanted):
                 missing[item_key(item)] += item["quantity"]
             if not missing:
                 await self.close()
                 break
             free = state.inventory.capacity - len(state.inventory.items) - self.arguments["empty_slots"]
-            carried = [item.to_dict() for item in state.inventory.items]
             for source in chest["items"]:
                 key = item_key(source)
+                if not missing[key]:
+                    continue
                 # Stack compatibility is confirmed again by the game's transfer.
                 stack_space = sum(max(0, item["max_stack"] - item["quantity"]) for item in carried
                                   if item_key(item) == key and item["max_stack"] is not None)
                 quantity = min(missing[key], source["quantity"], stack_space + max(0, free) * source["max_stack"])
                 if quantity:
                     # Per-transfer empty-slot limit is checked on the game thread.
-                    moved = await self.withdraw_for_pack(chest, source, quantity)
+                    moved = await self.transfer(chest, source, quantity, "withdraw",
+                                                reserve_empty=self.arguments["empty_slots"])
                     missing[key] -= moved
                     state = await self.open(chest)
                     free = state.inventory.capacity - len(state.inventory.items) - self.arguments["empty_slots"]
@@ -271,13 +272,6 @@ class StorageWorkflow:
         missing = backpack_difference(items, wanted)
         return {"items": items, "missing": missing, "empty_slots": empty,
                 "empty_slot_deficit": max(0, self.arguments["empty_slots"] - empty)}
-
-    async def withdraw_for_pack(self, chest, item, quantity):
-        result = await self.action("chest_transfer", target=chest["target"], menu_id=self.opened["id"],
-                                   source_slot=item["slot"], item_id=item["item_id"], quality=item["quality"],
-                                   quantity=quantity, direction="withdraw", reserve_empty=self.arguments["empty_slots"],
-                                   failures=("slot_changed", "quantity_unavailable", "inventory_full"))
-        return result["after"]["quantity"] if result["status"] == "succeeded" else 0
 
     def totals(self, state):
         counts = Counter()

@@ -165,3 +165,46 @@ def test_cancelling_the_last_workflow_caller_stops_new_chest_actions():
         assert backend.chest_items[0].quantity == 22
 
     asyncio.run(verify())
+
+
+def test_fast_chest_poll_preserves_submission_and_timeout_budget(monkeypatch):
+    from stardew_agent.skills.farming import run_action
+
+    polls, waits = [], []
+
+    class BusyChest:
+        def action(self, request, *, poll):
+            polls.append(poll)
+            return {"status": "running"}
+
+    async def wait(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", wait)
+    result = asyncio.run(run_action(BusyChest(), "menu_close", {
+        "session_id": "session", "control_epoch": 1, "operation_id": "close", "menu_id": "chest",
+    }))
+    assert result["status"] == "unknown" and result["reason"] == "action_timeout"
+    assert polls[0] is False and all(polls[1:])
+    assert waits[0] <= 0.04 and sum(waits[:2]) == pytest.approx(0.2)
+    assert sum(waits) == pytest.approx(30)
+
+
+def test_lost_early_chest_receipt_never_resubmits():
+    from stardew_agent.contracts import BackendError, DoctorStatus
+    from stardew_agent.skills.farming import run_action
+
+    polls = []
+
+    class LostReceipt:
+        def action(self, request, *, poll):
+            polls.append(poll)
+            if len(polls) == 2:
+                raise BackendError(DoctorStatus.BRIDGE_ERROR, "read_timeout", "lost receipt")
+            return {"status": "running" if len(polls) == 1 else "succeeded"}
+
+    result = asyncio.run(run_action(LostReceipt(), "menu_close", {
+        "session_id": "session", "control_epoch": 1, "operation_id": "close", "menu_id": "chest",
+    }))
+    assert result["status"] == "succeeded"
+    assert polls == [False, True, True]
