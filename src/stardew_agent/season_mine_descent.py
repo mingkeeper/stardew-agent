@@ -1749,8 +1749,11 @@ class MineDescentLoop(SeasonLoop):
         self._descent_local_veto = None
         self.decide = replace(decision, callback=bounded) if isinstance(decision, _DescentDecision) else bounded
         try:
-            return await self._run_local_events(goals, records, resume_control=resume_control)
+            # Reuse the connection only during this guarded run. Each append commits independently.
+            with self._connection() as self._journal_db:
+                return await self._run_local_events(goals, records, resume_control=resume_control)
         finally:
+            self._journal_db = None
             self.decide = decision
             self._descent_run_active = False
             self._descent_latest_frame = None

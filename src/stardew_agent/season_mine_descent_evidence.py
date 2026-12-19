@@ -680,7 +680,7 @@ def _backpack(frame: Data) -> tuple[int, dict] | None:
         return None
     result = {}
     for row in rows:
-        slot, count, quality = (_number(row.get(key)) for key in ("slot", "quantity", "quality"))
+        slot, count, quality = _number(row.get("slot")), _number(row.get("quantity")), _number(row.get("quality"))
         item = row.get("item_id")
         if slot is None or slot >= capacity or slot in result or not count or quality is None or not isinstance(item, str) or not item:
             return None
