@@ -136,10 +136,21 @@ def _observed_effect(intent: Data, after: Data, records: list[Data] | None = Non
     target = args.get("target")
     if tool == "farm_sleep":
         time = after.get("game_time")
+        menu = after.get("menu")
         return (day_index(after["game_date"]) == day_index(before["game_date"]) + 1
-                and (after.get("menu") == "ShippingMenu" or isinstance(time, int) and 600 <= time < 900))
+                and menu != "SaveGameMenu"
+                and (menu == "ShippingMenu" or isinstance(time, int) and 600 <= time < 900))
     if tool in {"farm_settle", "menu_close"}:
         return (before.get("menu_state") or {}).get("id") == args["menu_id"] and after.get("menu") is None
+    if tool == "menu_choose":
+        return ((before.get("menu_state") or {}).get("id") == args["menu_id"]
+                and (after.get("menu_state") or {}).get("id") != args["menu_id"])
+    if tool == "event_choose":
+        old_ev = (before.get("social") or {}).get("event_state") or {}
+        new_ev = (after.get("social") or {}).get("event_state") or {}
+        return old_ev.get("page_id") == args["page_id"] and (
+            new_ev.get("page_id") != args["page_id"] or new_ev.get("active") is False
+        )
     if tool == "move_to" and (args.get("pickup") or _wood_drop_id(intent)):
         return _wood_move_evidence(records or [], intent, after) is not None
     if tool in {"move_to", "travel_to"}:
@@ -913,6 +924,7 @@ class SeasonLoop:
                                                   "farm_clear", "farm_fill", "move_to", "farm_sleep",
                                                   "farm_harvest", "farm_ship"}
             or reason == "settlement_not_ready" and tool == "farm_settle"
+            or reason == "menu_not_ready" and tool in {"menu_choose", "menu_close", "event_choose"}
             or reason in {"source_changed", "slot_changed", "stale_menu"}
             and tool in {"chest_place", "chest_transfer"}
         )
@@ -1034,11 +1046,11 @@ class SeasonLoop:
                 day_actions += 1
                 state = await self._targeted(state, crop_targets(records))
                 # The final attempt lets the policy handle a menu revealed by the last preflight.
-                for attempt in range(13):
+                for attempt in range(25):
                     try:
                         action = await self.decide(state, plan, records, self._read)
                     except SeasonPaused as error:
-                        if str(error) not in {"menu_not_ready", "settlement_not_ready"} or attempt >= 11:
+                        if str(error) not in {"menu_not_ready", "settlement_not_ready"} or attempt >= 23:
                             raise
                         await asyncio.sleep(self.observe_interval)
                         observed = await self._observe()

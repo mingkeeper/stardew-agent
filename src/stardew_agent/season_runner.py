@@ -115,20 +115,55 @@ async def _shipping_details(state: Data, read: ReadTool) -> Data:
     return details
 
 
-async def _plan_morning_settlement(state: Data, read: ReadTool, night: Data | None) -> PlannedAction:
+def _prior_night_date(state: Data, night: Data | None) -> str:
     today = day_index(state["game_date"])
-    if state["map_id"] != "FarmHouse":
-        raise SeasonPaused("season_settlement_unverified")
     if night is not None:
-        if (night["evidence"].get("tool") != "farm_sleep"
+        if (night["evidence"].get("tool") not in {"farm_sleep", "menu_choose", "menu_close"}
                 or night["evidence"].get("verified_by") != "observation"
                 or day_index(night["metadata"][NIGHT_MARKER]) + 1 != today):
             raise SeasonPaused("season_settlement_unverified")
-        prior_night = night["metadata"][NIGHT_MARKER]
-    elif today > 1:
-        prior_night = date_from_index(today - 1)
-    else:
+        return night["metadata"][NIGHT_MARKER]
+    if today > 1:
+        return date_from_index(today - 1)
+    raise SeasonPaused("season_settlement_unverified")
+
+
+def _plan_level_up(state: Data, night: Data | None) -> PlannedAction:
+    prior_night = _prior_night_date(state, night)
+    menu_state = _mapping(state.get("menu_state"))
+    menu_id = menu_state.get("id")
+    if not isinstance(menu_id, str) or not menu_id:
+        raise SeasonPaused("menu_not_ready")
+    options = [row for row in (menu_state.get("options") or ()) if isinstance(row, Mapping)]
+    preferred = (
+        next((row for row in options if row.get("id") == "continue"), None)
+        or next((row for row in options if row.get("id") == "profession:0"), None)
+        or (options[0] if options else None)
+    )
+    if preferred is not None:
+        if preferred.get("available") is not True:
+            raise SeasonPaused("menu_not_ready")
+        choice_id = str(preferred["id"])
+        return PlannedAction(
+            None,
+            "menu_choose",
+            {"menu_id": menu_id, "option_id": choice_id},
+            metadata={NIGHT_MARKER: prior_night, "level_up_choice": choice_id},
+        )
+    if menu_state.get("closable") is True:
+        return PlannedAction(
+            None,
+            "menu_close",
+            {"menu_id": menu_id},
+            metadata={NIGHT_MARKER: prior_night, "level_up_choice": "close"},
+        )
+    raise SeasonPaused("season_level_up_menu_unsupported")
+
+
+async def _plan_morning_settlement(state: Data, read: ReadTool, night: Data | None) -> PlannedAction:
+    if state["map_id"] != "FarmHouse":
         raise SeasonPaused("season_settlement_unverified")
+    prior_night = _prior_night_date(state, night)
 
     shipping = await _shipping_details(state, read)
     data = _mapping(shipping.get("data"))
@@ -253,6 +288,12 @@ def make_season_decider(
             raise SeasonPaused("season_date_outside_range")
 
         night = _day_checkpoint(state, records, NIGHT_MARKER)
+        if state.get("menu") == "SaveGameMenu":
+            raise SeasonPaused("settlement_not_ready")
+        if state.get("menu") == "LevelUpMenu":
+            if today == end_idx and not settle_final_morning:
+                return None
+            return _plan_level_up(state, night)
         if state.get("menu") == "ShippingMenu":
             if today == end_idx and not settle_final_morning:
                 return None
