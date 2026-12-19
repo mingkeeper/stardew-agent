@@ -12,7 +12,7 @@ from .host_economy import _context, _inventory, _mapping, _newer, _number, _purc
 from .mine_shell_pickaxe import (
     SHELL_PICKAXE_UNVERIFIED, ShellPickaxeLimits, journal_shell_pickaxe_hits, shell_pickaxe_hits, valid_shell_pickaxe,
 )
-from .route_cost import STEP_SECONDS, Clearance, Point, Route, compare_route, neighbors
+from .route_cost import STEP_SECONDS, Clearance, Point, Route, compare_route, neighbors, walking_distances, walking_route
 from .season_fishing import _clock_minutes
 from .season_loop import (
     COMPLETED_ACTION_STATUSES, TRANSPORT_ERRORS, CallTool, Data, Decide, PlannedAction, SeasonLoop, SeasonPaused,
@@ -558,7 +558,10 @@ def _choose(
             raise SeasonPaused(_THREAT_ROUTE)
         return opening_action(action)
 
+    distances = None
+
     def route_for(action: PlannedAction, *, diagnostic_weeds: bool = False):
+        nonlocal distances
         if avoided and route_target(action.tool, action.arguments) in avoided:
             return None
         target = _point(_mapping(action.arguments.get("target")), location)
@@ -580,12 +583,19 @@ def _choose(
             stands = {_point(action.metadata["reward_approach"], location)}
         elif action.tool == "mine_pickup":
             stands.add(target)
+        # A path to any adjacent stand reaches a stand before it could cross the target.
+        if action.tool != "mine_reward":
+            if distances is None:
+                distances = walking_distances(start, passable)
+            if route := walking_route(distances, stands):
+                return route
         walkable = passable if action.tool == "mine_pickup" else passable - {target}
         clearances = {} if threat_persists else {point: cost for point, (_, cost) in blockers.items() if point not in (start, target)}
         if diagnostic_weeds:
             clearances.update({point: Clearance(1.2, 0) for point in weeds - {start, target}})
         comparison = compare_route(start, stands & (walkable | {start} | clearances.keys()), walkable,
-                                   clearances, energy_budget=max(0, energy), allow_blocked_route=True)
+                                   clearances, energy_budget=max(0, energy), allow_blocked_route=True,
+                                   distances=None if action.tool == "mine_reward" else distances)
         return comparison.around or comparison.shortcut
 
     failures = {}

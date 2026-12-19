@@ -1,10 +1,10 @@
 """Prepare and use a bounded set of farm plots for the Egg Festival purchase."""
 
-from collections import deque
 from math import isfinite
 
 from .contracts import TileRef
 from .host_economy import _mapping, _number, verify_purchase
+from .route_cost import walking_distances
 from .season.festival import _STRAWBERRY_SEED
 from .season_farm_plots import _farm_reachability, _neighbors, _point
 from .season_fishing import _clock_minutes
@@ -66,18 +66,6 @@ def _land(state: Data):
     return tiles, reachable, reserved
 
 
-def _distance(start, reachable):
-    distances = {start: 0}
-    frontier = deque([start])
-    while frontier:
-        point = frontier.popleft()
-        for step in _neighbors(point):
-            if step in reachable and step not in distances:
-                distances[step] = distances[point] + 1
-                frontier.append(step)
-    return distances
-
-
 def _available(tile: Data) -> bool:
     return (tile.get("in_bounds") is True and tile.get("kind") not in {"water", "obstacle"}
             and not tile.get("obstacle") and tile.get("water_source") is not True)
@@ -111,13 +99,13 @@ def prepare_strawberry_farm(
             or None in (prepare, arrival, finish) or not prepare < arrival < finish):
         raise ValueError("草莓准备需要批次、返场入口及有序的退场、返场和播浇时刻")
     energy, hoe, water, now = _resources(state)
-    tiles, reachable, reserved = _land(state)
+    tiles, prep_distance, reserved = _land(state)
+    reachable = prep_distance.keys()
     if entry not in reachable:
         raise SeasonPaused("strawberry_return_entry_unverified")
     blocked = {ref(row["evidence"]["target"]) for row in records if row["status"] == "blocked"
                and row["game_date"] == _DAY and row.get("metadata", {}).get(_PREPARE) == round_id}
-    prep_distance = _distance(_point(state["player"]), reachable)
-    return_distance = _distance(entry, reachable)
+    return_distance = walking_distances(entry, reachable)
     candidates = []
     for point in reachable - reserved - {entry}:
         tile = tiles[point]
@@ -215,9 +203,8 @@ def decide_strawberry_planting(
     if (_stock(state) != reserve + count - len(planted)
             or any((target.x, target.y) not in points or target.map_id != "Farm" for target in planted)):
         raise SeasonPaused("strawberry_planting_batch_changed")
-    tiles, reachable, reserved = _land(state)
+    tiles, distances, reserved = _land(state)
     energy, _, water, now = _resources(state)
-    distances = _distance(_point(state["player"]), reachable)
     metadata = {"spring_planting_batch": batch_id, "spring_planting_quantities": wanted}
     blocked = {(row["evidence"]["tool"], ref(row["evidence"]["target"])) for row in batch
                if row["status"] == "blocked" and row["game_date"] == _DAY}

@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 
-from .route_cost import Clearance, Point, compare_route, neighbors
+from .route_cost import Clearance, Point, compare_route, neighbors, walking_distances
 from .season_loop import Data, ref
 
 
@@ -36,13 +36,15 @@ def wood_route(state: Data, tiles: list[Data], targets: Sequence[Data], blocked:
                     and not tile.get("water_source") and ("farm_clear", ref(tile)) not in blocked):
                 clearances[point] = Clearance(0.75 if kind == "weed" else 1.0, mark["energy"])
 
+    allowed = passable | {origin}
+    distances = walking_distances(origin, passable) if len(targets) > 1 else None
     choices = []
     for index, target in enumerate(targets):
         point = _point(target)
         stands = set(neighbors(point)) if timber else {point}
         # Do not clear a tool stand just to reach the work tile.
-        comparison = compare_route(origin, stands & (passable | {origin}), passable,
-                                   clearances, energy_budget=max(0, (energy or 0) - (2 if timber else 0)))
+        comparison = compare_route(origin, stands & allowed, passable,
+                                   clearances, distances=distances, energy_budget=max(0, (energy or 0) - (2 if timber else 0)))
         route = comparison.shortcut or comparison.around
         if route is not None:
             # A one-hit branch takes less work than a tree. Prefer it within two walking steps.
