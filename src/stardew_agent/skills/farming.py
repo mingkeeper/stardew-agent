@@ -15,10 +15,14 @@ from .special import SPECIAL_FIELDS
 from .quests import QUEST_FIELDS
 from .social import SOCIAL_FIELDS
 
+ACTION_FIELDS = (FISHING_FIELDS | ECONOMY_FIELDS | HOMESTEAD_FIELDS | STORAGE_FIELDS
+                 | MINING_FIELDS | SOCIAL_FIELDS | QUEST_FIELDS | SPECIAL_FIELDS)
+OPTIONAL_FIELDS = (ECONOMY_OPTIONAL_FIELDS | PICKUP_OPTIONAL_FIELDS | HOMESTEAD_OPTIONAL_FIELDS | MINING_OPTIONAL_FIELDS)
+
 
 def action_request(command: str, arguments: dict[str, Any]) -> ActionRequest:
     raw = arguments.get("target")
-    fields = (FISHING_FIELDS | ECONOMY_FIELDS | HOMESTEAD_FIELDS | STORAGE_FIELDS | MINING_FIELDS | SOCIAL_FIELDS | QUEST_FIELDS | SPECIAL_FIELDS).get(command)
+    fields = ACTION_FIELDS.get(command)
     normalized_fields = SOCIAL_FIELDS.get(command, QUEST_FIELDS.get(command, {}))
     if fields is not None and (command in MINING_FIELDS or command in {"fish_once", "crab_pot_bait", "chest_place"}):
         # JSON Schema accepts integral floats as integers, while the bridge requires integer tokens.
@@ -26,7 +30,7 @@ def action_request(command: str, arguments: dict[str, Any]) -> ActionRequest:
             key: schema for key, schema in fields.items()
             if isinstance(value := arguments.get(key), float) and value.is_integer()
         }
-    optional = (ECONOMY_OPTIONAL_FIELDS | PICKUP_OPTIONAL_FIELDS | HOMESTEAD_OPTIONAL_FIELDS | MINING_OPTIONAL_FIELDS).get(command, {})
+    optional = OPTIONAL_FIELDS.get(command, {})
     return ActionRequest(
         command,
         arguments["session_id"],

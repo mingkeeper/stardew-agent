@@ -10,6 +10,7 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
+from jsonschema import exceptions, validators
 from mcp import types
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
@@ -23,17 +24,15 @@ from .contracts import (
     build_observation_envelope,
 )
 from .mine_shell_pickaxe import shell_pickaxe_authorized, valid_shell_pickaxe
-from .skills.farming import action_request, run_action, run_action_request, run_batch
+from .skills.farming import ACTION_FIELDS, OPTIONAL_FIELDS, action_request, run_action, run_action_request, run_batch
 from .skills.farm_work import farm_request, farm_schema
-from .skills.fishing import FISHING_FIELDS, FISHING_TARGETS
-from .skills.homestead import BATCH_ACTIONS, HOMESTEAD_FIELDS, HOMESTEAD_OPTIONAL_FIELDS, MENU_COMMANDS, TARGETLESS_COMMANDS
-from .skills.inventory import ECONOMY_FIELDS, ECONOMY_OPTIONAL_FIELDS
-from .skills.mining import MINING_FIELDS, MINING_OPTIONAL_FIELDS
-from .skills.special import SPECIAL_FIELDS, SPECIAL_TARGETS, SPECIAL_DESCRIPTIONS
+from .skills.fishing import FISHING_TARGETS
+from .skills.homestead import BATCH_ACTIONS, HOMESTEAD_FIELDS, MENU_COMMANDS, TARGETLESS_COMMANDS
+from .skills.mining import MINING_FIELDS
+from .skills.special import SPECIAL_TARGETS, SPECIAL_DESCRIPTIONS
 from .knowledge.npcs import npc_info
-from .skills.quests import QUEST_FIELDS
-from .skills.social import NPC_ID, SOCIAL_FIELDS, SOCIAL_TARGETS
-from .skills.storage import PICKUP_OPTIONAL_FIELDS, STORAGE_FIELDS, STORAGE_WORKFLOWS
+from .skills.social import NPC_ID, SOCIAL_TARGETS
+from .skills.storage import STORAGE_FIELDS, STORAGE_WORKFLOWS
 from .skills.storage_workflow import run_storage
 
 TOOLS = (
@@ -140,13 +139,8 @@ def _action_tool(name: str, description: str) -> types.Tool:
         properties[field] = {"type": "string", "minLength": 1, "maxLength": 128}
     if name in MENU_COMMANDS:
         properties["menu_id"] = {"type": "string", "minLength": 1, "maxLength": 128}
-    properties.update(ECONOMY_FIELDS.get(name, HOMESTEAD_FIELDS.get(name, {})))
-    properties.update(FISHING_FIELDS.get(name, {}))
-    properties.update(STORAGE_FIELDS.get(name, STORAGE_WORKFLOWS.get(name, {})))
-    properties.update(MINING_FIELDS.get(name, {}))
-    properties.update(SPECIAL_FIELDS.get(name, {}))
-    properties.update(SOCIAL_FIELDS.get(name, QUEST_FIELDS.get(name, {})))
-    optional = (ECONOMY_OPTIONAL_FIELDS | PICKUP_OPTIONAL_FIELDS | HOMESTEAD_OPTIONAL_FIELDS | MINING_OPTIONAL_FIELDS).get(name, {})
+    properties.update(ACTION_FIELDS.get(name, STORAGE_WORKFLOWS.get(name, {})))
+    optional = OPTIONAL_FIELDS.get(name, {})
     if name == "travel_to":
         optional = {"receipt_only": {"type": "boolean", "description": "只复查同一趟跨图的原回执，不发起移动。"}}
     if name == "farm_batch":
@@ -391,26 +385,10 @@ def _call(backend: GameBackend, name: str, arguments: dict[str, Any]) -> types.C
             return _result({"ok": True, "session_id": observation.session_id,
                             "control_epoch": observation.control_epoch, **observation.storage})
     except BackendError as error:
-        return _result(
-            {
-                "backend": backend.name,
-                "ok": False,
-                "status": error.status.value,
-                "reason": error.reason,
-                "message": error.message,
-            },
-            is_error=True,
-        )
+        return _result(error.to_dict(backend.name), is_error=True)
     except ValueError as error:
-        return _result(
-            {
-                "backend": backend.name,
-                "ok": False,
-                "reason": "invalid_target" if targets else "invalid_observation",
-                "message": str(error),
-            },
-            is_error=True,
-        )
+        reason = "invalid_target" if targets else "invalid_observation"
+        return _result({"backend": backend.name, "ok": False, "reason": reason, "message": str(error)}, is_error=True)
     return _result({"ok": True, **snapshot.to_dict()})
 
 
@@ -431,9 +409,9 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
     batch_plans: dict[tuple[str, str], str] = {}
     storage_plans = {}
     offers_actions = backend_name == "fake" or selected_bridge == "agentcontrol"
-    farm_details_tools = (*FARM_DETAILS_TOOLS, FARM_WORK_TOOL) if backend_name == "live" and selected_bridge == "agentcontrol" else ()
-
     offers_fishing = backend_name == "live" and selected_bridge == "agentcontrol"
+
+    farm_details_tools = (*FARM_DETAILS_TOOLS, FARM_WORK_TOOL) if offers_fishing else ()
 
     def social_tools():
         if backend is None or not offers_actions:
@@ -441,8 +419,7 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
         available = backend.capabilities().commands
         return tuple(tool for tool in SOCIAL_TOOLS if available.get(tool.name) == CapabilityStatus.AVAILABLE)
 
-    @server.list_tools()
-    async def list_tools() -> list[types.Tool]:
+    def available_tools() -> list[types.Tool]:
         if not offers_actions:
             return [*TOOLS, NPC_INFO_TOOL]
         return [*TOOLS, NPC_INFO_TOOL, FARM_SNAPSHOT_TOOL, *farm_details_tools, *social_tools(),
@@ -452,16 +429,40 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                    MINE_SURVIVAL_TOOL, *SPECIAL_TOOLS)
                   if offers_fishing else ())]
 
-    @server.call_tool()
+    schemas = {}
+    checks = {}
+
+    @server.list_tools()
+    async def list_tools() -> list[types.Tool]:
+        tools = available_tools()
+        schemas.clear()
+        schemas.update((tool.name, tool.inputSchema) for tool in tools)
+        return tools
+
+    # Match jsonschema.validate, but check each static schema only once per session.
+    @server.call_tool(validate_input=False)
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
+        if not schemas:
+            await list_tools()
+        if name in schemas:
+            schema = schemas[name]
+            if name not in checks or checks[name].schema is not schema:
+                cls = validators.validator_for(schema)
+                cls.check_schema(schema)
+                checks[name] = cls(schema)
+            error = exceptions.best_match(checks[name].iter_errors(arguments))
+            if error is not None:
+                message = types.TextContent(type="text", text=f"Input validation error: {error.message}")
+                return types.CallToolResult(content=[message], isError=True)
         if backend is None:
             return _result({
                 "backend": backend_name, "ok": False, "status": "config_invalid",
                 "message": config_error,
             }, is_error=name != "doctor")
-        if name == EXIT_TO_TITLE_TOOL.name:
+        if name in {EXIT_TO_TITLE_TOOL.name, "farm_work", "shop_buy_receipt", MINE_SURVIVAL_COMMAND}:
             if not isinstance(backend, AgentControlBackend):
                 return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
+        if name == EXIT_TO_TITLE_TOOL.name:
             request = ActionRequest(
                 name, arguments["session_id"], int(arguments["control_epoch"]), arguments["operation_id"],
                 action_args={key: arguments[key] for key in EXIT_TO_TITLE_FIELDS},
@@ -474,29 +475,20 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                 or after.get("title_reached") is not True or after.get("session_invalidated") is not True
             ):
                 receipt = {"status": "unknown", "reason": "title_unconfirmed", "operation_id": request.operation_id}
-            return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
-        if name == "farm_work":
-            if not isinstance(backend, AgentControlBackend):
-                return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
+        elif name == "farm_work":
             request = farm_request(arguments)
             receipt = await run_action_request(backend, request, poll=arguments.get("receipt_only", False))
             if (receipt.get("operation_id") != request.operation_id or receipt.get("session_id") != request.session_id
                     or receipt.get("control_epoch") != request.control_epoch and receipt.get("status") == "succeeded"
                     or receipt.get("target") != request.target.to_dict()):
                 receipt = {"status": "unknown", "reason": "farm_receipt_mismatch", "operation_id": request.operation_id}
-            return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
-        if name == "shop_buy_receipt":
-            if not isinstance(backend, AgentControlBackend):
-                return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
+        elif name == "shop_buy_receipt":
             request = action_request("shop_buy", arguments)
             try:
                 receipt = await asyncio.to_thread(backend.action, request, poll=True)
             except BackendError as error:
                 receipt = {"status": "unknown", "reason": error.reason, "operation_id": request.operation_id}
-            return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
-        if name == MINE_SURVIVAL_COMMAND:
-            if not isinstance(backend, AgentControlBackend):
-                return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
+        elif name == MINE_SURVIVAL_COMMAND:
             action_args = {"mode": arguments["mode"], **{
                 key: int(arguments[key]) for key in ("lease_seconds", "min_health") if key in arguments
             }}
@@ -547,20 +539,18 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                 returned = food.get("food_stamina_threshold") if isinstance(food, dict) else None
                 if type(returned) is not int or returned != action_args["food_stamina_threshold"]:
                     receipt = {**receipt, "status": "unknown", "reason": "food_stamina_threshold_unverified"}
-            return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
-        if name in STORAGE_WORKFLOWS:
+        elif name in STORAGE_WORKFLOWS:
             if not offers_fishing or not isinstance(backend, ActionBackend):
                 return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
             receipt = await run_storage(backend, name, arguments, storage_plans)
-            return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
-        if name in SOCIAL_COMMANDS:
-            unavailable = ("read_only_bridge" if not offers_actions else
-                           "fake_scenario_unavailable" if backend_name == "fake"
-                           and backend.capabilities().commands.get(name) != CapabilityStatus.AVAILABLE else None)
-            if unavailable:
-                return _result({"backend": backend.name, "status": "failed", "reason": "unavailable",
-                                "detail": unavailable}, is_error=True)
-        if name in WRITE_COMMANDS or name == "farm_batch":
+        elif name in WRITE_COMMANDS or name == "farm_batch":
+            if name in SOCIAL_COMMANDS:
+                unavailable = ("read_only_bridge" if not offers_actions else
+                               "fake_scenario_unavailable" if backend_name == "fake"
+                               and backend.capabilities().commands.get(name) != CapabilityStatus.AVAILABLE else None)
+                if unavailable:
+                    return _result({"backend": backend.name, "status": "failed", "reason": "unavailable",
+                                    "detail": unavailable}, is_error=True)
             if (not offers_actions or name in (*FISHING_COMMANDS, *MINING_COMMANDS, *SPECIAL_COMMANDS) and not offers_fishing
                     or not isinstance(backend, ActionBackend)):
                 return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)
@@ -568,9 +558,9 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                        else await run_action(backend, name, arguments))
             if name in SOCIAL_COMMANDS and receipt.get("reason") in {"unsupported_op", "multiplayer_unsupported"}:
                 receipt = {**receipt, "reason": "unavailable", "detail": receipt["reason"]}
-            return _result({"backend": backend.name, **receipt},
-                           is_error=receipt["status"] != "succeeded")
-        return await asyncio.to_thread(_call, backend, name, arguments)
+        else:
+            return await asyncio.to_thread(_call, backend, name, arguments)
+        return _result({"backend": backend.name, **receipt}, is_error=receipt["status"] != "succeeded")
 
     async with stdio_server() as (reader, writer):
         await server.run(reader, writer, server.create_initialization_options())
