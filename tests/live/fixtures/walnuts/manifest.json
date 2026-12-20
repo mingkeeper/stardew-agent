@@ -1,0 +1,10 @@
+{
+    "Name": "WalnutFixture",
+    "Author": "stardew-agent",
+    "Version": "1.0.0",
+    "Description": "仅在专用隔离档 WalnutTest 中配置姜岛金核桃实机测试场景。",
+    "UniqueId": "stardewagent.WalnutFixture",
+    "EntryDll": "WalnutFixture.dll",
+    "MinimumApiVersion": "4.5.2",
+    "UpdateKeys": []
+}

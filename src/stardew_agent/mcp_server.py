@@ -35,6 +35,8 @@ from .skills.quests import QUEST_FIELDS
 from .skills.social import NPC_ID, SOCIAL_FIELDS, SOCIAL_TARGETS
 from .skills.storage import PICKUP_OPTIONAL_FIELDS, STORAGE_FIELDS, STORAGE_WORKFLOWS
 from .skills.storage_workflow import run_storage
+from .walnuts.audit import audit_walnuts
+from .walnuts.runner import WalnutRunConfig, WalnutRunner, _inventory_from_snapshot
 
 TOOLS = (
     types.Tool(
@@ -337,6 +339,69 @@ STORAGE_TOOLS = (
                annotations=types.ToolAnnotations(readOnlyHint=True)),
 )
 
+WALNUT_STATUS_TOOL = types.Tool(
+    name="walnut_status",
+    description=(
+        "读取姜岛 130 颗金核桃的收集进度、已收集跳过项与背包缺件清单（弹弓、弹药、锄头、斧头、水壶、炸弹、香蕉、宝石、长笛块、化石等）。"
+        "AI 应先调用本工具检查缺件，如缺件则反馈或从箱子取出补齐，齐备后一键调用 walnut_collect。"
+    ),
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "scope": {"enum": ["fast_auto", "all_ready", "all"]},
+            "auto_unlock_parrots": {"type": "boolean"},
+            "zones": {
+                "type": "array",
+                "items": {
+                    "enum": [
+                        "IslandSouth",
+                        "IslandEast",
+                        "IslandNorth",
+                        "IslandWest",
+                        "IslandSouthEast",
+                        "Volcano",
+                        "IslandGeneral",
+                    ]
+                },
+            },
+        },
+        "additionalProperties": False,
+    },
+    annotations=types.ToolAnnotations(readOnlyHint=True),
+)
+
+WALNUT_COLLECT_TOOL = types.Tool(
+    name="walnut_collect",
+    description=(
+        "一键运行本地确定性姜岛金核桃极速收集程序（全程本地直接驱动游戏桥，无需大模型逐格调用）。"
+        "自动跳过已收集金核桃，按最优路线收集并自动解锁鹦鹉通道。支持 strict_items（缺件即暂停）与 dry_run（仅预览）。"
+        "从 observe 或 walnut_status 传入 session_id、control_epoch 和 operation_id。"
+    ),
+    inputSchema={
+        "type": "object",
+        "properties": {
+            **ACTION_ID_FIELDS,
+            "scope": {"enum": ["fast_auto", "all_ready", "all"]},
+            "auto_unlock_parrots": {"type": "boolean"},
+            "auto_depart_island": {"type": "boolean"},
+            "auto_sleep": {"type": "boolean"},
+            "max_days": {"type": "integer", "minimum": 1, "maximum": 30},
+            "zones": WALNUT_STATUS_TOOL.inputSchema["properties"]["zones"],
+            "walnut_ids": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 64}},
+            "strict_items": {"type": "boolean"},
+            "dry_run": {"type": "boolean"},
+            "max_actions": {"type": "integer", "minimum": 1, "maximum": 2000},
+            "min_energy": {"type": "number", "minimum": 0, "maximum": 270},
+            "stop_at": {"type": "integer", "minimum": 600, "maximum": 2600},
+        },
+        "required": list(ACTION_ID_FIELDS),
+        "additionalProperties": False,
+    },
+    annotations=types.ToolAnnotations(readOnlyHint=False, idempotentHint=True),
+)
+
+WALNUT_TOOLS = (WALNUT_STATUS_TOOL, WALNUT_COLLECT_TOOL)
+
 
 def _result(payload: dict[str, Any], *, is_error: bool = False) -> types.CallToolResult:
     return types.CallToolResult(
@@ -445,7 +510,7 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
     async def list_tools() -> list[types.Tool]:
         if not offers_actions:
             return [*TOOLS, NPC_INFO_TOOL]
-        return [*TOOLS, NPC_INFO_TOOL, FARM_SNAPSHOT_TOOL, *farm_details_tools, *social_tools(),
+        return [*TOOLS, NPC_INFO_TOOL, FARM_SNAPSHOT_TOOL, *WALNUT_TOOLS, *farm_details_tools, *social_tools(),
                 *(tool for tool in ACTION_TOOLS
                   if offers_fishing or tool.name not in STORAGE_FIELDS and tool.name not in {"farm_scythe", "chest_place"}),
                 *((EXIT_TO_TITLE_TOOL, SHOP_BUY_RECEIPT_TOOL, *FISHING_TOOLS, *STORAGE_TOOLS, *MINING_TOOLS,
@@ -459,6 +524,70 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                 "backend": backend_name, "ok": False, "status": "config_invalid",
                 "message": config_error,
             }, is_error=name != "doctor")
+        if name == WALNUT_STATUS_TOOL.name:
+            reader = getattr(backend, "island_walnuts", None)
+            if reader is None:
+                return _result({"backend": backend.name, "ok": False, "reason": "unsupported_op"}, is_error=True)
+            try:
+                snapshot = await asyncio.to_thread(reader)
+            except BackendError as error:
+                return _result(
+                    {"backend": backend.name, "ok": False, "status": error.status.value, "reason": error.reason, "message": error.message},
+                    is_error=True,
+                )
+            report = audit_walnuts(
+                snapshot["island_walnuts"],
+                _inventory_from_snapshot(snapshot.get("inventory") or ()),
+                scope=arguments.get("scope", "all_ready"),
+                auto_unlock_parrots=arguments.get("auto_unlock_parrots", True),
+                zones=arguments.get("zones"),
+            )
+            return _result(
+                {
+                    "backend": backend.name,
+                    "ok": True,
+                    "session_id": snapshot.get("session_id"),
+                    "control_epoch": snapshot.get("control_epoch"),
+                    "map_id": snapshot.get("map_id"),
+                    **report.to_dict(),
+                }
+            )
+        if name == WALNUT_COLLECT_TOOL.name:
+            if not offers_actions or not isinstance(backend, ActionBackend) or getattr(backend, "island_walnuts", None) is None:
+                return _result({"backend": backend.name, "status": "failed", "reason": "unsupported_op"}, is_error=True)
+            config = WalnutRunConfig(
+                scope=arguments.get("scope", "fast_auto"),
+                auto_unlock_parrots=arguments.get("auto_unlock_parrots", True),
+                auto_depart_island=arguments.get("auto_depart_island", True),
+                auto_sleep=arguments.get("auto_sleep", False),
+                max_days=int(arguments.get("max_days", 10)),
+                zones=tuple(arguments["zones"]) if arguments.get("zones") else None,
+                walnut_ids=tuple(arguments["walnut_ids"]) if arguments.get("walnut_ids") else None,
+                strict_items=arguments.get("strict_items", False),
+                dry_run=arguments.get("dry_run", False),
+                max_actions=int(arguments.get("max_actions", 600)),
+                min_energy=float(arguments.get("min_energy", 12.0)),
+                stop_at=int(arguments.get("stop_at", 2330)),
+                poll_interval=0.0 if backend.name == "fake" else 0.05,
+            )
+            runner = WalnutRunner(
+                backend,
+                config,
+                session_id=arguments["session_id"],
+                control_epoch=int(arguments["control_epoch"]),
+                operation_prefix=arguments["operation_id"],
+            )
+            try:
+                outcome = await asyncio.to_thread(runner.run)
+            except BackendError as error:
+                return _result(
+                    {"backend": backend.name, "status": "failed", "reason": error.reason, "message": error.message},
+                    is_error=True,
+                )
+            return _result(
+                {"backend": backend.name, "operation_id": arguments["operation_id"], **outcome.to_dict()},
+                is_error=outcome.status not in {"succeeded", "partial", "preview"},
+            )
         if name == EXIT_TO_TITLE_TOOL.name:
             if not isinstance(backend, AgentControlBackend):
                 return _result({"status": "failed", "reason": "unsupported_op"}, is_error=True)

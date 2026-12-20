@@ -15,6 +15,7 @@ stardew-agent = "stardew_agent.cli:main"
 stardew-mcp = "stardew_agent.mcp_server:main"
 stardew-season = "stardew_agent.season.cli:main"
 stardew-farm = "stardew_agent.farm_host:main"
+stardew-walnuts = "stardew_agent.walnuts.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8.3"]

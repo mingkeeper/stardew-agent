@@ -22,6 +22,7 @@ from ..contracts import (
     MINE_SURVIVAL_COMMAND,
     SPECIAL_COMMANDS,
     SOCIAL_COMMANDS,
+    WALNUT_COMMANDS,
     CapabilitySet,
     WRITE_COMMANDS,
     CapabilityStatus,
@@ -35,6 +36,7 @@ from ..contracts import (
     TileKind,
     TileRef,
 )
+from ..knowledge.walnuts import PARROT_UNLOCKS, WALNUT_CATALOG
 
 from ..skills.navigation import exits_from, find_route, interactions_at
 
@@ -170,6 +172,51 @@ class FakeBackend:
         self.joja_purchased = False
         self.boat_repaired = False
         self.mounted = False
+        self.game_time = 900
+        self.walnut_found = 0
+        self.walnut_balance = 0
+        self.walnut_tracker: set[str] = set()
+        self.walnut_limited: dict[str, int] = {}
+        self.walnut_unlocks: dict[str, bool] = {
+            "leo_hut": False,
+            "west_turtle": False,
+            "dig_site_bridge": False,
+            "field_office_boulder": False,
+            "farmhouse": False,
+            "resort": False,
+            "island_trader": False,
+            "parrot_express": False,
+            "caldera_or_volcano": False,
+        }
+        self.walnut_flags: dict[str, Any] = {
+            "IslandHut:treeNutObtained": False,
+            "IslandNorth:treeNutShot": False,
+            "IslandEast:bananaShrineComplete": False,
+            "IslandShrine:puzzleFinished": False,
+            "IslandWestCave1:completed": False,
+            "IslandSouthEast:mermaidPuzzleFinished": False,
+            "IslandSouthEast:fishedWalnut": False,
+            "IslandFarmCave:gourmandRequestsFulfilled": 0,
+            "IslandFieldOffice:plantsRestoredLeft": False,
+            "IslandFieldOffice:plantsRestoredRight": False,
+            "IslandFieldOffice:large_animal": False,
+            "IslandFieldOffice:snake": False,
+            "IslandFieldOffice:frog": False,
+            "IslandFieldOffice:bat": False,
+            "IslandFieldOffice:donated_items": [],
+        }
+        self.walnut_conditions: dict[str, bool] = {
+            "rainy_island": False,
+            "even_day_evening_2000": False,
+            "journal_scrap_4": False,
+            "journal_scrap_6": False,
+            "journal_scrap_10": False,
+            "grown_melon": False,
+            "grown_wheat": False,
+            "grown_garlic": False,
+            "clint_open": True,
+        }
+        self.walnut_gem_missing: list[str] = ["(O)60", "(O)62", "(O)64", "(O)66"]
 
     def capabilities(self) -> CapabilitySet:
         return CapabilitySet(
@@ -215,6 +262,47 @@ class FakeBackend:
                 "snapshot_id": snapshot_id, "seq": self.seq, "regions": [FARM_MAP_ID],
                 "summary": summary, "region_summaries": {FARM_MAP_ID: summary},
                 "tiles": rows[offset:end], "next_cursor": f"{snapshot_id}:{end}" if end < len(rows) else None,
+            }
+
+    def island_walnuts(self) -> dict[str, Any]:
+        with self.lock:
+            self.seq += 1
+            unlocks = {"island_boat": self.boat_repaired, **self.walnut_unlocks}
+            return {
+                "schema": 1,
+                "op": "island_walnuts",
+                "ok": True,
+                "session_id": START_SESSION_ID,
+                "control_epoch": self.epoch,
+                "seq": self.seq,
+                "day": 1,
+                "game_time": self.game_time,
+                "map_id": self.player.ref.map_id,
+                "busy": self.menu is not None,
+                "player": {
+                    "farmer_id": self.player.farmer_id,
+                    "map_id": self.player.ref.map_id,
+                    "x": self.player.ref.x,
+                    "y": self.player.ref.y,
+                    "energy": self.player.energy,
+                    "max_energy": 270,
+                    "health": 100,
+                    "max_health": 100,
+                    "wallet": self.wallet,
+                    "watering_can_water": self.player.watering_can_water,
+                },
+                "inventory": [item.to_dict() for item in self.inventory.items],
+                "island_walnuts": {
+                    "golden_walnuts_found": self.walnut_found,
+                    "golden_walnuts_balance": self.walnut_balance,
+                    "collected_nut_tracker": sorted(self.walnut_tracker),
+                    "limited_nut_drops": dict(self.walnut_limited),
+                    "unlocks": unlocks,
+                    "flags": deepcopy(self.walnut_flags),
+                    "conditions": dict(self.walnut_conditions),
+                    "gem_shrine_missing_gems": list(self.walnut_gem_missing),
+                    "live_entities": {},
+                },
             }
 
     def observe(self, targets: Iterable[TileRef] = ()) -> Observation:
@@ -493,6 +581,8 @@ class FakeBackend:
         command = request.command
         if command in SOCIAL_COMMANDS:
             return self._social_action(request)
+        if command in WALNUT_COMMANDS:
+            return self._walnut_action(request)
         if command in HOMESTEAD_COMMANDS:
             return {"status": "failed", "reason": "unsupported_op"}
         if command in ECONOMY_COMMANDS:
@@ -567,9 +657,265 @@ class FakeBackend:
         }
 
 
+    def _walnut_action(self, request: ActionRequest) -> dict[str, Any]:
+        args = request.action_args or {}
+        task = args.get("task")
+        tracker_key = args.get("tracker_key")
+        extra = args.get("extra")
+        if request.target is None or request.target.map_id != self.player.ref.map_id:
+            return {"status": "failed", "reason": "wrong_map"}
+        before_found = self.walnut_found
+        before_balance = self.walnut_balance
+
+        def has_any(*ids: str) -> bool:
+            bare = {i.split(")", 1)[1] for i in ids if ")" in i}
+            for item in self.inventory.items:
+                qid = item.item_id or ""
+                if qid in ids or (qid and ")" not in qid and qid in bare):
+                    return (item.quantity or 0) > 0
+            return False
+
+        def award(n: int) -> None:
+            self.walnut_found = min(130, self.walnut_found + n)
+            self.walnut_balance += n
+
+        def ok(reason: str = "walnut_collected") -> dict[str, Any]:
+            return {
+                "status": "succeeded",
+                "reason": reason,
+                "before": {"golden_walnuts_found": before_found, "golden_walnuts_balance": before_balance},
+                "after": {
+                    "task": task,
+                    "golden_walnuts_found": self.walnut_found,
+                    "golden_walnuts_balance": self.walnut_balance,
+                    "delta": self.walnut_found - before_found,
+                },
+            }
+
+        if task == "island_ledge_warp":
+            if extra == "north_to_south_ledge":
+                self.player = replace(self.player, ref=TileRef("IslandSouth", 27, 1))
+            elif extra == "south_ledge_to_north":
+                self.player = replace(self.player, ref=TileRef("IslandNorth", 43, 89))
+            elif extra == "west_bank_to_volcano":
+                self.player = replace(self.player, ref=TileRef("VolcanoDungeon0", 6, 48))
+            return ok("ledge_warped")
+
+        if task == "north_bridge_cross":
+            dest_x = 44 if extra != "west" else 37
+            self.player = replace(self.player, ref=TileRef("IslandNorth", dest_x, 39))
+            return ok("bridge_crossed")
+
+        if task == "volcano_enter":
+            self.player = replace(self.player, ref=TileRef("VolcanoDungeon0", 31, 52))
+            return ok("volcano_entered")
+
+        if task == "volcano_west_exit":
+            self.player = replace(self.player, ref=TileRef("IslandNorth", 12, 31))
+            return ok("volcano_west_exited")
+
+        if task == "volcano_exit":
+            self.player = replace(self.player, ref=TileRef("IslandNorth", 40, 24))
+            return ok("volcano_exited")
+
+        if task == "refill_can":
+            self.player = replace(self.player, watering_can_water=100)
+            return ok("can_refilled")
+
+        if task == "boat_return":
+            self.player = replace(self.player, ref=TileRef("Beach", 30, 34))
+            return ok("returned_from_island")
+
+        if task == "bus_to_desert":
+            if extra == "return":
+                self.player = replace(self.player, ref=TileRef("BusStop", 16, 11))
+                return ok("returned_from_desert")
+            self.player = replace(self.player, ref=TileRef("Desert", 18, 28))
+            return ok("arrived_desert")
+
+        if task == "eat_food":
+            self.player = replace(self.player, energy=270.0)
+            return ok("food_eaten")
+
+        if task == "sleep_bed":
+            self.time_of_day = 600
+            return ok("slept_next_day")
+
+        if task == "parrot_unlock":
+            perch_id = args.get("perch_id")
+            parrot = next((p for p in PARROT_UNLOCKS if p.perch_id == perch_id), None)
+            if parrot is None:
+                return {"status": "failed", "reason": "parrot_not_found"}
+            if self.walnut_unlocks.get(parrot.unlock_key):
+                return ok("already_unlocked")
+            if self.walnut_balance < parrot.cost:
+                return {"status": "failed", "reason": "insufficient_walnuts"}
+            self.walnut_balance -= parrot.cost
+            self.walnut_unlocks[parrot.unlock_key] = True
+            return ok("parrot_unlocked")
+
+        if task == "bomb_boulder":
+            if self.walnut_unlocks.get("field_office_boulder"):
+                return ok("already_unlocked")
+            if not has_any("(O)286", "(O)287", "(O)288"):
+                return {"status": "failed", "reason": "item_missing"}
+            self.walnut_unlocks["field_office_boulder"] = True
+            return ok("boulder_cleared")
+
+        if task == "bush":
+            if tracker_key in self.walnut_tracker:
+                return ok("already_collected")
+            self.walnut_tracker.add(str(tracker_key))
+            award(1)
+            return ok()
+
+        if task in {"dig", "journal_dig"}:
+            if task == "journal_dig":
+                if self.walnut_limited.get(str(tracker_key), 0) >= 1:
+                    return ok("already_collected")
+            elif tracker_key in self.walnut_tracker:
+                return ok("already_collected")
+            if not has_any("(T)Hoe", "(T)CopperHoe", "(T)SteelHoe", "(T)GoldHoe", "(T)IridiumHoe", HOE_ID):
+                return {"status": "failed", "reason": "tool_missing"}
+            if task == "journal_dig":
+                self.walnut_limited[str(tracker_key)] = 1
+            else:
+                self.walnut_tracker.add(str(tracker_key))
+            award(1)
+            return ok()
+
+        if task == "hut_tree":
+            if self.walnut_flags["IslandHut:treeNutObtained"]:
+                return ok("already_collected")
+            if not has_any("(T)Axe", "(T)CopperAxe", "(T)SteelAxe", "(T)GoldAxe", "(T)IridiumAxe"):
+                return {"status": "failed", "reason": "tool_missing"}
+            self.walnut_flags["IslandHut:treeNutObtained"] = True
+            award(1)
+            return ok()
+
+        if task == "slingshot":
+            if self.walnut_flags["IslandNorth:treeNutShot"]:
+                return ok("already_collected")
+            if not has_any("(W)32", "(W)33", "(W)34"):
+                return {"status": "failed", "reason": "tool_missing"}
+            if not has_any("(O)390", "(O)378", "(O)380", "(O)384", "(O)386", "(O)382", "(O)441", "(O)768"):
+                return {"status": "failed", "reason": "ammo_missing"}
+            self.walnut_flags["IslandNorth:treeNutShot"] = True
+            award(1)
+            return ok()
+
+        if task == "whack_mole":
+            if "SandDuggy" in self.walnut_tracker:
+                return ok("already_collected")
+            if not has_any("(T)Hoe", "(T)CopperHoe", "(T)SteelHoe", "(T)GoldHoe", "(T)IridiumHoe", HOE_ID):
+                return {"status": "failed", "reason": "tool_missing"}
+            self.walnut_tracker.add("SandDuggy")
+            award(1)
+            return ok()
+
+        if task == "banana_shrine":
+            if self.walnut_flags["IslandEast:bananaShrineComplete"]:
+                return ok("already_collected")
+            if not has_any("(O)91"):
+                return {"status": "failed", "reason": "item_missing"}
+            self.walnut_flags["IslandEast:bananaShrineComplete"] = True
+            award(3)
+            return ok()
+
+        if task == "gem_shrine":
+            if self.walnut_flags["IslandShrine:puzzleFinished"]:
+                return ok("already_collected")
+            for gem_id in list(self.walnut_gem_missing):
+                if not has_any(gem_id):
+                    return {"status": "failed", "reason": "item_missing"}
+            self.walnut_gem_missing.clear()
+            self.walnut_flags["IslandShrine:puzzleFinished"] = True
+            award(5)
+            return ok()
+
+        if task == "crystal_cave":
+            if self.walnut_flags["IslandWestCave1:completed"]:
+                return ok("already_collected")
+            self.walnut_flags["IslandWestCave1:completed"] = True
+            award(3)
+            return ok()
+
+        if task == "mermaid_song":
+            if self.walnut_flags["IslandSouthEast:mermaidPuzzleFinished"]:
+                return ok("already_collected")
+            if not self.walnut_conditions.get("rainy_island"):
+                return {"status": "failed", "reason": "weather_not_rainy"}
+            flute_qty = sum((i.quantity or 0) for i in self.inventory.items if i.item_id in {"(BC)464", "(O)464"})
+            if flute_qty < 5:
+                return {"status": "failed", "reason": "item_missing"}
+            self.walnut_flags["IslandSouthEast:mermaidPuzzleFinished"] = True
+            award(5)
+            return ok()
+
+        if task == "field_office_survey":
+            flag_key = (
+                "IslandFieldOffice:plantsRestoredRight"
+                if extra == "purple_starfish"
+                else "IslandFieldOffice:plantsRestoredLeft"
+            )
+            if self.walnut_flags[flag_key]:
+                return ok("already_collected")
+            self.walnut_flags[flag_key] = True
+            award(1)
+            return ok()
+
+        if task == "field_office_fossil":
+            mapping = {
+                "large_animal": ("IslandFieldOffice:large_animal", 6, ("(O)820", "(O)821", "(O)822", "(O)823", "(O)824")),
+                "snake": ("IslandFieldOffice:snake", 3, ("(O)825", "(O)826")),
+                "frog": ("IslandFieldOffice:frog", 1, ("(O)828",)),
+                "bat": ("IslandFieldOffice:bat", 1, ("(O)827",)),
+            }
+            if extra not in mapping:
+                return {"status": "failed", "reason": "invalid_walnut_task"}
+            flag_key, reward, reqs = mapping[extra]
+            if self.walnut_flags[flag_key]:
+                return ok("already_collected")
+            if not all(has_any(r) for r in reqs):
+                return {"status": "failed", "reason": "item_missing"}
+            self.walnut_flags[flag_key] = True
+            award(reward)
+            return ok()
+
+        if task == "gourmand_frog":
+            stage = int(extra or 1)
+            if int(self.walnut_flags["IslandFarmCave:gourmandRequestsFulfilled"]) >= stage:
+                return ok("already_collected")
+            self.walnut_flags["IslandFarmCave:gourmandRequestsFulfilled"] = stage
+            award(5)
+            return ok()
+
+        if task == "mussel_nodes":
+            if not has_any("(T)Pickaxe", "(T)CopperPickaxe", "(T)SteelPickaxe", "(T)GoldPickaxe", "(T)IridiumPickaxe"):
+                return {"status": "failed", "reason": "tool_missing"}
+            cur = self.walnut_limited.get("MusselStone", 0)
+            if cur < 5:
+                self.walnut_limited["MusselStone"] = cur + 1
+                award(1)
+            return ok("mussel_mined")
+
+        return {"status": "failed", "reason": "invalid_walnut_task"}
+
     def _travel(self, target: TileRef | None) -> dict[str, Any]:
         if target is None or not (0 <= target.x < 128 and 0 <= target.y < 128):
             return {"status": "failed", "reason": "out_of_bounds"}
+        island_maps = {spec.map_id for spec in WALNUT_CATALOG if spec.map_id.startswith(("Island", "Captain", "Caldera", "Volcano"))} | {"IslandSouth"}
+        if self.player.ref.map_id in island_maps and target.map_id in island_maps:
+            if target.map_id in {"IslandNorth", "IslandFieldOffice", "Caldera", "VolcanoDungeon"} and not self.walnut_unlocks["leo_hut"]:
+                return {"status": "failed", "reason": "route_unavailable"}
+            if target.map_id == "IslandFieldOffice" and not (self.walnut_unlocks["dig_site_bridge"] and self.walnut_unlocks["field_office_boulder"]):
+                return {"status": "failed", "reason": "route_unavailable"}
+            if target.map_id in {"IslandWest", "CaptainRoom", "IslandWestCave1", "IslandFarmCave"} and not self.walnut_unlocks["west_turtle"]:
+                return {"status": "failed", "reason": "route_unavailable"}
+            if target.map_id in {"IslandSouthEast", "IslandSouthEastCave"} and not self.walnut_unlocks["resort"]:
+                return {"status": "failed", "reason": "route_unavailable"}
+            self.player = replace(self.player, ref=target)
+            return {"status": "succeeded", "reason": "arrived", "route": [{"target": target.to_dict(), "available": True}]}
         route = find_route(self.player.ref.map_id, target.map_id)
         if route is None:
             return {"status": "failed", "reason": "route_unavailable"}
