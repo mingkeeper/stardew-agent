@@ -29,6 +29,7 @@ from ..season_m1_willy import make_m1_willy_shopping_decider
 from ..season_m2_fishing import FishingIncomeOuting, FishingOuting, make_m2_fishing_decider, make_m2_fishing_itinerary_decider
 from ..season_m2_host import make_m2_farm_decider
 from ..season_mine_outing import make_mine_outing_policy, mine_outing_progress
+from ..season_optional_mining import make_optional_mine_handoff
 from ..season_spring_boundary import _sleep_intents, make_spring_boundary_decider
 from ..season_spring_care import decide_spring_crop_day
 from ..season_spring_daily import make_spring_daily_decider
@@ -45,6 +46,7 @@ from .fishing_progress import catch_proof, fishing_operation_id
 from .late_spring_host import make_late_spring_day_decider, spring28_inventory
 from .mine_host import make_first_mine_decider
 from .mine_progress import MINE_METRIC, first_mine_evidence
+from .optional_mine_host import RUNTIME_LIMITS, optional_mine_window
 from .preflight import preflight_season
 from .progress import summarize_progress, unsupported_goal_metrics
 from .shopping_preview import preview_shopping
@@ -62,7 +64,7 @@ def _inference_schema() -> dict[str, Any]:
     schema = InferredSeasonPlan.model_json_schema()
     # 结构化推理使用封闭对象。未指定的种子键由推理返回 null，落盘时省略。
     seeds = sorted(SPRING_SHOPPING_SEEDS)
-    for field in ("shopping", "fishing", "fishing_itinerary", "fishing_income", "mining", "spring_daily_until", "spring13_festival",
+    for field in ("shopping", "fishing", "fishing_itinerary", "fishing_income", "mining", "optional_mining", "spring_daily_until", "spring13_festival",
                   "late_spring_until", "summer_seed_reserve_gold", "summer1_reload_goal_id"):
         schema["required"].append(field)
         schema["properties"][field].pop("default", None)
@@ -78,6 +80,10 @@ def _inference_schema() -> dict[str, Any]:
     for field in ("ship_surplus", "location", "start_at", "return_by", "finish_by", "return_reserve_minutes", "max_casts"):
         income_schema["required"].append(field)
         income_schema["properties"][field].pop("default", None)
+    optional_schema = schema["$defs"]["OptionalMining"]
+    for field in RUNTIME_LIMITS:
+        optional_schema["required"].append(field)
+        optional_schema["properties"][field].pop("default", None)
     return schema
 
 
@@ -110,6 +116,8 @@ def _infer(source_text: str, game_date: str | None) -> SeasonPlan:
 mining 的 entry_goal_id 指向首层目标，materials_goal_id 指向独立采集目标；其 success 使用 {MINE_COPPER_METRIC} 和/或 {MINE_COAL_METRIC} gte 正整数。
 max_hits、return_by、stamina_reserve 分别取明示敲击上限、最晚返大厅时钟和体力留量。仅有数量以外的限制、数量或任一界限未定时填 null，并保留原文和未定项。
 只要求铜、煤或开采且未明确首层时，不推断首层目标。不用入矿证明采到矿物；既有库存和节点消失也不能充当实收。
+第一年春五段明确写「有条件时下矿收铜和煤」这类完整独立许可时，用独立 unsupported_conditional_copper_coal eq true 目标与 optional_mining 关联。goal_id 引用该目标，game_date 为实际授权日，source_clause 逐字引用全部采矿条款，不含句末分隔符。保留原目标期限，不编造铜煤数量或首层必达目标。
+opens_at、return_by、max_hits、stamina_reserve 只填原文明确界限，否则为 null。宿主核对现场条件和当天待办，完整明示的农务日程才授权过夜。多日、否定、竞争采矿方案或含有无法表达的明确限制时，optional_mining 填 null，保留相应的原句与目标。
 无法用上面指标完整表达的条件保留为独立的未支持目标，使用以 unsupported_ 开头的指标。
 不能把其他年份、季节、作物或不同操作的目标映射为这些 M1 指标。
 同一目标的所有条件必须同时成立，优先级从 1 起，1 最高。
@@ -362,6 +370,37 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         loop.decide, loop.call_tool, foraging_report = make_spring_foraging_policy(
             loop.call_tool, run_id=args.run_id, goal_id=foraging_goal.id, wizard=before_bundle, following=after_bundle,
         )
+    optional = plan.authorized_optional_mining
+    optional_window = optional_mine_window(optional) if optional is not None else None
+    optional_night = None
+    if optional_window is not None:
+        optional_prior = loop.decide
+        decide_mine, loop.call_tool, _, optional_night = make_optional_mine_handoff(
+            loop.call_tool, plan, run_id=args.run_id, window=optional_window, single_day_only=True,
+        )
+
+        async def decide_optional(state, plan, records, read):
+            today = day_index(state["game_date"])
+            scheduled = day_index(optional_window.game_date)
+            if today != scheduled:
+                if today < scheduled and not (story_ids or spring5 or bookings or income_bookings or purchased_crops
+                        or _early_phase_requested(state, plan, records, today)):
+                    raise SeasonPaused("mine_optional_window_not_started")
+                action = await optional_prior(state, plan, records, read)
+                if action is None and today < scheduled:
+                    raise SeasonPaused("mine_optional_window_unreached")
+                return action
+            started = any(row["status"] == "intent" and row["metadata"].get("optional_mine_window") for row in records)
+            if not started and (story_ids or wizard_ids or foraging_goal is not None or spring5 or bookings or income_bookings
+                                or _early_phase_requested(state, plan, records, today)):
+                action = await optional_prior(state, plan, records, read)
+                if action is not None:
+                    if action.tool == "farm_sleep":
+                        raise SeasonPaused("mine_optional_window_pending")
+                    return action
+            return await decide_mine(state, plan, records, read)
+
+        loop.decide = decide_optional
     if daily_until:
         phase_ids = story_ids | wizard_ids | ({foraging_goal.id} if foraging_goal else set())
 
@@ -394,7 +433,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                 return action
 
             schedule.update({f"Spring {day}, Year 1": late_day for day in range(14, date_order(late_until)[2] + 1)})
-        loop.decide = make_spring_daily_decider(loop.decide, schedule=schedule, story_pending=story_pending)
+        loop.decide = make_spring_daily_decider(loop.decide, schedule=schedule, story_pending=story_pending,
+                                                optional_mine_night=optional_night)
     if summer:
         async def read_closeout(plan, records, read):
             return await spring28_inventory(plan, records, read, run_id=args.run_id)
@@ -423,7 +463,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                         rechecks.add(INTRO_OBSERVATION_ADVANCED)
                     if wizard_ids:
                         rechecks.add("wizard_intro_observation_advanced")
-                    if mine_ids:
+                    if mine_ids or optional_window is not None:
                         rechecks.add("mine_intro_observation_advanced")
                     while (reason := execution.get("reason")) in rechecks:
                         rechecks.remove(reason)
@@ -502,6 +542,8 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         scope = "spring_foraging"
     elif wizard_ids:
         scope = "community_center_wizard"
+    elif optional_window is not None:
+        scope = "optional_mining"
     elif story_ids:
         scope = "community_center"
     elif plan.mining is not None:

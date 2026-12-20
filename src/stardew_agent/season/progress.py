@@ -9,7 +9,7 @@ from ..season_spring_foraging import spring_foraging_completion
 from .community_center_progress import COMMUNITY_METRICS, community_center_evidence, community_center_goal
 from .contracts import (
     FISH_INCOME_METRICS,
-    MINE_MATERIAL_METRICS, MOUNTAIN_FISH_METRIC, PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC,
+    MINE_MATERIAL_METRICS, MOUNTAIN_FISH_METRIC, OPTIONAL_MINE_METRICS, PURCHASED_CROPS_METRIC, PURCHASED_PLANTING_METRIC,
     SPRING_5_HARVEST_METRIC, SPRING_13_STRAWBERRY_METRIC,
     SPRING_FORAGING_METRIC, SUMMER_1, SUMMER_1_RELOAD_METRIC, SeasonGoal, SeasonPlan, date_order,
     purchased_crops_check, spring5_harvest_check,
@@ -19,6 +19,7 @@ from .fishing_progress import fishing_progress
 from .harvest_progress import spring5_harvest_evidence
 from .late_spring_host import STRAWBERRY_METRICS, late_spring_progress, strawberry_check
 from .mine_progress import MINE_METRIC, first_mine_evidence, first_mine_goal
+from .optional_mine_host import optional_mine_window, optional_mining_progress
 from .purchased_crop_progress import purchased_crop_evidence
 from .shopping_progress import SHOPPING_METRIC_TYPES, journal_snapshot, shopping_evidence
 from .spring13_host import spring13_progress
@@ -64,6 +65,8 @@ def unsupported_goal_metrics(plan: SeasonPlan, goal: SeasonGoal) -> list[str]:
         unsupported = [metric for metric in unsupported if metric != MINE_METRIC]
     if plan.mining is not None and goal.id == plan.mining.materials_goal_id:
         unsupported = [metric for metric in unsupported if metric not in MINE_MATERIAL_METRICS]
+    if (optional := plan.authorized_optional_mining) is not None and goal.id == optional.goal_id and optional_mine_window(optional):
+        unsupported = [metric for metric in unsupported if metric not in OPTIONAL_MINE_METRICS]
     if plan.spring13_festival is not None and goal.id == plan.spring13_festival.goal_id:
         unsupported = [metric for metric in unsupported if metric != SPRING_13_STRAWBERRY_METRIC]
     if plan.late_spring_until is not None and all(map(strawberry_check, goal.success)):
@@ -108,6 +111,9 @@ def summarize_progress(
     income_bookings = plan.authorized_fishing_income
     itinerary = plan.fishing_itinerary is not None
     mine_records = []
+    optional = plan.authorized_optional_mining
+    optional_window = optional_mine_window(optional) if optional is not None else None
+    optional_records = []
     daily_records = []
     mine_goals = {goal.id for goal in plan.goals if first_mine_goal(goal)}
     wood_requested = any(wood_check(check) for goal in plan.goals for check in goal.success)
@@ -120,6 +126,8 @@ def summarize_progress(
             raise ValueError("读取执行记录需要运行、存档和农夫标识")
         if any(record.get(key) != value for key, value in scope.items()):
             continue
+        if optional_window is not None and _in_report_window(record.get("game_date"), today):
+            optional_records.append(record)
         if wood_requested:
             wood_records.append(record)
         if foraging_goal is not None and _in_report_window(record.get("game_date"), today):
@@ -215,6 +223,9 @@ def summarize_progress(
             verified.setdefault(goal_id, []).append((date_order(mine["game_date"]), {**mine, "goal_id": goal_id}, metrics))
         modes.add(_evidence_mode(mine, mine["evidence"]))
     mining = materials = None
+    optional_report = optional_mining_progress(plan, optional_window, optional_records, run_id) if optional_window else None
+    if optional_report is not None and optional_report["evidence_mode"] != "unverified":
+        modes.add(optional_report["evidence_mode"])
     if plan.mining is not None:
         mining, materials = mine_outing_progress(plan, mine_records, mine)
         if materials is not None:
@@ -346,6 +357,9 @@ def summarize_progress(
         evidence = None
         if unsupported:
             status = "unsupported"
+        elif optional_report is not None and goal.id == optional_window.goal_id:
+            # Handling a conditional window, even with receipts, is not a quantity target.
+            status = optional_report["status"]
         elif matches:
             date, evidence, _ = min(matches, key=lambda entry: entry[0])
             status = "achieved_late" if deadline is not None and date > deadline else "achieved"
@@ -383,6 +397,8 @@ def summarize_progress(
         result["fishing_itinerary"] = fishing
     elif fishing:
         result["fishing"] = fishing[0]
+    if optional_report is not None:
+        result["optional_mining"] = optional_report
     if fishing_income:
         result["fishing_income"] = fishing_income
     if wood_requested:
