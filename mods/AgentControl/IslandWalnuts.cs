@@ -35,6 +35,11 @@ internal static class IslandWalnuts
         "mermaid_song",
         "mussel_nodes",
         "pirate_darts",
+        "tiger_slime",
+        "island_farming",
+        "golden_coconut",
+        "birdie_quest",
+        "volcano_dungeon",
     ];
 
     internal static object Sample(GameLocation location, Farmer player, string sessionId, int controlEpoch, int seq)
@@ -89,6 +94,7 @@ internal static class IslandWalnuts
                 quantity = item.Stack,
                 quality = item.Quality,
                 category = Storage.Category(item),
+                loaded_ammo = item is Slingshot sling && sling.attachments[0] is { } ammo ? ammo.Stack : 0,
             });
         }
 
@@ -147,6 +153,7 @@ internal static class IslandWalnuts
                     ["IslandShrine:puzzleFinished"] = shrine?.puzzleFinished.Value == true,
                     ["IslandWestCave1:completed"] = westCave?.completed.Value == true,
                     ["IslandSouthEast:mermaidPuzzleFinished"] = southEast?.mermaidPuzzleFinished.Value == true,
+                    ["IslandSouthEast:fishedWalnut"] = southEast?.fishedWalnut.Value == true,
                     ["IslandFarmCave:gourmandRequestsFulfilled"] = farmCave?.gourmandRequestsFulfilled.Value ?? 0,
                     ["IslandFieldOffice:plantsRestoredLeft"] = fieldOffice?.plantsRestoredLeft.Value == true,
                     ["IslandFieldOffice:plantsRestoredRight"] = fieldOffice?.plantsRestoredRight.Value == true,
@@ -181,10 +188,10 @@ internal static class IslandWalnuts
         var missing = new List<string>();
         foreach (var pedestal in new[]
         {
-            shrine.northPedestal.Value,
-            shrine.southPedestal.Value,
-            shrine.eastPedestal.Value,
-            shrine.westPedestal.Value,
+            shrine.northPedestal,
+            shrine.southPedestal,
+            shrine.eastPedestal,
+            shrine.westPedestal,
         })
         {
             if (pedestal is null || pedestal.match.Value)
@@ -201,12 +208,13 @@ internal static class IslandWalnuts
         if (office is null)
             return [];
         var donated = new List<string>();
-        // piecesDonated 索引对应原版考古帐篷槽位：
-        // 0..5 = 大型动物 (820, 821, 821, 822, 823, 824), 6..8 = 蛇 (825, 826, 826), 9 = 蝙蝠 (827), 10 = 青蛙 (828)
+        // 原版 FieldOfficeMenu.getDonationPieceIndexNeededForSpot 槽位映射：
+        // 0=腿(823), 1=肋骨(824), 2=腿(823), 3=尾巴(822), 4=脊椎(821), 5=头骨(820),
+        // 6=蛇尾(826), 7=蛇脊(826), 8=蛇头(825), 9=蝙蝠(827), 10=青蛙(828)
         string[] slotItems =
         [
-            "(O)820", "(O)821", "(O)821", "(O)822", "(O)823", "(O)824",
-            "(O)825", "(O)826", "(O)826", "(O)827", "(O)828",
+            "(O)823", "(O)824", "(O)823", "(O)822", "(O)821", "(O)820",
+            "(O)826", "(O)826", "(O)825", "(O)827", "(O)828",
         ];
         for (int i = 0; i < Math.Min(office.piecesDonated.Count, slotItems.Length); i++)
         {
@@ -222,7 +230,8 @@ internal static class IslandWalnuts
             return false;
         foreach (var feature in west.terrainFeatures.Values)
         {
-            if (feature is HoeDirt { crop: { } crop } && !crop.dead.Value && crop.fullyGrown.Value
+            if (feature is HoeDirt { crop: { } crop } && !crop.dead.Value
+                && crop.currentPhase.Value >= crop.phaseDays.Count - 1
                 && crop.indexOfHarvest.Value == harvestIndex)
                 return true;
         }
@@ -257,11 +266,14 @@ internal static class IslandWalnuts
             .ToArray();
 
         object? sandDuggy = null;
-        if (location is IslandWest { sandDuggy.Value: { } duggy } && !duggy.whacked.Value
-            && duggy.currentHoleIndex >= 0 && duggy.currentHoleIndex < duggy.holeLocations.Count)
+        if (location is IslandWest westLoc && westLoc.sandDuggy.Value is { } duggy && !duggy.whacked.Value)
         {
-            var hole = duggy.holeLocations[duggy.currentHoleIndex];
-            sandDuggy = new { x = hole.X, y = hole.Y, hole_index = duggy.currentHoleIndex };
+            int holeIdx = duggy.currentHoleIndex.Value;
+            if (holeIdx >= 0 && holeIdx < duggy.holeLocations.Count)
+            {
+                var hole = duggy.holeLocations[holeIdx];
+                sandDuggy = new { x = hole.X, y = hole.Y, hole_index = holeIdx };
+            }
         }
 
         return new

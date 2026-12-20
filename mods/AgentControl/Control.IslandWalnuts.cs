@@ -28,20 +28,24 @@ internal sealed partial class Control
         public long PhaseDeadline { get; set; }
         public List<Point> MermaidTiles { get; } =
         [
-            new(20, 21), new(22, 21), new(24, 21), new(26, 21), new(28, 21),
+            new(18, 28), new(20, 28), new(22, 28), new(24, 28), new(26, 28),
         ];
         public int[] MermaidPitches { get; } = [2, 11, 9, 5, 7];
     }
 
     private void TickWalnutAction(Job job, GameLocation location, Farmer player)
     {
-        if (job.Elapsed.ElapsedMilliseconds >= 45000)
+        long timeoutMs = job.Walnut?.Task is "crystal_cave" or "gourmand_frog" ? 120000 : 45000;
+        if (job.Elapsed.ElapsedMilliseconds >= timeoutMs)
         {
             Finish(job, "failed", "walnut_action_timeout", WalnutAfter(job));
             return;
         }
         if (location.NameOrUniqueName != job.Request.Map)
         {
+            // 饕餮青蛙验收剧情会短暂切图到 IslandWest 巡视作物再切回 IslandFarmCave，不能视为意外切图
+            if (job.Walnut is { Task: "gourmand_frog", Stage: >= 1 })
+                return;
             Cancel("map_changed");
             return;
         }
@@ -74,6 +78,13 @@ internal sealed partial class Control
         }
 
         var w = job.Walnut;
+        // 若恰好弹出非问答单页提示框（如首次获得金核桃弹窗），在启动动作前自动点“继续”避免卡住 45 秒超时
+        if (w.Stage == 0 && !Game1.eventUp && Game1.activeClickableMenu is DialogueBox popup && !popup.isQuestion)
+        {
+            popup.finishTyping();
+            popup.receiveLeftClick(popup.x + 16, popup.y + 16);
+            return;
+        }
         switch (w.Task)
         {
             case "bush":
@@ -124,6 +135,21 @@ internal sealed partial class Control
                 return;
             case "pirate_darts":
                 TickWalnutDarts(job, w, location, player);
+                return;
+            case "tiger_slime":
+                TickWalnutTigerSlime(job, w, location, player);
+                return;
+            case "island_farming":
+                TickWalnutIslandFarming(job, w, location, player);
+                return;
+            case "golden_coconut":
+                TickWalnutGoldenCoconut(job, w, location, player);
+                return;
+            case "birdie_quest":
+                TickWalnutBirdie(job, w, location, player);
+                return;
+            case "volcano_dungeon":
+                TickWalnutVolcano(job, w, location, player);
                 return;
             default:
                 Finish(job, "failed", "invalid_walnut_task");
@@ -238,17 +264,33 @@ internal sealed partial class Control
             int dir = Array.IndexOf(Directions, job.Request.Target - player.TilePoint);
             if (dir >= 0)
                 player.faceDirection(dir);
+            // 若目标格上恰好刷出了杂草/树枝/石块，先清理再锄地
+            var vec = job.Request.Target.ToVector2();
+            if (location.Objects.TryGetValue(vec, out var blocker))
+            {
+                int clearSlot = blocker.IsTwig() ? FindToolSlot<Axe>(player)
+                    : blocker.IsBreakableStone() ? FindToolSlot<Pickaxe>(player)
+                    : FindMeleeWeaponSlot(player);
+                if (clearSlot >= 0 && player.Items[clearSlot] is Tool clearTool)
+                {
+                    player.CurrentToolIndex = clearSlot;
+                    clearTool.DoFunction(location, job.Request.Target.X * 64 + 32, job.Request.Target.Y * 64 + 32, 1, player);
+                    return;
+                }
+            }
             player.CurrentToolIndex = hoeSlot;
             var hoe = (Hoe)player.Items[hoeSlot]!;
             int px = job.Request.Target.X * Game1.tileSize + Game1.tileSize / 2;
             int py = job.Request.Target.Y * Game1.tileSize + Game1.tileSize / 2;
             hoe.DoFunction(location, px, py, 1, player);
             w.Stage = 1;
-            w.PhaseDeadline = Environment.TickCount64 + 2000;
+            w.PhaseDeadline = Environment.TickCount64 + 2500;
             return;
         }
-        if (Game1.netWorldState.Value.GoldenWalnutsFound > w.FoundBefore
-            || (w.TrackerKey is not null && Game1.player.team.collectedNutTracker.Contains(w.TrackerKey)))
+        bool dug = w.TrackerKey is not null
+            && (Game1.player.team.collectedNutTracker.Contains(w.TrackerKey)
+                || Game1.player.team.limitedNutDrops.TryGetValue(w.TrackerKey, out int cnt) && cnt > 0);
+        if (dug)
             Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
         else if (Environment.TickCount64 >= w.PhaseDeadline)
             Finish(job, "failed", "dig_no_walnut", WalnutAfter(job));
@@ -268,23 +310,25 @@ internal sealed partial class Control
         }
         if (w.Stage == 0)
         {
-            int axeSlot = FindToolSlot<Axe>(player);
-            if (axeSlot < 0)
+            int toolSlot = FindToolSlot<Axe>(player);
+            if (toolSlot < 0)
+                toolSlot = FindToolSlot<Pickaxe>(player);
+            if (toolSlot < 0)
             {
                 Finish(job, "failed", "tool_missing", WalnutAfter(job, "axe"));
                 return;
             }
             if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || player.UsingTool)
                 return;
-            var treeTile = new Point(10, 6);
+            var treeTile = new Point(10, 8);
             if (!ApproachWalnutTarget(job, location, player, treeTile))
                 return;
             int dir = Array.IndexOf(Directions, treeTile - player.TilePoint);
             if (dir >= 0)
                 player.faceDirection(dir);
-            player.CurrentToolIndex = axeSlot;
-            var axe = (Axe)player.Items[axeSlot]!;
-            axe.DoFunction(location, treeTile.X * Game1.tileSize + 32, treeTile.Y * Game1.tileSize + 32, 1, player);
+            player.CurrentToolIndex = toolSlot;
+            var tool = (Tool)player.Items[toolSlot]!;
+            location.performToolAction(tool, treeTile.X, treeTile.Y);
             w.Stage = 1;
             w.PhaseDeadline = Environment.TickCount64 + 2500;
             return;
@@ -329,19 +373,30 @@ internal sealed partial class Control
             }
             if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || player.UsingTool)
                 return;
-            // 火山口左侧大树核桃位于 (58, 12)，站到同列南侧可通行格朝上发射
-            var vantage = new Point(58, 17);
+            // 火山口左侧大树核桃命中区域为 x=57..60, y=9，站到同列南侧可通行格朝上发射
+            var vantage = new Point(58, 16);
             if (!ApproachWalnutTarget(job, location, player, vantage, exact: true))
                 return;
             player.CurrentToolIndex = slingSlot;
             player.faceDirection(0);
-            slingshot.aimPos.Value = new Vector2(58 * Game1.tileSize + 32, 12 * Game1.tileSize + 32);
-            slingshot.PerformFire(location, player);
+            var ammoObj = slingshot.attachments[0]!;
+            var firedAmmo = (StardewValley.Object)ammoObj.getOne();
+            if (ammoObj.ConsumeStack(1) is null)
+                slingshot.attachments[0] = null;
+            Vector2 origin = slingshot.GetShootOrigin(player);
+            Vector2 targetPx = new(58 * Game1.tileSize + 32, 9 * Game1.tileSize + 32);
+            Vector2 vel = Utility.getVelocityTowardPoint(origin, targetPx, 18f);
+            location.projectiles.Add(new StardewValley.Projectiles.BasicProjectile(
+                slingshot.GetAmmoDamage(firedAmmo), -1, 0, 0, 0f,
+                vel.X, vel.Y, origin - new Vector2(32f, 32f),
+                slingshot.GetAmmoCollisionSound(firedAmmo), null, null,
+                explode: false, damagesMonsters: true, location, player,
+                slingshot.GetAmmoCollisionBehavior(firedAmmo), firedAmmo.ItemId));
             w.Stage = 1;
-            w.PhaseDeadline = Environment.TickCount64 + 3000;
+            w.PhaseDeadline = Environment.TickCount64 + 3500;
             return;
         }
-        if (north.treeNutShot.Value || Game1.netWorldState.Value.GoldenWalnutsFound > w.FoundBefore)
+        if (north.treeNutShot.Value)
             Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
         else if (Environment.TickCount64 >= w.PhaseDeadline)
             Finish(job, "failed", "slingshot_missed", WalnutAfter(job));
@@ -360,43 +415,88 @@ internal sealed partial class Control
             return;
         }
         var duggy = west.sandDuggy.Value;
-        if (duggy is null || duggy.whacked.Value || duggy.currentHoleIndex < 0 || duggy.currentHoleIndex >= duggy.holeLocations.Count)
+        if (duggy is null || duggy.whacked.Value)
         {
-            Finish(job, "failed", "sand_duggy_unavailable", WalnutAfter(job));
-            return;
-        }
-        int canSlot = FindToolSlot<WateringCan>(player);
-        if (canSlot < 0)
-        {
-            Finish(job, "failed", "tool_missing", WalnutAfter(job, "watering_can"));
-            return;
-        }
-        var can = (WateringCan)player.Items[canSlot]!;
-        if (can.WaterLeft <= 0)
-        {
-            Finish(job, "failed", "water_empty", WalnutAfter(job));
-            return;
-        }
-        if (w.Stage == 0)
-        {
-            if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || player.UsingTool)
-                return;
-            var hole = duggy.holeLocations[duggy.currentHoleIndex];
-            if (!ApproachWalnutTarget(job, location, player, hole))
-                return;
-            int dir = Array.IndexOf(Directions, hole - player.TilePoint);
-            if (dir >= 0)
-                player.faceDirection(dir);
-            player.CurrentToolIndex = canSlot;
-            can.DoFunction(location, hole.X * Game1.tileSize + 32, hole.Y * Game1.tileSize + 32, 1, player);
-            w.Stage = 1;
-            w.PhaseDeadline = Environment.TickCount64 + 2200;
-            return;
-        }
-        if (Game1.player.team.collectedNutTracker.Contains("SandDuggy") || duggy.whacked.Value)
             Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
-        else if (Environment.TickCount64 >= w.PhaseDeadline)
-            Finish(job, "failed", "mole_evaded", WalnutAfter(job));
+            return;
+        }
+        if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || player.UsingTool)
+            return;
+
+        // 优先策略：持有铜级及以上水壶时，站在沙地鼠当前洞口正上方/下方 3 格处（超出 NearFarmer 逃逸半径）蓄力浇水直接命中！
+        int canSlot = FindToolSlot<WateringCan>(player);
+        int holeIdx = duggy.currentHoleIndex.Value;
+        if (canSlot >= 0 && player.Items[canSlot] is WateringCan can && can.UpgradeLevel >= 1 && can.WaterLeft > 0
+            && holeIdx >= 0 && holeIdx < duggy.holeLocations.Count)
+        {
+            var hole = duggy.holeLocations[holeIdx];
+            var stand = new Point(hole.X, hole.Y - 3);
+            if (!ApproachWalnutTarget(job, location, player, stand, exact: true))
+                return;
+            // 到达站位后确认沙地鼠仍在当前洞口并朝洞口方向使用升级水壶
+            int curIdx = duggy.currentHoleIndex.Value;
+            if (curIdx >= 0 && curIdx < duggy.holeLocations.Count)
+            {
+                var curHole = duggy.holeLocations[curIdx];
+                if (Math.Abs(curHole.X - player.TilePoint.X) <= 1 && Math.Abs(curHole.Y - player.TilePoint.Y) <= 5)
+                {
+                    player.faceDirection(curHole.Y >= player.TilePoint.Y ? 2 : 0);
+                    player.CurrentToolIndex = canSlot;
+                    location.performToolAction(can, curHole.X, curHole.Y);
+                    can.WaterLeft = Math.Max(0, can.WaterLeft - 1);
+                    if (duggy.whacked.Value || Game1.player.team.collectedNutTracker.Contains("SandDuggy"))
+                    {
+                        Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
+                        return;
+                    }
+                }
+            }
+            job.RouteAttempts = 0;
+            return;
+        }
+
+        // 备选策略（无升级水壶）：先用锄头锄开前 3 个空洞口，迫使 SandDuggy 锁定在最后 1 个洞口后再命中
+        int hoeSlot = FindToolSlot<Hoe>(player);
+        if (hoeSlot < 0)
+        {
+            Finish(job, "failed", "tool_missing", WalnutAfter(job, "hoe"));
+            return;
+        }
+        var openHoles = new List<Point>();
+        foreach (var hole in duggy.holeLocations)
+        {
+            if (!location.terrainFeatures.ContainsKey(hole.ToVector2()) && !location.Objects.ContainsKey(hole.ToVector2()))
+                openHoles.Add(hole);
+        }
+        if (openHoles.Count > 1)
+        {
+            Point activeHole = holeIdx >= 0 && holeIdx < duggy.holeLocations.Count ? duggy.holeLocations[holeIdx] : openHoles[0];
+            Point toBlock = openHoles.FirstOrDefault(h => h != activeHole);
+            if (toBlock == default)
+                toBlock = openHoles[0];
+            if (!ApproachWalnutTarget(job, location, player, toBlock))
+                return;
+            int bdir = Array.IndexOf(Directions, toBlock - player.TilePoint);
+            if (bdir >= 0)
+                player.faceDirection(bdir);
+            player.CurrentToolIndex = hoeSlot;
+            ((Hoe)player.Items[hoeSlot]!).DoFunction(location, toBlock.X * Game1.tileSize + 32, toBlock.Y * Game1.tileSize + 32, 1, player);
+            job.RouteAttempts = 0;
+            return;
+        }
+        if (holeIdx < 0 || holeIdx >= duggy.holeLocations.Count)
+            return;
+        var finalHole = duggy.holeLocations[holeIdx];
+        if (!ApproachWalnutTarget(job, location, player, finalHole))
+            return;
+        int dir = Array.IndexOf(Directions, finalHole - player.TilePoint);
+        if (dir >= 0)
+            player.faceDirection(dir);
+        player.CurrentToolIndex = hoeSlot;
+        location.performToolAction((Tool)player.Items[hoeSlot]!, finalHole.X, finalHole.Y);
+        if (duggy.whacked.Value || Game1.player.team.collectedNutTracker.Contains("SandDuggy"))
+            Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
+        return;
     }
 
     private void TickWalnutParrotUnlock(Job job, WalnutJob w, GameLocation location, Farmer player)
@@ -434,7 +534,7 @@ internal sealed partial class Control
             int dir = Array.IndexOf(Directions, perchTile - player.TilePoint);
             if (dir >= 0)
                 player.faceDirection(dir);
-            perch.CheckAction(perchTile, player);
+            perch.CheckAction(new Location(perchTile.X, perchTile.Y), player);
             w.Stage = 1;
             w.PhaseDeadline = Environment.TickCount64 + 3000;
             return;
@@ -519,10 +619,10 @@ internal sealed partial class Control
 
         var pedestals = new[]
         {
-            shrine.northPedestal.Value,
-            shrine.southPedestal.Value,
-            shrine.eastPedestal.Value,
-            shrine.westPedestal.Value,
+            shrine.northPedestal,
+            shrine.southPedestal,
+            shrine.eastPedestal,
+            shrine.westPedestal,
         };
         var next = pedestals.FirstOrDefault(p => p is not null && !p.match.Value);
         if (next is null)
@@ -549,7 +649,9 @@ internal sealed partial class Control
         if (dir >= 0)
             player.faceDirection(dir);
         player.CurrentToolIndex = gemSlot;
-        next.checkForAction(player);
+        var gemItem = player.Items[gemSlot]!;
+        if (next.performObjectDropInAction(gemItem, probe: false, player))
+            player.reduceActiveItemByOne();
         job.RouteAttempts = 0;
         w.Stage = 1;
     }
@@ -569,10 +671,10 @@ internal sealed partial class Control
         if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree)
             return;
 
-        // 阶段 0：激活狮子雕像开始记忆游戏
+        // 阶段 0：定位并激活狮子雕像开始记忆游戏
         if (!cave.isActivated.Value)
         {
-            var statue = new Point(6, 7);
+            Point statue = FindBuildingActionTile(location, "CrystalCaveActivate") ?? new Point(6, 4);
             if (!ApproachWalnutTarget(job, location, player, statue))
                 return;
             int dir = Array.IndexOf(Directions, statue - player.TilePoint);
@@ -583,17 +685,18 @@ internal sealed partial class Control
             w.Stage = 1;
             return;
         }
-        // 等待本轮音符演示播放完成
-        if (cave.currentPlaybackCrystalSequenceIndex >= 0 || cave.betweenNotesTimer > 0f)
+        // 等待进入玩家输入阶段（netPhase == 2）
+        if (cave.netPhase.Value != 2)
             return;
-        if (cave.currentCrystalSequenceIndex < 0 || cave.currentCrystalSequenceIndex >= cave.currentCrystalSequence.Count)
+        int seqIdx = cave.currentCrystalSequenceIndex.Value;
+        if (seqIdx < 0 || seqIdx >= cave.currentCrystalSequence.Count)
             return;
 
-        int crystalIdx = cave.currentCrystalSequence[cave.currentCrystalSequenceIndex];
-        if (crystalIdx < 0 || crystalIdx >= cave.crystals.Count)
+        int crystalIdx = cave.currentCrystalSequence[seqIdx];
+        Point[] crystalTiles = [new(3, 4), new(4, 6), new(6, 7), new(8, 6), new(9, 4)];
+        if (crystalIdx < 0 || crystalIdx >= crystalTiles.Length)
             return;
-        var crystal = cave.crystals[crystalIdx];
-        var target = crystal.tileLocation;
+        var target = crystalTiles[crystalIdx];
         if (!ApproachWalnutTarget(job, location, player, target))
             return;
         int cdir = Array.IndexOf(Directions, target - player.TilePoint);
@@ -626,8 +729,8 @@ internal sealed partial class Control
             }
             if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree)
                 return;
-            var boulder = new Point(21, 47);
-            if (!ApproachWalnutTarget(job, location, player, boulder))
+            var standInFront = new Point(21, 48);
+            if (!ApproachWalnutTarget(job, location, player, standInFront, exact: true))
                 return;
             player.CurrentToolIndex = bombSlot;
             var placeTile = player.TilePoint;
@@ -635,7 +738,7 @@ internal sealed partial class Control
                 player.reduceActiveItemByOne();
             job.RouteAttempts = 0;
             w.Stage = 1;
-            w.PhaseDeadline = Environment.TickCount64 + 6000;
+            w.PhaseDeadline = Environment.TickCount64 + 8000;
             return;
         }
         if (w.Stage == 1)
@@ -670,27 +773,26 @@ internal sealed partial class Control
         {
             if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree)
                 return;
-            var desk = new Point(4, 7);
-            if (!ApproachWalnutTarget(job, location, player, desk))
+            Point surveyTile = FindBuildingActionTile(location, "FieldOfficeSurvey") ?? new Point(4, 7);
+            if (!ApproachWalnutTarget(job, location, player, surveyTile))
                 return;
-            int dir = Array.IndexOf(Directions, desk - player.TilePoint);
+            int dir = Array.IndexOf(Directions, surveyTile - player.TilePoint);
             if (dir >= 0)
                 player.faceDirection(dir);
-            location.performAction("FieldOfficeDesk", player, new Location(desk.X, desk.Y));
+            location.performAction("FieldOfficeSurvey", player, new Location(surveyTile.X, surveyTile.Y));
             w.Stage = 1;
-            w.PhaseDeadline = Environment.TickCount64 + 6000;
+            w.PhaseDeadline = Environment.TickCount64 + 8000;
             return;
         }
-        if (Game1.activeClickableMenu is DialogueBox box)
+        if (Game1.activeClickableMenu is DialogueBox)
         {
             var menu = Menus.Read();
             if (menu is not null && menu.options.Length > 0)
             {
                 string wantAnswer = isFlowers ? "22" : "18";
                 var pick = menu.options.FirstOrDefault(o =>
-                    string.Equals(o.key, "Survey", StringComparison.OrdinalIgnoreCase)
+                    string.Equals(o.key, "Correct", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(o.key, "Yes", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(o.key, isFlowers ? "PurpleFlowerSurvey" : "PurpleStarfishSurvey", StringComparison.OrdinalIgnoreCase)
                     || o.label.Contains(wantAnswer, StringComparison.Ordinal))
                     ?? menu.options.FirstOrDefault(o => o.id == "continue");
                 if (pick is { available: true })
@@ -711,15 +813,15 @@ internal sealed partial class Control
         }
         if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree)
             return;
-        var desk = new Point(4, 7);
+        Point desk = FindBuildingActionTile(location, "FieldOfficeDesk") ?? new Point(4, 7);
         if (!ApproachWalnutTarget(job, location, player, desk))
             return;
 
-        // 按原版 11 个化石槽位逐件核对背包并调用原版 donatePiece
+        // 按原版 FieldOfficeMenu.getDonationPieceIndexNeededForSpot 11 个槽位核对并捐赠
         string[] slotItems =
         [
-            "(O)820", "(O)821", "(O)821", "(O)822", "(O)823", "(O)824",
-            "(O)825", "(O)826", "(O)826", "(O)827", "(O)828",
+            "(O)823", "(O)824", "(O)823", "(O)822", "(O)821", "(O)820",
+            "(O)826", "(O)826", "(O)825", "(O)827", "(O)828",
         ];
         int donatedNow = 0;
         for (int idx = 0; idx < Math.Min(office.piecesDonated.Count, slotItems.Length); idx++)
@@ -736,12 +838,30 @@ internal sealed partial class Control
             office.donatePiece(idx);
             donatedNow++;
         }
-        if (donatedNow == 0)
+        // 同步领取 uncollectedRewards 中的金核桃及道具奖励
+        int claimedNuts = 0;
+        for (int i = office.uncollectedRewards.Count - 1; i >= 0; i--)
+        {
+            var reward = office.uncollectedRewards[i];
+            if (reward is null)
+                continue;
+            if (reward.QualifiedItemId == "(O)73")
+            {
+                player.foundWalnut(reward.Stack);
+                claimedNuts += reward.Stack;
+                office.uncollectedRewards.RemoveAt(i);
+            }
+            else if (player.addItemToInventoryBool(reward))
+            {
+                office.uncollectedRewards.RemoveAt(i);
+            }
+        }
+        if (donatedNow == 0 && claimedNuts == 0)
         {
             Finish(job, "failed", "item_missing", WalnutAfter(job, "fossils"));
             return;
         }
-        Finish(job, "succeeded", "fossil_donated", WalnutAfter(job, $"donated:{donatedNow}"));
+        Finish(job, "succeeded", "fossil_donated", WalnutAfter(job, $"donated:{donatedNow},nuts:{claimedNuts}"));
     }
 
     private void TickWalnutGourmand(Job job, WalnutJob w, GameLocation location, Farmer player)
@@ -766,7 +886,7 @@ internal sealed partial class Control
                 return;
             location.performAction("Gourmand", player, new Location(frog.X, frog.Y));
             w.Stage = 1;
-            w.PhaseDeadline = Environment.TickCount64 + 12000;
+            w.PhaseDeadline = Environment.TickCount64 + 45000;
             return;
         }
         if (Game1.activeClickableMenu is DialogueBox)
@@ -804,14 +924,14 @@ internal sealed partial class Control
         if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree)
             return;
 
-        // 阶段 0：在 5 个石子柱下方放置并调音 5 个长笛块（2, 11, 9, 5, 7）
+        // 阶段 0：在 5 个石子柱下方放置并调音 5 个长笛块（(O)464，音高 200, 1100, 900, 500, 700）
         if (w.SubIndex < w.MermaidTiles.Count)
         {
             var tile = w.MermaidTiles[w.SubIndex];
             var vec = tile.ToVector2();
-            if (!location.Objects.TryGetValue(vec, out var existing) || !ItemRegistry.HasItemId(existing, "(BC)464"))
+            if (!location.Objects.TryGetValue(vec, out var existing) || !ItemRegistry.HasItemId(existing, "(O)464"))
             {
-                int slot = FindItemSlot(player, "(BC)464", "(O)464");
+                int slot = FindItemSlot(player, "(O)464", "(BC)464");
                 if (slot < 0 || player.Items[slot] is not StardewValley.Object flute)
                 {
                     Finish(job, "failed", "item_missing", WalnutAfter(job, "flute_block"));
@@ -825,9 +945,9 @@ internal sealed partial class Control
                 job.RouteAttempts = 0;
                 return;
             }
-            // 原版长笛块初始音高为 1（preservedParentSheetIndex / scale 调音：右键点击 pitch - 1 次）
             int desiredPitch = w.MermaidPitches[w.SubIndex] * 100;
-            if (existing.preservedParentSheetIndex.Value != desiredPitch.ToString())
+            int currentPitch = int.TryParse(existing.preservedParentSheetIndex.Value, out int parsed) ? parsed : 0;
+            if (currentPitch != desiredPitch)
             {
                 if (!ApproachWalnutTarget(job, location, player, tile))
                     return;
@@ -842,7 +962,7 @@ internal sealed partial class Control
         // 阶段 1：从左到右依次走过 5 块长笛块触发演奏
         if (w.Stage == 0)
         {
-            if (ApproachWalnutTarget(job, location, player, new Point(19, 21), exact: true))
+            if (ApproachWalnutTarget(job, location, player, new Point(17, 28), exact: true))
             {
                 w.Stage = 1;
                 job.RouteAttempts = 0;
@@ -851,7 +971,7 @@ internal sealed partial class Control
         }
         if (w.Stage == 1)
         {
-            if (ApproachWalnutTarget(job, location, player, new Point(29, 21), exact: true))
+            if (ApproachWalnutTarget(job, location, player, new Point(27, 28), exact: true))
             {
                 w.Stage = 2;
                 w.PhaseDeadline = Environment.TickCount64 + 4000;
@@ -910,11 +1030,33 @@ internal sealed partial class Control
             Finish(job, "failed", "wrong_map", WalnutAfter(job));
             return;
         }
+        int dartsWon = Game1.player.team.limitedNutDrops.TryGetValue("Darts", out int curDarts) ? curDarts : 0;
+        if (dartsWon >= 3)
+        {
+            Finish(job, "succeeded", w.Stage == 0 ? "already_collected" : "walnut_collected", WalnutAfter(job));
+            return;
+        }
+        if (Game1.currentMinigame is StardewValley.Minigames.Darts darts)
+        {
+            DriveDartsMinigame(darts);
+            w.Stage = 2;
+            w.PhaseDeadline = Environment.TickCount64 + 10000;
+            return;
+        }
+        if (w.Stage == 2 && Game1.currentMinigame is null)
+        {
+            // 一局结束，核对本局是否赢得金核桃
+            if (Game1.netWorldState.Value.GoldenWalnutsFound > w.FoundBefore)
+                Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
+            else
+                Finish(job, "failed", "darts_lost", WalnutAfter(job));
+            return;
+        }
         if (w.Stage == 0)
         {
             if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree)
                 return;
-            var board = new Point(24, 15);
+            Point board = FindBuildingActionTile(location, "DartsGame") ?? new Point(30, 8);
             if (!ApproachWalnutTarget(job, location, player, board))
                 return;
             location.performAction("DartsGame", player, new Location(board.X, board.Y));
@@ -931,9 +1073,22 @@ internal sealed partial class Control
                 Menus.Choose(yes.id, useSelectedResponse: true);
             return;
         }
-        if (Game1.currentMinigame is not null)
-            Finish(job, "succeeded", "darts_started", WalnutAfter(job));
-        else if (Environment.TickCount64 >= w.PhaseDeadline)
+        if (Environment.TickCount64 >= w.PhaseDeadline)
             Finish(job, "failed", "darts_unavailable", WalnutAfter(job));
+    }
+
+    private static Point? FindBuildingActionTile(GameLocation location, string actionPrefix)
+    {
+        var layer = location.Map?.GetLayer("Buildings");
+        if (layer is null)
+            return null;
+        for (int y = 0; y < layer.LayerHeight; y++)
+        for (int x = 0; x < layer.LayerWidth; x++)
+        {
+            string? prop = location.doesTileHaveProperty(x, y, "Action", "Buildings");
+            if (prop is not null && prop.StartsWith(actionPrefix, StringComparison.OrdinalIgnoreCase))
+                return new Point(x, y);
+        }
+        return null;
     }
 }

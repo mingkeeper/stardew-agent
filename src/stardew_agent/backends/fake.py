@@ -195,6 +195,7 @@ class FakeBackend:
             "IslandShrine:puzzleFinished": False,
             "IslandWestCave1:completed": False,
             "IslandSouthEast:mermaidPuzzleFinished": False,
+            "IslandSouthEast:fishedWalnut": False,
             "IslandFarmCave:gourmandRequestsFulfilled": 0,
             "IslandFieldOffice:plantsRestoredLeft": False,
             "IslandFieldOffice:plantsRestoredRight": False,
@@ -720,11 +721,17 @@ class FakeBackend:
             return ok()
 
         if task in {"dig", "journal_dig"}:
-            if tracker_key in self.walnut_tracker:
+            if task == "journal_dig":
+                if self.walnut_limited.get(str(tracker_key), 0) >= 1:
+                    return ok("already_collected")
+            elif tracker_key in self.walnut_tracker:
                 return ok("already_collected")
             if not has_any("(T)Hoe", "(T)CopperHoe", "(T)SteelHoe", "(T)GoldHoe", "(T)IridiumHoe", HOE_ID):
                 return {"status": "failed", "reason": "tool_missing"}
-            self.walnut_tracker.add(str(tracker_key))
+            if task == "journal_dig":
+                self.walnut_limited[str(tracker_key)] = 1
+            else:
+                self.walnut_tracker.add(str(tracker_key))
             award(1)
             return ok()
 
@@ -751,7 +758,7 @@ class FakeBackend:
         if task == "whack_mole":
             if "SandDuggy" in self.walnut_tracker:
                 return ok("already_collected")
-            if not has_any("(T)WateringCan", "(T)CopperWateringCan", "(T)SteelWateringCan", "(T)GoldWateringCan", "(T)IridiumWateringCan", WATERING_CAN_ID):
+            if not has_any("(T)Hoe", "(T)CopperHoe", "(T)SteelHoe", "(T)GoldHoe", "(T)IridiumHoe", HOE_ID):
                 return {"status": "failed", "reason": "tool_missing"}
             self.walnut_tracker.add("SandDuggy")
             award(1)

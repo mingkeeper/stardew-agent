@@ -28,7 +28,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--backend", choices=("live", "fake"), default="live", help="默认 live 连接真实游戏，fake 用于离线测试")
     parser.add_argument("--bridge", choices=BRIDGES, default=DEFAULT_BRIDGE, help="游戏桥类型（默认 agentcontrol）")
     parser.add_argument("--scope", choices=("fast_auto", "all_ready", "all"), default="all_ready", help="盘点或执行范围")
-    parser.add_argument("--zones", nargs="*", help="仅处理指定区域（如 IslandSouth IslandEast IslandNorth IslandWest）")
+    parser.add_argument("--zones", type=str, default=None, help="仅处理指定区域（逗号分隔，如 IslandSouth,IslandEast,IslandNorth）")
     parser.add_argument("--no-auto-unlock", action="store_true", help="禁止自动消耗金核桃解锁鹦鹉区域")
 
     sub = parser.add_subparsers(dest="command", required=True)
@@ -48,7 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     backend = create_backend(args.backend, bridge=args.bridge)
-    zones = tuple(args.zones) if args.zones else None
+    zones = tuple(z.strip() for z in args.zones.split(",") if z.strip()) if args.zones else None
     try:
         if args.command == "check":
             snapshot = backend.island_walnuts()

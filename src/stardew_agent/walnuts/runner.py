@@ -67,6 +67,11 @@ NATIVE_WALNUT_TASKS = frozenset(
         "mermaid_song",
         "mussel_nodes",
         "pirate_darts",
+        "tiger_slime",
+        "island_farming",
+        "golden_coconut",
+        "birdie_quest",
+        "volcano_dungeon",
     }
 )
 
@@ -83,21 +88,23 @@ FATAL_REASONS = frozenset(
     }
 )
 
-# 跨图到达各姜岛地图时的默认安全落点
+# 跨图到达各姜岛地图时的默认安全可通行落点（接近入口，后续由 walnut_action 自行精确定位）
 MAP_ENTRY_TILES: dict[str, tuple[int, int]] = {
     "IslandSouth": (21, 35),
-    "IslandEast": (4, 30),
-    "IslandHut": (7, 12),
-    "IslandShrine": (13, 28),
-    "IslandNorth": (35, 80),
-    "IslandFieldOffice": (4, 8),
-    "IslandWest": (96, 40),
+    "IslandEast": (15, 30),
+    "IslandHut": (7, 13),
+    "IslandShrine": (14, 28),
+    "IslandNorth": (35, 88),
+    "IslandFieldOffice": (4, 10),
+    "IslandWest": (103, 40),
     "CaptainRoom": (4, 5),
-    "IslandWestCave1": (6, 10),
-    "IslandFarmCave": (4, 8),
-    "IslandSouthEast": (6, 19),
-    "IslandSouthEastCave": (15, 25),
-    "Caldera": (21, 36),
+    "IslandWestCave1": (6, 11),
+    "IslandFarmCave": (4, 9),
+    "IslandSouthEast": (2, 18),
+    "IslandSouthEastCave": (20, 14),
+    "Caldera": (21, 38),
+    "VolcanoDungeon": (31, 52),
+    "Blacksmith": (5, 16),
     "BoatTunnel": (6, 10),
 }
 
@@ -164,6 +171,27 @@ class WalnutRunResult:
         }
 
 
+SAFE_ENERGY_FOOD_IDS = ("(O)424", "(O)196", "(O)226", "(O)227", "(O)832", "(O)259", "(O)404")
+
+
+def _try_eat_for_energy(runner: "WalnutRunner", snapshot: Mapping[str, Any]) -> tuple[bool, dict[str, Any]]:
+    """体力偏低时自动吃一份安全补给食物（不消耗任务/祭坛物品）。"""
+    for item in snapshot.get("inventory") or ():
+        iid = str(item.get("item_id") or "")
+        if iid in SAFE_ENERGY_FOOD_IDS and int(item.get("quantity") or 0) > 0:
+            receipt = runner._execute_action(
+                snapshot,
+                "inventory_use",
+                None,
+                tag="eat-food",
+                action_args={"slot": int(item["slot"]), "item_id": iid, "quality": int(item.get("quality") or 0)},
+                timeout=10.0,
+            )
+            if receipt.get("status") == "succeeded":
+                return True, runner._read_snapshot()
+    return False, dict(snapshot)
+
+
 def _inventory_from_snapshot(raw_items: Sequence[Mapping[str, Any]]) -> tuple[InventoryItem, ...]:
     items: list[InventoryItem] = []
     for raw in raw_items:
@@ -176,6 +204,18 @@ def _inventory_from_snapshot(raw_items: Sequence[Mapping[str, Any]]) -> tuple[In
                 quality=raw.get("quality"),
             )
         )
+        # 若弹弓内已装填弹药，合成一条虚拟弹药记录供 audit 识别
+        loaded = int(raw.get("loaded_ammo") or 0)
+        if loaded > 0 and str(raw.get("item_id") or "") in {"(W)32", "(W)33", "(W)34"}:
+            items.append(
+                InventoryItem(
+                    slot=int(raw["slot"]),
+                    name="已装填弹药",
+                    item_id="(O)390",
+                    quantity=loaded,
+                    quality=0,
+                )
+            )
     return tuple(items)
 
 
@@ -216,6 +256,49 @@ class WalnutRunner:
             )
         return reader()
 
+    def _settle_transient_busy(self, snapshot: Mapping[str, Any]) -> dict[str, Any]:
+        """等待短暂过场/拾取动画，并自动推进剧情事件页与单页“继续”提示框。"""
+        deadline = time.monotonic() + 25.0
+        cur = dict(snapshot)
+        while cur.get("busy") and time.monotonic() < deadline:
+            try:
+                obs = self.backend.observe()
+                event_state = (obs.social or {}).get("event_state") or {}
+                if event_state.get("active") and event_state.get("page_id"):
+                    eopts = event_state.get("options") or []
+                    pick = next((o for o in eopts if o.get("available")), None)
+                    if pick is not None:
+                        self._execute_action(
+                            cur,
+                            "event_choose",
+                            None,
+                            tag="advance-event",
+                            action_args={"page_id": str(event_state["page_id"]), "choice_id": str(pick["id"])},
+                            timeout=5.0,
+                        )
+                else:
+                    menu_state = obs.menu_state or {}
+                    if menu_state.get("kind") == "dialogue":
+                        options = menu_state.get("options") or []
+                        cont = next((o for o in options if o.get("id") == "continue" and o.get("available")), None)
+                        if cont is not None and menu_state.get("id"):
+                            self._execute_action(
+                                cur,
+                                "menu_choose",
+                                None,
+                                tag="dismiss-dialogue",
+                                action_args=None,
+                                menu_id=str(menu_state["id"]),
+                                option_id="continue",
+                                timeout=5.0,
+                            )
+            except Exception:
+                pass
+            if self.config.poll_interval > 0:
+                time.sleep(min(0.25, max(0.05, self.config.poll_interval * 4)))
+            cur = self._read_snapshot()
+        return cur
+
     def _execute_action(
         self,
         snapshot: Mapping[str, Any],
@@ -224,6 +307,8 @@ class WalnutRunner:
         *,
         tag: str,
         action_args: Mapping[str, Any] | None = None,
+        menu_id: str | None = None,
+        option_id: str | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
         op_id = self._next_op_id(tag)
@@ -233,6 +318,8 @@ class WalnutRunner:
             control_epoch=int(snapshot["control_epoch"]),
             operation_id=op_id,
             target=target,
+            menu_id=menu_id,
+            option_id=option_id,
             action_args=dict(action_args) if action_args is not None else None,
         )
         deadline = time.monotonic() + (timeout or self.config.action_timeout)
@@ -290,7 +377,7 @@ class WalnutRunner:
             if str(snapshot.get("map_id")) == target_map:
                 return True, "arrived", dict(snapshot)
 
-        dest = fallback_tile or MAP_ENTRY_TILES.get(target_map, (5, 5))
+        dest = MAP_ENTRY_TILES.get(target_map) or fallback_tile or (5, 5)
         receipt = self._execute_action(
             snapshot,
             "travel_to",
@@ -298,10 +385,12 @@ class WalnutRunner:
             tag=f"travel-{target_map.lower()}",
             timeout=self.config.travel_timeout,
         )
-        if receipt.get("status") != "succeeded":
-            return False, str(receipt.get("reason") or "travel_failed"), dict(snapshot)
         fresh = self._read_snapshot()
-        return str(fresh.get("map_id")) == target_map, "arrived", fresh
+        if str(fresh.get("map_id")) == target_map:
+            return True, "arrived", fresh
+        if receipt.get("status") != "succeeded":
+            return False, str(receipt.get("reason") or "travel_failed"), fresh
+        return False, "wrong_map", fresh
 
     def _try_unlock_next_parrot(self, snapshot: Mapping[str, Any]) -> tuple[bool, str | None, dict[str, Any]]:
         """如果余额足够且有前置已满足的鹦鹉，自动解锁下一只鹦鹉。"""
@@ -392,15 +481,22 @@ class WalnutRunner:
         if not ok:
             return {"status": "failed", "reason": reason}, dict(snapshot)
 
-        # 钓鱼类复用已有 fish_once
+        # 钓鱼类复用已有 fish_once（自动从背包寻找鱼竿栏位）
         if spec.method in {"tide_pool_fish", "island_fishing"}:
             tile = spec.tile or (21, 44)
+            rod_ids = {"(T)TrainingRod", "(T)BambooPole", "(T)FiberglassRod", "(T)IridiumRod", "(T)AdvancedIridiumRod"}
+            rod_slot = next(
+                (int(item["slot"]) for item in (snapshot.get("inventory") or ()) if item.get("item_id") in rod_ids),
+                None,
+            )
+            if rod_slot is None:
+                return {"status": "failed", "reason": "rod_missing"}, dict(snapshot)
             receipt = self._execute_action(
                 snapshot,
                 "fish_once",
                 TileRef(spec.map_id, tile[0], tile[1]),
                 tag=f"fish-{spec.walnut_id}",
-                action_args={"cast_power": 80, "max_wait_seconds": 25},
+                action_args={"rod_slot": rod_slot, "cast_power": 80, "max_wait_seconds": 25},
                 timeout=35.0,
             )
             return receipt, self._read_snapshot()
@@ -413,12 +509,14 @@ class WalnutRunner:
         }
         if extra_val is not None:
             args["extra"] = extra_val
+        action_timeout = 125.0 if spec.method in {"crystal_cave", "gourmand_frog"} else None
         receipt = self._execute_action(
             snapshot,
             "walnut_action",
             TileRef(spec.map_id, tile[0], tile[1]),
             tag=spec.walnut_id[:32],
             action_args=args,
+            timeout=action_timeout,
         )
         return receipt, self._read_snapshot()
 
@@ -516,9 +614,14 @@ class WalnutRunner:
             energy = float(player.get("energy") if player.get("energy") is not None else 999.0)
             game_time = int(snapshot.get("game_time") or 600)
             if snapshot.get("busy"):
-                stop_status, stop_reason = "paused", "player_busy"
-                break
+                snapshot = self._settle_transient_busy(snapshot)
+                if snapshot.get("busy"):
+                    stop_status, stop_reason = "paused", "player_busy"
+                    break
             if energy <= self.config.min_energy:
+                ate, snapshot = _try_eat_for_energy(self, snapshot)
+                if ate:
+                    continue
                 stop_status, stop_reason = "paused", "energy_low"
                 break
             if game_time >= self.config.stop_at:
@@ -558,7 +661,15 @@ class WalnutRunner:
                     auto_unlock_parrots=self.config.auto_unlock_parrots,
                     zones=self.config.zones,
                 )
-                if full_audit.found_total >= TOTAL_WALNUTS:
+                wanted_set = set(self.config.walnut_ids) if self.config.walnut_ids else None
+                if wanted_set is not None:
+                    done_set = set(full_audit.to_dict()["collected_walnut_ids"])
+                    all_wanted_done = wanted_set <= done_set
+                    if all_wanted_done and not self._failed_log:
+                        stop_status, stop_reason = "succeeded", "completed"
+                    else:
+                        stop_status, stop_reason = "partial", "remaining_blocked"
+                elif full_audit.found_total >= TOTAL_WALNUTS:
                     stop_status, stop_reason = "succeeded", "all_130_collected"
                 elif full_audit.needs_items or full_audit.needs_condition or full_audit.needs_unlock or self._failed_log:
                     stop_status, stop_reason = "partial", "remaining_blocked"
