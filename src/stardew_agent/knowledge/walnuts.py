@@ -315,7 +315,8 @@ def _buried(
 
 WALNUT_CATALOG: tuple[WalnutSpec, ...] = (
     # ==================== 1. 姜岛南部 (1) ====================
-    _bush("bush_island_south_31_5", "南部东北角隐藏树丛", "IslandSouth", "IslandSouth", 31, 5, 10, ("island_boat",)),
+    # 南部东北高台 (31, 5) 需由北部南缘 (43, 90) 传送口进入，故前置为 leo_hut
+    _bush("bush_island_south_31_5", "南部东北角隐藏树丛", "IslandSouth", "IslandSouth", 31, 5, 29, ("leo_hut",)),
 
     # ==================== 2. 姜岛东部、雷欧树屋与宝石祭坛 (11) ====================
     _bush("bush_island_east_17_37", "东部丛林入口树丛", "IslandEast", "IslandEast", 17, 37, 20, ("island_boat",)),
@@ -382,8 +383,8 @@ WALNUT_CATALOG: tuple[WalnutSpec, ...] = (
     _buried("buried_island_north_42_77", "北部小径花环埋藏点", "IslandNorth", "IslandNorth", 42, 77, 32, ("leo_hut",)),
     _buried("buried_island_north_57_79", "北部东侧沙环埋藏点", "IslandNorth", "IslandNorth", 57, 79, 33, ("leo_hut",)),
     _buried("buried_island_north_62_54", "北部中段东侧石环埋藏点", "IslandNorth", "IslandNorth", 62, 54, 34, ("leo_hut",)),
-    _bush("bush_island_north_45_38", "北部中段高台西侧树丛", "IslandNorth", "IslandNorth", 45, 38, 35, ("leo_hut",)),
-    _bush("bush_island_north_47_40", "北部中段高台东侧树丛", "IslandNorth", "IslandNorth", 47, 40, 36, ("leo_hut",)),
+    _bush("bush_island_north_45_38", "北部中段高台西侧树丛", "IslandNorth", "IslandNorth", 45, 38, 45, ("dig_site_bridge",)),
+    _bush("bush_island_north_47_40", "北部中段高台东侧树丛", "IslandNorth", "IslandNorth", 47, 40, 46, ("dig_site_bridge",)),
     _bush("bush_island_north_56_27", "北部火山口右下暗道树丛", "IslandNorth", "IslandNorth", 56, 27, 37, ("leo_hut",)),
     _buried("buried_island_north_54_21", "北部火山口下方石环埋藏点", "IslandNorth", "IslandNorth", 54, 21, 38, ("leo_hut",)),
     WalnutSpec(
@@ -418,11 +419,39 @@ WALNUT_CATALOG: tuple[WalnutSpec, ...] = (
         conditions=("journal_scrap_10",),
     ),
     _bush("bush_island_north_20_26", "北部火山前隐藏出口树丛", "IslandNorth", "IslandNorth", 20, 26, 41, ("leo_hut",)),
-    _bush("bush_island_north_13_33", "北部火山外水道西岸树丛", "IslandNorth", "IslandNorth", 13, 33, 42, ("leo_hut",)),
-    _buried("buried_island_north_19_13", "北部火山西侧悬崖埋藏点", "IslandNorth", "IslandNorth", 19, 13, 43, ("leo_hut",)),
-    _buried("buried_island_north_19_39", "北部挖掘场上方花圈埋藏点", "IslandNorth", "IslandNorth", 19, 39, 44, ("dig_site_bridge",)),
-    _bush("bush_island_north_5_30", "北部挖掘场西上角悬崖树丛", "IslandNorth", "IslandNorth", 5, 30, 45, ("dig_site_bridge",)),
-    _bush("bush_island_north_4_42", "北部挖掘场西侧悬崖树丛", "IslandNorth", "IslandNorth", 4, 42, 46, ("dig_site_bridge",)),
+    WalnutSpec(
+        walnut_id="bush_island_north_13_33",
+        name_zh="北部火山外水道西岸树丛",
+        zone="IslandNorth",
+        map_id="IslandNorth",
+        tile=(13, 33),
+        method="bush",
+        execution_tier="fast_auto",
+        amount=1,
+        tracker_kind="collected_nut_tracker",
+        tracker_key="Bush_IslandNorth_13_33",
+        route_order=42,
+        required_unlocks=("leo_hut",),
+        required_items=(REQ_WATERING_CAN,),
+    ),
+    WalnutSpec(
+        walnut_id="bush_island_north_5_30",
+        name_zh="北部火山外水道最西端树丛",
+        zone="IslandNorth",
+        map_id="IslandNorth",
+        tile=(5, 30),
+        method="bush",
+        execution_tier="fast_auto",
+        amount=1,
+        tracker_kind="collected_nut_tracker",
+        tracker_key="Bush_IslandNorth_5_30",
+        route_order=43,
+        required_unlocks=("leo_hut",),
+        required_items=(REQ_WATERING_CAN,),
+    ),
+    _buried("buried_island_north_19_13", "北部火山西侧悬崖埋藏点", "IslandNorth", "IslandNorth", 19, 13, 44, ("leo_hut",)),
+    _buried("buried_island_north_19_39", "北部挖掘场上方花圈埋藏点", "IslandNorth", "IslandNorth", 19, 39, 47, ("dig_site_bridge",)),
+    _bush("bush_island_north_4_42", "北部挖掘场西侧悬崖树丛", "IslandNorth", "IslandNorth", 4, 42, 48, ("dig_site_bridge",)),
     # 考古帐篷：2 份问卷 + 4 组化石 (13 颗)
     WalnutSpec(
         walnut_id="field_office_survey_flowers",

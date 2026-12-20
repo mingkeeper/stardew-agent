@@ -38,7 +38,9 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--execute", action="store_true", help="真正控制游戏执行收集（省略时仅预览路线）")
     run_cmd.add_argument("--strict-items", action="store_true", help="若背包缺少所需工具/物品则立即暂停，不跳过继续跑")
     run_cmd.add_argument("--no-auto-depart", action="store_true", help="不在姜岛时不自动乘威利的船前往姜岛")
-    run_cmd.add_argument("--max-actions", type=int, default=200, help="单次运行最大桥动作数（默认 200）")
+    run_cmd.add_argument("--auto-sleep", action="store_true", help="农舍解锁后自动过夜睡到次日继续全收集（含刷矿/刷怪/不同天气）")
+    run_cmd.add_argument("--max-days", type=int, default=10, help="开启 --auto-sleep 时的最大跨越天数（默认 10）")
+    run_cmd.add_argument("--max-actions", type=int, default=600, help="单次运行最大桥动作数（默认 600）")
     run_cmd.add_argument("--min-energy", type=float, default=12.0, help="低于此体力时暂停（默认 12）")
     run_cmd.add_argument("--stop-at", type=int, default=2330, help="到达此游戏时刻暂停（默认 2330）")
     run_cmd.add_argument("--journal", type=Path, default=None, help="可选：保存本次运行 JSON 报告路径")
@@ -74,6 +76,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             scope=args.scope,
             auto_unlock_parrots=not args.no_auto_unlock,
             auto_depart_island=not args.no_auto_depart,
+            auto_sleep=args.auto_sleep,
+            max_days=args.max_days,
             zones=zones,
             strict_items=args.strict_items,
             dry_run=not args.execute,

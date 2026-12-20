@@ -82,6 +82,17 @@ internal sealed partial class Control
         }
         if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree)
             return;
+        if (player.health <= player.maxHealth * 0.65f)
+        {
+            int foodSlot = FindItemSlot(player, "(O)424", "(O)196", "(O)226");
+            if (foodSlot >= 0 && player.Items[foodSlot] is StardewValley.Object food)
+            {
+                player.eatObject(food);
+                food.Stack--;
+                if (food.Stack <= 0)
+                    player.Items[foodSlot] = null;
+            }
+        }
         int weaponSlot = FindMeleeWeaponSlot(player);
         if (weaponSlot < 0)
         {
@@ -99,15 +110,18 @@ internal sealed partial class Control
                 w.Stage > 0 ? "slimes_cleared" : "no_tiger_slimes", WalnutAfter(job));
             return;
         }
-        if (Vector2.Distance(slime.Tile, player.Tile) <= 2.1f)
+        if (Vector2.Distance(slime.Tile, player.Tile) <= 2.4f)
         {
             ReleaseRoute(job);
             int dir = DirectionToward(player.TilePoint, slime.TilePoint);
             player.faceDirection(dir);
             player.CurrentToolIndex = weaponSlot;
-            if (player.Items[weaponSlot] is MeleeWeapon weapon && !player.UsingTool)
+            if (player.Items[weaponSlot] is MeleeWeapon weapon && Environment.TickCount64 >= w.PhaseDeadline)
             {
-                weapon.DoFunction(location, (int)slime.Position.X, (int)slime.Position.Y, 1, player);
+                var hitbox = slime.GetBoundingBox();
+                hitbox.Inflate(24, 24);
+                location.damageMonster(hitbox, weapon.minDamage.Value, weapon.maxDamage.Value, false, player);
+                w.PhaseDeadline = Environment.TickCount64 + 350;
                 w.Stage++;
             }
             return;
@@ -131,7 +145,8 @@ internal sealed partial class Control
         {
             if (pair.Value is HoeDirt { crop: { } crop }
                 && !crop.dead.Value && crop.currentPhase.Value >= crop.phaseDays.Count - 1
-                && (crop.GetData()?.RegrowDays ?? -1) <= 0)
+                && (crop.GetData()?.RegrowDays ?? -1) <= 0
+                && crop.GetHarvestMethod() != StardewValley.GameData.Crops.HarvestMethod.Scythe)
             {
                 ready = pair;
                 break;
@@ -148,6 +163,12 @@ internal sealed partial class Control
             return;
         var dirt = (HoeDirt)ready.Value.Value;
         dirt.performUseAction(ready.Value.Key);
+        if (dirt.crop is not null)
+        {
+            Finish(job, w.Stage > 0 ? "succeeded" : "failed",
+                w.Stage > 0 ? "crops_harvested" : "crop_not_harvested", WalnutAfter(job));
+            return;
+        }
         job.RouteAttempts = 0;
         w.Stage++;
         if (w.Stage >= 8)
@@ -255,6 +276,525 @@ internal sealed partial class Control
         return ("Birdie", null);
     }
 
+    private void TickWalnutBoatReturn(Job job, WalnutJob w, GameLocation location, Farmer player)
+    {
+        if (location.NameOrUniqueName != "IslandSouth")
+        {
+            Finish(job, "succeeded", "returned_from_island", WalnutAfter(job));
+            return;
+        }
+        if (w.Stage == 0)
+        {
+            if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree)
+                return;
+            var dock = new Point(21, 43);
+            if (!ApproachWalnutTarget(job, location, player, dock, exact: true))
+                return;
+            location.performTouchAction("LeaveIsland", player.Tile);
+            w.Stage = 1;
+            w.PhaseDeadline = Environment.TickCount64 + 15000;
+            return;
+        }
+        if (Game1.activeClickableMenu is DialogueBox)
+        {
+            var menu = Menus.Read();
+            var yes = menu?.options.FirstOrDefault(o =>
+                string.Equals(o.key, "Yes", StringComparison.OrdinalIgnoreCase) || o.id == "response:0");
+            if (yes is { available: true })
+                Menus.Choose(yes.id, useSelectedResponse: true);
+            return;
+        }
+        if (Environment.TickCount64 >= w.PhaseDeadline)
+            Finish(job, "unknown", "boat_return_timeout", WalnutAfter(job));
+    }
+
+    private void TickWalnutVolcanoEnter(Job job, WalnutJob w, GameLocation location, Farmer player)
+    {
+        if (location is VolcanoDungeon)
+        {
+            Finish(job, "succeeded", "volcano_entered", WalnutAfter(job, location.NameOrUniqueName));
+            return;
+        }
+        if (location.NameOrUniqueName != "IslandNorth")
+        {
+            Finish(job, "failed", "wrong_map", WalnutAfter(job));
+            return;
+        }
+        if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || Game1.isWarping)
+            return;
+        var volcanoWarp = location.warps.FirstOrDefault(wp => wp.TargetName.StartsWith("VolcanoDungeon", StringComparison.Ordinal));
+        Point door = volcanoWarp is not null ? new Point(volcanoWarp.X, volcanoWarp.Y) : new Point(40, 22);
+        if (!ApproachWalnutTarget(job, location, player, door))
+            return;
+        if (volcanoWarp is not null)
+        {
+            int dir = Array.IndexOf(Directions, door - player.TilePoint);
+            player.warpFarmer(volcanoWarp, dir >= 0 ? dir : 0);
+        }
+        else
+        {
+            Game1.warpFarmer("VolcanoDungeon0", 31, 52, 0);
+        }
+        w.Stage = 1;
+    }
+
+    private void TickWalnutVolcanoWestExit(Job job, WalnutJob w, GameLocation location, Farmer player)
+    {
+        if (location.NameOrUniqueName == "IslandNorth")
+        {
+            Finish(job, "succeeded", "volcano_west_exited", WalnutAfter(job));
+            return;
+        }
+        if (location is not VolcanoDungeon dungeon || dungeon.level.Value != 0)
+        {
+            Finish(job, "failed", "wrong_map", WalnutAfter(job));
+            return;
+        }
+        if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || Game1.isWarping)
+            return;
+        // VolcanoDungeon0 左侧秘密出口 warp 为 (6, 50) -> IslandNorth (12, 31)
+        var westWarp = dungeon.warps.FirstOrDefault(wp => wp.TargetName == "IslandNorth" && wp.X < 25);
+        Point goal = westWarp is not null ? new Point(westWarp.X, westWarp.Y) : new Point(6, 50);
+        if (FindRoute(dungeon, player, goal, adjacent: true) is not null)
+        {
+            if (!ApproachWalnutTarget(job, dungeon, player, goal))
+                return;
+            if (westWarp is not null)
+            {
+                int dir = Array.IndexOf(Directions, goal - player.TilePoint);
+                player.warpFarmer(westWarp, dir >= 0 ? dir : 2);
+            }
+            w.Stage = 1;
+            return;
+        }
+        if (TryCoolFirstLavaToward(job, dungeon, player, goal, finishOnCool: false))
+            return;
+        Finish(job, "failed", "unreachable", WalnutAfter(job));
+    }
+
+    private void TickWalnutVolcanoExit(Job job, WalnutJob w, GameLocation location, Farmer player)
+    {
+        if (location.NameOrUniqueName == "IslandNorth")
+        {
+            Finish(job, "succeeded", "volcano_exited", WalnutAfter(job));
+            return;
+        }
+        if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || Game1.isWarping)
+            return;
+        if (location is Caldera)
+        {
+            var calWarp = location.warps.FirstOrDefault(wp => wp.TargetName is "IslandNorth" or "VolcanoDungeon0")
+                ?? location.warps.FirstOrDefault();
+            if (calWarp is null)
+            {
+                Finish(job, "failed", "no_caldera_exit", WalnutAfter(job));
+                return;
+            }
+            var goal = new Point(calWarp.X, calWarp.Y);
+            if (!ApproachWalnutTarget(job, location, player, goal))
+                return;
+            int dir = Array.IndexOf(Directions, goal - player.TilePoint);
+            player.warpFarmer(calWarp, dir >= 0 ? dir : 2);
+            w.Stage = 1;
+            return;
+        }
+        if (location is not VolcanoDungeon dungeon)
+        {
+            Finish(job, "failed", "wrong_map", WalnutAfter(job));
+            return;
+        }
+        if (dungeon.level.Value == 0)
+        {
+            var southWarp = dungeon.warps.FirstOrDefault(wp => wp.TargetName == "IslandNorth" && wp.X >= 25);
+            Point goal = southWarp is not null ? new Point(southWarp.X, southWarp.Y) : new Point(31, 54);
+            if (FindRoute(dungeon, player, goal, adjacent: true) is not null)
+            {
+                if (!ApproachWalnutTarget(job, dungeon, player, goal))
+                    return;
+                if (southWarp is not null)
+                {
+                    int dir = Array.IndexOf(Directions, goal - player.TilePoint);
+                    player.warpFarmer(southWarp, dir >= 0 ? dir : 2);
+                }
+                w.Stage = 1;
+                return;
+            }
+            if (TryCoolFirstLavaToward(job, dungeon, player, goal, finishOnCool: false))
+                return;
+            Finish(job, "failed", "unreachable", WalnutAfter(job));
+            return;
+        }
+        if (dungeon.level.Value == 5 && Game1.MasterPlayer.hasOrWillReceiveMail("Island_VolcanoShortcutOut"))
+        {
+            var shortcut = new Point(29, 34);
+            if (FindRoute(dungeon, player, shortcut, adjacent: true) is not null)
+            {
+                if (!ApproachWalnutTarget(job, dungeon, player, shortcut))
+                    return;
+                location.checkAction(new Location(shortcut.X, shortcut.Y), Game1.viewport, player);
+                w.Stage = 1;
+                return;
+            }
+        }
+        // 1..9 层无回头门：直接推进到下一层直至 Caldera 再通过捷径返回 VolcanoDungeon0 -> IslandNorth
+        TickWalnutVolcanoAdvanceOnly(job, w, dungeon, player);
+    }
+
+    private void TickWalnutVolcanoAdvanceOnly(Job job, WalnutJob w, VolcanoDungeon dungeon, Farmer player)
+    {
+        foreach (var gate in dungeon.dwarfGates)
+        {
+            if (gate.opened.Value)
+                continue;
+            foreach (Point sw in gate.switches.Keys)
+            {
+                if (gate.switches[sw])
+                    continue;
+                if (FindRoute(dungeon, player, sw, adjacent: false) is not null)
+                {
+                    if (ApproachWalnutTarget(job, dungeon, player, sw, exact: true))
+                        Finish(job, "succeeded", "volcano_switch_pressed", WalnutAfter(job));
+                    return;
+                }
+                if (TryCoolFirstLavaToward(job, dungeon, player, sw, finishOnCool: false))
+                    return;
+            }
+        }
+        var nextWarp = dungeon.warps.FirstOrDefault(wp =>
+            wp.TargetName == "Caldera"
+            || (wp.TargetName.StartsWith("VolcanoDungeon", StringComparison.Ordinal)
+                && int.TryParse(wp.TargetName.AsSpan("VolcanoDungeon".Length), out int nextLvl)
+                && nextLvl > dungeon.level.Value));
+        Point? exitTarget = nextWarp is not null ? new Point(nextWarp.X, nextWarp.Y) : dungeon.endPosition;
+        if (exitTarget is { } exit)
+        {
+            if (FindRoute(dungeon, player, exit, adjacent: true) is not null)
+            {
+                if (!ApproachWalnutTarget(job, dungeon, player, exit))
+                    return;
+                if (nextWarp is not null)
+                {
+                    int dir = Array.IndexOf(Directions, exit - player.TilePoint);
+                    player.warpFarmer(nextWarp, dir >= 0 ? dir : 0);
+                }
+                w.Stage = 1;
+                return;
+            }
+            if (TryCoolFirstLavaToward(job, dungeon, player, exit, finishOnCool: false))
+                return;
+        }
+        Finish(job, "failed", "volcano_no_exit", WalnutAfter(job));
+    }
+
+    private void TickWalnutIslandLedgeWarp(Job job, WalnutJob w, GameLocation location, Farmer player)
+    {
+        if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || Game1.isWarping)
+            return;
+        string mode = w.ExtraKey ?? "";
+        Warp? warp = mode switch
+        {
+            "north_to_south_ledge" => location.warps.FirstOrDefault(wp => wp.TargetName == "IslandSouth" && wp.X >= 43),
+            "south_ledge_to_north" => location.warps.FirstOrDefault(wp => wp.TargetName == "IslandNorth" && wp.X >= 27),
+            "west_bank_to_volcano" => location.warps.FirstOrDefault(wp => wp.TargetName.StartsWith("Volcano", StringComparison.Ordinal) && wp.X <= 15),
+            _ => null,
+        };
+        if (warp is null)
+        {
+            Finish(job, "failed", "ledge_warp_not_found", WalnutAfter(job, mode));
+            return;
+        }
+        Point stand = mode switch
+        {
+            "north_to_south_ledge" => new Point(43, 89),
+            "south_ledge_to_north" => new Point(27, 0),
+            "west_bank_to_volcano" => new Point(12, 31),
+            _ => new Point(warp.X, warp.Y),
+        };
+        if (!ApproachWalnutTarget(job, location, player, stand, exact: true))
+            return;
+        int dir = mode == "south_ledge_to_north" || mode == "west_bank_to_volcano" ? 0 : 2;
+        if (string.Equals(warp.TargetName, "VolcanoEntrance", StringComparison.OrdinalIgnoreCase))
+            Game1.warpFarmer("VolcanoDungeon0", warp.TargetX, warp.TargetY, dir);
+        else
+            player.warpFarmer(warp, dir);
+        w.Stage = 1;
+    }
+
+    private void TickWalnutNorthBridgeCross(Job job, WalnutJob w, GameLocation location, Farmer player)
+    {
+        if (location is not IslandNorth)
+        {
+            Finish(job, "failed", "wrong_map", WalnutAfter(job));
+            return;
+        }
+        if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || Game1.isWarping)
+            return;
+        bool goingEast = !string.Equals(w.ExtraKey, "west", StringComparison.OrdinalIgnoreCase);
+        Point entry = goingEast ? new Point(37, 39) : new Point(44, 39);
+        Point exit = goingEast ? new Point(44, 39) : new Point(37, 39);
+        if (player.TilePoint == exit)
+        {
+            ReleaseRoute(job);
+            Finish(job, "succeeded", "bridge_crossed", WalnutAfter(job, goingEast ? "east" : "west"));
+            return;
+        }
+        if (w.Stage == 0)
+        {
+            if (goingEast && player.TilePoint.X >= 44 && player.TilePoint.Y == 39
+                || !goingEast && player.TilePoint.X <= 37 && player.TilePoint.Y == 39)
+            {
+                Finish(job, "succeeded", "bridge_crossed", WalnutAfter(job, goingEast ? "east" : "west"));
+                return;
+            }
+            if (!ApproachWalnutTarget(job, location, player, entry, exact: true))
+                return;
+            w.Stage = 1;
+            // 构建悬索桥直线 7 步路径：(37,39) <-> (44,39)
+            var bridgePath = new Stack<Point>();
+            if (goingEast)
+            {
+                for (int x = 44; x >= 38; x--)
+                    bridgePath.Push(new Point(x, 39));
+            }
+            else
+            {
+                for (int x = 37; x <= 43; x++)
+                    bridgePath.Push(new Point(x, 39));
+            }
+            StartRoute(job, location, player, bridgePath);
+            return;
+        }
+        if (!FollowRoute(job, player))
+        {
+            if (goingEast ? player.TilePoint.X >= 44 : player.TilePoint.X <= 37)
+                Finish(job, "succeeded", "bridge_crossed", WalnutAfter(job, goingEast ? "east" : "west"));
+            else
+                Finish(job, "failed", "bridge_cross_stalled", WalnutAfter(job, $"{player.TilePoint.X},{player.TilePoint.Y}"));
+        }
+    }
+
+    private void TickWalnutRefillCan(Job job, WalnutJob w, GameLocation location, Farmer player)
+    {
+        int canSlot = FindToolSlot<WateringCan>(player);
+        if (canSlot < 0 || player.Items[canSlot] is not WateringCan can)
+        {
+            Finish(job, "failed", "tool_missing", WalnutAfter(job, "watering_can"));
+            return;
+        }
+        if (can.WaterLeft >= can.waterCanMax)
+        {
+            Finish(job, "succeeded", "can_already_full", WalnutAfter(job));
+            return;
+        }
+        if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || player.UsingTool)
+            return;
+        // 查找当前地图距离玩家最近的可接水格
+        int mw = location.Map.Layers[0].LayerWidth;
+        int mh = location.Map.Layers[0].LayerHeight;
+        Point? waterTile = null;
+        int bestDist = int.MaxValue;
+        for (int y = 0; y < mh; y++)
+        {
+            for (int x = 0; x < mw; x++)
+            {
+                if (!location.CanRefillWateringCanOnTile(x, y))
+                    continue;
+                int d = Math.Abs(x - player.TilePoint.X) + Math.Abs(y - player.TilePoint.Y);
+                if (d >= bestDist)
+                    continue;
+                // 确认至少有一个正相邻格可站立
+                foreach (var dirOff in Directions)
+                {
+                    var stand = new Point(x, y) + dirOff;
+                    if (InBounds(location, stand) && RoutePassable(location, player, stand))
+                    {
+                        bestDist = d;
+                        waterTile = new Point(x, y);
+                        break;
+                    }
+                }
+            }
+        }
+        if (waterTile is null)
+        {
+            Finish(job, "failed", "no_water_source", WalnutAfter(job));
+            return;
+        }
+        if (!ApproachWalnutTarget(job, location, player, waterTile.Value))
+            return;
+        int dir = Array.IndexOf(Directions, waterTile.Value - player.TilePoint);
+        if (dir >= 0)
+            player.faceDirection(dir);
+        player.CurrentToolIndex = canSlot;
+        can.DoFunction(location, waterTile.Value.X * 64 + 32, waterTile.Value.Y * 64 + 32, 1, player);
+        Finish(job, "succeeded", "can_refilled", WalnutAfter(job, can.WaterLeft.ToString()));
+    }
+
+    private void TickWalnutEatFood(Job job, WalnutJob w, GameLocation location, Farmer player)
+    {
+        if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || player.UsingTool)
+            return;
+        int foodSlot = FindItemSlot(player, "(O)424", "(O)196", "(O)226", "(O)227", "(O)832", "(O)259", "(O)404");
+        if (foodSlot < 0 || player.Items[foodSlot] is not StardewValley.Object food)
+        {
+            Finish(job, "failed", "food_missing", WalnutAfter(job));
+            return;
+        }
+        player.eatObject(food);
+        food.Stack--;
+        if (food.Stack <= 0)
+            player.Items[foodSlot] = null;
+        Finish(job, "succeeded", "food_eaten", WalnutAfter(job));
+    }
+
+    private void TickWalnutBusToDesert(Job job, WalnutJob w, GameLocation location, Farmer player)
+    {
+        bool returning = string.Equals(w.ExtraKey, "return", StringComparison.OrdinalIgnoreCase);
+        if (returning)
+        {
+            if (location.NameOrUniqueName == "BusStop")
+            {
+                Finish(job, "succeeded", "returned_from_desert", WalnutAfter(job));
+                return;
+            }
+            if (location is not Desert)
+            {
+                Finish(job, "failed", "wrong_map", WalnutAfter(job));
+                return;
+            }
+            if (w.Stage == 0)
+            {
+                if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || Game1.isWarping)
+                    return;
+                var busDoorTile = new Point(18, 27);
+                if (!ApproachWalnutTarget(job, location, player, busDoorTile))
+                    return;
+                location.createQuestionDialogue(
+                    Game1.content.LoadString("Strings\\Locations:Desert_ReturnToValley"),
+                    location.createYesNoResponses(),
+                    "DesertBus");
+                w.Stage = 1;
+                w.PhaseDeadline = Environment.TickCount64 + 15000;
+                return;
+            }
+        }
+        else
+        {
+            if (location.NameOrUniqueName == "Desert")
+            {
+                Finish(job, "succeeded", "arrived_desert", WalnutAfter(job));
+                return;
+            }
+            if (location is not BusStop)
+            {
+                Finish(job, "failed", "wrong_map", WalnutAfter(job));
+                return;
+            }
+            if (w.Stage == 0)
+            {
+                if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || Game1.isWarping)
+                    return;
+                // 巴士售票机在 BusStop (17, 10)
+                var machine = new Point(17, 10);
+                if (!ApproachWalnutTarget(job, location, player, machine))
+                    return;
+                int dir = Array.IndexOf(Directions, machine - player.TilePoint);
+                if (dir >= 0)
+                    player.faceDirection(dir);
+                location.checkAction(new Location(machine.X, machine.Y), Game1.viewport, player);
+                w.Stage = 1;
+                w.PhaseDeadline = Environment.TickCount64 + 15000;
+                return;
+            }
+        }
+        if (Game1.activeClickableMenu is DialogueBox)
+        {
+            var menu = Menus.Read();
+            var yes = menu?.options.FirstOrDefault(o =>
+                string.Equals(o.key, "Yes", StringComparison.OrdinalIgnoreCase) || o.id == "response:0");
+            if (yes is { available: true })
+                Menus.Choose(yes.id, useSelectedResponse: true);
+            return;
+        }
+        if (Environment.TickCount64 >= w.PhaseDeadline)
+            Finish(job, "failed", "bus_to_desert_timeout", WalnutAfter(job));
+    }
+
+    private void TickWalnutSleepBed(Job job, WalnutJob w, GameLocation location, Farmer player)
+    {
+        if (Game1.Date.TotalDays > w.StartDay)
+        {
+            // 自动跳过晨间出货/升级/信件单页弹窗
+            if (Game1.activeClickableMenu is ShippingMenu ship)
+            {
+                ship.receiveLeftClick(ship.okButton.bounds.Center.X, ship.okButton.bounds.Center.Y);
+                return;
+            }
+            if (Game1.activeClickableMenu is LevelUpMenu lvl)
+            {
+                lvl.okButtonClicked();
+                return;
+            }
+            if (Game1.activeClickableMenu is DialogueBox box && !box.isQuestion)
+            {
+                box.finishTyping();
+                box.receiveLeftClick(box.x + 16, box.y + 16);
+                return;
+            }
+            if (!Game1.isWarping && !Game1.eventUp && Game1.activeClickableMenu is null && Context.IsPlayerFree)
+                Finish(job, "succeeded", "slept_next_day", WalnutAfter(job, $"day={Game1.Date.TotalDays}"));
+            return;
+        }
+        if (w.Stage == 0)
+        {
+            if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || Game1.isWarping)
+                return;
+            Point bedSpot;
+            if (location is IslandFarmHouse ifh)
+            {
+                var bed = ifh.furniture.OfType<BedFurniture>().FirstOrDefault();
+                bedSpot = bed is not null ? bed.GetBedSpot() : new Point(22, 4);
+            }
+            else if (location is FarmHouse fh)
+            {
+                bedSpot = fh.GetPlayerBedSpot();
+            }
+            else
+            {
+                Finish(job, "failed", "not_farmhouse", WalnutAfter(job));
+                return;
+            }
+            if (!ApproachWalnutTarget(job, location, player, bedSpot, exact: false))
+                return;
+            location.createQuestionDialogue(
+                Game1.content.LoadString("Strings\\Locations:FarmHouse_Bed_GoToSleep"),
+                location.createYesNoResponses(),
+                "Sleep");
+            w.Stage = 1;
+            w.PhaseDeadline = Environment.TickCount64 + 15000;
+            return;
+        }
+        if (Game1.activeClickableMenu is DialogueBox)
+        {
+            var menu = Menus.Read();
+            var yes = menu?.options.FirstOrDefault(o =>
+                string.Equals(o.key, "Yes", StringComparison.OrdinalIgnoreCase) || o.id == "response:0");
+            if (yes is { available: true })
+                Menus.Choose(yes.id, useSelectedResponse: true);
+            return;
+        }
+        if (Game1.activeClickableMenu is ShippingMenu sm)
+        {
+            sm.receiveLeftClick(sm.okButton.bounds.Center.X, sm.okButton.bounds.Center.Y);
+            return;
+        }
+        if (Game1.activeClickableMenu is LevelUpMenu lm)
+        {
+            lm.okButtonClicked();
+            return;
+        }
+    }
+
     private void TickWalnutVolcano(Job job, WalnutJob w, GameLocation location, Farmer player)
     {
         if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || Game1.isWarping)
@@ -265,17 +805,76 @@ internal sealed partial class Control
             return;
         }
 
+        // 0) 血量或体力偏低时自动吃背包奶酪保命
+        if (player.health < player.maxHealth * 0.65f || player.Stamina < 30f)
+        {
+            int foodSlot = FindItemSlot(player, "(O)424", "(O)196", "(O)226");
+            if (foodSlot >= 0 && player.Items[foodSlot] is StardewValley.Object food)
+            {
+                player.eatObject(food);
+                food.Stack--;
+                if (food.Stack <= 0)
+                    player.Items[foodSlot] = null;
+            }
+        }
+
+        // 0.5) 火山入口大厅 (VolcanoDungeon0)：在一次任务内连续冷却岩浆河 (x=30, y=37..34) 并从北门进入第 1 层
+        if (dungeon.level.Value == 0)
+        {
+            int canSlot0 = FindToolSlot<WateringCan>(player);
+            if (!Game1.MasterPlayer.hasOrWillReceiveMail("Island_VolcanoBridge"))
+            {
+                for (int y = 37; y >= 34; y--)
+                {
+                    var lavaPt = new Point(30, y);
+                    if (dungeon.isWaterTile(lavaPt.X, lavaPt.Y) && !dungeon.cooledLavaTiles.ContainsKey(lavaPt.ToVector2()))
+                    {
+                        if (canSlot0 < 0 || player.Items[canSlot0] is not WateringCan can0 || can0.WaterLeft <= 0)
+                        {
+                            Finish(job, "failed", "water_empty", WalnutAfter(job));
+                            return;
+                        }
+                        if (!ApproachWalnutTarget(job, dungeon, player, lavaPt))
+                            return;
+                        int dir = Array.IndexOf(Directions, lavaPt - player.TilePoint);
+                        if (dir >= 0)
+                            player.faceDirection(dir);
+                        player.CurrentToolIndex = canSlot0;
+                        can0.DoFunction(dungeon, lavaPt.X * 64 + 32, lavaPt.Y * 64 + 32, 1, player);
+                        job.RouteAttempts = 0;
+                        return;
+                    }
+                }
+            }
+            var northWarp = dungeon.warps.FirstOrDefault(wp => wp.TargetName.StartsWith("VolcanoDungeon", StringComparison.Ordinal));
+            if (northWarp is not null)
+            {
+                var wpTile = new Point(northWarp.X, northWarp.Y);
+                if (!ApproachWalnutTarget(job, dungeon, player, wpTile))
+                    return;
+                int dir = Array.IndexOf(Directions, wpTile - player.TilePoint);
+                if (dir >= 0)
+                    player.faceDirection(dir);
+                player.warpFarmer(northWarp, dir >= 0 ? dir : 0);
+                w.Stage = 1;
+                return;
+            }
+        }
+
         // 1) 优先处理当前楼层的宝箱（普通/稀有宝箱核桃）
         foreach (var pair in dungeon.Objects.Pairs)
         {
             if (pair.Value is Chest chest && chest.playerChest.Value == false && chest.Items.Count > 0)
             {
                 var tile = pair.Key.ToPoint();
-                if (!ApproachWalnutTarget(job, dungeon, player, tile))
+                if (FindRoute(dungeon, player, tile, adjacent: true) is not null)
+                {
+                    if (!ApproachWalnutTarget(job, dungeon, player, tile))
+                        return;
+                    chest.checkForAction(player);
+                    Finish(job, "succeeded", "volcano_chest_opened", WalnutAfter(job));
                     return;
-                chest.checkForAction(player);
-                Finish(job, "succeeded", "volcano_chest_opened", WalnutAfter(job));
-                return;
+                }
             }
         }
 
@@ -287,19 +886,23 @@ internal sealed partial class Control
         if (barrels < 5)
         {
             var crate = dungeon.Objects.Pairs
-                .Where(p => p.Value is BreakableContainer)
+                .Where(p => p.Value is BreakableContainer && FindRoute(dungeon, player, p.Key.ToPoint(), adjacent: true) is not null)
                 .OrderBy(p => Vector2.DistanceSquared(p.Key, player.Tile))
                 .FirstOrDefault();
-            if (crate.Value is BreakableContainer)
+            if (crate.Value is BreakableContainer box)
             {
                 int weaponSlot = FindMeleeWeaponSlot(player);
-                if (weaponSlot >= 0)
+                if (weaponSlot >= 0 && player.Items[weaponSlot] is Tool weapon)
                 {
                     var tile = crate.Key.ToPoint();
                     if (!ApproachWalnutTarget(job, dungeon, player, tile))
                         return;
                     player.CurrentToolIndex = weaponSlot;
-                    ((Tool)player.Items[weaponSlot]!).DoFunction(dungeon, tile.X * 64 + 32, tile.Y * 64 + 32, 1, player);
+                    if (weapon is MeleeWeapon mw)
+                        mw.lastUser = player;
+                    weapon.swingTicker++;
+                    if (box.performToolAction(weapon))
+                        dungeon.Objects.Remove(crate.Key);
                     Finish(job, "succeeded", "volcano_barrel_hit", WalnutAfter(job));
                     return;
                 }
@@ -309,7 +912,7 @@ internal sealed partial class Control
         if (monsters < 5)
         {
             var foe = dungeon.characters.OfType<Monster>()
-                .Where(x => x.Health > 0)
+                .Where(x => x.Health > 0 && Vector2.Distance(x.Tile, player.Tile) <= 14f)
                 .OrderBy(x => Vector2.DistanceSquared(x.Tile, player.Tile))
                 .FirstOrDefault();
             if (foe is not null)
@@ -317,17 +920,25 @@ internal sealed partial class Control
                 int weaponSlot = FindMeleeWeaponSlot(player);
                 if (weaponSlot >= 0)
                 {
-                    if (Vector2.Distance(foe.Tile, player.Tile) <= 2.2f)
+                    if (Vector2.Distance(foe.Tile, player.Tile) <= 2.4f)
                     {
                         ReleaseRoute(job);
                         player.faceDirection(DirectionToward(player.TilePoint, foe.TilePoint));
                         player.CurrentToolIndex = weaponSlot;
-                        ((Tool)player.Items[weaponSlot]!).DoFunction(dungeon, (int)foe.Position.X, (int)foe.Position.Y, 1, player);
+                        if (player.Items[weaponSlot] is MeleeWeapon mw)
+                        {
+                            var hitbox = foe.GetBoundingBox();
+                            hitbox.Inflate(24, 24);
+                            dungeon.damageMonster(hitbox, mw.minDamage.Value, mw.maxDamage.Value, false, player);
+                        }
                         Finish(job, "succeeded", "volcano_monster_hit", WalnutAfter(job));
                         return;
                     }
-                    ApproachWalnutTarget(job, dungeon, player, foe.TilePoint);
-                    return;
+                    if (FindRoute(dungeon, player, foe.TilePoint, adjacent: true) is not null)
+                    {
+                        ApproachWalnutTarget(job, dungeon, player, foe.TilePoint);
+                        return;
+                    }
                 }
             }
         }
@@ -335,7 +946,8 @@ internal sealed partial class Control
         if (mining < 5)
         {
             var rock = dungeon.Objects.Pairs
-                .Where(p => p.Value.IsBreakableStone())
+                .Where(p => p.Value.IsBreakableStone() && Vector2.Distance(p.Key, player.Tile) <= 12f
+                    && FindRoute(dungeon, player, p.Key.ToPoint(), adjacent: true) is not null)
                 .OrderBy(p => Vector2.DistanceSquared(p.Key, player.Tile))
                 .FirstOrDefault();
             if (rock.Value is not null)
@@ -347,7 +959,10 @@ internal sealed partial class Control
                     if (!ApproachWalnutTarget(job, dungeon, player, tile))
                         return;
                     player.CurrentToolIndex = pickSlot;
-                    ((Pickaxe)player.Items[pickSlot]!).DoFunction(dungeon, tile.X * 64 + 32, tile.Y * 64 + 32, 1, player);
+                    player.toolPower.Value = 0;
+                    var pick = (Pickaxe)player.Items[pickSlot]!;
+                    pick.swingTicker++;
+                    pick.DoFunction(dungeon, tile.X * 64 + 32, tile.Y * 64 + 32, 1, player);
                     Finish(job, "succeeded", "volcano_rock_hit", WalnutAfter(job));
                     return;
                 }
@@ -363,43 +978,99 @@ internal sealed partial class Control
             {
                 if (gate.switches[sw])
                     continue;
-                if (ApproachWalnutTarget(job, dungeon, player, sw, exact: true))
-                    Finish(job, "succeeded", "volcano_switch_pressed", WalnutAfter(job));
-                return;
+                if (FindRoute(dungeon, player, sw, adjacent: false) is not null)
+                {
+                    if (ApproachWalnutTarget(job, dungeon, player, sw, exact: true))
+                        Finish(job, "succeeded", "volcano_switch_pressed", WalnutAfter(job));
+                    return;
+                }
+                if (TryCoolFirstLavaToward(job, dungeon, player, sw))
+                    return;
             }
         }
 
-        // 4) 朝当前楼层出口前进（遇岩浆时自动用水壶铺路）
-        if (dungeon.endPosition is { } exit)
+        // 4) 朝当前楼层出口（warps 中指向下一层或 Caldera 的传送点）前进
+        var nextWarp = dungeon.warps.FirstOrDefault(wp =>
+            wp.TargetName == "Caldera"
+            || (wp.TargetName.StartsWith("VolcanoDungeon", StringComparison.Ordinal)
+                && int.TryParse(wp.TargetName.AsSpan("VolcanoDungeon".Length), out int nextLvl)
+                && nextLvl > dungeon.level.Value));
+        Point? exitTarget = nextWarp is not null ? new Point(nextWarp.X, nextWarp.Y) : dungeon.endPosition;
+        if (exitTarget is { } exit)
         {
-            var path = FindRoute(dungeon, player, exit, adjacent: false);
-            if (path is not null)
+            if (FindRoute(dungeon, player, exit, adjacent: true) is not null)
             {
-                if (ApproachWalnutTarget(job, dungeon, player, exit, exact: true))
-                    Finish(job, "succeeded", "volcano_exit_reached", WalnutAfter(job));
+                if (!ApproachWalnutTarget(job, dungeon, player, exit))
+                    return;
+                if (nextWarp is not null)
+                {
+                    int dir = Array.IndexOf(Directions, exit - player.TilePoint);
+                    player.warpFarmer(nextWarp, dir >= 0 ? dir : 0);
+                    w.Stage = 1;
+                    return;
+                }
+                Finish(job, "succeeded", "volcano_exit_reached", WalnutAfter(job));
                 return;
             }
-            // 寻找玩家面前最近的岩浆格浇水铺路
-            int canSlot = FindToolSlot<WateringCan>(player);
-            if (canSlot >= 0 && player.Items[canSlot] is WateringCan can && can.WaterLeft > 0)
-            {
-                var p = player.TilePoint;
-                foreach (var offset in Directions)
-                {
-                    var adj = p + offset;
-                    if (dungeon.isWaterTile(adj.X, adj.Y) && !dungeon.cooledLavaTiles.ContainsKey(adj.ToVector2()))
-                    {
-                        player.faceDirection(Array.IndexOf(Directions, offset));
-                        player.CurrentToolIndex = canSlot;
-                        can.DoFunction(dungeon, adj.X * 64 + 32, adj.Y * 64 + 32, 1, player);
-                        Finish(job, "succeeded", "volcano_lava_cooled", WalnutAfter(job));
-                        return;
-                    }
-                }
-            }
+            if (TryCoolFirstLavaToward(job, dungeon, player, exit))
+                return;
         }
 
         Finish(job, "failed", "volcano_no_target", WalnutAfter(job));
+    }
+
+    private bool TryCoolFirstLavaToward(Job job, VolcanoDungeon dungeon, Farmer player, Point goal, bool finishOnCool = true)
+    {
+        // 用可跨岩浆 BFS 找到从当前点到 goal 的路径上第一块未冷却岩浆格
+        int canSlot = FindToolSlot<WateringCan>(player);
+        if (canSlot < 0 || player.Items[canSlot] is not WateringCan can || can.WaterLeft <= 0)
+            return false;
+        var start = player.TilePoint;
+        var parent = new Dictionary<Point, Point> { [start] = start };
+        var queue = new Queue<Point>();
+        queue.Enqueue(start);
+        Point? reached = null;
+        while (queue.Count > 0 && parent.Count < 8192)
+        {
+            var cur = queue.Dequeue();
+            if (cur == goal || Array.IndexOf(Directions, goal - cur) >= 0)
+            {
+                reached = cur;
+                break;
+            }
+            foreach (var d in Directions)
+            {
+                var nxt = cur + d;
+                if (parent.ContainsKey(nxt) || !InBounds(dungeon, nxt))
+                    continue;
+                bool isLava = dungeon.isWaterTile(nxt.X, nxt.Y) && !dungeon.cooledLavaTiles.ContainsKey(nxt.ToVector2());
+                if (isLava || RoutePassable(dungeon, player, nxt))
+                {
+                    parent[nxt] = cur;
+                    queue.Enqueue(nxt);
+                }
+            }
+        }
+        if (reached is null)
+            return false;
+        var chain = new List<Point>();
+        for (var p = reached.Value; p != start; p = parent[p])
+            chain.Add(p);
+        chain.Reverse();
+        Point firstLava = chain.FirstOrDefault(p => dungeon.isWaterTile(p.X, p.Y) && !dungeon.cooledLavaTiles.ContainsKey(p.ToVector2()));
+        if (firstLava == default)
+            return false;
+        if (!ApproachWalnutTarget(job, dungeon, player, firstLava))
+            return true;
+        int dir = Array.IndexOf(Directions, firstLava - player.TilePoint);
+        if (dir >= 0)
+            player.faceDirection(dir);
+        player.CurrentToolIndex = canSlot;
+        can.DoFunction(dungeon, firstLava.X * 64 + 32, firstLava.Y * 64 + 32, 1, player);
+        job.RouteAttempts = 0;
+        if (finishOnCool)
+            Finish(job, "succeeded", "volcano_lava_cooled", WalnutAfter(job));
+        return true;
     }
 
     private static int DirectionToward(Point from, Point to)

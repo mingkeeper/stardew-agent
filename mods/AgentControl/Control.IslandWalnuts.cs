@@ -21,6 +21,7 @@ internal sealed partial class Control
         public string? ExtraKey { get; init; }
         public int FoundBefore { get; init; }
         public int BalanceBefore { get; init; }
+        public int StartDay { get; init; }
         public int Stage { get; set; }
         public int SubIndex { get; set; }
         public Point ActiveTarget { get; set; }
@@ -35,17 +36,47 @@ internal sealed partial class Control
 
     private void TickWalnutAction(Job job, GameLocation location, Farmer player)
     {
-        long timeoutMs = job.Walnut?.Task is "crystal_cave" or "gourmand_frog" ? 120000 : 45000;
+        long timeoutMs = job.Walnut?.Task is "crystal_cave" or "gourmand_frog" or "sleep_bed" ? 120000
+            : job.Walnut?.Task is "volcano_dungeon" or "volcano_west_exit" or "volcano_exit" ? 75000 : 35000;
         if (job.Elapsed.ElapsedMilliseconds >= timeoutMs)
         {
             Finish(job, "failed", "walnut_action_timeout", WalnutAfter(job));
             return;
         }
+        if (job.Walnut is { Task: "sleep_bed" })
+        {
+            TickWalnutSleepBed(job, job.Walnut, location, player);
+            return;
+        }
         if (location.NameOrUniqueName != job.Request.Map)
         {
-            // 饕餮青蛙验收剧情会短暂切图到 IslandWest 巡视作物再切回 IslandFarmCave，不能视为意外切图
+            // 饕餮青蛙验收、乘船/巴士、孤岛传送口与火山切层均会正常切图
             if (job.Walnut is { Task: "gourmand_frog", Stage: >= 1 })
                 return;
+            if (job.Walnut is { Task: "boat_return", Stage: >= 1 })
+            {
+                if (!Game1.isWarping && !Game1.eventUp && Context.IsPlayerFree)
+                    Finish(job, "succeeded", "returned_from_island", WalnutAfter(job));
+                return;
+            }
+            if (job.Walnut is { Task: "bus_to_desert", Stage: >= 1 })
+            {
+                if (!Game1.isWarping && !Game1.eventUp && Context.IsPlayerFree)
+                    Finish(job, "succeeded", "arrived_desert", WalnutAfter(job, location.NameOrUniqueName));
+                return;
+            }
+            if (job.Walnut is { Task: "island_ledge_warp", Stage: >= 1 })
+            {
+                if (!Game1.isWarping && !Game1.eventUp && Context.IsPlayerFree)
+                    Finish(job, "succeeded", "ledge_warped", WalnutAfter(job, location.NameOrUniqueName));
+                return;
+            }
+            if (job.Walnut is { Task: "volcano_enter" or "volcano_exit" or "volcano_dungeon" or "volcano_west_exit" })
+            {
+                if (!Game1.isWarping && Context.IsPlayerFree)
+                    Finish(job, "succeeded", "volcano_floor_changed", WalnutAfter(job, location.NameOrUniqueName));
+                return;
+            }
             Cancel("map_changed");
             return;
         }
@@ -67,6 +98,7 @@ internal sealed partial class Control
                 ExtraKey = ReadId(args["extra"]),
                 FoundBefore = Game1.netWorldState.Value.GoldenWalnutsFound,
                 BalanceBefore = Game1.netWorldState.Value.GoldenWalnuts,
+                StartDay = Game1.Date.TotalDays,
                 ActiveTarget = job.Request.Target,
             };
             job.NavigationBefore = new
@@ -78,7 +110,14 @@ internal sealed partial class Control
         }
 
         var w = job.Walnut;
-        // 若恰好弹出非问答单页提示框（如首次获得金核桃弹窗），在启动动作前自动点“继续”避免卡住 45 秒超时
+        // 若恰好处于可跳过的非节日姜岛过场（如雷欧树屋鹦鹉过场），在启动动作前自动跳过避免卡死
+        if (w.Stage == 0 && w.Task is not ("gourmand_frog" or "birdie_quest" or "sleep_bed")
+            && Game1.eventUp && location.currentEvent is { isFestival: false } ev)
+        {
+            ev.skipEvent();
+            return;
+        }
+        // 若恰好弹出非问答单页提示框（如首次获得金核桃弹窗），在启动动作前自动点“继续”避免卡住超时
         if (w.Stage == 0 && !Game1.eventUp && Game1.activeClickableMenu is DialogueBox popup && !popup.isQuestion)
         {
             popup.finishTyping();
@@ -148,8 +187,38 @@ internal sealed partial class Control
             case "birdie_quest":
                 TickWalnutBirdie(job, w, location, player);
                 return;
+            case "volcano_enter":
+                TickWalnutVolcanoEnter(job, w, location, player);
+                return;
+            case "volcano_exit":
+                TickWalnutVolcanoExit(job, w, location, player);
+                return;
             case "volcano_dungeon":
                 TickWalnutVolcano(job, w, location, player);
+                return;
+            case "volcano_west_exit":
+                TickWalnutVolcanoWestExit(job, w, location, player);
+                return;
+            case "island_ledge_warp":
+                TickWalnutIslandLedgeWarp(job, w, location, player);
+                return;
+            case "north_bridge_cross":
+                TickWalnutNorthBridgeCross(job, w, location, player);
+                return;
+            case "refill_can":
+                TickWalnutRefillCan(job, w, location, player);
+                return;
+            case "eat_food":
+                TickWalnutEatFood(job, w, location, player);
+                return;
+            case "bus_to_desert":
+                TickWalnutBusToDesert(job, w, location, player);
+                return;
+            case "sleep_bed":
+                TickWalnutSleepBed(job, w, location, player);
+                return;
+            case "boat_return":
+                TickWalnutBoatReturn(job, w, location, player);
                 return;
             default:
                 Finish(job, "failed", "invalid_walnut_task");
@@ -172,12 +241,191 @@ internal sealed partial class Control
             return false;
         if (exact ? player.TilePoint == target : Array.IndexOf(Directions, target - player.TilePoint) >= 0)
             return true;
-        if (++job.RouteAttempts > 4 || FindRoute(location, player, target, adjacent: !exact) is not { } path)
+        if (FindRoute(location, player, target, adjacent: !exact) is { } path)
         {
-            Finish(job, "failed", "unreachable", WalnutAfter(job));
+            if (++job.RouteAttempts > 8)
+            {
+                Finish(job, "failed", "unreachable", WalnutAfter(job));
+                return false;
+            }
+            StartRoute(job, location, player, path);
             return false;
         }
-        StartRoute(job, location, player, path);
+        // 直达路径被杂草/树枝/石块/骨头矿点挡住时，自动寻找路径上首个可清除障碍并清除
+        if (TryClearBlockingObstacle(job, location, player, target, adjacent: !exact))
+            return false;
+        Finish(job, "failed", "unreachable", WalnutAfter(job));
+        return false;
+    }
+
+    private static bool IsClearableIslandObstacle(StardewValley.Object obj)
+        => obj.IsWeeds() || obj.IsTwig() || obj.IsBreakableStone()
+            || (obj.IsSpawnedObject && obj.isForage())
+            || obj.QualifiedItemId is "(O)25" or "(O)816" or "(O)817" or "(O)818" or "(O)819";
+
+    private static bool IsClearableAt(GameLocation location, Point tile)
+    {
+        var v = tile.ToVector2();
+        if (location.Objects.TryGetValue(v, out var obj) && IsClearableIslandObstacle(obj))
+            return true;
+        if (location.terrainFeatures.TryGetValue(v, out var tf) && tf is Tree)
+            return true;
+        if (location.resourceClumps.Any(c => c.occupiesTile(tile.X, tile.Y)))
+            return true;
+        return false;
+    }
+
+    private bool TryClearTileBlocker(GameLocation location, Farmer player, Point blocker)
+    {
+        // 清理障碍前若体力偏低，自动吃背包安全补给避免空挥耗尽
+        if (player.Stamina < 30f)
+        {
+            int foodSlot = FindItemSlot(player, "(O)424", "(O)196", "(O)226", "(O)227", "(O)832");
+            if (foodSlot >= 0 && player.Items[foodSlot] is StardewValley.Object food)
+            {
+                player.eatObject(food);
+                food.Stack--;
+                if (food.Stack <= 0)
+                    player.Items[foodSlot] = null;
+            }
+        }
+        var v = blocker.ToVector2();
+        int dir = Array.IndexOf(Directions, blocker - player.TilePoint);
+        if (dir >= 0)
+            player.faceDirection(dir);
+        int px = blocker.X * Game1.tileSize + 32;
+        int py = blocker.Y * Game1.tileSize + 32;
+
+        if (location.Objects.TryGetValue(v, out var blockerObj) && IsClearableIslandObstacle(blockerObj))
+        {
+            if (blockerObj.IsSpawnedObject && blockerObj.isForage())
+            {
+                location.checkAction(new Location(blocker.X, blocker.Y), Game1.viewport, player);
+                return true;
+            }
+            if (blockerObj.IsWeeds())
+            {
+                int slot = FindMeleeWeaponSlot(player) is >= 0 and var m ? m : FindToolSlot<Axe>(player);
+                if (slot < 0 || player.Items[slot] is not Tool weedTool)
+                    return false;
+                player.CurrentToolIndex = slot;
+                if (weedTool is MeleeWeapon weapon)
+                    weapon.lastUser = player;
+                if (blockerObj.performToolAction(weedTool))
+                    location.Objects.Remove(v);
+                return true;
+            }
+            int toolSlot = blockerObj.IsTwig() ? FindToolSlot<Axe>(player) : FindToolSlot<Pickaxe>(player);
+            if (toolSlot < 0 || player.Items[toolSlot] is not Tool tool)
+                return false;
+            player.CurrentToolIndex = toolSlot;
+            player.toolPower.Value = 0;
+            tool.swingTicker++;
+            tool.DoFunction(location, px, py, 1, player);
+            return true;
+        }
+        if (location.resourceClumps.FirstOrDefault(c => c.occupiesTile(blocker.X, blocker.Y)) is { } clump)
+        {
+            bool isWood = clump.parentSheetIndex.Value is 600 or 602;
+            int toolSlot = isWood ? FindToolSlot<Axe>(player) : FindToolSlot<Pickaxe>(player);
+            if (toolSlot < 0 || player.Items[toolSlot] is not Tool tool)
+                return false;
+            player.CurrentToolIndex = toolSlot;
+            player.toolPower.Value = 0;
+            tool.swingTicker++;
+            if (clump.performToolAction(tool, 1, clump.Tile))
+                location.resourceClumps.Remove(clump);
+            else
+                player.Stamina = Math.Max(0f, player.Stamina - 2f);
+            return true;
+        }
+        if (location.terrainFeatures.TryGetValue(v, out var tf) && tf is Tree)
+        {
+            int axeSlot = FindToolSlot<Axe>(player);
+            if (axeSlot < 0 || player.Items[axeSlot] is not Tool axe)
+                return false;
+            player.CurrentToolIndex = axeSlot;
+            player.toolPower.Value = 0;
+            axe.swingTicker++;
+            axe.DoFunction(location, px, py, 1, player);
+            return true;
+        }
+        return false;
+    }
+
+    private bool TryClearBlockingObstacle(Job job, GameLocation location, Farmer player, Point target, bool adjacent)
+    {
+        var start = player.TilePoint;
+        var dist = new Dictionary<Point, int> { [start] = 0 };
+        var parent = new Dictionary<Point, Point> { [start] = start };
+        var pq = new PriorityQueue<Point, int>();
+        pq.Enqueue(start, 0);
+        Point? goalReached = null;
+
+        while (pq.TryDequeue(out Point cur, out int d) && dist.Count <= 20000)
+        {
+            if (d > dist[cur])
+                continue;
+            if (adjacent ? Array.IndexOf(Directions, target - cur) >= 0 : cur == target)
+            {
+                goalReached = cur;
+                break;
+            }
+            foreach (var offset in Directions)
+            {
+                Point next = cur + offset;
+                if ((adjacent && next == target) || !InBounds(location, next))
+                    continue;
+                int stepCost;
+                if (RoutePassable(location, player, next))
+                    stepCost = 1;
+                else if (IsClearableAt(location, next))
+                    stepCost = 12;
+                else
+                    continue;
+                int nd = d + stepCost;
+                if (!dist.TryGetValue(next, out int prev) || nd < prev)
+                {
+                    dist[next] = nd;
+                    parent[next] = cur;
+                    pq.Enqueue(next, nd);
+                }
+            }
+        }
+        if (goalReached is null)
+            return false;
+
+        // 沿最短路径找到第一个可清除的障碍格
+        var chain = new List<Point>();
+        for (Point p = goalReached.Value; p != start; p = parent[p])
+            chain.Add(p);
+        chain.Reverse();
+        Point blocker = default;
+        bool hasBlocker = false;
+        foreach (var p in chain)
+        {
+            if (IsClearableAt(location, p))
+            {
+                blocker = p;
+                hasBlocker = true;
+                break;
+            }
+        }
+        if (!hasBlocker)
+            return false;
+
+        if (Array.IndexOf(Directions, blocker - player.TilePoint) >= 0)
+        {
+            if (!TryClearTileBlocker(location, player, blocker))
+                return false;
+            job.RouteAttempts = 0;
+            return true;
+        }
+        if (FindRoute(location, player, blocker, adjacent: true) is { } toBlocker)
+        {
+            StartRoute(job, location, player, toBlocker);
+            return true;
+        }
         return false;
     }
 
@@ -226,11 +474,54 @@ internal sealed partial class Control
             if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree)
                 return;
             var bushTile = bush.Tile.ToPoint();
-            if (!ApproachWalnutTarget(job, location, player, bushTile))
+            var rightTile = new Point(bushTile.X + 1, bushTile.Y); // walnutBush (size=4) 占 2 格宽
+            // 先检查当前是否已站在树丛左右两格的四邻或对角位置
+            bool nearBush = (Math.Abs(player.TilePoint.X - bushTile.X) <= 1 && Math.Abs(player.TilePoint.Y - bushTile.Y) <= 1)
+                || (Math.Abs(player.TilePoint.X - rightTile.X) <= 1 && Math.Abs(player.TilePoint.Y - rightTile.Y) <= 1);
+            if (!nearBush)
+            {
+                if (FollowRoute(job, player))
+                    return;
+                // 候选站位：先四邻（左右两格），再对角（如 IslandWest (15, 3) 仅 (14, 4) 可站）
+                var candidates = new List<Point>
+                {
+                    new(bushTile.X, bushTile.Y - 1), new(bushTile.X, bushTile.Y + 1), new(bushTile.X - 1, bushTile.Y),
+                    new(rightTile.X, rightTile.Y - 1), new(rightTile.X, rightTile.Y + 1), new(rightTile.X + 1, rightTile.Y),
+                    new(bushTile.X - 1, bushTile.Y + 1), new(bushTile.X - 1, bushTile.Y - 1),
+                    new(rightTile.X + 1, rightTile.Y + 1), new(rightTile.X + 1, rightTile.Y - 1),
+                };
+                Point? chosen = null;
+                Stack<Point>? bestPath = null;
+                foreach (var c in candidates)
+                {
+                    if (!InBounds(location, c) || !RoutePassable(location, player, c))
+                        continue;
+                    if (FindRoute(location, player, c, adjacent: false) is { } p && (bestPath is null || p.Count < bestPath.Count))
+                    {
+                        bestPath = p;
+                        chosen = c;
+                    }
+                }
+                if (bestPath is not null)
+                {
+                    if (++job.RouteAttempts > 8)
+                    {
+                        Finish(job, "failed", "unreachable", WalnutAfter(job));
+                        return;
+                    }
+                    StartRoute(job, location, player, bestPath);
+                    return;
+                }
+                // 直达被杂草/石块/树挡住时，尝试向任一候选站位自动清障
+                foreach (var c in candidates)
+                {
+                    if (InBounds(location, c) && TryClearBlockingObstacle(job, location, player, c, adjacent: false))
+                        return;
+                }
+                Finish(job, "failed", "unreachable", WalnutAfter(job));
                 return;
-            int dir = Array.IndexOf(Directions, bushTile - player.TilePoint);
-            if (dir >= 0)
-                player.faceDirection(dir);
+            }
+            player.faceDirection(DirectionToward(player.TilePoint, bushTile));
             bush.performUseAction(bush.Tile);
             w.Stage = 1;
             w.PhaseDeadline = Environment.TickCount64 + 1800;
@@ -264,17 +555,20 @@ internal sealed partial class Control
             int dir = Array.IndexOf(Directions, job.Request.Target - player.TilePoint);
             if (dir >= 0)
                 player.faceDirection(dir);
-            // 若目标格上恰好刷出了杂草/树枝/石块，先清理再锄地
+            // 若目标格上恰好刷出了巨石(ResourceClump)、树木、杂草/石块/可拾取物或已有耕地，先清理再锄地
             var vec = job.Request.Target.ToVector2();
-            if (location.Objects.TryGetValue(vec, out var blocker))
+            if (IsClearableAt(location, job.Request.Target))
             {
-                int clearSlot = blocker.IsTwig() ? FindToolSlot<Axe>(player)
-                    : blocker.IsBreakableStone() ? FindToolSlot<Pickaxe>(player)
-                    : FindMeleeWeaponSlot(player);
-                if (clearSlot >= 0 && player.Items[clearSlot] is Tool clearTool)
+                if (TryClearTileBlocker(location, player, job.Request.Target))
+                    return;
+            }
+            if (location.terrainFeatures.TryGetValue(vec, out var existingTf) && existingTf is HoeDirt)
+            {
+                int pickSlot = FindToolSlot<Pickaxe>(player);
+                if (pickSlot >= 0 && player.Items[pickSlot] is Tool pick)
                 {
-                    player.CurrentToolIndex = clearSlot;
-                    clearTool.DoFunction(location, job.Request.Target.X * 64 + 32, job.Request.Target.Y * 64 + 32, 1, player);
+                    player.CurrentToolIndex = pickSlot;
+                    pick.DoFunction(location, job.Request.Target.X * 64 + 32, job.Request.Target.Y * 64 + 32, 1, player);
                     return;
                 }
             }
@@ -506,17 +800,24 @@ internal sealed partial class Control
             Finish(job, "failed", "wrong_map", WalnutAfter(job));
             return;
         }
-        var perch = island.parrotUpgradePerches.FirstOrDefault(p =>
-            string.Equals(p.upgradeName.Value, w.PerchId, StringComparison.OrdinalIgnoreCase)
-            || p.tilePosition.Value == job.Request.Target);
+        // 严格优先按 upgradeName 匹配，避免 IslandWest (81, 40) 处的 House_Mailbox 遮蔽 House
+        var perch = !string.IsNullOrWhiteSpace(w.PerchId)
+            ? island.parrotUpgradePerches.FirstOrDefault(p =>
+                string.Equals(p.upgradeName.Value, w.PerchId, StringComparison.OrdinalIgnoreCase))
+            : island.parrotUpgradePerches.FirstOrDefault(p => p.tilePosition.Value == job.Request.Target);
         if (perch is null)
         {
             Finish(job, "failed", "parrot_not_found", WalnutAfter(job));
             return;
         }
-        if (!perch.IsAvailable())
+        if (perch.currentState.Value == StardewValley.BellsAndWhistles.ParrotUpgradePerch.UpgradeState.Complete)
         {
             Finish(job, "succeeded", w.Stage == 0 ? "already_unlocked" : "parrot_unlocked", WalnutAfter(job));
+            return;
+        }
+        if (!perch.IsAvailable())
+        {
+            Finish(job, "failed", "parrot_not_available", WalnutAfter(job));
             return;
         }
         if (w.Stage == 0)
@@ -548,13 +849,25 @@ internal sealed partial class Control
             {
                 Menus.Choose(yes.id, useSelectedResponse: true);
                 w.Stage = 2;
-                w.PhaseDeadline = Environment.TickCount64 + 8000;
+                w.PhaseDeadline = Environment.TickCount64 + 15000;
             }
             return;
         }
-        if (!perch.IsAvailable() || Game1.netWorldState.Value.GoldenWalnuts < w.BalanceBefore)
+        // 等待鹦鹉飞入动画完成（UpgradeState.Complete），并额外等待 600ms 让 parrotBoyEvent 等后置过场触发并跳过
+        if (perch.currentState.Value == StardewValley.BellsAndWhistles.ParrotUpgradePerch.UpgradeState.Complete)
         {
-            if (!Game1.eventUp && Game1.activeClickableMenu is null)
+            if (Game1.eventUp && location.currentEvent is { isFestival: false } ev)
+            {
+                ev.skipEvent();
+                return;
+            }
+            if (w.Stage < 3)
+            {
+                w.Stage = 3;
+                w.PhaseDeadline = Environment.TickCount64 + 600;
+                return;
+            }
+            if (Environment.TickCount64 >= w.PhaseDeadline && !Game1.eventUp && Game1.activeClickableMenu is null && Context.IsPlayerFree)
                 Finish(job, "succeeded", "parrot_unlocked", WalnutAfter(job));
             return;
         }

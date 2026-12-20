@@ -79,6 +79,33 @@ public sealed class Fixture : Mod
                 Game1.warpFarmer("IslandSouth", 21, 35, false);
                 break;
 
+            case "prepare_fresh_full":
+                UnlockBoat(player);
+                player.mailReceived.Add("ccVault"); // 沙漠巴士已修复（用于伯迪任务找桑迪）
+                Game1.year = 2; // 第 2 年使肯特回村（用于伯迪任务）
+                GiveFullKit(player);
+                SetupIslandConditions(player, rainy: true, eveningDarts: false);
+                // 补充 36 株单次收获成熟大蒜用于测试 IslandFarming 随机池，不触碰任何金核桃进度或鹦鹉解锁
+                if (Game1.getLocationFromName("IslandWest") is IslandWest westFull)
+                {
+                    for (int i = 0; i < 36; i++)
+                    {
+                        int cx = 74 + (i % 9);
+                        int cy = 54 + (i / 9);
+                        var cv = new Vector2(cx, cy);
+                        westFull.objects.Remove(cv);
+                        var dirt = new HoeDirt(1, new Crop("476", cx, cy, westFull));
+                        dirt.crop.growCompletely();
+                        westFull.terrainFeatures[cv] = dirt;
+                    }
+                }
+                // 0 颗起步，无任何预解锁鹦鹉，无任何跳转；从 IslandSouth (21, 35) 06:00 开始完整连续收集
+                Game1.netWorldState.Value.GoldenWalnutsFound = 0;
+                Game1.netWorldState.Value.GoldenWalnuts = 0;
+                Game1.timeOfDay = 600;
+                Game1.warpFarmer("IslandSouth", 21, 35, false);
+                break;
+
             case "prepare_island":
                 UnlockBoat(player);
                 GiveFullKit(player);
@@ -144,6 +171,72 @@ public sealed class Fixture : Mod
                 Game1.warpFarmer("IslandWestCave1", 6, 11, false);
                 break;
 
+            case "prepare_activities":
+                UnlockBoat(player);
+                GiveFullKit(player);
+                SetupIslandConditions(player, rainy: false, eveningDarts: false);
+                foreach (string mail in new[] { "Island_FirstParrot", "Island_Turtle", "Island_UpgradeBridge", "Island_UpgradeHouse", "Island_Resort", "islandNorthCaveOpened" })
+                    player.mailReceived.Add(mail);
+                if (Game1.getLocationFromName("IslandSouth") is IslandSouth southAct)
+                {
+                    southAct.westernTurtleMoved.Value = true;
+                    southAct.resortRestored.Value = true;
+                    southAct.MakeMapModifications(force: true);
+                }
+                if (Game1.getLocationFromName("IslandWest") is IslandWest westAct)
+                {
+                    westAct.farmhouseRestored.Value = true;
+                    westAct.MakeMapModifications(force: true);
+                    // 在西部干沙滩 (45..54, 75) 放置 10 块贻贝矿石 (O)25 与农田 12 株成熟单次收获大蒜 (476)，便于实测掉落池
+                    for (int i = 0; i < 10; i++)
+                    {
+                        var mv = new Vector2(45 + i, 75);
+                        westAct.objects[mv] = ItemRegistry.Create<StardewValley.Object>("(O)25");
+                    }
+                    for (int i = 0; i < 12; i++)
+                    {
+                        int cx = 76 + (i % 6);
+                        int cy = 54 + (i / 6);
+                        var cv = new Vector2(cx, cy);
+                        westAct.objects.Remove(cv);
+                        var dirt = new HoeDirt(1, new Crop("476", cx, cy, westAct));
+                        dirt.crop.growCompletely();
+                        westAct.terrainFeatures[cv] = dirt;
+                    }
+                }
+                Game1.timeOfDay = 1000;
+                Game1.warpFarmer("IslandWest", 76, 50, false);
+                break;
+
+            case "prepare_volcano":
+                UnlockBoat(player);
+                GiveFullKit(player);
+                SetupIslandConditions(player, rainy: false, eveningDarts: false);
+                foreach (string mail in new[] { "Island_FirstParrot", "Island_Turtle", "Island_UpgradeBridge", "Island_UpgradeHouse", "Island_Resort" })
+                    player.mailReceived.Add(mail);
+                if (Game1.getLocationFromName("IslandHut") is IslandHut hutVol)
+                    hutVol.firstParrotDone.Value = true;
+                if (Game1.getLocationFromName("IslandSouth") is IslandSouth southVol)
+                {
+                    southVol.westernTurtleMoved.Value = true;
+                    southVol.resortRestored.Value = true;
+                }
+                Game1.timeOfDay = 900;
+                Game1.warpFarmer("VolcanoDungeon0", 30, 42, false);
+                break;
+
+            case "prepare_caldera":
+                player.mailReceived.Add("reachedCaldera");
+                if (Game1.getLocationFromName("IslandHut") is IslandHut hutCal)
+                    hutCal.firstParrotDone.Value = true;
+                Game1.warpFarmer("Caldera", 21, 38, false);
+                break;
+
+            case "prepare_blacksmith":
+                Game1.timeOfDay = 1000;
+                Game1.warpFarmer("Blacksmith", 5, 16, false);
+                break;
+
             case "prepare_darts":
                 UnlockBoat(player);
                 GiveFullKit(player);
@@ -170,8 +263,9 @@ public sealed class Fixture : Mod
     private static void UnlockBoat(Farmer player)
     {
         player.Money = 50000;
+        player.maxHealth = 200;
+        player.health = 200;
         player.Stamina = player.MaxStamina;
-        player.health = player.maxHealth;
         foreach (string mail in new[]
         {
             "willyBackRoomInvitation", "willyBoatTicketMachine", "willyBoatHull",
@@ -220,7 +314,7 @@ public sealed class Fixture : Mod
             ItemRegistry.Create("(O)827", 1),     // 木乃伊蝙蝠
             ItemRegistry.Create("(O)828", 1),     // 木乃伊青蛙
             ItemRegistry.Create("(O)791", 2),     // 金色椰子
-            ItemRegistry.Create("(O)424", 15),    // 奶酪（自动体力补给）
+            ItemRegistry.Create("(O)424", 50),    // 奶酪（自动体力/生命补给）
         ];
         for (int i = 0; i < kit.Length; i++)
             player.Items[i] = kit[i];

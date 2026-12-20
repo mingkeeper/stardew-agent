@@ -692,6 +692,55 @@ class FakeBackend:
                 },
             }
 
+        if task == "island_ledge_warp":
+            if extra == "north_to_south_ledge":
+                self.player = replace(self.player, ref=TileRef("IslandSouth", 27, 1))
+            elif extra == "south_ledge_to_north":
+                self.player = replace(self.player, ref=TileRef("IslandNorth", 43, 89))
+            elif extra == "west_bank_to_volcano":
+                self.player = replace(self.player, ref=TileRef("VolcanoDungeon0", 6, 48))
+            return ok("ledge_warped")
+
+        if task == "north_bridge_cross":
+            dest_x = 44 if extra != "west" else 37
+            self.player = replace(self.player, ref=TileRef("IslandNorth", dest_x, 39))
+            return ok("bridge_crossed")
+
+        if task == "volcano_enter":
+            self.player = replace(self.player, ref=TileRef("VolcanoDungeon0", 31, 52))
+            return ok("volcano_entered")
+
+        if task == "volcano_west_exit":
+            self.player = replace(self.player, ref=TileRef("IslandNorth", 12, 31))
+            return ok("volcano_west_exited")
+
+        if task == "volcano_exit":
+            self.player = replace(self.player, ref=TileRef("IslandNorth", 40, 24))
+            return ok("volcano_exited")
+
+        if task == "refill_can":
+            self.player = replace(self.player, watering_can_water=100)
+            return ok("can_refilled")
+
+        if task == "boat_return":
+            self.player = replace(self.player, ref=TileRef("Beach", 30, 34))
+            return ok("returned_from_island")
+
+        if task == "bus_to_desert":
+            if extra == "return":
+                self.player = replace(self.player, ref=TileRef("BusStop", 16, 11))
+                return ok("returned_from_desert")
+            self.player = replace(self.player, ref=TileRef("Desert", 18, 28))
+            return ok("arrived_desert")
+
+        if task == "eat_food":
+            self.player = replace(self.player, energy=270.0)
+            return ok("food_eaten")
+
+        if task == "sleep_bed":
+            self.time_of_day = 600
+            return ok("slept_next_day")
+
         if task == "parrot_unlock":
             perch_id = args.get("perch_id")
             parrot = next((p for p in PARROT_UNLOCKS if p.perch_id == perch_id), None)

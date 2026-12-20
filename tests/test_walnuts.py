@@ -217,7 +217,8 @@ def test_runner_auto_departs_from_farm_to_island():
         backend,
         WalnutRunConfig(
             scope="fast_auto",
-            zones=("IslandSouth",),
+            zones=("IslandEast",),
+            walnut_ids=("bush_island_east_17_37",),
             auto_depart_island=True,
             auto_unlock_parrots=False,
             poll_interval=0.0,
@@ -225,7 +226,7 @@ def test_runner_auto_departs_from_farm_to_island():
     ).run()
     assert result.status == "succeeded"
     assert result.found_after == 1
-    assert backend.player.ref.map_id == "IslandSouth"
+    assert backend.player.ref.map_id == "IslandEast"
     assert backend.wallet == 4000
 
 

@@ -39,7 +39,17 @@ internal static class IslandWalnuts
         "island_farming",
         "golden_coconut",
         "birdie_quest",
+        "volcano_enter",
+        "volcano_exit",
         "volcano_dungeon",
+        "volcano_west_exit",
+        "island_ledge_warp",
+        "north_bridge_cross",
+        "refill_can",
+        "eat_food",
+        "bus_to_desert",
+        "sleep_bed",
+        "boat_return",
     ];
 
     internal static object Sample(GameLocation location, Farmer player, string sessionId, int controlEpoch, int seq)
@@ -64,7 +74,8 @@ internal static class IslandWalnuts
         bool resort = south?.resortRestored.Value == true;
         bool trader = north?.traderActivated.Value == true;
         bool parrotExpress = Game1.MasterPlayer.hasOrWillReceiveMail("Island_UpgradeParrotPlatform");
-        bool calderaOrVolcano = Game1.MasterPlayer.hasOrWillReceiveMail("reachedCaldera")
+        bool calderaOrVolcano = location.NameOrUniqueName == "Caldera"
+            || Game1.MasterPlayer.hasOrWillReceiveMail("reachedCaldera")
             || Game1.MasterPlayer.hasOrWillReceiveMail("Island_VolcanoShortcutOut");
 
         bool rainyIsland = south is not null && Game1.IsRainingHere(south);
@@ -176,8 +187,56 @@ internal static class IslandWalnuts
                     ["clint_open"] = Game1.timeOfDay >= 900 && Game1.timeOfDay < 1600,
                 },
                 gem_shrine_missing_gems = missingGems,
+                birdie_next = ReadBirdieNext(player),
+                volcano_state = ReadVolcanoState(location),
                 live_entities = ReadLiveEntities(location),
             },
+        };
+    }
+
+    private static object? ReadBirdieNext(Farmer player)
+    {
+        if (Game1.player.team.collectedNutTracker.Contains("Birdie") || player.mailReceived.Contains("birdieQuestFinished"))
+            return null;
+        string npcName = "Birdie";
+        string? itemId = null;
+        string[] chain = ["(O)870", "(O)869", "(O)868", "(O)867", "(O)866", "(O)865", "(O)864"];
+        string[] npcs = ["Birdie", "Willy", "Wizard", "George", "Sandy", "Gus", "Kent"];
+        for (int i = 0; i < chain.Length; i++)
+        {
+            if (player.Items.Any(it => it is not null && it.Stack > 0 && ItemRegistry.HasItemId(it, chain[i])))
+            {
+                itemId = chain[i];
+                npcName = npcs[i];
+                break;
+            }
+        }
+        var npc = Game1.getCharacterFromName(npcName);
+        if (npc is null && npcName == "Birdie")
+            npc = Game1.getLocationFromName("IslandWest")?.getCharacterFromName("Birdie");
+        return new
+        {
+            npc_name = npcName,
+            item_id = itemId,
+            map_id = npc?.currentLocation?.NameOrUniqueName ?? (npcName == "Birdie" ? "IslandWest" : null),
+            x = npc?.TilePoint.X,
+            y = npc?.TilePoint.Y,
+        };
+    }
+
+    private static object? ReadVolcanoState(GameLocation location)
+    {
+        if (location is not VolcanoDungeon dungeon)
+            return null;
+        return new
+        {
+            level = dungeon.level.Value,
+            end_x = dungeon.endPosition?.X,
+            end_y = dungeon.endPosition?.Y,
+            chests = dungeon.Objects.Values.OfType<Chest>().Count(c => !c.playerChest.Value && c.Items.Count > 0),
+            barrels = dungeon.Objects.Values.OfType<BreakableContainer>().Count(),
+            rocks = dungeon.Objects.Values.Count(o => o.IsBreakableStone()),
+            monsters = dungeon.characters.OfType<StardewValley.Monsters.Monster>().Count(m => m.Health > 0),
         };
     }
 
