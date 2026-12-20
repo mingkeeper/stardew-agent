@@ -19,13 +19,15 @@ internal sealed partial class Control
     private static readonly Point[] Directions = Navigation.Directions;
     internal static readonly string[] MultiplayerActions =
         ["move_to", "stop", "travel_to", "fish_once", "fishing_attach", "fishing_detach", "interact", "menu_close",
-         "chest_transfer", "storage_configure", "storage_label", "storage_expand", FarmOperations.Command];
+         "chest_transfer", "storage_configure", "storage_label", "storage_expand", FarmOperations.Command,
+         "island_depart", IslandWalnuts.ActionCommand];
     private static readonly string[] MultiplayerMineActions = MultiplayerActions.Concat(MineWorld.Commands)
         .Append(MineSurvival.Command).ToArray();
     internal static readonly string[] StorageActions = ["storage_configure", "storage_label", "storage_expand"];
     private readonly Dictionary<(string Owner, string Id), (Request Request, Receipt Receipt)> receipts = new();
     private Job? active;
     private bool pickupUncertain;
+    private long? awaitingTransitionSince;
     internal IMonitor? Monitor { get; set; }
     internal MenuState Menus { get; } = new();
     public int Epoch { get; private set; }
@@ -51,6 +53,7 @@ internal sealed partial class Control
         Special.Reset();
         Epoch = 0;
         pickupUncertain = false;
+        awaitingTransitionSince = null;
     }
 
     public void Cancel(string reason, bool invalidateIdle = false, bool keepMineSurvival = false)
@@ -136,6 +139,13 @@ internal sealed partial class Control
         if (Context.IsMultiplayer && !(AllowedActions ?? MultiplayerActions).Contains(command))
             return Result(request, "failed", MineCommand(command) && coopMine?.Block is { } reason
                 ? reason : "multiplayer_unsupported");
+        if (command is IslandWalnuts.ActionCommand or "island_depart")
+        {
+            if (Context.IsSplitScreen)
+                return Result(request, "failed", "multiplayer_unsupported");
+            if (Game1.IsClient && !IslandWalnuts.IsHostAvailable())
+                return Result(request, "failed", "multiplayer_host_unavailable");
+        }
         if (Context.IsMultiplayer && command is "interact" or "chest_transfer" or "menu_close"
             && !StorageInteractionAllowed(request, Game1.currentLocation))
             return Result(request, "failed", "multiplayer_unsupported");
@@ -171,12 +181,49 @@ internal sealed partial class Control
         return Result(request, "running", "in_progress");
     }
 
-    internal bool AwaitingBuildingMap()
-        => Game1.IsClient && Game1.currentLocation is null && Game1.locationRequest is { } warp
-            && (active is { Request.Command: "travel_to", NavigationInvoked: true, Exit: { } exit }
-                && warp.Name == exit.Destination && (exit.Location is Farm || exit.Destination == "Farm")
-                || active is { Request.Command: "obelisk_use", Invoked: true, Request.FarmWork: true } travel
-                && warp.Name == (string?)JObject.Parse(travel.Request.ActionArgs!)["destination"]);
+    internal bool AwaitingTransitionMap(bool hasSession, bool titleExitBlocking)
+    {
+        if (Context.IsWorldReady && Game1.currentLocation is not null)
+        {
+            awaitingTransitionSince = null;
+            return false;
+        }
+        if (!hasSession || titleExitBlocking || Game1.exitToTitle || Game1.quit
+            || Game1.gameMode != Game1.playingGameMode)
+        {
+            awaitingTransitionSince = null;
+            return false;
+        }
+        if (Game1.IsClient && Game1.client is not { readyToPlay: true, timedOut: false })
+        {
+            awaitingTransitionSince = null;
+            return false;
+        }
+        if (Game1.locationRequest is not { } warp)
+            return false;
+
+        bool expected = active is null && !mineSurvival.Active
+            || active is { Request.Command: "travel_to", NavigationInvoked: true, Exit: { } exit }
+                && warp.Name == exit.Destination
+            || active is { Request.Command: "obelisk_use", Invoked: true, Request.FarmWork: true } travel
+                && warp.Name == (string?)JObject.Parse(travel.Request.ActionArgs!)["destination"]
+            || active is { Request.Command: "island_depart", Social.TicketPaid: true }
+                && warp.Name == "IslandSouth"
+            || active is { Request.Command: IslandWalnuts.ActionCommand, Walnut: { Task:
+                "boat_return" or "bus_to_desert" or "island_ledge_warp"
+                or "volcano_enter" or "volcano_exit" or "volcano_west_exit" or "volcano_dungeon"
+                or "gourmand_frog" or "sleep_bed" } };
+        if (!expected)
+            return false;
+
+        long now = Environment.TickCount64;
+        awaitingTransitionSince ??= now;
+        if (now - awaitingTransitionSince.Value >= 4500)
+            return false;
+        if (active is not null)
+            active.Lease = Math.Max(active.Lease, now + 2500);
+        return true;
+    }
 
     public void ExpireLease()
     {

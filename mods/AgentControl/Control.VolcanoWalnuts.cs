@@ -177,8 +177,14 @@ internal sealed partial class Control
 
     private void TickWalnutGoldenCoconut(Job job, WalnutJob w, GameLocation location, Farmer player)
     {
-        if (Game1.player.team.collectedNutTracker.Contains("GoldenCoconut"))
+        if (Game1.netWorldState.Value.GoldenCoconutCracked
+            || Game1.player.team.collectedNutTracker.Contains("GoldenCoconut"))
         {
+            if (Game1.activeClickableMenu is GeodeMenu doneGeode)
+            {
+                ReturnHeldGeodeItem(doneGeode, player);
+                doneGeode.exitThisMenuNoSound();
+            }
             Finish(job, "succeeded", w.Stage == 0 ? "already_collected" : "walnut_collected", WalnutAfter(job));
             return;
         }
@@ -187,37 +193,150 @@ internal sealed partial class Control
             Finish(job, "failed", "wrong_map", WalnutAfter(job));
             return;
         }
-        if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree)
-            return;
-        int cocoSlot = FindItemSlot(player, "(O)791");
-        if (cocoSlot < 0)
+        if (w.Stage == 0)
         {
-            Finish(job, "failed", "item_missing", WalnutAfter(job, "golden_coconut"));
+            if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree)
+                return;
+            int cocoSlot = FindItemSlot(player, "(O)791");
+            if (cocoSlot < 0 || player.Items[cocoSlot] is not { } coco)
+            {
+                Finish(job, "failed", "item_missing", WalnutAfter(job, "golden_coconut"));
+                return;
+            }
+            if (player.Money < 25)
+            {
+                Finish(job, "failed", "insufficient_funds", WalnutAfter(job));
+                return;
+            }
+            int freeSpots = player.freeSpotsInInventory();
+            if (freeSpots < 1 || (freeSpots == 1 && coco.Stack > 1))
+            {
+                Finish(job, "failed", "inventory_full", WalnutAfter(job));
+                return;
+            }
+            var counter = new Point(3, 15);
+            if (!ApproachWalnutTarget(job, location, player, counter))
+                return;
+            int dir = Array.IndexOf(Directions, counter - player.TilePoint);
+            if (dir >= 0)
+                player.faceDirection(dir);
+            // 走原版铁匠铺柜台交互 -> GeodeMenu -> goldenCoconutMutex，确保单人/联机客机均与主世界同步
+            location.performAction("Blacksmith", player, new Location(counter.X, counter.Y));
+            w.Stage = 1;
+            w.PhaseDeadline = Environment.TickCount64 + 3500;
             return;
         }
-        if (player.Money < 25)
+        if (w.Stage == 1)
         {
-            Finish(job, "failed", "insufficient_funds", WalnutAfter(job));
+            if (Game1.activeClickableMenu is GeodeMenu)
+            {
+                w.Stage = 2;
+                w.PhaseDeadline = Environment.TickCount64 + 8000;
+                return;
+            }
+            if (Game1.activeClickableMenu is DialogueBox box)
+            {
+                if (!box.isQuestion)
+                {
+                    box.finishTyping();
+                    box.receiveLeftClick(box.x + 16, box.y + 16);
+                    return;
+                }
+                var menu = Menus.Read();
+                var process = menu?.options.FirstOrDefault(o =>
+                    string.Equals(o.key, "Process", StringComparison.OrdinalIgnoreCase));
+                if (process is { available: true })
+                {
+                    Menus.Choose(process.id, useSelectedResponse: true);
+                    w.PhaseDeadline = Environment.TickCount64 + 3500;
+                    return;
+                }
+                if (menu is not null && menu.options.Length > 0 && process is null)
+                {
+                    Menus.Close();
+                    Finish(job, "failed", "clint_unavailable", WalnutAfter(job));
+                }
+                return;
+            }
+            if (Environment.TickCount64 >= w.PhaseDeadline)
+                Finish(job, "failed", "clint_unavailable", WalnutAfter(job));
             return;
         }
-        var counter = new Point(3, 15);
-        if (!ApproachWalnutTarget(job, location, player, counter))
+        if (Game1.activeClickableMenu is GeodeMenu geode)
+        {
+            if (w.Stage == 2)
+            {
+                if (geode.waitingForServerResponse || geode.geodeAnimationTimer > 0)
+                {
+                    w.Stage = 3;
+                    w.PhaseDeadline = Environment.TickCount64 + 8000;
+                    return;
+                }
+                if (geode.heldItem is null || !ItemRegistry.HasItemId(geode.heldItem, "(O)791"))
+                {
+                    ReturnHeldGeodeItem(geode, player);
+                    int cocoSlot = FindItemSlot(player, "(O)791");
+                    if (cocoSlot < 0 || player.Items[cocoSlot] is not { } cocoItem)
+                    {
+                        geode.exitThisMenuNoSound();
+                        Finish(job, "failed", "item_missing", WalnutAfter(job, "golden_coconut"));
+                        return;
+                    }
+                    geode.heldItem = cocoItem;
+                    player.Items[cocoSlot] = null;
+                }
+                geode.receiveLeftClick(geode.geodeSpot.bounds.Center.X, geode.geodeSpot.bounds.Center.Y);
+                w.Stage = 3;
+                w.PhaseDeadline = Environment.TickCount64 + 8000;
+                return;
+            }
+            if (w.Stage == 3)
+            {
+                if (geode.waitingForServerResponse || geode.geodeAnimationTimer > 0)
+                    return;
+                ReturnHeldGeodeItem(geode, player);
+                geode.exitThisMenuNoSound();
+                if (Game1.netWorldState.Value.GoldenCoconutCracked
+                    || Game1.netWorldState.Value.GoldenWalnutsFound > w.FoundBefore)
+                    Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
+                else
+                    Finish(job, "unknown", "golden_coconut_unverified", WalnutAfter(job));
+                return;
+            }
+        }
+        if (Environment.TickCount64 >= w.PhaseDeadline)
+            Finish(job, "unknown", "golden_coconut_unverified", WalnutAfter(job));
+    }
+
+    private static void ReturnHeldGeodeItem(GeodeMenu geode, Farmer player)
+    {
+        if (geode.heldItem is null)
             return;
-        // 原版铁匠铺破开首颗金色椰子：扣 25 金与 1 颗金色椰子，标记 GoldenCoconut 并产出 1 颗金核桃
-        var item = player.Items[cocoSlot]!;
-        item.Stack--;
-        if (item.Stack <= 0)
-            player.Items[cocoSlot] = null;
-        player.Money -= 25;
-        Game1.player.team.MarkCollectedNut("GoldenCoconut");
-        player.foundWalnut(1);
-        Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
+        var leftover = geode.heldItem;
+        geode.heldItem = null;
+        if (!player.addItemToInventoryBool(leftover))
+        {
+            for (int i = 0; i < player.Items.Count; i++)
+            {
+                if (player.Items[i] is null)
+                {
+                    player.Items[i] = leftover;
+                    return;
+                }
+            }
+        }
     }
 
     private void TickWalnutBirdie(Job job, WalnutJob w, GameLocation location, Farmer player)
     {
         if (Game1.player.team.collectedNutTracker.Contains("Birdie") || player.mailReceived.Contains("birdieQuestFinished"))
         {
+            if (Game1.activeClickableMenu is DialogueBox doneBox && !doneBox.isQuestion)
+            {
+                doneBox.finishTyping();
+                doneBox.receiveLeftClick(doneBox.x + 16, doneBox.y + 16);
+                return;
+            }
             Finish(job, "succeeded", w.Stage == 0 ? "already_collected" : "walnut_collected", WalnutAfter(job));
             return;
         }
@@ -231,6 +350,14 @@ internal sealed partial class Control
         }
         if (Game1.eventUp)
             return;
+        if (w.Stage == 1)
+        {
+            if (Context.IsPlayerFree && Game1.activeClickableMenu is null)
+                Finish(job, "succeeded", "birdie_step_done", WalnutAfter(job));
+            else if (Environment.TickCount64 >= w.PhaseDeadline)
+                Finish(job, "succeeded", "birdie_step_done", WalnutAfter(job));
+            return;
+        }
 
         // 伯迪任务交换链：
         // 未接任务 -> 找 Birdie; (O)864 -> Kent; (O)865 -> Gus; (O)866 -> Sandy;
@@ -261,7 +388,8 @@ internal sealed partial class Control
             location.checkAction(new Location(npc.TilePoint.X, npc.TilePoint.Y), Game1.viewport, player);
         else
             npc.checkAction(player, location);
-        Finish(job, "succeeded", "birdie_step_done", WalnutAfter(job, step.NpcName));
+        w.Stage = 1;
+        w.PhaseDeadline = Environment.TickCount64 + 8000;
     }
 
     private static (string NpcName, string? ItemId) ResolveBirdieStep(Farmer player)
@@ -352,6 +480,13 @@ internal sealed partial class Control
         }
         if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || Game1.isWarping)
             return;
+        if (w.Stage == 11)
+        {
+            if (dungeon.cooledLavaTiles.ContainsKey(w.ActiveTarget.ToVector2()) || Environment.TickCount64 >= w.PhaseDeadline)
+                w.Stage = 0;
+            else
+                return;
+        }
         // VolcanoDungeon0 左侧秘密出口 warp 为 (6, 50) -> IslandNorth (12, 31)
         var westWarp = dungeon.warps.FirstOrDefault(wp => wp.TargetName == "IslandNorth" && wp.X < 25);
         Point goal = westWarp is not null ? new Point(westWarp.X, westWarp.Y) : new Point(6, 50);
@@ -401,6 +536,31 @@ internal sealed partial class Control
         if (location is not VolcanoDungeon dungeon)
         {
             Finish(job, "failed", "wrong_map", WalnutAfter(job));
+            return;
+        }
+
+        // 联机客机等待岩浆冷却/宝箱互斥锁/机关按钮回执同步，避免重复消耗体力/水壶或提前结案
+        if (w.Stage == 11)
+        {
+            if (dungeon.cooledLavaTiles.ContainsKey(w.ActiveTarget.ToVector2()) || Environment.TickCount64 >= w.PhaseDeadline)
+                w.Stage = 0;
+            else
+                return;
+        }
+        if (w.Stage == 12)
+        {
+            bool opened = !dungeon.Objects.TryGetValue(w.ActiveTarget.ToVector2(), out var cObj)
+                || cObj is not Chest ch || ch.Items.Count == 0;
+            if (opened || Environment.TickCount64 >= w.PhaseDeadline)
+                Finish(job, "succeeded", "volcano_chest_opened", WalnutAfter(job));
+            return;
+        }
+        if (w.Stage == 13)
+        {
+            bool pressed = dungeon.dwarfGates.Any(g => g.opened.Value
+                || (g.switches.TryGetValue(w.ActiveTarget, out bool swOn) && swOn));
+            if (pressed || Environment.TickCount64 >= w.PhaseDeadline)
+                Finish(job, "succeeded", "volcano_switch_pressed", WalnutAfter(job));
             return;
         }
         if (dungeon.level.Value == 0)
@@ -453,7 +613,16 @@ internal sealed partial class Control
                 if (FindRoute(dungeon, player, sw, adjacent: false) is not null)
                 {
                     if (ApproachWalnutTarget(job, dungeon, player, sw, exact: true))
-                        Finish(job, "succeeded", "volcano_switch_pressed", WalnutAfter(job));
+                    {
+                        if (Game1.IsClient && !gate.switches[sw])
+                        {
+                            w.ActiveTarget = sw;
+                            w.Stage = 13;
+                            w.PhaseDeadline = Environment.TickCount64 + 1500;
+                        }
+                        else
+                            Finish(job, "succeeded", "volcano_switch_pressed", WalnutAfter(job));
+                    }
                     return;
                 }
                 if (TryCoolFirstLavaToward(job, dungeon, player, sw, finishOnCool: false))
@@ -722,6 +891,13 @@ internal sealed partial class Control
 
     private void TickWalnutSleepBed(Job job, WalnutJob w, GameLocation location, Farmer player)
     {
+        // 多人联机下客机或存在其他在线玩家时，原版需要全员上床才能跨日，不能单方面强制过夜
+        if (w.Stage == 0 && !IslandWalnuts.CanUnilateralSleep())
+        {
+            Finish(job, "failed", "multiplayer_sleep_requires_all_players",
+                WalnutAfter(job, Context.IsMainPlayer ? "waiting_other_players" : "farmhand_cannot_force_sleep"));
+            return;
+        }
         if (Game1.Date.TotalDays > w.StartDay)
         {
             // 自动跳过晨间出货/升级/信件单页弹窗
@@ -805,6 +981,31 @@ internal sealed partial class Control
             return;
         }
 
+        // 联机客机等待岩浆冷却/宝箱互斥锁/机关按钮回执同步，避免重复消耗体力/水壶或提前结案
+        if (w.Stage == 11)
+        {
+            if (dungeon.cooledLavaTiles.ContainsKey(w.ActiveTarget.ToVector2()) || Environment.TickCount64 >= w.PhaseDeadline)
+                w.Stage = 0;
+            else
+                return;
+        }
+        if (w.Stage == 12)
+        {
+            bool opened = !dungeon.Objects.TryGetValue(w.ActiveTarget.ToVector2(), out var cObj)
+                || cObj is not Chest ch || ch.Items.Count == 0;
+            if (opened || Environment.TickCount64 >= w.PhaseDeadline)
+                Finish(job, "succeeded", "volcano_chest_opened", WalnutAfter(job));
+            return;
+        }
+        if (w.Stage == 13)
+        {
+            bool pressed = dungeon.dwarfGates.Any(g => g.opened.Value
+                || (g.switches.TryGetValue(w.ActiveTarget, out bool swOn) && swOn));
+            if (pressed || Environment.TickCount64 >= w.PhaseDeadline)
+                Finish(job, "succeeded", "volcano_switch_pressed", WalnutAfter(job));
+            return;
+        }
+
         // 0) 血量或体力偏低时自动吃背包奶酪保命
         if (player.health < player.maxHealth * 0.65f || player.Stamina < 30f)
         {
@@ -842,6 +1043,12 @@ internal sealed partial class Control
                         player.CurrentToolIndex = canSlot0;
                         can0.DoFunction(dungeon, lavaPt.X * 64 + 32, lavaPt.Y * 64 + 32, 1, player);
                         job.RouteAttempts = 0;
+                        if (Game1.IsClient && !dungeon.cooledLavaTiles.ContainsKey(lavaPt.ToVector2()))
+                        {
+                            w.ActiveTarget = lavaPt;
+                            w.Stage = 11;
+                            w.PhaseDeadline = Environment.TickCount64 + 1500;
+                        }
                         return;
                     }
                 }
@@ -872,7 +1079,14 @@ internal sealed partial class Control
                     if (!ApproachWalnutTarget(job, dungeon, player, tile))
                         return;
                     chest.checkForAction(player);
-                    Finish(job, "succeeded", "volcano_chest_opened", WalnutAfter(job));
+                    if (Game1.IsClient && chest.Items.Count > 0)
+                    {
+                        w.ActiveTarget = tile;
+                        w.Stage = 12;
+                        w.PhaseDeadline = Environment.TickCount64 + 1500;
+                    }
+                    else
+                        Finish(job, "succeeded", "volcano_chest_opened", WalnutAfter(job));
                     return;
                 }
             }
@@ -981,7 +1195,16 @@ internal sealed partial class Control
                 if (FindRoute(dungeon, player, sw, adjacent: false) is not null)
                 {
                     if (ApproachWalnutTarget(job, dungeon, player, sw, exact: true))
-                        Finish(job, "succeeded", "volcano_switch_pressed", WalnutAfter(job));
+                    {
+                        if (Game1.IsClient && !gate.switches[sw])
+                        {
+                            w.ActiveTarget = sw;
+                            w.Stage = 13;
+                            w.PhaseDeadline = Environment.TickCount64 + 1500;
+                        }
+                        else
+                            Finish(job, "succeeded", "volcano_switch_pressed", WalnutAfter(job));
+                    }
                     return;
                 }
                 if (TryCoolFirstLavaToward(job, dungeon, player, sw))
@@ -1070,6 +1293,12 @@ internal sealed partial class Control
         job.RouteAttempts = 0;
         if (finishOnCool)
             Finish(job, "succeeded", "volcano_lava_cooled", WalnutAfter(job));
+        else if (Game1.IsClient && job.Walnut is { } w && !dungeon.cooledLavaTiles.ContainsKey(firstLava.ToVector2()))
+        {
+            w.ActiveTarget = firstLava;
+            w.Stage = 11;
+            w.PhaseDeadline = Environment.TickCount64 + 1500;
+        }
         return true;
     }
 

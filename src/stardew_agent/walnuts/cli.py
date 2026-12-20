@@ -60,6 +60,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 scope=args.scope,
                 auto_unlock_parrots=not args.no_auto_unlock,
                 zones=zones,
+                multiplayer=snapshot.get("multiplayer"),
             )
             payload = {
                 "ok": True,

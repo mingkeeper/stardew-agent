@@ -50,7 +50,41 @@ internal static class IslandWalnuts
         "bus_to_desert",
         "sleep_bed",
         "boat_return",
+        "dismiss_popup",
     ];
+
+    internal static bool IsHostAvailable()
+        => !Game1.IsClient
+            || (Game1.serverHost?.Value is { } host
+                && Game1.otherFarmers.ContainsKey(host.UniqueMultiplayerID)
+                && Game1.client is { readyToPlay: true, timedOut: false }
+                && !Game1.Multiplayer.isDisconnecting(host));
+
+    internal static bool CanUnilateralSleep()
+        => !Context.IsMultiplayer || (Context.IsMainPlayer && Game1.getOnlineFarmers().Count <= 1);
+
+    internal static List<ItemPedestal> ReadShrinePedestals(IslandShrine shrine)
+    {
+        var result = new List<ItemPedestal>(4);
+        var seen = new HashSet<ItemPedestal>(ReferenceEqualityComparer.Instance);
+        void AddIfValid(ItemPedestal? pedestal)
+        {
+            if (pedestal is not null && seen.Add(pedestal))
+                result.Add(pedestal);
+        }
+
+        // 房主侧直接有缓存字段；联机客机 (Game1.IsClient) 上这四个字段默认未初始化，需回退到地图对象表读取同步的基座
+        AddIfValid(shrine.northPedestal);
+        AddIfValid(shrine.southPedestal);
+        AddIfValid(shrine.eastPedestal);
+        AddIfValid(shrine.westPedestal);
+        foreach (var pt in new[] { new Point(24, 25), new Point(24, 28), new Point(27, 27), new Point(21, 27) })
+            AddIfValid(shrine.getObjectAtTile(pt.X, pt.Y) as ItemPedestal);
+        foreach (var obj in shrine.Objects.Values)
+            if (obj is ItemPedestal pedestal && pedestal.isIslandShrinePedestal.Value)
+                AddIfValid(pedestal);
+        return result;
+    }
 
     internal static object Sample(GameLocation location, Farmer player, string sessionId, int controlEpoch, int seq)
     {
@@ -73,9 +107,11 @@ internal static class IslandWalnuts
         bool farmhouse = west?.farmhouseRestored.Value == true;
         bool resort = south?.resortRestored.Value == true;
         bool trader = north?.traderActivated.Value == true;
-        bool parrotExpress = Game1.MasterPlayer.hasOrWillReceiveMail("Island_UpgradeParrotPlatform");
+        bool parrotExpress = Game1.MasterPlayer.hasOrWillReceiveMail("Island_UpgradeParrotPlatform")
+            || Game1.netWorldState.Value.ParrotPlatformsUnlocked;
         bool calderaOrVolcano = location.NameOrUniqueName == "Caldera"
             || Game1.MasterPlayer.hasOrWillReceiveMail("reachedCaldera")
+            || player.hasOrWillReceiveMail("reachedCaldera")
             || Game1.MasterPlayer.hasOrWillReceiveMail("Island_VolcanoShortcutOut");
 
         bool rainyIsland = south is not null && Game1.IsRainingHere(south);
@@ -84,6 +120,15 @@ internal static class IslandWalnuts
         var limitedDrops = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var pair in Game1.player.team.limitedNutDrops.Pairs)
             limitedDrops[pair.Key] = pair.Value;
+
+        var collectedTracker = new HashSet<string>(Game1.player.team.collectedNutTracker, StringComparer.Ordinal);
+        if (Game1.netWorldState.Value.GoldenCoconutCracked)
+            collectedTracker.Add("GoldenCoconut");
+
+        int onlinePlayers = Context.IsMultiplayer ? Game1.getOnlineFarmers().Count : 1;
+        bool sharedWallet = Context.IsMultiplayer && !Game1.player.team.useSeparateWallets.Value;
+        bool hostAvailable = IsHostAvailable();
+        bool canAutoSleep = CanUnilateralSleep();
 
         var missingGems = ReadMissingShrineGems(shrine);
         var donatedFossils = ReadDonatedFossilIds(fieldOffice);
@@ -122,6 +167,16 @@ internal static class IslandWalnuts
             map_id = location.NameOrUniqueName,
             busy = !Context.IsPlayerFree || !player.CanMove || player.UsingTool || Game1.activeClickableMenu is not null
                 || Game1.eventUp || Game1.dialogueUp || Game1.currentMinigame is not null,
+            multiplayer = new
+            {
+                is_multiplayer = Context.IsMultiplayer,
+                is_host = Context.IsMainPlayer,
+                is_split_screen = Context.IsSplitScreen,
+                online_players = onlinePlayers,
+                shared_wallet = sharedWallet,
+                host_available = hostAvailable,
+                can_auto_sleep = canAutoSleep,
+            },
             player = new
             {
                 farmer_id = player.Name,
@@ -141,7 +196,7 @@ internal static class IslandWalnuts
             {
                 golden_walnuts_found = Game1.netWorldState.Value.GoldenWalnutsFound,
                 golden_walnuts_balance = Game1.netWorldState.Value.GoldenWalnuts,
-                collected_nut_tracker = Game1.player.team.collectedNutTracker.ToArray(),
+                collected_nut_tracker = collectedTracker.ToArray(),
                 limited_nut_drops = limitedDrops,
                 unlocks = new Dictionary<string, bool>
                 {
@@ -173,6 +228,7 @@ internal static class IslandWalnuts
                     ["IslandFieldOffice:frog"] = fieldOffice?.frogRestored.Value == true,
                     ["IslandFieldOffice:bat"] = fieldOffice?.batRestored.Value == true,
                     ["IslandFieldOffice:donated_items"] = donatedFossils,
+                    ["World:GoldenCoconutCracked"] = Game1.netWorldState.Value.GoldenCoconutCracked,
                 },
                 conditions = new Dictionary<string, bool>
                 {
@@ -245,15 +301,9 @@ internal static class IslandWalnuts
         if (shrine is null || shrine.puzzleFinished.Value)
             return [];
         var missing = new List<string>();
-        foreach (var pedestal in new[]
+        foreach (var pedestal in ReadShrinePedestals(shrine))
         {
-            shrine.northPedestal,
-            shrine.southPedestal,
-            shrine.eastPedestal,
-            shrine.westPedestal,
-        })
-        {
-            if (pedestal is null || pedestal.match.Value)
+            if (pedestal.match.Value)
                 continue;
             string? reqId = pedestal.requiredItem.Value?.QualifiedItemId;
             if (!string.IsNullOrWhiteSpace(reqId))

@@ -1,5 +1,6 @@
 using Microsoft.Xna.Framework;
 using Newtonsoft.Json.Linq;
+using StardewModdingAPI;
 using StardewValley;
 using StardewValley.Locations;
 using StardewValley.Menus;
@@ -450,31 +451,43 @@ internal sealed partial class Control
 
     private void DepartIsland(Job job, GameLocation location, Farmer player, JObject args)
     {
+        if (Game1.IsClient && !IslandWalnuts.IsHostAvailable())
+        {
+            Finish(job, "failed", "multiplayer_host_unavailable");
+            return;
+        }
+        bool sharedWallet = Context.IsMultiplayer && !Game1.player.team.useSeparateWallets.Value;
         if (job.Social is { } trip)
         {
             if (!job.Invoked)
             {
                 var ticket = Menus.Read();
+                bool walletOk = sharedWallet ? player.Money >= trip.Price : player.Money == trip.Money;
                 if (ticket is null || ticket.id != trip.TicketPage
                     || location is not BoatTunnel { lastQuestionKey: "Boat" } currentBoat
-                    || currentBoat.TicketPrice != trip.Price || player.Money != trip.Money || !SocialWorld.BoatReady)
+                    || currentBoat.TicketPrice != trip.Price || !walletOk || !SocialWorld.BoatReady)
                     Finish(job, "failed", "ticket_prompt_changed");
                 else if (job.Elapsed.Elapsed.TotalSeconds >= 25)
                     Finish(job, "failed", "ticket_prompt_timeout");
-                else if (ticket.options.Any(option => option.id == trip.TicketChoice && option.available)
-                    && Menus.Choose(trip.TicketChoice!))
+                else if (ticket.options.Any(option => option.id == trip.TicketChoice && option.available))
                 {
-                    job.Invoked = true;
-                    trip.TicketPaid = trip.Money - player.Money == trip.Price;
-                    if (!trip.TicketPaid)
-                        Finish(job, "unknown", "ticket_unverified");
+                    int moneyBefore = player.Money;
+                    if (Menus.Choose(trip.TicketChoice!))
+                    {
+                        job.Invoked = true;
+                        trip.Money = moneyBefore;
+                        trip.TicketPaid = moneyBefore - player.Money == trip.Price
+                            || (sharedWallet && (Game1.eventUp || currentBoat.currentEvent is not null));
+                        if (!trip.TicketPaid)
+                            Finish(job, "unknown", "ticket_unverified");
+                    }
                 }
                 return;
             }
             if (location.NameOrUniqueName == "IslandSouth" && !Game1.isWarping
                 && InBounds(location, player.TilePoint) && SocialWorld.PlayerFree(player))
             {
-                bool paid = trip.Money - player.Money == trip.Price;
+                bool paid = sharedWallet ? trip.TicketPaid : trip.Money - player.Money == trip.Price;
                 Finish(job, paid ? "succeeded" : "unknown", paid ? "island_arrived" : "ticket_unverified",
                     TicketEvidence(job, trip, location, player, arrived: true));
             }
@@ -484,7 +497,7 @@ internal sealed partial class Control
         }
 
         job.NavigationBefore = SocialWorld.IslandState(location, player);
-        if (!SocialWorld.BoatReady || !player.mailReceived.Contains("willyBackRoomInvitation"))
+        if (!SocialWorld.BoatReady || (location is not BoatTunnel && !player.mailReceived.Contains("willyBackRoomInvitation")))
         {
             Finish(job, "failed", "island_locked", job.NavigationBefore);
             return;

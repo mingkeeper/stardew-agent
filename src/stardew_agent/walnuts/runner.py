@@ -89,6 +89,8 @@ FATAL_REASONS = frozenset(
         "save_changed",
         "receipt_limit",
         "multiplayer_unsupported",
+        "multiplayer_host_unavailable",
+        "save_not_loaded",
     }
 )
 
@@ -137,6 +139,8 @@ class WalnutRunConfig:
     poll_interval: float = 0.05
     action_timeout: float = 85.0
     travel_timeout: float = 125.0
+    transient_retry_timeout: float = 6.0
+    transient_retry_interval: float = 0.15
     journal_path: Path | None = None
 
 
@@ -158,10 +162,12 @@ class WalnutRunResult:
     blocked_missing_items: list[dict[str, Any]] = field(default_factory=list)
     blocked_conditions: list[dict[str, Any]] = field(default_factory=list)
     failed_entries: list[dict[str, Any]] = field(default_factory=list)
+    multiplayer: dict[str, Any] | None = None
+    multiplayer_notices: list[str] = field(default_factory=list)
     audit_after: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "status": self.status,
             "reason": self.reason,
             "found_before": self.found_before,
@@ -178,8 +184,12 @@ class WalnutRunResult:
             "blocked_missing_items": self.blocked_missing_items,
             "blocked_conditions": self.blocked_conditions,
             "failed_entries": self.failed_entries,
+            "multiplayer_notices": self.multiplayer_notices,
             "audit_after": self.audit_after,
         }
+        if self.multiplayer is not None:
+            payload["multiplayer"] = self.multiplayer
+        return payload
 
 
 SAFE_ENERGY_FOOD_IDS = ("(O)424", "(O)196", "(O)226", "(O)227", "(O)832", "(O)259", "(O)404")
@@ -260,6 +270,52 @@ class WalnutRunner:
         self._unlocked_parrots: list[dict[str, Any]] = []
         self._collected_log: list[dict[str, Any]] = []
         self._failed_log: list[dict[str, Any]] = []
+        self._multiplayer_notices: list[str] = []
+
+    def _add_multiplayer_notice(self, notice: str) -> None:
+        if notice and notice not in self._multiplayer_notices:
+            self._multiplayer_notices.append(notice)
+
+    @staticmethod
+    def _is_save_not_loaded_error(error: BackendError) -> bool:
+        return error.reason == "save_not_loaded" or error.status == DoctorStatus.SAVE_NOT_LOADED
+
+    @staticmethod
+    def _can_auto_sleep(snapshot: Mapping[str, Any]) -> bool:
+        mp = snapshot.get("multiplayer")
+        if not isinstance(mp, Mapping):
+            return True
+        if mp.get("can_auto_sleep") is not None:
+            return bool(mp["can_auto_sleep"])
+        if mp.get("is_multiplayer"):
+            return bool(mp.get("is_host", True)) and int(mp.get("online_players") or 1) <= 1
+        return True
+
+    def _record_sleep_degradation(self, snapshot: Mapping[str, Any]) -> None:
+        mp = snapshot.get("multiplayer") if isinstance(snapshot.get("multiplayer"), Mapping) else {}
+        is_host = bool(mp.get("is_host", True))
+        if not is_host:
+            self._add_multiplayer_notice(
+                "多人联机客机无法单方面强制全服跨日，已自动跳过 auto_sleep；"
+                "今日可收集的金核桃已完成处理，请与房主及其他玩家一起上床过夜后再继续。"
+            )
+        else:
+            self._add_multiplayer_notice(
+                "多人联机且有其他在线玩家时无法单方面强制跨日，已自动跳过 auto_sleep；"
+                "请等待所有在线玩家一起上床过夜后再继续收集。"
+            )
+
+    def _can_retry_transient(self, attempt: int, retry_deadline: float, outer_deadline: float | None = None) -> bool:
+        if self.config.poll_interval <= 0:
+            return attempt < 6
+        now = time.monotonic()
+        cap = retry_deadline if outer_deadline is None else min(retry_deadline, outer_deadline)
+        if now >= cap:
+            return False
+        step = min(self.config.transient_retry_interval, cap - now)
+        if step > 0:
+            time.sleep(step)
+        return True
 
     def _next_op_id(self, tag: str) -> str:
         self._step += 1
@@ -273,46 +329,74 @@ class WalnutRunner:
                 "walnut_bridge_unsupported",
                 "当前游戏桥不支持 island_walnuts 单帧观测，请升级 AgentControl 模组。",
             )
-        return reader()
+        retry_deadline = time.monotonic() + max(0.0, self.config.transient_retry_timeout)
+        attempt = 0
+        while True:
+            try:
+                return reader()
+            except BackendError as error:
+                if not self._is_save_not_loaded_error(error):
+                    raise
+                if not self._can_retry_transient(attempt, retry_deadline):
+                    raise
+                attempt += 1
 
     def _settle_transient_busy(self, snapshot: Mapping[str, Any]) -> dict[str, Any]:
         """等待短暂过场/拾取动画，并自动推进剧情事件页与单页“继续”提示框。"""
         deadline = time.monotonic() + 25.0
         cur = dict(snapshot)
         while cur.get("busy") and time.monotonic() < deadline:
-            try:
-                obs = self.backend.observe()
-                event_state = (obs.social or {}).get("event_state") or {}
-                if event_state.get("active") and event_state.get("page_id"):
-                    eopts = event_state.get("options") or []
-                    pick = next((o for o in eopts if o.get("available")), None)
-                    if pick is not None:
-                        self._execute_action(
-                            cur,
-                            "event_choose",
-                            None,
-                            tag="advance-event",
-                            action_args={"page_id": str(event_state["page_id"]), "choice_id": str(pick["id"])},
-                            timeout=5.0,
-                        )
-                else:
-                    menu_state = obs.menu_state or {}
-                    if menu_state.get("kind") == "dialogue":
-                        options = menu_state.get("options") or []
-                        cont = next((o for o in options if o.get("id") == "continue" and o.get("available")), None)
-                        if cont is not None and menu_state.get("id"):
+            cur_map = str(cur.get("map_id") or "")
+            p = cur.get("player") or {}
+            dismissed = False
+            if cur_map:
+                try:
+                    rec = self._execute_action(
+                        cur,
+                        "walnut_action",
+                        TileRef(cur_map, int(p.get("x") or 0), int(p.get("y") or 0)),
+                        tag="dismiss-popup",
+                        action_args={"task": "dismiss_popup"},
+                        timeout=5.0,
+                    )
+                    dismissed = rec.get("status") == "succeeded"
+                except Exception:
+                    dismissed = False
+            if not dismissed:
+                try:
+                    caps = self.backend.capabilities()
+                    obs = self.backend.observe()
+                    event_state = (obs.social or {}).get("event_state") or {}
+                    if event_state.get("active") and event_state.get("page_id") and caps.supports("event_choose"):
+                        eopts = event_state.get("options") or []
+                        pick = next((o for o in eopts if o.get("available")), None)
+                        if pick is not None:
                             self._execute_action(
                                 cur,
-                                "menu_choose",
+                                "event_choose",
                                 None,
-                                tag="dismiss-dialogue",
-                                action_args=None,
-                                menu_id=str(menu_state["id"]),
-                                option_id="continue",
+                                tag="advance-event",
+                                action_args={"page_id": str(event_state["page_id"]), "choice_id": str(pick["id"])},
                                 timeout=5.0,
                             )
-            except Exception:
-                pass
+                    elif caps.supports("menu_choose"):
+                        menu_state = obs.menu_state or {}
+                        if menu_state.get("kind") == "dialogue":
+                            options = menu_state.get("options") or []
+                            cont = next((o for o in options if o.get("id") == "continue" and o.get("available")), None)
+                            if cont is not None and menu_state.get("id"):
+                                self._execute_action(
+                                    cur,
+                                    "menu_choose",
+                                    None,
+                                    tag="dismiss-dialogue",
+                                    action_args=None,
+                                    menu_id=str(menu_state["id"]),
+                                    option_id="continue",
+                                    timeout=5.0,
+                                )
+                except Exception:
+                    pass
             if self.config.poll_interval > 0:
                 time.sleep(min(0.25, max(0.05, self.config.poll_interval * 4)))
             cur = self._read_snapshot()
@@ -342,11 +426,51 @@ class WalnutRunner:
             action_args=dict(action_args) if action_args is not None else None,
         )
         deadline = time.monotonic() + (timeout or self.config.action_timeout)
-        receipt = self.backend.action(req, poll=False)
+
+        # 1) 初次提交：若恰好碰到跨图过场瞬间的 save_not_loaded，短暂重试同一 operation_id
+        submit_retry_deadline = min(deadline, time.monotonic() + max(0.0, self.config.transient_retry_timeout))
+        submit_attempt = 0
+        while True:
+            try:
+                receipt = self.backend.action(req, poll=False)
+            except BackendError as error:
+                if self._is_save_not_loaded_error(error) and self._can_retry_transient(
+                    submit_attempt, submit_retry_deadline, deadline
+                ):
+                    submit_attempt += 1
+                    continue
+                raise
+            if receipt.get("status") == "failed" and receipt.get("reason") == "save_not_loaded":
+                if self._can_retry_transient(submit_attempt, submit_retry_deadline, deadline):
+                    submit_attempt += 1
+                    continue
+            break
+
+        # 2) 轮询阶段：切图/坐船/进出火山瞬间偶发单帧 save_not_loaded 时继续短暂等待重试
+        poll_retry_deadline: float | None = None
+        poll_attempt = 0
         while receipt.get("status") == "running" and time.monotonic() < deadline:
             if self.config.poll_interval > 0:
                 time.sleep(self.config.poll_interval)
-            receipt = self.backend.action(req, poll=True)
+            try:
+                next_receipt = self.backend.action(req, poll=True)
+            except BackendError as error:
+                if self._is_save_not_loaded_error(error):
+                    if poll_retry_deadline is None:
+                        poll_retry_deadline = min(deadline, time.monotonic() + max(0.0, self.config.transient_retry_timeout))
+                    if self._can_retry_transient(poll_attempt, poll_retry_deadline, deadline):
+                        poll_attempt += 1
+                        continue
+                raise
+            if next_receipt.get("status") == "failed" and next_receipt.get("reason") == "save_not_loaded":
+                if poll_retry_deadline is None:
+                    poll_retry_deadline = min(deadline, time.monotonic() + max(0.0, self.config.transient_retry_timeout))
+                if self._can_retry_transient(poll_attempt, poll_retry_deadline, deadline):
+                    poll_attempt += 1
+                    continue
+            receipt = next_receipt
+            poll_retry_deadline = None
+            poll_attempt = 0
         return receipt
 
     @staticmethod
@@ -889,6 +1013,9 @@ class WalnutRunner:
         """当开启 auto_sleep 且农舍已解锁时，回姜岛农舍睡觉推进到次日清晨，刷新每日刷新的矿点/怪物/火山/天气。"""
         if not self.config.auto_sleep or self._days_slept >= self.config.max_days:
             return False, dict(snapshot)
+        if not self._can_auto_sleep(snapshot):
+            self._record_sleep_degradation(snapshot)
+            return False, dict(snapshot)
         unlocks = (snapshot.get("island_walnuts") or {}).get("unlocks") or {}
         if not unlocks.get("farmhouse"):
             return False, dict(snapshot)
@@ -905,6 +1032,8 @@ class WalnutRunner:
         )
         fresh = self._settle_transient_busy(self._read_snapshot())
         if receipt.get("status") != "succeeded":
+            if receipt.get("reason") == "multiplayer_sleep_requires_all_players":
+                self._record_sleep_degradation(fresh)
             return False, fresh
         self._days_slept += 1
         self._retry_after_time.clear()
@@ -965,8 +1094,11 @@ class WalnutRunner:
             scope=self.config.scope,
             auto_unlock_parrots=self.config.auto_unlock_parrots,
             zones=self.config.zones,
+            multiplayer=snapshot.get("multiplayer"),
         )
         skipped_initial = [entry["walnut_id"] for entry in initial_audit.collected_entries]
+        if self.config.auto_sleep and not self._can_auto_sleep(snapshot):
+            self._record_sleep_degradation(snapshot)
 
         if self.config.dry_run:
             res = WalnutRunResult(
@@ -981,6 +1113,8 @@ class WalnutRunner:
                 if self.config.scope == "fast_auto"
                 else initial_audit.missing_items_all,
                 blocked_conditions=initial_audit.needs_condition,
+                multiplayer=initial_audit.multiplayer,
+                multiplayer_notices=list(self._multiplayer_notices),
                 audit_after=initial_audit.to_dict(),
             )
             self._write_journal(res)
@@ -1003,6 +1137,8 @@ class WalnutRunner:
                     skipped_already_collected=skipped_initial,
                     blocked_missing_items=missing,
                     blocked_conditions=initial_audit.needs_condition,
+                    multiplayer=initial_audit.multiplayer,
+                    multiplayer_notices=list(self._multiplayer_notices),
                     audit_after=initial_audit.to_dict(),
                 )
                 self._write_journal(res)
@@ -1164,6 +1300,7 @@ class WalnutRunner:
             scope=self.config.scope,
             auto_unlock_parrots=self.config.auto_unlock_parrots,
             zones=self.config.zones,
+            multiplayer=snapshot.get("multiplayer"),
         )
         result = WalnutRunResult(
             status=stop_status,
@@ -1181,6 +1318,8 @@ class WalnutRunner:
             else final_audit.missing_items_all,
             blocked_conditions=final_audit.needs_condition,
             failed_entries=self._failed_log,
+            multiplayer=final_audit.multiplayer,
+            multiplayer_notices=list(self._multiplayer_notices),
             audit_after=final_audit.to_dict(),
         )
         self._write_journal(result)

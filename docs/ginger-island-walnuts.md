@@ -38,6 +38,21 @@ uv run --locked stardew-walnuts run --execute --journal .local/walnuts-run.json
 | 剧情/种植任务链（`quest_chain`） | 20 颗 | 饕餮青蛙 3 阶段 (15 颗，作物已成熟时自动一键验收；未种植时提示所需种子)、伯迪「海盗的妻子」交换链 (5 颗) |
 | 重复掉落池（`farm_rng`） | 41 颗 | 贻贝矿石 (5)、姜岛钓鱼 (5)、姜岛收获作物 (5)、虎纹史莱姆 (1)、首颗金色椰子 (1)、火山地牢挖矿/打怪/木箱/宝箱 (17) + 锻造炉 2 树丛（已计入树丛） |
 
+## 多人联机支持（房主与客机 farmhand）
+
+- **能力与权限**：`AgentControl` 在多人联机模式下（房主 `is_host=true` 与客机 `is_host=false` 均支持，不含同进程分屏）默认开放 `walnut_action` 与 `island_depart`，`doctor` 的 `capabilities.commands` 会将两者上报为 `available`。
+- **原版联机同步路径**：
+  - 树丛、埋藏挖掘、树屋砍树、北部弹弓树、打沙地鼠、鹦鹉解锁、香蕉祭坛、美人鱼长笛、饕餮青蛙、海盗湾飞镖、贻贝/钓鱼/种植/虎纹史莱姆、火山地牢均沿原版 `NetEvent` / `NetMutex` / `RequestLimitedNutDrops` 路径执行，并在客机侧增加同步回执等待，避免提前结案或重复触发；
+  - 宝石鸟祭坛兼容客机基座同步（从地图对象表读取基座并等待 `itemModifyMutex` 落定）；
+  - 水晶洞记忆谜题在客机侧等待房主更新 `currentCrystalSequenceIndex` 后再敲下一颗；
+  - 考古帐篷化石捐赠与领奖严格遵循原版 `safariGuyMutex` 互斥锁；
+  - 首颗金色椰子经铁匠铺柜台与原版 `GeodeMenu`（`goldenCoconutMutex` + `GoldenCoconutCracked`）执行；
+  - 共享钱包下 `island_depart` 允许队友在过场期间正常收支而不误报 `ticket_unverified`。
+- **联机边界降级**：
+  - `auto_sleep`（自动回床跨日）在联机客机或多名玩家在线时受原版多人机制限制（需全员上床），程序会自动跳过 `sleep_bed` 并在结果 `multiplayer_notices` 中给出明确提示，不阻断当日可收集金核桃的执行；单人或房主独自在线时仍可正常自动跨日。
+  - 客机与房主断线时立即以 `multiplayer_host_unavailable` 安全暂停。
+- **跨图过场保护**：C# 桥在跨图/坐船/进出火山/乘巴士的 `locationRequest` 过渡帧期间挂起等待，Python 运行器同时对 `island_walnuts` 与动作提交/轮询提供短暂 `save_not_loaded` 重试保护，避免切图瞬间误判中断。
+
 ## 模组构建提醒
 
 本分支在 `mods/AgentControl/` 新增了单帧观测 `island_walnuts`（`IslandWalnuts.cs`）和游戏线程动作 `walnut_action`（`Control.IslandWalnuts.cs`）。实机运行前需重新构建并部署 `AgentControl` 模组到游戏的 `Mods/AgentControl` 目录。

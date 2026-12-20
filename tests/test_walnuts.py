@@ -15,7 +15,7 @@ from mcp.client.stdio import stdio_client
 
 from stardew_agent.backends.agentcontrol import AgentControlBackend, AgentControlConfig, AgentControlTransport
 from stardew_agent.backends.fake import FakeBackend, START_SESSION_ID
-from stardew_agent.contracts import Inventory, InventoryItem, TileRef
+from stardew_agent.contracts import BackendError, CapabilityStatus, DoctorStatus, Inventory, InventoryItem, TileRef
 from stardew_agent.knowledge.walnuts import TOTAL_WALNUTS, WALNUT_CATALOG
 from stardew_agent.walnuts.audit import audit_walnuts
 from stardew_agent.walnuts.cli import main as walnut_cli_main
@@ -319,3 +319,289 @@ def test_mcp_stdio_walnut_status_and_collect():
             assert collect_reply.structuredContent["status"] == "preview"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("is_host", [False, True])
+def test_multiplayer_doctor_exposes_walnut_action_and_island_depart(is_host: bool):
+    class MultiplayerObserveTransport(AgentControlTransport):
+        def request(self, payload):
+            assert payload["op"] == "observe"
+            return {
+                "schema": 1,
+                "op": "observe",
+                "ok": True,
+                "bridge": "AgentControl 0.12.0",
+                "session_id": "mp-session-1",
+                "control_epoch": 0,
+                "action_protocol": 1,
+                "allowed_actions": [
+                    "move_to",
+                    "stop",
+                    "travel_to",
+                    "fish_once",
+                    "fishing_attach",
+                    "fishing_detach",
+                    "interact",
+                    "menu_close",
+                    "chest_transfer",
+                    "storage_configure",
+                    "storage_label",
+                    "storage_expand",
+                    "farm_work",
+                    "island_depart",
+                    "walnut_action",
+                ],
+                "extra_actions": [],
+                "seq": 1,
+                "world_ready": True,
+                "game_date": {"season": "spring", "day": 15, "year": 2, "text": "spring 15, Year 2"},
+                "game_time": 900,
+                "player": {
+                    "farmer_id": "Helper" if not is_host else "Host",
+                    "map_id": "BoatTunnel",
+                    "x": 6,
+                    "y": 12,
+                    "facing": "up",
+                    "energy": 270.0,
+                    "max_energy": 270,
+                },
+                "storage": {"is_host": is_host},
+                "inventory": [],
+                "tiles": [
+                    {
+                        "map_id": "BoatTunnel",
+                        "x": 6,
+                        "y": 12,
+                        "source": "radius",
+                        "in_bounds": True,
+                        "kind": "unknown",
+                        "walkable": True,
+                    }
+                ],
+            }
+
+    backend = AgentControlBackend(
+        AgentControlConfig(),
+        transport=MultiplayerObserveTransport(),
+        process_probe=lambda: ("StardewModdingAPI.exe",),
+    )
+    report = backend.doctor()
+    assert report.status == DoctorStatus.READY
+    assert report.capabilities.commands["walnut_action"] == CapabilityStatus.AVAILABLE
+    assert report.capabilities.commands["island_depart"] == CapabilityStatus.AVAILABLE
+    assert report.observation is not None
+    assert report.observation.storage == {"is_host": is_host}
+
+
+def test_farmhand_multiplayer_departs_from_boat_tunnel_and_collects():
+    backend = _setup_island_fake(full_kit=True, rainy=False, scraps=False, gourmand_ready=False)
+    backend.multiplayer_mode = True
+    backend.is_host = False
+    backend.online_players = 2
+    backend.shared_wallet = True
+    backend.player = replace(backend.player, ref=TileRef("BoatTunnel", 6, 12))
+
+    result = WalnutRunner(
+        backend,
+        WalnutRunConfig(
+            scope="fast_auto",
+            zones=("IslandEast",),
+            walnut_ids=("bush_island_east_17_37",),
+            auto_depart_island=True,
+            auto_unlock_parrots=False,
+            poll_interval=0.0,
+        ),
+    ).run()
+
+    assert result.status == "succeeded"
+    assert result.found_after == 1
+    assert backend.player.ref.map_id == "IslandEast"
+    assert result.multiplayer is not None
+    assert result.multiplayer["is_multiplayer"] is True
+    assert result.multiplayer["is_host"] is False
+    assert result.multiplayer["can_auto_sleep"] is False
+    assert result.multiplayer["limitations"]
+
+
+@pytest.mark.parametrize(
+    ("is_host", "online_players", "expect_sleep"),
+    [
+        (False, 2, False),
+        (True, 2, False),
+        (True, 1, True),
+    ],
+)
+def test_multiplayer_auto_sleep_graceful_degradation(is_host: bool, online_players: int, expect_sleep: bool):
+    backend = _setup_island_fake(full_kit=True, rainy=False, scraps=False, gourmand_ready=False)
+    backend.multiplayer_mode = True
+    backend.is_host = is_host
+    backend.online_players = online_players
+    backend.walnut_unlocks["west_turtle"] = True
+    backend.walnut_unlocks["farmhouse"] = True
+    backend.game_time = 2340
+
+    recorded_tasks: list[str] = []
+    orig_action = backend.action
+
+    def spy_action(request, *, poll: bool = False):
+        if request.command == "walnut_action" and request.action_args:
+            recorded_tasks.append(str(request.action_args.get("task")))
+        return orig_action(request, poll=poll)
+
+    backend.action = spy_action  # type: ignore[method-assign]
+
+    result = WalnutRunner(
+        backend,
+        WalnutRunConfig(
+            scope="fast_auto",
+            zones=("IslandEast",),
+            walnut_ids=("bush_island_east_17_37",),
+            auto_sleep=True,
+            auto_unlock_parrots=False,
+            stop_at=2330,
+            poll_interval=0.0,
+        ),
+    ).run()
+
+    if expect_sleep:
+        assert "sleep_bed" in recorded_tasks
+        assert result.status == "succeeded"
+        assert result.found_after == 1
+        assert result.multiplayer_notices == []
+    else:
+        assert "sleep_bed" not in recorded_tasks
+        assert result.status == "paused"
+        assert result.reason == "time_limit"
+        assert len(result.multiplayer_notices) == 1
+        assert ("客机" in result.multiplayer_notices[0]) is (not is_host)
+
+
+def test_farmhand_pauses_cleanly_when_host_unavailable():
+    backend = _setup_island_fake(full_kit=True, rainy=False, scraps=False, gourmand_ready=False)
+    backend.multiplayer_mode = True
+    backend.is_host = False
+    backend.online_players = 2
+    backend.host_available = False
+    backend.player = replace(backend.player, ref=TileRef("IslandEast", 15, 30))
+
+    result = WalnutRunner(
+        backend,
+        WalnutRunConfig(
+            scope="fast_auto",
+            zones=("IslandEast",),
+            walnut_ids=("bush_island_east_17_37",),
+            auto_unlock_parrots=False,
+            poll_interval=0.0,
+        ),
+    ).run()
+
+    assert result.status == "paused"
+    assert result.reason == "multiplayer_host_unavailable"
+
+
+def test_runner_recovers_from_transient_save_not_loaded_during_map_transitions():
+    backend = _setup_island_fake(full_kit=True, rainy=False, scraps=False, gourmand_ready=False)
+    backend.multiplayer_mode = True
+    backend.is_host = False
+    backend.online_players = 2
+    backend.player = replace(backend.player, ref=TileRef("Farm", 64, 15))
+
+    orig_read = backend.island_walnuts
+    orig_action = backend.action
+    read_calls = 0
+    submit_glitches = 2
+    poll_glitches = 2
+    in_flight: dict[str, int] = {}
+
+    def flaky_read():
+        nonlocal read_calls
+        read_calls += 1
+        # 在初始与首次切图后各制造 2 帧短暂 save_not_loaded
+        if read_calls in {1, 2, 4, 5}:
+            raise BackendError(DoctorStatus.SAVE_NOT_LOADED, "save_not_loaded", "过场中暂未就绪")
+        return orig_read()
+
+    def flaky_action(request, *, poll: bool = False):
+        nonlocal submit_glitches, poll_glitches
+        if not poll and request.command == "travel_to" and submit_glitches > 0:
+            submit_glitches -= 1
+            return {"status": "failed", "reason": "save_not_loaded", "operation_id": request.operation_id}
+        if not poll and request.command == "island_depart":
+            in_flight[request.operation_id] = 0
+            return {"status": "running", "reason": "in_progress", "operation_id": request.operation_id}
+        if poll and request.operation_id in in_flight:
+            in_flight[request.operation_id] += 1
+            if poll_glitches > 0:
+                poll_glitches -= 1
+                if poll_glitches == 1:
+                    return {"status": "failed", "reason": "save_not_loaded", "operation_id": request.operation_id}
+                raise BackendError(DoctorStatus.SAVE_NOT_LOADED, "save_not_loaded", "坐船切图瞬间")
+            in_flight.pop(request.operation_id)
+            return orig_action(request, poll=False)
+        return orig_action(request, poll=poll)
+
+    backend.island_walnuts = flaky_read  # type: ignore[method-assign]
+    backend.action = flaky_action  # type: ignore[method-assign]
+
+    result = WalnutRunner(
+        backend,
+        WalnutRunConfig(
+            scope="fast_auto",
+            zones=("IslandEast",),
+            walnut_ids=("bush_island_east_17_37",),
+            auto_depart_island=True,
+            auto_unlock_parrots=False,
+            poll_interval=0.0,
+        ),
+    ).run()
+
+    assert result.status == "succeeded"
+    assert result.found_after == 1
+    assert submit_glitches == 0
+    assert poll_glitches == 0
+
+
+def test_runner_stops_when_save_not_loaded_is_persistent():
+    backend = _setup_island_fake(full_kit=True)
+
+    def always_unloaded():
+        raise BackendError(DoctorStatus.SAVE_NOT_LOADED, "save_not_loaded", "已返回标题")
+
+    backend.island_walnuts = always_unloaded  # type: ignore[method-assign]
+    with pytest.raises(BackendError) as exc_info:
+        WalnutRunner(backend, WalnutRunConfig(poll_interval=0.0)).run()
+    assert exc_info.value.reason == "save_not_loaded"
+
+
+def test_runner_dismisses_popup_via_walnut_action_in_multiplayer():
+    backend = _setup_island_fake(full_kit=True, rainy=False, scraps=False, gourmand_ready=False)
+    backend.multiplayer_mode = True
+    backend.is_host = False
+    backend.online_players = 2
+    backend.player = replace(backend.player, ref=TileRef("IslandEast", 15, 30))
+    backend.menu = "DialogueBox"
+
+    seen_tasks: list[str] = []
+    orig_action = backend.action
+
+    def spy_action(request, *, poll: bool = False):
+        if request.command == "walnut_action" and request.action_args:
+            seen_tasks.append(str(request.action_args.get("task")))
+        return orig_action(request, poll=poll)
+
+    backend.action = spy_action  # type: ignore[method-assign]
+
+    result = WalnutRunner(
+        backend,
+        WalnutRunConfig(
+            scope="fast_auto",
+            zones=("IslandEast",),
+            walnut_ids=("bush_island_east_17_37",),
+            auto_unlock_parrots=False,
+            poll_interval=0.0,
+        ),
+    ).run()
+
+    assert result.status == "succeeded"
+    assert result.found_after == 1
+    assert "dismiss_popup" in seen_tasks
