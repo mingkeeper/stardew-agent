@@ -42,7 +42,10 @@ from .contracts import (
 )
 from .fishing_income_progress import income_outing_settings
 from .fishing_progress import catch_proof, fishing_operation_id
+from .guide import compile_spring_guide
+from .intraday import make_spring_intraday_decider
 from .late_spring_host import make_late_spring_day_decider, spring28_inventory
+from ..season_runner import run_season, season_journal_summary
 from .mine_host import make_first_mine_decider
 from .mine_progress import MINE_METRIC, first_mine_evidence
 from .preflight import preflight_season
@@ -526,6 +529,76 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     return result
 
 
+async def _run_auto_spring(args: argparse.Namespace) -> dict[str, Any]:
+    journal = args.journal.resolve()
+    fresh = not journal.exists()
+    plan: SeasonPlan | None = None
+    if args.source is not None:
+        raw = sys.stdin.buffer.read() if args.source == "-" else Path(args.source).read_bytes()
+        text = raw.decode("utf-8")
+        if text.lstrip().startswith("{"):
+            plan = SeasonPlan.model_validate_json(text)
+        else:
+            plan = compile_spring_guide(text, end_date_override=args.end_date)
+    elif fresh:
+        raise ValueError("首次运行请传入中文攻略文件（或 - 从标准输入读取），恢复时可省略")
+
+    mode = "synthetic" if args.backend == "fake" else "live"
+    owner = _control_owner(journal, args.run_id, fresh=fresh) if mode == "live" else None
+    if mode == "live" and owner is None:
+        return {
+            "execution": {
+                "status": "paused",
+                "scope": "auto_spring",
+                "reason": "control_owner_unavailable",
+                "game_date": None,
+                "reached_date": None,
+                "days_completed": [],
+                "checkpoints": {"spring_2": False, "spring_5": False, "spring_28": False, "summer_1": False},
+                "operation_id": None,
+                "daily_summaries": [],
+            }
+        }
+
+    decide_day = make_spring_intraday_decider(max_active_plots=args.max_plots)
+    async with stdio_client(_mcp_parameters(args.backend, owner)) as (reader, writer):
+        async with ClientSession(reader, writer) as client:
+            try:
+                await client.initialize()
+            except TRANSPORT_ERRORS:
+                execution = {
+                    "status": "paused",
+                    "reason": "disconnected",
+                    "game_date": None,
+                    "reached_date": None,
+                    "days_completed": [],
+                    "checkpoints": {"spring_2": False, "spring_5": False, "spring_28": False, "summer_1": False},
+                    "operation_id": None,
+                    "daily_summaries": [],
+                }
+            else:
+                execution = await run_season(
+                    client.call_tool,
+                    plan,
+                    journal_path=journal,
+                    run_id=args.run_id,
+                    decide_day=decide_day,
+                    mode=mode,
+                    end_date=args.end_date,
+                    resume_control=args.resume_control,
+                )
+
+    loaded_plan = plan
+    if loaded_plan is None and journal.exists():
+        rows = SeasonLoop(lambda *_: None, journal, run_id=args.run_id, mode=mode).records()
+        if rows:
+            loaded_plan = SeasonPlan.model_validate(rows[0]["evidence"]["goals"])
+    output: dict[str, Any] = {"execution": {**execution, "scope": "auto_spring"}}
+    if loaded_plan is not None:
+        output["plan"] = loaded_plan.model_dump(mode="json")
+    return output
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="stardew-season", description="解析、执行中文攻略并查询季目标进度。")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -543,6 +616,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--run-id", required=True, help="本次运行的标识，恢复时使用同一值")
     run.add_argument("--backend", choices=("live", "fake"), default="live", help="默认连接真实桥；fake 为离线演示")
     run.add_argument("--resume-control", action="store_true", help="人工已交还控制权后，允许恢复执行")
+    auto_spring = commands.add_parser(
+        "auto-spring",
+        help="一次输入中文春季攻略，经 MCP stdio 自动经营至春 28 结算及夏 1 读回（无节日活动），支持断点恢复",
+    )
+    auto_spring.add_argument("source", nargs="?", help="UTF-8 中文攻略文件、计划 JSON 或 -；恢复时可省略")
+    auto_spring.add_argument("--journal", required=True, type=Path, help="本次运行的 SQLite 日志")
+    auto_spring.add_argument("--run-id", required=True, help="本次运行的标识，恢复时使用同一值")
+    auto_spring.add_argument("--end-date", help="可选截止检查点，例如 'Spring 2, Year 1'、'Spring 5, Year 1' 或 'Summer 1, Year 1'")
+    auto_spring.add_argument("--backend", choices=("live", "fake"), default="live", help="默认连接真实桥；fake 为离线演示")
+    auto_spring.add_argument("--resume-control", action="store_true", help="人工已交还控制权后，允许恢复执行")
+    auto_spring.add_argument("--max-plots", type=int, default=24, help="单日动态维护的最大活跃地块数，默认 24")
     depth = commands.add_parser("mine-depth", help="实机从矿井大厅或起点层自动冲层，限当日，最多使用十份普通奶酪")
     depth.add_argument("--journal", required=True, type=Path, help="当日独立 SQLite 日志")
     depth.add_argument("--start-floor", type=int, required=True, help="已解锁的起点电梯层")
@@ -591,6 +675,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not args.run_id.strip():
                 raise ValueError("运行标识不能为空")
             result = asyncio.run(_run(args))
+            if result["execution"]["status"] == "paused":
+                exit_code = 3
+        elif args.command == "auto-spring":
+            if not args.run_id.strip():
+                raise ValueError("运行标识不能为空")
+            result = asyncio.run(_run_auto_spring(args))
             if result["execution"]["status"] == "paused":
                 exit_code = 3
         else:
