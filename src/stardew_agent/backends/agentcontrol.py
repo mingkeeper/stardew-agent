@@ -574,6 +574,9 @@ class AgentControlBackend:
     def npc_info(self, npc_id: str) -> dict[str, Any]:
         return self._farm_query({"op": "npc_info", "npc_id": npc_id})
 
+    def island_walnuts(self) -> dict[str, Any]:
+        return self._farm_query({"op": "island_walnuts"})
+
     def _farm_query(self, request: dict[str, Any]) -> dict[str, Any]:
         response = self.transport.request(request)
         if _as_int(response.get("schema")) != PROTOCOL_SCHEMA:

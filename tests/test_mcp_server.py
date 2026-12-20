@@ -37,7 +37,8 @@ async def test_client_can_read_the_fake_farm():
     async with connect("--backend", "fake") as client:
         tools = (await client.list_tools()).tools
         assert {tool.name for tool in tools} == {
-            "observe", "doctor", "farm_snapshot", "move_to", "stop", "farm_till", "farm_plant", "farm_water",
+            "observe", "doctor", "farm_snapshot", "walnut_status", "walnut_collect",
+            "move_to", "stop", "farm_till", "farm_plant", "farm_water",
             "travel_to", "interact", "menu_choose", "menu_close",
             "inventory_move", "inventory_equip", "inventory_use", "chest_transfer", "shop_buy", "shop_sell",
             "farm_clear", "farm_fill", "farm_fertilize", "farm_harvest", "farm_batch",
@@ -47,7 +48,9 @@ async def test_client_can_read_the_fake_farm():
             "npc_info", "talk_to", "give_gift", "quest_accept", "quest_deliver", "quest_claim",
             "event_choose", "bundle_donate", "joja_purchase",
         }
-        assert {tool.name for tool in tools if tool.annotations.readOnlyHint} == {"observe", "doctor", "farm_snapshot", "npc_info"}
+        assert {tool.name for tool in tools if tool.annotations.readOnlyHint} == {
+            "observe", "doctor", "farm_snapshot", "npc_info", "walnut_status",
+        }
 
         diagnostic = await client.call_tool("doctor", {})
         assert not diagnostic.isError

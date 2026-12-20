@@ -199,6 +199,12 @@ public sealed class ModEntry : Mod
                         (string)request.Request["section"]!, this.sessionId, this.control.Epoch, ++this.seq));
                     continue;
                 }
+                if (op == IslandWalnuts.ObserveOp)
+                {
+                    request.Completion.TrySetResult(IslandWalnuts.Sample(Game1.currentLocation, Game1.player,
+                        this.sessionId, this.control.Epoch, ++this.seq));
+                    continue;
+                }
                 if (op is "farm_details" or "crop_info")
                 {
                     object details = op == "crop_info"

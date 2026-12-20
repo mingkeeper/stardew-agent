@@ -35,7 +35,7 @@ internal sealed partial class Control
     internal bool HasReceipt(string owner, string id) => receipts.ContainsKey((owner, id));
 
     internal static bool Supports(string? command)
-        => command is not null && (command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water" or FarmOperations.Command
+        => command is not null && (command is "move_to" or "stop" or "farm_till" or "farm_plant" or "farm_water" or FarmOperations.Command or IslandWalnuts.ActionCommand
             || Navigation.Commands.Contains(command) || Economy.Commands.Contains(command) || Homestead.Commands.Contains(command)
             || FishingController.Commands.Contains(command) || StorageActions.Contains(command) || MineWorld.Commands.Contains(command)
             || SocialWorld.Commands.Contains(command) || SpecialWorld.Commands.Contains(command) || command == MineSurvival.Command);
@@ -106,7 +106,7 @@ internal sealed partial class Control
         string? actionArgs = raw["action_args"] is JObject args ? args.ToString(Newtonsoft.Json.Formatting.None) : null;
         if (command is "move_to" or "fish_once" && !BackpackPickup.Valid((raw["action_args"] as JObject)?["pickup"]))
             return new SampleFailure("invalid_request", "无效的拾取清单");
-        if ((Economy.Commands.Contains(command) || Homestead.Commands.Contains(command) || FishingController.Commands.Contains(command) || StorageActions.Contains(command) || MineWorld.Commands.Contains(command) || SocialWorld.Commands.Contains(command) || SpecialWorld.Commands.Contains(command)) && actionArgs is null)
+        if ((Economy.Commands.Contains(command) || Homestead.Commands.Contains(command) || FishingController.Commands.Contains(command) || StorageActions.Contains(command) || MineWorld.Commands.Contains(command) || SocialWorld.Commands.Contains(command) || SpecialWorld.Commands.Contains(command) || command == IslandWalnuts.ActionCommand) && actionArgs is null)
             return new SampleFailure("invalid_request", "缺少物品操作参数");
         var request = new Request(owner, id, session, epoch, command, map, target, seed, objectId, menuId, optionId, actionArgs);
         if (command == FarmOperations.Command)
@@ -224,6 +224,11 @@ internal sealed partial class Control
             }
             else
                 TickHomestead(job, location, player);
+            return;
+        }
+        if (request.Command == IslandWalnuts.ActionCommand)
+        {
+            TickWalnutAction(job, location, player);
             return;
         }
         if (StorageActions.Contains(request.Command))
@@ -1003,6 +1008,7 @@ internal sealed partial class Control
         public bool IsShellApproach { get; init; }
         public bool IsLadderApproach { get; init; }
         public BackpackPickup? Pickup { get; set; }
+        public WalnutJob? Walnut { get; set; }
         public SocialJob? Social { get; set; }
         public GameLocation? SocialOrigin { get; set; }
         public MiningJob? Mining { get; set; }
