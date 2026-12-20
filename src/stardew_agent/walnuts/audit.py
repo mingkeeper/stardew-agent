@@ -194,11 +194,12 @@ class WalnutAuditReport:
     planned_parrot_unlocks: list[dict[str, Any]] = field(default_factory=list)
     unlocks: dict[str, bool] = field(default_factory=dict)
     conditions: dict[str, bool] = field(default_factory=dict)
+    multiplayer: dict[str, Any] | None = None
     agent_recommendation: str = "ready_to_run"
     summary_zh: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "found_total": self.found_total,
             "total_walnuts": self.total_walnuts,
             "remaining_total": max(0, self.total_walnuts - self.found_total),
@@ -226,6 +227,37 @@ class WalnutAuditReport:
             "needs_condition": self.needs_condition,
             "collected_walnut_ids": [item["walnut_id"] for item in self.collected_entries],
         }
+        if self.multiplayer is not None:
+            payload["multiplayer"] = self.multiplayer
+        return payload
+
+
+def _normalize_multiplayer(raw: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    is_mp = bool(raw.get("is_multiplayer"))
+    is_host = bool(raw.get("is_host", True))
+    online = int(raw.get("online_players") or 1)
+    can_sleep = raw.get("can_auto_sleep")
+    if can_sleep is None:
+        can_sleep = (not is_mp) or (is_host and online <= 1)
+    else:
+        can_sleep = bool(can_sleep)
+    limitations: list[str] = []
+    if is_mp and not can_sleep:
+        limitations.append(
+            "auto_sleep_requires_all_players: 联机客机或多名玩家在线时无法单方面强制跨日，需全员上床过夜"
+        )
+    return {
+        "is_multiplayer": is_mp,
+        "is_host": is_host,
+        "is_split_screen": bool(raw.get("is_split_screen", False)),
+        "online_players": online,
+        "shared_wallet": bool(raw.get("shared_wallet", False)),
+        "host_available": bool(raw.get("host_available", True)),
+        "can_auto_sleep": can_sleep,
+        "limitations": limitations,
+    }
 
 
 def audit_walnuts(
@@ -235,6 +267,7 @@ def audit_walnuts(
     scope: str = "all_ready",
     auto_unlock_parrots: bool = True,
     zones: Sequence[str] | None = None,
+    multiplayer: Mapping[str, Any] | None = None,
 ) -> WalnutAuditReport:
     """对照 130 颗金核桃清单审计当前进度、缺件与可执行队列。
 
@@ -270,6 +303,7 @@ def audit_walnuts(
         planned_parrot_unlocks=planned_parrots,
         unlocks=unlocks,
         conditions=conditions,
+        multiplayer=_normalize_multiplayer(multiplayer),
     )
 
     missing_fast: dict[str, dict[str, Any]] = {}

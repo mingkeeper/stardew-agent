@@ -374,7 +374,9 @@ WALNUT_COLLECT_TOOL = types.Tool(
     name="walnut_collect",
     description=(
         "一键运行本地确定性姜岛金核桃极速收集程序（全程本地直接驱动游戏桥，无需大模型逐格调用）。"
-        "自动跳过已收集金核桃，按最优路线收集并自动解锁鹦鹉通道。支持 strict_items（缺件即暂停）与 dry_run（仅预览）。"
+        "支持单人及多人联机（房主与客机 farmhand），自动跳过已收集金核桃，按最优路线收集并自动解锁鹦鹉通道。"
+        "联机客机或多名玩家在线时会自动降级跳过单方面强制跨日睡觉（auto_sleep）并给出提示。"
+        "支持 strict_items（缺件即暂停）与 dry_run（仅预览）。"
         "从 observe 或 walnut_status 传入 session_id、control_epoch 和 operation_id。"
     ),
     inputSchema={
@@ -541,6 +543,7 @@ async def serve(backend_name: str, bridge: str | None = None) -> None:
                 scope=arguments.get("scope", "all_ready"),
                 auto_unlock_parrots=arguments.get("auto_unlock_parrots", True),
                 zones=arguments.get("zones"),
+                multiplayer=snapshot.get("multiplayer"),
             )
             return _result(
                 {

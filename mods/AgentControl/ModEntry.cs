@@ -152,8 +152,10 @@ public sealed class ModEntry : Mod
         Economy.ReleaseClosedChest();
         PickupCoordination.Expire();
         ExpansionCoordination.Tick();
+        if (this.control.AwaitingTransitionMap(this.sessionId is not null, this.titleExit.BlocksWorld))
+            return;
         this.control.ExpireLease();
-        if (this.control.AwaitingMineMap() || this.control.AwaitingBuildingMap())
+        if (this.control.AwaitingMineMap())
             return;
         if (Context.IsWorldReady && Game1.currentLocation is { } current)
             this.control.ApplyMineAccess(Context.IsMultiplayer ? CoopMineAccess.Read(current) : null);

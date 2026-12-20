@@ -27,6 +27,9 @@ internal sealed partial class Control
         public Point ActiveTarget { get; set; }
         public bool WalkExact { get; set; }
         public long PhaseDeadline { get; set; }
+        public bool MutexRequested { get; set; }
+        public int InitialDarts { get; set; }
+        public ItemPedestal? PendingPedestal { get; set; }
         public List<Point> MermaidTiles { get; } =
         [
             new(18, 28), new(20, 28), new(22, 28), new(24, 28), new(26, 28),
@@ -36,6 +39,16 @@ internal sealed partial class Control
 
     private void TickWalnutAction(Job job, GameLocation location, Farmer player)
     {
+        if (Context.IsSplitScreen)
+        {
+            Finish(job, "failed", "multiplayer_unsupported", WalnutAfter(job));
+            return;
+        }
+        if (Game1.IsClient && !IslandWalnuts.IsHostAvailable())
+        {
+            Finish(job, "failed", "multiplayer_host_unavailable", WalnutAfter(job));
+            return;
+        }
         long timeoutMs = job.Walnut?.Task is "crystal_cave" or "gourmand_frog" or "sleep_bed" ? 120000
             : job.Walnut?.Task is "volcano_dungeon" or "volcano_west_exit" or "volcano_exit" ? 75000 : 35000;
         if (job.Elapsed.ElapsedMilliseconds >= timeoutMs)
@@ -220,10 +233,49 @@ internal sealed partial class Control
             case "boat_return":
                 TickWalnutBoatReturn(job, w, location, player);
                 return;
+            case "dismiss_popup":
+                TickWalnutDismissPopup(job, w, location, player);
+                return;
             default:
                 Finish(job, "failed", "invalid_walnut_task");
                 return;
         }
+    }
+
+    private void TickWalnutDismissPopup(Job job, WalnutJob w, GameLocation location, Farmer player)
+    {
+        if (w.Stage == 0)
+        {
+            w.Stage = 1;
+            w.PhaseDeadline = Environment.TickCount64 + 3000;
+        }
+        if (Game1.eventUp && location.currentEvent is { isFestival: false } ev)
+        {
+            ev.skipEvent();
+            if (Environment.TickCount64 >= w.PhaseDeadline)
+                Finish(job, "failed", "player_busy", WalnutAfter(job, "event_skip_timeout"));
+            return;
+        }
+        if (!Game1.eventUp && Game1.activeClickableMenu is DialogueBox popup && !popup.isQuestion)
+        {
+            popup.finishTyping();
+            popup.receiveLeftClick(popup.x + 16, popup.y + 16);
+            if (Environment.TickCount64 >= w.PhaseDeadline)
+                Finish(job, "failed", "player_busy", WalnutAfter(job, "dialogue_dismiss_timeout"));
+            return;
+        }
+        if (!Game1.eventUp && Game1.activeClickableMenu is null && Context.IsPlayerFree && player.CanMove && !player.UsingTool)
+        {
+            Finish(job, "succeeded", "popup_dismissed", WalnutAfter(job));
+            return;
+        }
+        if (Game1.activeClickableMenu is not null || Game1.eventUp || Game1.currentMinigame is not null)
+        {
+            Finish(job, "failed", "player_busy", WalnutAfter(job, "non_dismissible_busy"));
+            return;
+        }
+        if (Environment.TickCount64 >= w.PhaseDeadline)
+            Finish(job, "failed", "player_busy", WalnutAfter(job));
     }
 
     private static object WalnutAfter(Job job, string? note = null) => new
@@ -524,13 +576,16 @@ internal sealed partial class Control
             player.faceDirection(DirectionToward(player.TilePoint, bushTile));
             bush.performUseAction(bush.Tile);
             w.Stage = 1;
-            w.PhaseDeadline = Environment.TickCount64 + 1800;
+            w.PhaseDeadline = Environment.TickCount64 + (Game1.IsClient ? 2500 : 1800);
             return;
         }
-        if (Game1.netWorldState.Value.GoldenWalnutsFound > w.FoundBefore || bush.tileSheetOffset.Value == 0)
+        bool tracked = w.TrackerKey is not null && Game1.player.team.collectedNutTracker.Contains(w.TrackerKey);
+        if (tracked || Game1.netWorldState.Value.GoldenWalnutsFound > w.FoundBefore
+            || (!Game1.IsClient && bush.tileSheetOffset.Value == 0))
             Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
         else if (Environment.TickCount64 >= w.PhaseDeadline)
-            Finish(job, "unknown", "walnut_unverified", WalnutAfter(job));
+            Finish(job, bush.tileSheetOffset.Value == 0 ? "succeeded" : "unknown",
+                bush.tileSheetOffset.Value == 0 ? "walnut_collected" : "walnut_unverified", WalnutAfter(job));
     }
 
     private void TickWalnutDig(Job job, WalnutJob w, GameLocation location, Farmer player)
@@ -578,7 +633,7 @@ internal sealed partial class Control
             int py = job.Request.Target.Y * Game1.tileSize + Game1.tileSize / 2;
             hoe.DoFunction(location, px, py, 1, player);
             w.Stage = 1;
-            w.PhaseDeadline = Environment.TickCount64 + 2500;
+            w.PhaseDeadline = Environment.TickCount64 + (Game1.IsClient ? 3500 : 2500);
             return;
         }
         bool dug = w.TrackerKey is not null
@@ -624,7 +679,7 @@ internal sealed partial class Control
             var tool = (Tool)player.Items[toolSlot]!;
             location.performToolAction(tool, treeTile.X, treeTile.Y);
             w.Stage = 1;
-            w.PhaseDeadline = Environment.TickCount64 + 2500;
+            w.PhaseDeadline = Environment.TickCount64 + (Game1.IsClient ? 3500 : 2500);
             return;
         }
         if (hut.treeNutObtained.Value || Game1.netWorldState.Value.GoldenWalnutsFound > w.FoundBefore)
@@ -687,7 +742,7 @@ internal sealed partial class Control
                 explode: false, damagesMonsters: true, location, player,
                 slingshot.GetAmmoCollisionBehavior(firedAmmo), firedAmmo.ItemId));
             w.Stage = 1;
-            w.PhaseDeadline = Environment.TickCount64 + 3500;
+            w.PhaseDeadline = Environment.TickCount64 + (Game1.IsClient ? 4500 : 3500);
             return;
         }
         if (north.treeNutShot.Value)
@@ -709,9 +764,19 @@ internal sealed partial class Control
             return;
         }
         var duggy = west.sandDuggy.Value;
+        if (w.Stage == 1)
+        {
+            if (Game1.player.team.collectedNutTracker.Contains("SandDuggy")
+                || Game1.netWorldState.Value.GoldenWalnutsFound > w.FoundBefore)
+                Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
+            else if (Environment.TickCount64 >= w.PhaseDeadline)
+                Finish(job, duggy is null || duggy.whacked.Value ? "succeeded" : "unknown",
+                    duggy is null || duggy.whacked.Value ? "walnut_collected" : "walnut_unverified", WalnutAfter(job));
+            return;
+        }
         if (duggy is null || duggy.whacked.Value)
         {
-            Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
+            Finish(job, "succeeded", "already_collected", WalnutAfter(job));
             return;
         }
         if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree || player.UsingTool)
@@ -740,7 +805,13 @@ internal sealed partial class Control
                     can.WaterLeft = Math.Max(0, can.WaterLeft - 1);
                     if (duggy.whacked.Value || Game1.player.team.collectedNutTracker.Contains("SandDuggy"))
                     {
-                        Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
+                        if (!Game1.IsClient || Game1.player.team.collectedNutTracker.Contains("SandDuggy"))
+                            Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
+                        else
+                        {
+                            w.Stage = 1;
+                            w.PhaseDeadline = Environment.TickCount64 + 2500;
+                        }
                         return;
                     }
                 }
@@ -789,7 +860,15 @@ internal sealed partial class Control
         player.CurrentToolIndex = hoeSlot;
         location.performToolAction((Tool)player.Items[hoeSlot]!, finalHole.X, finalHole.Y);
         if (duggy.whacked.Value || Game1.player.team.collectedNutTracker.Contains("SandDuggy"))
-            Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
+        {
+            if (!Game1.IsClient || Game1.player.team.collectedNutTracker.Contains("SandDuggy"))
+                Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
+            else
+            {
+                w.Stage = 1;
+                w.PhaseDeadline = Environment.TickCount64 + 2500;
+            }
+        }
         return;
     }
 
@@ -906,7 +985,7 @@ internal sealed partial class Control
             player.CurrentToolIndex = bananaSlot;
             location.checkAction(new Location(shrineTile.X, shrineTile.Y), Game1.viewport, player);
             w.Stage = 1;
-            w.PhaseDeadline = Environment.TickCount64 + 6000;
+            w.PhaseDeadline = Environment.TickCount64 + (Game1.IsClient ? 8000 : 6000);
             return;
         }
         if (east.bananaShrineComplete.Value && !Game1.eventUp)
@@ -930,17 +1009,45 @@ internal sealed partial class Control
         if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree)
             return;
 
-        var pedestals = new[]
+        // 联机客机上 performObjectDropInAction 通过异步 itemModifyMutex 同步基座，放置后先等待同步回执，避免重复扣宝石
+        if (w.Stage == 1 && w.PendingPedestal is { } pending)
         {
-            shrine.northPedestal,
-            shrine.southPedestal,
-            shrine.eastPedestal,
-            shrine.westPedestal,
-        };
-        var next = pedestals.FirstOrDefault(p => p is not null && !p.match.Value);
+            if (pending.match.Value)
+            {
+                w.PendingPedestal = null;
+                w.Stage = 3;
+            }
+            else if (Environment.TickCount64 < w.PhaseDeadline)
+                return;
+            else
+            {
+                w.PendingPedestal = null;
+                w.Stage = 3;
+            }
+        }
+        if (w.Stage == 2)
+        {
+            if (Environment.TickCount64 >= w.PhaseDeadline)
+                Finish(job, "unknown", "gem_shrine_unverified", WalnutAfter(job));
+            return;
+        }
+
+        var pedestals = IslandWalnuts.ReadShrinePedestals(shrine);
+        if (pedestals.Count == 0)
+        {
+            Finish(job, "failed", "gem_shrine_pedestals_missing", WalnutAfter(job));
+            return;
+        }
+        var next = pedestals.FirstOrDefault(p => !p.match.Value);
         if (next is null)
         {
-            Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
+            if (!Game1.IsClient)
+            {
+                Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
+                return;
+            }
+            w.Stage = 2;
+            w.PhaseDeadline = Environment.TickCount64 + 4000;
             return;
         }
         string? reqId = next.requiredItem.Value?.QualifiedItemId;
@@ -964,9 +1071,20 @@ internal sealed partial class Control
         player.CurrentToolIndex = gemSlot;
         var gemItem = player.Items[gemSlot]!;
         if (next.performObjectDropInAction(gemItem, probe: false, player))
+        {
             player.reduceActiveItemByOne();
+            w.PendingPedestal = next;
+            w.Stage = 1;
+            w.PhaseDeadline = Environment.TickCount64 + (Game1.IsClient ? 2500 : 500);
+        }
+        else if (next.heldObject.Value is not null)
+        {
+            // 若基座上原本摆了错误宝石，原版先弹出旧宝石；稍等一帧再放入正确宝石
+            w.PendingPedestal = next;
+            w.Stage = 1;
+            w.PhaseDeadline = Environment.TickCount64 + 800;
+        }
         job.RouteAttempts = 0;
-        w.Stage = 1;
     }
 
     private void TickWalnutCrystalCave(Job job, WalnutJob w, GameLocation location, Farmer player)
@@ -987,6 +1105,8 @@ internal sealed partial class Control
         // 阶段 0：定位并激活狮子雕像开始记忆游戏
         if (!cave.isActivated.Value)
         {
+            if (w.Stage == 10 && Environment.TickCount64 < w.PhaseDeadline)
+                return;
             Point statue = FindBuildingActionTile(location, "CrystalCaveActivate") ?? new Point(6, 4);
             if (!ApproachWalnutTarget(job, location, player, statue))
                 return;
@@ -995,13 +1115,28 @@ internal sealed partial class Control
                 player.faceDirection(dir);
             location.performAction("CrystalCaveActivate", player, new Location(statue.X, statue.Y));
             job.RouteAttempts = 0;
-            w.Stage = 1;
+            w.Stage = 10;
+            w.PhaseDeadline = Environment.TickCount64 + (Game1.IsClient ? 2000 : 500);
             return;
         }
         // 等待进入玩家输入阶段（netPhase == 2）
         if (cave.netPhase.Value != 2)
+        {
+            if (w.Stage == 2)
+                w.Stage = 1;
             return;
+        }
         int seqIdx = cave.currentCrystalSequenceIndex.Value;
+        // 联机客机点击水晶后，由房主校验并递增 currentCrystalSequenceIndex；等待同步后再敲下一颗，避免重复敲击重置谜题
+        if (w.Stage == 2)
+        {
+            if (seqIdx != w.SubIndex)
+                w.Stage = 1;
+            else if (Environment.TickCount64 < w.PhaseDeadline)
+                return;
+            else
+                w.Stage = 1;
+        }
         if (seqIdx < 0 || seqIdx >= cave.currentCrystalSequence.Count)
             return;
 
@@ -1017,7 +1152,9 @@ internal sealed partial class Control
             player.faceDirection(cdir);
         location.performAction($"Crystal {crystalIdx + 1}", player, new Location(target.X, target.Y));
         job.RouteAttempts = 0;
+        w.SubIndex = seqIdx;
         w.Stage = 2;
+        w.PhaseDeadline = Environment.TickCount64 + (Game1.IsClient ? 2500 : 500);
     }
 
     private void TickWalnutBombBoulder(Job job, WalnutJob w, GameLocation location, Farmer player)
@@ -1082,6 +1219,16 @@ internal sealed partial class Control
             Finish(job, "succeeded", w.Stage == 0 ? "already_collected" : "walnut_collected", WalnutAfter(job));
             return;
         }
+        if (office.getSafariGuy() is null)
+        {
+            Finish(job, "failed", "professor_snail_missing", WalnutAfter(job));
+            return;
+        }
+        if (w.Stage == 0 && office.hasFailedSurveyToday.Value)
+        {
+            Finish(job, "failed", "survey_failed_today", WalnutAfter(job));
+            return;
+        }
         if (w.Stage == 0)
         {
             if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree)
@@ -1124,57 +1271,86 @@ internal sealed partial class Control
             Finish(job, "failed", "wrong_map", WalnutAfter(job));
             return;
         }
+        if (office.getSafariGuy() is null)
+        {
+            Finish(job, "failed", "professor_snail_missing", WalnutAfter(job));
+            return;
+        }
+        if (w.MutexRequested)
+        {
+            if (Environment.TickCount64 >= w.PhaseDeadline)
+                Finish(job, "failed", "field_office_locked", WalnutAfter(job));
+            return;
+        }
         if (Game1.activeClickableMenu is not null || !Context.IsPlayerFree)
             return;
         Point desk = FindBuildingActionTile(location, "FieldOfficeDesk") ?? new Point(4, 7);
         if (!ApproachWalnutTarget(job, location, player, desk))
             return;
 
-        // 按原版 FieldOfficeMenu.getDonationPieceIndexNeededForSpot 11 个槽位核对并捐赠
-        string[] slotItems =
-        [
-            "(O)823", "(O)824", "(O)823", "(O)822", "(O)821", "(O)820",
-            "(O)826", "(O)826", "(O)825", "(O)827", "(O)828",
-        ];
-        int donatedNow = 0;
-        for (int idx = 0; idx < Math.Min(office.piecesDonated.Count, slotItems.Length); idx++)
+        // 遵循原版联机互斥锁 safariGuyMutex，避免多名玩家并发捐赠化石或重复领取奖励
+        w.MutexRequested = true;
+        w.PhaseDeadline = Environment.TickCount64 + 4000;
+        office.safariGuyMutex.RequestLock(() =>
         {
-            if (office.piecesDonated[idx])
-                continue;
-            int bagSlot = FindItemSlot(player, slotItems[idx]);
-            if (bagSlot < 0)
-                continue;
-            var item = player.Items[bagSlot]!;
-            item.Stack--;
-            if (item.Stack <= 0)
-                player.Items[bagSlot] = null;
-            office.donatePiece(idx);
-            donatedNow++;
-        }
-        // 同步领取 uncollectedRewards 中的金核桃及道具奖励
-        int claimedNuts = 0;
-        for (int i = office.uncollectedRewards.Count - 1; i >= 0; i--)
-        {
-            var reward = office.uncollectedRewards[i];
-            if (reward is null)
-                continue;
-            if (reward.QualifiedItemId == "(O)73")
+            try
             {
-                player.foundWalnut(reward.Stack);
-                claimedNuts += reward.Stack;
-                office.uncollectedRewards.RemoveAt(i);
+                if (!ReferenceEquals(active, job) || !ReferenceEquals(Game1.currentLocation, office))
+                    return;
+                // 按原版 FieldOfficeMenu.getDonationPieceIndexNeededForSpot 11 个槽位核对并捐赠
+                string[] slotItems =
+                [
+                    "(O)823", "(O)824", "(O)823", "(O)822", "(O)821", "(O)820",
+                    "(O)826", "(O)826", "(O)825", "(O)827", "(O)828",
+                ];
+                int donatedNow = 0;
+                for (int idx = 0; idx < Math.Min(office.piecesDonated.Count, slotItems.Length); idx++)
+                {
+                    if (office.piecesDonated[idx])
+                        continue;
+                    int bagSlot = FindItemSlot(player, slotItems[idx]);
+                    if (bagSlot < 0)
+                        continue;
+                    var item = player.Items[bagSlot]!;
+                    item.Stack--;
+                    if (item.Stack <= 0)
+                        player.Items[bagSlot] = null;
+                    office.donatePiece(idx);
+                    donatedNow++;
+                }
+                // 同步领取 uncollectedRewards 中的金核桃及道具奖励
+                int claimedNuts = 0;
+                for (int i = office.uncollectedRewards.Count - 1; i >= 0; i--)
+                {
+                    var reward = office.uncollectedRewards[i];
+                    if (reward is null)
+                        continue;
+                    if (reward.QualifiedItemId == "(O)73")
+                    {
+                        player.foundWalnut(reward.Stack);
+                        claimedNuts += reward.Stack;
+                        office.uncollectedRewards.RemoveAt(i);
+                    }
+                    else if (player.addItemToInventoryBool(reward))
+                    {
+                        office.uncollectedRewards.RemoveAt(i);
+                    }
+                }
+                if (donatedNow == 0 && claimedNuts == 0)
+                    Finish(job, "failed", "item_missing", WalnutAfter(job, "fossils"));
+                else
+                    Finish(job, "succeeded", "fossil_donated", WalnutAfter(job, $"donated:{donatedNow},nuts:{claimedNuts}"));
             }
-            else if (player.addItemToInventoryBool(reward))
+            finally
             {
-                office.uncollectedRewards.RemoveAt(i);
+                if (office.safariGuyMutex.IsLockHeld())
+                    office.safariGuyMutex.ReleaseLock();
             }
-        }
-        if (donatedNow == 0 && claimedNuts == 0)
+        }, () =>
         {
-            Finish(job, "failed", "item_missing", WalnutAfter(job, "fossils"));
-            return;
-        }
-        Finish(job, "succeeded", "fossil_donated", WalnutAfter(job, $"donated:{donatedNow},nuts:{claimedNuts}"));
+            if (ReferenceEquals(active, job))
+                Finish(job, "failed", "field_office_locked", WalnutAfter(job));
+        });
     }
 
     private void TickWalnutGourmand(Job job, WalnutJob w, GameLocation location, Farmer player)
@@ -1287,7 +1463,7 @@ internal sealed partial class Control
             if (ApproachWalnutTarget(job, location, player, new Point(27, 28), exact: true))
             {
                 w.Stage = 2;
-                w.PhaseDeadline = Environment.TickCount64 + 4000;
+                w.PhaseDeadline = Environment.TickCount64 + (Game1.IsClient ? 5500 : 4000);
             }
             return;
         }
@@ -1349,6 +1525,8 @@ internal sealed partial class Control
             Finish(job, "succeeded", w.Stage == 0 ? "already_collected" : "walnut_collected", WalnutAfter(job));
             return;
         }
+        if (w.Stage == 0)
+            w.InitialDarts = dartsWon;
         if (Game1.currentMinigame is StardewValley.Minigames.Darts darts)
         {
             DriveDartsMinigame(darts);
@@ -1358,10 +1536,21 @@ internal sealed partial class Control
         }
         if (w.Stage == 2 && Game1.currentMinigame is null)
         {
-            // 一局结束，核对本局是否赢得金核桃
-            if (Game1.netWorldState.Value.GoldenWalnutsFound > w.FoundBefore)
+            // 一局结束，等待联机 RequestLimitedNutDrops 回包同步后再判定胜负
+            if (Game1.netWorldState.Value.GoldenWalnutsFound > w.FoundBefore || dartsWon > w.InitialDarts)
+            {
                 Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
-            else
+                return;
+            }
+            w.Stage = 3;
+            w.PhaseDeadline = Environment.TickCount64 + (Game1.IsClient ? 2500 : 600);
+            return;
+        }
+        if (w.Stage == 3)
+        {
+            if (Game1.netWorldState.Value.GoldenWalnutsFound > w.FoundBefore || dartsWon > w.InitialDarts)
+                Finish(job, "succeeded", "walnut_collected", WalnutAfter(job));
+            else if (Environment.TickCount64 >= w.PhaseDeadline)
                 Finish(job, "failed", "darts_lost", WalnutAfter(job));
             return;
         }

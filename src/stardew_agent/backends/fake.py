@@ -173,6 +173,11 @@ class FakeBackend:
         self.boat_repaired = False
         self.mounted = False
         self.game_time = 900
+        self.multiplayer_mode = False
+        self.is_host = True
+        self.online_players = 1
+        self.shared_wallet = False
+        self.host_available = True
         self.walnut_found = 0
         self.walnut_balance = 0
         self.walnut_tracker: set[str] = set()
@@ -279,6 +284,15 @@ class FakeBackend:
                 "game_time": self.game_time,
                 "map_id": self.player.ref.map_id,
                 "busy": self.menu is not None,
+                "multiplayer": {
+                    "is_multiplayer": self.multiplayer_mode,
+                    "is_host": self.is_host,
+                    "is_split_screen": False,
+                    "online_players": self.online_players if self.multiplayer_mode else 1,
+                    "shared_wallet": self.shared_wallet if self.multiplayer_mode else False,
+                    "host_available": self.host_available if self.multiplayer_mode else True,
+                    "can_auto_sleep": (not self.multiplayer_mode) or (self.is_host and self.online_players <= 1),
+                },
                 "player": {
                     "farmer_id": self.player.farmer_id,
                     "map_id": self.player.ref.map_id,
@@ -662,6 +676,8 @@ class FakeBackend:
         task = args.get("task")
         tracker_key = args.get("tracker_key")
         extra = args.get("extra")
+        if self.multiplayer_mode and not self.is_host and not self.host_available:
+            return {"status": "failed", "reason": "multiplayer_host_unavailable"}
         if request.target is None or request.target.map_id != self.player.ref.map_id:
             return {"status": "failed", "reason": "wrong_map"}
         before_found = self.walnut_found
@@ -737,8 +753,14 @@ class FakeBackend:
             self.player = replace(self.player, energy=270.0)
             return ok("food_eaten")
 
+        if task == "dismiss_popup":
+            self.menu = self.menu_state = None
+            return ok("popup_dismissed")
+
         if task == "sleep_bed":
-            self.time_of_day = 600
+            if self.multiplayer_mode and (not self.is_host or self.online_players > 1):
+                return {"status": "failed", "reason": "multiplayer_sleep_requires_all_players"}
+            self.game_time = 600
             return ok("slept_next_day")
 
         if task == "parrot_unlock":
@@ -904,13 +926,15 @@ class FakeBackend:
     def _travel(self, target: TileRef | None) -> dict[str, Any]:
         if target is None or not (0 <= target.x < 128 and 0 <= target.y < 128):
             return {"status": "failed", "reason": "out_of_bounds"}
-        island_maps = {spec.map_id for spec in WALNUT_CATALOG if spec.map_id.startswith(("Island", "Captain", "Caldera", "Volcano"))} | {"IslandSouth"}
+        island_maps = {spec.map_id for spec in WALNUT_CATALOG if spec.map_id.startswith(("Island", "Captain", "Caldera", "Volcano"))} | {"IslandSouth", "IslandFarmHouse"}
         if self.player.ref.map_id in island_maps and target.map_id in island_maps:
             if target.map_id in {"IslandNorth", "IslandFieldOffice", "Caldera", "VolcanoDungeon"} and not self.walnut_unlocks["leo_hut"]:
                 return {"status": "failed", "reason": "route_unavailable"}
             if target.map_id == "IslandFieldOffice" and not (self.walnut_unlocks["dig_site_bridge"] and self.walnut_unlocks["field_office_boulder"]):
                 return {"status": "failed", "reason": "route_unavailable"}
-            if target.map_id in {"IslandWest", "CaptainRoom", "IslandWestCave1", "IslandFarmCave"} and not self.walnut_unlocks["west_turtle"]:
+            if target.map_id in {"IslandWest", "IslandFarmHouse", "CaptainRoom", "IslandWestCave1", "IslandFarmCave"} and not self.walnut_unlocks["west_turtle"]:
+                return {"status": "failed", "reason": "route_unavailable"}
+            if target.map_id == "IslandFarmHouse" and not self.walnut_unlocks["farmhouse"]:
                 return {"status": "failed", "reason": "route_unavailable"}
             if target.map_id in {"IslandSouthEast", "IslandSouthEastCave"} and not self.walnut_unlocks["resort"]:
                 return {"status": "failed", "reason": "route_unavailable"}
